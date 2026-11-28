@@ -444,11 +444,13 @@ filesystem, no network code, and no program loader. What it does:</p>
   <li><strong>Scheduling.</strong> In-kernel scheduling is cooperative: the kernel never
   blocks except in the wait syscall, so it does not need to be preemptible. Userspace is
   preemptible on a 10 ms timer tick. Round-robin SMP with per-CPU ready queues and one
-  global queue for stealing; no priorities today. An idle CPU other than the boot CPU
-  stops its tick. Two fast
+  global queue for stealing; no priorities today. A thread that another thread or an
+  interrupt wakes runs ahead of the threads that were preempted, within about 0.2 ms even
+  when every CPU is busy, and a page fault does not cost a thread its CPU. An idle CPU
+  other than the boot CPU stops its tick. Two fast
   paths matter for I/O latency: an interrupt can return straight to the interrupted thread
   when nothing else is runnable, and a wake can hand the CPU directly to the woken
-  thread.</li>
+  thread. The details are in <a href="https://github.com/moturus/motor-os/blob/main/docs/scheduler.md"><code>docs/scheduler.md</code></a>.</li>
   <li><strong>Processes and threads</strong> as kernel objects, with an immutable capability
   word per process (see <a href="processes.html">Processes and roles</a> and
   <a href="capabilities.html">Capabilities</a>).</li>

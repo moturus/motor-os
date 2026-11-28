@@ -146,12 +146,6 @@
 
 ## Performance and memory
 
-- **I/O when all CPUs are busy.** With four compute-bound threads on four
-  vCPUs, a loopback connect/accept can take 40 ms compared with 0.13 ms
-  idle. A woken thread can wait in the global queue for a 10 ms tick, and
-  the pinned sys-io thread waits for CPU 0. Evaluate local-queue priority,
-  wake preemption and fairness together. Unconditional wake preemption
-  hurts bulk TCP throughput, and zero-timeout pollers can starve other work.
 - **Broadcasts at process exit.** `UserAddressSpace::release_user_memory`
   interrupts every CPU twice in a row: once to move the CPUs off the dying
   page table, and once to invalidate the cached kernel stacks it unmapped.
