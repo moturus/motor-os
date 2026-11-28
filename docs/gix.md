@@ -50,6 +50,14 @@ Worktree paths on the command line are literal and relative to that starting
 directory. Put `--` in front of a name that starts with a dash.
 `gix COMMAND --help` shows the exact syntax of a command.
 
+On a terminal, `gix diff` and `gix log` show short output directly and open
+long output in `less`. Use PgUp and PgDn to move by a page, the up and down
+arrows to move by a line, and `q` to quit. Use `gix -P diff` or
+`gix --no-pager log` to print directly. Added lines are green, removed
+lines are red, and log commit IDs are yellow. Both commands accept
+`--no-color` and `--color=auto|always|never`. By default, pipes and files
+receive plain output, so `gix diff > change.diff` produces an applicable patch.
+
 ## Commands
 
 | Command | What it does |
@@ -243,8 +251,9 @@ helpers, external filters, diff and merge drivers and signing programs are
 all ignored. If a repository cannot be handled without one of them, for
 example a file that needs an external filter, the command stops with an error
 instead of guessing. Gix starts `/user/bin/curl` for HTTPS, `/user/bin/ssh`
-for SSH, and `/user/bin/red` for commit messages (`/usr/bin/curl`,
-`/usr/bin/ssh`, and `/usr/bin/vim` on Linux). Their paths cannot be configured;
+for SSH, `/user/bin/red` for commit messages, and `/user/bin/sysbox less`
+for paging (`/usr/bin/curl`, `/usr/bin/ssh`, `/usr/bin/vim`, and
+`/usr/bin/less` on Linux). These helpers have fixed paths.
 `GIT_EDITOR`, `VISUAL`, `EDITOR`, and `core.editor` do not change the editor.
 
 ## Remotes

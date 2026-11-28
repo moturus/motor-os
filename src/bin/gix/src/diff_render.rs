@@ -8,7 +8,10 @@ use gix::{
     },
 };
 
-use crate::cancellation::Cancellation;
+use crate::{
+    cancellation::Cancellation,
+    display::{Display, Style},
+};
 
 pub const MAX_TEXT_LINES: u32 = 262_144;
 
@@ -80,14 +83,23 @@ impl PreparedText<'_> {
         cancellation: &Cancellation,
         out: &mut impl Write,
     ) -> crate::Result {
+        self.write_display(labels, cancellation, Display::default(), out)
+    }
+
+    pub(crate) fn write_display(
+        self,
+        labels: (&[u8], &[u8]),
+        cancellation: &Cancellation,
+        display: Display,
+        out: &mut impl Write,
+    ) -> crate::Result {
         if self.is_empty() {
             return cancellation.check();
         }
 
         for (marker, label) in [(b"--- ", labels.0), (b"+++ ", labels.1)] {
             cancellation.check()?;
-            out.write_all(marker)?;
-            out.write_all(label)?;
+            display.span(out, Style::Header, &[marker, label])?;
             // As Git: a tab ends a name with a space, so that `patch` does not stop at the space.
             if label.contains(&b' ') {
                 out.write_all(b"\t")?;
@@ -100,6 +112,7 @@ impl PreparedText<'_> {
             HunkWriter {
                 out: &mut *out,
                 cancellation,
+                display,
                 input: &self.input,
                 searched: 0,
                 heading: b"",
@@ -135,6 +148,7 @@ const HEADING_BYTES: usize = 80;
 struct HunkWriter<'a, W> {
     out: &'a mut W,
     cancellation: &'a Cancellation,
+    display: Display,
     input: &'a InternedInput<&'a [u8]>,
     /// How many of the old lines have been searched for a heading.
     searched: usize,
@@ -189,23 +203,32 @@ impl<W: Write> ConsumeHunk for HunkWriter<'_, W> {
             range(header.before_hunk_start, header.before_hunk_len),
             range(header.after_hunk_start, header.after_hunk_len)
         );
-        self.out.write_all(ranges.as_bytes())?;
+        self.display
+            .span(self.out, Style::Hunk, &[ranges.as_bytes()])?;
         self.find_heading(header.before_hunk_start as usize - 1);
         // The space, the heading and the newline have to fit into Git's buffer.
         let room = HEADER_BYTES.saturating_sub(ranges.len() + 2);
         let heading = &self.heading[..self.heading.len().min(room)];
         if !heading.is_empty() {
             self.out.write_all(b" ")?;
-            self.out.write_all(heading)?;
+            self.display.span(self.out, Style::Plain, &[heading])?;
         }
         self.out.write_all(b"\n")?;
         for &(kind, line) in lines {
             check(self.cancellation)?;
-            self.out.write_all(&[kind.to_prefix() as u8])?;
-            self.out.write_all(line)?;
-            if !line.ends_with(b"\n") {
+            let prefix = kind.to_prefix() as u8;
+            let style = match kind {
+                DiffLineKind::Add => Style::Added,
+                DiffLineKind::Remove => Style::Removed,
+                DiffLineKind::Context => Style::Plain,
+            };
+            let content = line.strip_suffix(b"\n");
+            self.display
+                .span(self.out, style, &[&[prefix], content.unwrap_or(line)])?;
+            self.out.write_all(b"\n")?;
+            if content.is_none() {
                 check(self.cancellation)?;
-                self.out.write_all(b"\n\\ No newline at end of file\n")?;
+                self.out.write_all(b"\\ No newline at end of file\n")?;
             }
         }
         check(self.cancellation)

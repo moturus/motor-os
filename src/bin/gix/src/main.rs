@@ -7,6 +7,7 @@ use std::{
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command, value_parser};
 
 mod log;
+mod pager;
 
 use motor_gix::{
     Result, add, apply, branch_checkout, branches, cancellation, clone, commit, diff, fetch, init,
@@ -41,6 +42,8 @@ fn run() -> Result {
         .about("Git for Motor OS")
         .disable_help_subcommand(true)
         .subcommand_required(true)
+        .arg(Arg::new("no-pager").short('P').long("no-pager").global(true)
+             .action(ArgAction::SetTrue).help("Write output directly to the terminal"))
         .arg(
             Arg::new("repository")
                 .short('r')
@@ -128,7 +131,7 @@ fn run() -> Result {
                 ),
         )
         .subcommand(
-            Command::new("diff")
+            pager::color_args(Command::new("diff"))
                 .about("Show worktree or staged changes")
                 .arg(Arg::new("staged").long("staged").action(ArgAction::SetTrue))
                 .arg(
@@ -304,7 +307,7 @@ fn run() -> Result {
                 .arg(verbose_arg("Show the fetch and push URLs")),
         )
         .subcommand(reference_command("tag", "Manage lightweight tags"))
-        .subcommand(Command::new("log").about("Show commit history"))
+        .subcommand(pager::color_args(Command::new("log").about("Show commit history")))
         .subcommand(
             Command::new("merge")
                 .about("Merge a commit into the attached local branch")
@@ -477,16 +480,19 @@ fn run() -> Result {
                 .flatten()
                 .cloned()
                 .collect::<Vec<_>>();
-            diff::run_with_options(
-                &opened,
-                diff::Options {
-                    staged: command.get_flag("staged"),
-                    stat: command.get_flag("stat"),
-                },
-                &paths,
-                &cancellation,
-                io::stdout().lock(),
-            )
+            pager::show(command, matches.get_flag("no-pager"), |display, out| {
+                diff::show(
+                    &opened,
+                    diff::Options {
+                        staged: command.get_flag("staged"),
+                        stat: command.get_flag("stat"),
+                    },
+                    &paths,
+                    &cancellation,
+                    display,
+                    out,
+                )
+            })
         }
         Some("fetch") => {
             let policy = network::Policy::new(&overrides, &cancellation)?;
@@ -541,7 +547,11 @@ fn run() -> Result {
                 io::stdout().lock(),
             );
         }
-        Some("log") => log::show(&opened.repo, &cancellation),
+        Some("log") => pager::show(
+            matches.subcommand_matches("log").unwrap(),
+            matches.get_flag("no-pager"),
+            |display, out| log::show(&opened.repo, &cancellation, display, out),
+        ),
         Some("remote") => remotes::list(
             &opened.repo,
             matches

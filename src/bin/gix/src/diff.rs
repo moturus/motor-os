@@ -14,7 +14,9 @@ use crate::{
     cancellation::Cancellation,
     diff_input::{Loaded, Loader, Pair, Source as DiffSource},
     diff_policy::{BinaryMode, PathPolicy, Resolver},
-    diff_render, patch,
+    diff_render,
+    display::{Display, Style},
+    patch,
     repository::OpenedRepository,
     selection::{self, Selection},
     tracked_filters, tree_index,
@@ -23,7 +25,7 @@ use crate::{
 mod stat;
 
 enum Output<'a, W> {
-    Patch(&'a mut W),
+    Patch(&'a mut W, Display),
     Stat(Vec<stat::FileStat>),
 }
 
@@ -54,9 +56,27 @@ pub fn run(
 
 pub fn run_with_options(
     opened: &OpenedRepository,
+    options: Options,
+    paths: &[String],
+    cancellation: &Cancellation,
+    out: impl Write,
+) -> crate::Result {
+    show(
+        opened,
+        options,
+        paths,
+        cancellation,
+        Display::default(),
+        out,
+    )
+}
+
+pub fn show(
+    opened: &OpenedRepository,
     Options { staged, stat }: Options,
     paths: &[String],
     cancellation: &Cancellation,
+    display: Display,
     out: impl Write,
 ) -> crate::Result {
     let repo = &opened.repo;
@@ -120,7 +140,7 @@ pub fn run_with_options(
     let mut output = if stat {
         Output::Stat(Vec::new())
     } else {
-        Output::Patch(&mut out)
+        Output::Patch(&mut out, display)
     };
     let mut loader = Loader::new(opened, &index);
     let mut resolver = Resolver::new(opened, &index)?;
@@ -146,7 +166,7 @@ pub fn run_with_options(
     }
     cancellation.check()?;
     if let Output::Stat(files) = output {
-        stat::write(&files, cancellation, &mut out)?;
+        stat::write(&files, cancellation, display, &mut out)?;
     }
     out.flush()?;
     cancellation.check()
@@ -343,7 +363,7 @@ pub fn render_pair(
         (None, None),
         resolver,
         cancellation,
-        &mut Output::Patch(out),
+        &mut Output::Patch(out, Display::default()),
     )
 }
 
@@ -361,7 +381,7 @@ fn render(
     if pair.old == pair.new {
         return Ok(());
     }
-    let out = match out {
+    let (out, display) = match out {
         Output::Stat(files) => {
             let same_object = ids.0.is_some() && ids.0 == ids.1;
             let file = stat::FileStat::new(path, &pair, same_object, resolver, cancellation)?;
@@ -369,7 +389,7 @@ fn render(
             files.push(file);
             return Ok(());
         }
-        Output::Patch(out) => &mut **out,
+        Output::Patch(out, display) => (&mut **out, *display),
     };
     let (old, new) = ((&pair.old, ids.0), (&pair.new, ids.1));
     // As Git: a file, a link and a submodule are never compared with one another. The
@@ -380,12 +400,32 @@ fn render(
         // Both halves are made before either is written, so that an error leaves none.
         let missing = (&Loaded::Missing, None);
         let mut halves = Vec::new();
-        render_change(path, old, missing, resolver, cancellation, &mut halves)?;
-        render_change(path, missing, new, resolver, cancellation, &mut halves)?;
+        render_change(
+            path,
+            old,
+            missing,
+            resolver,
+            cancellation,
+            display,
+            &mut halves,
+        )?;
+        render_change(
+            path,
+            missing,
+            new,
+            resolver,
+            cancellation,
+            display,
+            &mut halves,
+        )?;
         out.write_all(&halves)?;
-        return cancellation.check();
+    } else {
+        render_change(path, old, new, resolver, cancellation, display, out)?;
     }
-    render_change(path, old, new, resolver, cancellation, out)
+    if display.terminal {
+        out.flush()?;
+    }
+    cancellation.check()
 }
 
 /// Write the patch of one change. Each side comes with its object name, if that is known.
@@ -395,6 +435,7 @@ fn render_change(
     (new, new_id): (&Loaded, Option<gix::ObjectId>),
     resolver: &mut Resolver<'_>,
     cancellation: &Cancellation,
+    display: Display,
     out: &mut impl Write,
 ) -> crate::Result {
     let (old_mode, new_mode) = (mode(old), mode(new));
@@ -445,25 +486,39 @@ fn render_change(
     );
 
     cancellation.check()?;
+    let mut write_header = || -> io::Result<()> {
+        if !display.terminal && !display.color {
+            return out.write_all(&header);
+        }
+        for line in header.split_inclusive(|&byte| byte == b'\n') {
+            display.span(
+                out,
+                Style::Header,
+                &[line.strip_suffix(b"\n").unwrap_or(line)],
+            )?;
+            out.write_all(b"\n")?;
+        }
+        Ok(())
+    };
     if before == after {
-        out.write_all(&header)?;
+        write_header()?;
         return cancellation.check();
     }
     let policy = path_policy(path, old_mode, new_mode, resolver, cancellation)?;
     if policy.binary.is_binary(&before, &after) {
-        out.write_all(&header)?;
-        out.write_all(b"Binary files ")?;
-        out.write_all(labels.0)?;
-        out.write_all(b" and ")?;
-        out.write_all(labels.1)?;
-        out.write_all(b" differ\n")?;
+        write_header()?;
+        display.span(
+            out,
+            Style::Plain,
+            &[b"Binary files ", labels.0, b" and ", labels.1, b" differ\n"],
+        )?;
         return cancellation.check();
     }
 
     let prepared =
         diff_render::prepare_text(path, &before, &after, policy.algorithm, cancellation)?;
-    out.write_all(&header)?;
-    prepared.write_to(labels, cancellation, out)
+    write_header()?;
+    prepared.write_display(labels, cancellation, display, out)
 }
 
 fn path_policy(

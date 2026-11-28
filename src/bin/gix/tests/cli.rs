@@ -9,6 +9,8 @@ use std::{
 use gix::bstr::ByteSlice;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+#[path = "support/paging.rs"]
+mod paging;
 #[path = "support/patches.rs"]
 mod patches;
 #[path = "support/repository.rs"]

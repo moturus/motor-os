@@ -433,6 +433,13 @@ with <code>-r PATH</code>. You can run commands from a worktree subdirectory. Wo
 paths on the command line are literal and relative to that starting directory.
 Put <code>--</code> in front of a name that starts with a dash.
 <code>gix COMMAND --help</code> shows the exact syntax of a command.</p>
+<p>On a terminal, <code>gix diff</code> and <code>gix log</code> show short output directly
+and open long output in <code>less</code>. Use PgUp and PgDn to move by a page, the up
+and down arrows to move by a line, and <code>q</code> to quit. Use <code>gix -P diff</code>
+or <code>gix --no-pager log</code> to print directly. Added lines are green, removed
+lines are red, and log commit IDs are yellow. Both commands accept <code>--no-color</code>
+and <code>--color=auto|always|never</code>. By default, pipes and files receive plain
+output, so <code>gix diff &gt; change.diff</code> produces an applicable patch.</p>
 
 <h2 id="commands">Commands</h2>
 <div class="table-wrap">
@@ -610,10 +617,11 @@ variables; use <code>-r</code> instead.</p>
 external filters, diff and merge drivers and signing programs are all ignored. If a
 repository cannot be handled without one of them, for example a file that needs an external
 filter, the command stops with an error instead of guessing. Gix starts
-<code>/user/bin/curl</code> for HTTPS, <code>/user/bin/ssh</code> for SSH, and
-<code>/user/bin/red</code> for commit messages (<code>/usr/bin/curl</code>,
-<code>/usr/bin/ssh</code>, and <code>/usr/bin/vim</code> on Linux). Their paths cannot be
-configured; <code>GIT_EDITOR</code>, <code>VISUAL</code>, <code>EDITOR</code>, and
+<code>/user/bin/curl</code> for HTTPS, <code>/user/bin/ssh</code> for SSH,
+<code>/user/bin/red</code> for commit messages, and <code>/user/bin/sysbox less</code>
+for paging (<code>/usr/bin/curl</code>, <code>/usr/bin/ssh</code>, <code>/usr/bin/vim</code>,
+and <code>/usr/bin/less</code> on Linux). These helpers have fixed paths.
+<code>GIT_EDITOR</code>, <code>VISUAL</code>, <code>EDITOR</code>, and
 <code>core.editor</code> do not change the editor.</p>
 
 <h2 id="remotes">Remotes</h2>

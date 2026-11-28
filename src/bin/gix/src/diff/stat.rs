@@ -1,3 +1,4 @@
+use crate::display::{Display, Style};
 use std::io::{self, Write};
 
 use super::{
@@ -62,6 +63,7 @@ impl FileStat {
 pub(super) fn write(
     files: &[FileStat],
     cancellation: &Cancellation,
+    display: Display,
     out: &mut impl Write,
 ) -> crate::Result {
     if files.is_empty() {
@@ -93,13 +95,19 @@ pub(super) fn write(
     let graph_width = available - name_width;
     for file in files {
         cancellation.check()?;
-        write_name(&file.name, name_width, out)?;
+        write_name(&file.name, name_width, display, out)?;
         match file.change {
             Change::Lines { added, removed } => {
                 write!(out, "{:>number_width$}", added + removed)?;
                 if added + removed != 0 {
                     let (plus, minus) = bars(added, removed, graph_width, max_lines);
-                    write!(out, " {}{}", "+".repeat(plus), "-".repeat(minus))?;
+                    out.write_all(b" ")?;
+                    if plus != 0 {
+                        display.span(out, Style::Added, &["+".repeat(plus).as_bytes()])?;
+                    }
+                    if minus != 0 {
+                        display.span(out, Style::Removed, &["-".repeat(minus).as_bytes()])?;
+                    }
                 }
             }
             Change::Binary { before, after } => {
@@ -132,7 +140,12 @@ fn digits(n: usize) -> usize {
     n.checked_ilog10().unwrap_or(0) as usize + 1
 }
 
-fn write_name(mut name: &[u8], width: usize, out: &mut impl Write) -> io::Result<()> {
+fn write_name(
+    mut name: &[u8],
+    width: usize,
+    display: Display,
+    out: &mut impl Write,
+) -> io::Result<()> {
     out.write_all(b" ")?;
     let mut len = name.chars().count();
     if len > width {
@@ -149,7 +162,7 @@ fn write_name(mut name: &[u8], width: usize, out: &mut impl Write) -> io::Result
         }
         len = 3 + name.chars().count();
     }
-    out.write_all(name)?;
+    display.span(out, Style::Plain, &[name])?;
     write!(out, "{:padding$} | ", "", padding = width - len)
 }
 

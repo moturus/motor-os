@@ -13,6 +13,7 @@ pub mod diff;
 pub mod diff_input;
 pub mod diff_policy;
 pub mod diff_render;
+pub mod display;
 pub mod fetch;
 pub mod head_ref;
 pub mod http;
