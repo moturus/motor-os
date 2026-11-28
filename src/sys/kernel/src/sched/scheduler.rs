@@ -643,7 +643,10 @@ impl Scheduler {
 
             // If HALT_POLLING_ITERS is very small (e.g. two), there are noticeable delays.
             const HALT_POLLING_ITERS: u64 = 5;
-            if curr_iteration - last_job_iter < HALT_POLLING_ITERS {
+            // A global turn may have cleared a local job's wake without checking its queue.
+            if curr_iteration - last_job_iter < HALT_POLLING_ITERS
+                || self.queue_length.load(Ordering::Acquire) != 0
+            {
                 continue;
             }
 
