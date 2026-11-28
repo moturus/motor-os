@@ -14,6 +14,7 @@ const SYSBOX: &str = env!("CARGO_BIN_EXE_sysbox");
 const RUSH: &str = "/user/bin/rush";
 const TYPEAHEAD_PARENT: &str = "sysbox-less-typeahead-parent";
 const TYPEAHEAD_CHILD: &str = "sysbox-less-typeahead-child";
+const STREAM_PARENT: &str = "sysbox-less-stream-parent";
 
 const TEN_LINES: &str = "line01\nline02\nline03\nline04\nline05\n\
                          line06\nline07\nline08\nline09\nline10\n";
@@ -216,12 +217,14 @@ impl Pager {
     /// reset that closes the status line and start at the home position, with
     /// crossterm's own traffic — the alternate screen, the mode 2048
     /// negotiation, a fallback probe — in between and not part of either.
-    fn frame(&mut self) -> Vec<String> {
+    fn read_frame(&mut self) -> String {
         const END: &[u8] = b"\x1b[0m";
 
         let mut bytes = Vec::new();
         let mut byte = [0_u8; 1];
-        while !bytes.ends_with(END) {
+        let status = format!("\x1b[{};1H\x1b[7m", self.rows);
+        while !bytes.ends_with(END) || !bytes.windows(status.len()).any(|s| s == status.as_bytes())
+        {
             assert_eq!(
                 self.stdout.read(&mut byte).unwrap(),
                 1,
@@ -237,8 +240,12 @@ impl Pager {
             .unwrap_or_else(|| panic!("no frame in {written:?}"));
         self.preamble = written[..start].to_owned();
 
-        let frame = &written[start..];
-        (1..=self.rows).map(|row| row_text(frame, row)).collect()
+        written[start..].to_owned()
+    }
+
+    fn frame(&mut self) -> Vec<String> {
+        let frame = self.read_frame();
+        (1..=self.rows).map(|row| row_text(&frame, row)).collect()
     }
 
     /// The pager repaints on every event, so exactly one frame follows a press.
@@ -384,8 +391,10 @@ fn test_redirected_input_paging(root: &Path) {
     for command in ["cat ten.txt | less", "less < ten.txt"] {
         let mut pager = spawn_shell_pager(root, command, 6, 32);
         let frame = pager.frame();
-        pager.expect(frame, &page1, "(stdin) 5/10 lines (50%)");
+        pager.expect(frame, &page1, "(stdin) 5 lines");
         let frame = pager.press(" ");
+        pager.expect(frame, &page2, "(stdin) 10 lines");
+        let frame = pager.frame();
         pager.expect(frame, &page2, "(stdin) (END) 10 lines");
         pager.quit();
     }
@@ -413,11 +422,30 @@ fn test_redirected_input_paging(root: &Path) {
 }
 
 pub fn is_helper(args: &[String]) -> bool {
-    args.get(1)
-        .is_some_and(|arg| matches!(arg.as_str(), TYPEAHEAD_PARENT | TYPEAHEAD_CHILD))
+    args.get(1).is_some_and(|arg| {
+        matches!(
+            arg.as_str(),
+            TYPEAHEAD_PARENT | TYPEAHEAD_CHILD | STREAM_PARENT
+        )
+    })
 }
 
 pub fn run_helper(args: &[String]) -> ! {
+    if args[1] == STREAM_PARENT {
+        let mut child = Command::new(SYSBOX)
+            .args(["less", "-FR"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        // Two full pages, without a newline or EOF.
+        input
+            .write_all(b"\x1b[31m111111112222222233333333444444445555555566666666")
+            .unwrap();
+        let status = child.wait().unwrap();
+        drop(input);
+        std::process::exit(status.code().unwrap())
+    }
     if args[1] == TYPEAHEAD_CHILD {
         println!("TYPEAHEAD_READY");
         std::io::stdout().flush().unwrap();
@@ -496,6 +524,59 @@ fn test_short_file(root: &Path) {
     pager.quit();
 
     println!("sysbox_less::test_short_file PASS");
+}
+
+fn test_fit_and_color(root: &Path) {
+    let file = root.join("styles.txt");
+    std::fs::write(&file, b"\x1b[31mred\x1b[m\t\x1b[2J\x1b[").unwrap();
+    std::fs::write(root.join("empty"), "").unwrap();
+    for (args, expected) in [
+        (
+            vec!["less", "-FR", "styles.txt"],
+            "\x1b[31mred\x1b[m     ^[[2J^[[",
+        ),
+        (vec!["less", "-F", "two.txt"], "first\nsecond\n"),
+        (vec!["less", "-F", "empty"], ""),
+    ] {
+        let output = Command::new(SYSBOX)
+            .args(args)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .env(moto_rt::process::STDIO_IS_TERMINAL_ENV_KEY, "true")
+            .env("LINES", "6")
+            .env("COLUMNS", "32")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text, expected);
+    }
+
+    let mut pager = spawn_terminal_command(
+        root,
+        std::env::current_exe().unwrap().to_str().unwrap(),
+        &[STREAM_PARENT],
+        4,
+        8,
+    );
+    let first = pager.read_frame();
+    assert!(
+        first.contains("\x1b[1;1H\x1b[31m11111111\x1b[m"),
+        "{first:?}"
+    );
+    assert!(
+        first.contains("\x1b[3;1H\x1b[31m33333333\x1b[m"),
+        "{first:?}"
+    );
+    pager.stdin.write_all(b"\x1b[6~").unwrap();
+    let next = pager.read_frame();
+    assert!(next.contains("\x1b[1;1H\x1b[31m44444444\x1b[m"), "{next:?}");
+    pager.stdin.write_all(b"\x1b[5~").unwrap();
+    assert_eq!(first, pager.read_frame());
+    // G waits for more data. A key must still be able to quit the pager.
+    pager.stdin.write_all(b"G").unwrap();
+    pager.quit();
+    println!("sysbox_less::test_fit_and_color PASS");
 }
 
 /// Paging counts what the terminal shows: tabs expanded, long lines wrapped,
@@ -606,6 +687,7 @@ pub fn run_test() {
     test_redirected_input_paging(&root);
     test_typeahead_reclaim(&root);
     test_short_file(&root);
+    test_fit_and_color(&root);
     test_wrapping(&root);
     test_resize(&root);
     test_bin_shim(&root);

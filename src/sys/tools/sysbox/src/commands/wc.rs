@@ -645,7 +645,7 @@ fn incomplete_tail(bytes: &[u8]) -> usize {
 /// fullwidth ranges, one for everything else. The zero-width ranges below are
 /// the common ones rather than all of them — a rarer combining mark counts as
 /// one column here and as none on Linux.
-fn char_width(ch: char) -> u64 {
+pub(super) fn char_width(ch: char) -> u64 {
     const ZERO_WIDTH: [core::ops::RangeInclusive<u32>; 5] = [
         0x0300..=0x036f, // Combining diacritical marks.
         0x200b..=0x200f, // Zero-width spaces, directional marks.

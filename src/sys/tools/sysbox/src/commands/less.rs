@@ -10,8 +10,13 @@
 //! session terminal available when a pipeline or redirect supplies the data on
 //! stdin.
 
-use std::io::{IsTerminal, Read, Write};
-use std::path::Path;
+mod document;
+mod stream;
+
+use std::io::{self, IsTerminal, Read, Write};
+
+use document::Document;
+use stream::{Stream, Update};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::style::{Attribute, Print, SetAttribute};
@@ -23,91 +28,95 @@ use crossterm::{cursor, execute, queue};
 /// VT100's geometry, and what crossterm answers with when nothing has said
 /// otherwise: no report yet, and no `$COLUMNS`/`$LINES` from a terminal owner.
 const FALLBACK_SIZE: (u16, u16) = (80, 24);
-const TAB_WIDTH: usize = 8;
 
 const KEY_HINT: &str = "  [space/b: page, j/k: line, g/G: top/end, q: quit]";
 
 fn print_usage_and_exit(exit_code: i32) -> ! {
-    eprintln!("usage:\n\tless [FILENAME]\n");
+    eprintln!("usage: less [-FR] [--] [FILENAME]");
     std::process::exit(exit_code);
 }
 
 pub fn do_command(args: &[String]) {
-    assert_eq!(args[0], "less");
-
-    let args = &args[1..];
-    for arg in args {
-        if arg == "--help" {
+    let (mut fit, mut color, mut options) = (false, false, true);
+    let mut file = None;
+    for arg in &args[1..] {
+        if options && arg == "--help" {
             print_usage_and_exit(0);
         }
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if options && arg.starts_with('-') && arg.len() > 1 {
+            for flag in arg[1..].chars() {
+                match flag {
+                    'F' => fit = true,
+                    'R' => color = true,
+                    _ => print_usage_and_exit(1),
+                }
+            }
+        } else if file.replace(arg.as_str()).is_some() {
+            print_usage_and_exit(1);
+        }
     }
-    if args.len() > 1 {
-        eprintln!("less: too many arguments.");
+
+    // Probe fd 3 before opening a file that could reuse its descriptor.
+    let stdin_terminal = io::stdin().is_terminal();
+    let interactive = io::stdout().is_terminal()
+        && (stdin_terminal || moto_rt::fs::is_terminal(moto_rt::FD_TERMINAL));
+    if file.is_none() && stdin_terminal {
+        eprintln!("less: missing filename.");
         print_usage_and_exit(1);
     }
+    if let Err(err) = display(file, interactive, fit, color) {
+        eprintln!("less: {}: {err}", file.unwrap_or("(stdin)"));
+        std::process::exit(1);
+    }
+}
 
-    // Probe fd 3 before opening the document: when absent, an ordinary open is
-    // allowed to reuse that descriptor number.
-    let stdin_is_terminal = std::io::stdin().is_terminal();
-    let page_output = std::io::stdout().is_terminal()
-        && (stdin_is_terminal || moto_rt::fs::is_terminal(moto_rt::FD_TERMINAL));
-
-    let (bytes, name) = match args.first() {
-        Some(fname) => (read_file(fname), fname.as_str()),
-        None => {
-            // A terminal's stdin is a keyboard, not a document: there is
-            // nothing to read and no way for the user to end it.
-            if stdin_is_terminal {
-                eprintln!("less: missing filename.");
-                print_usage_and_exit(1);
+fn display(file: Option<&str>, interactive: bool, fit: bool, color: bool) -> io::Result<()> {
+    if !interactive {
+        let bytes = match file {
+            Some(path) => std::fs::read(path)?,
+            None => {
+                let mut bytes = Vec::new();
+                io::stdin().read_to_end(&mut bytes)?;
+                bytes
             }
-            (read_stdin(), "(stdin)")
-        }
-    };
+        };
+        std::str::from_utf8(&bytes).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "can't display a binary file")
+        })?;
+        let mut out = io::stdout().lock();
+        out.write_all(&bytes)?;
+        return out.flush();
+    }
 
-    // The same input is accepted, or refused, whether it is paged or dumped.
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        eprintln!("less: can't display a binary file '{name}'.");
-        std::process::exit(1);
+    let (cols, rows) = terminal_size();
+    let mut pager = Pager {
+        name: file.unwrap_or("(stdin)"),
+        document: Document::new(cols, color),
+        cols,
+        height: usize::from(rows.max(2)) - 1,
+        top: 0,
+        eof: file.is_some(),
     };
-
-    if page_output {
-        page(text, name);
+    if let Some(path) = file {
+        pager.document.append(&std::fs::read(path)?, true)?;
     } else {
-        dump(text);
-    }
-}
-
-fn read_file(fname: &str) -> Vec<u8> {
-    match std::fs::read(Path::new(fname)) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("less: error reading file '{fname}': {err:?}.");
-            std::process::exit(1);
+        // One row beyond the first page distinguishes a longer document from
+        // one that fits exactly, even if its last line has no newline.
+        let first_page = pager.height + usize::from(fit);
+        while !pager.eof && pager.document.rows().len() < first_page {
+            let chunk = stream::read_chunk()?;
+            pager.eof = chunk.is_empty();
+            pager.document.append(&chunk, pager.eof)?;
         }
     }
-}
-
-fn read_stdin() -> Vec<u8> {
-    let mut bytes = Vec::new();
-    match std::io::stdin().read_to_end(&mut bytes) {
-        Ok(_) => bytes,
-        Err(err) => {
-            eprintln!("less: error reading stdin: {err:?}.");
-            std::process::exit(1);
-        }
+    if fit && pager.eof && pager.document.rows().len() <= pager.height {
+        return pager.document.print(&mut io::stdout().lock());
     }
-}
-
-fn dump(text: &str) {
-    let mut stdout = std::io::stdout().lock();
-    if let Err(err) = stdout
-        .write_all(text.as_bytes())
-        .and_then(|()| stdout.flush())
-    {
-        eprintln!("less: error writing to stdout: {err:?}.");
-        std::process::exit(1);
-    }
+    pager.page()
 }
 
 /// The terminal's size as columns and rows.
@@ -123,107 +132,108 @@ fn terminal_size() -> (u16, u16) {
     }
 }
 
-fn page(text: &str, name: &str) {
-    if let Err(err) = event::enable_ctrl_c_events() {
-        eprintln!("less: cannot enable Ctrl+C input: {err:?}.");
-        std::process::exit(1);
-    }
-    let _guard = TerminalGuard::new();
-    let (cols, rows) = terminal_size();
-    let mut pager = Pager::new(name, text, cols, rows);
-
-    loop {
-        if !pager.paint() {
-            return; // Nothing left to paint on.
-        }
-
-        match event::read() {
-            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => match command_of(key) {
-                Some(Command::Quit) => return,
-                Some(Command::Scroll(scroll)) => pager.scroll(scroll),
-                None => (),
-            },
-            // No `SIGWINCH` and no size call here: a terminal that changed
-            // shape says so among the keys, and re-wrapping is what answers.
-            Ok(Event::Resize(cols, rows)) if cols > 0 && rows > 0 => pager.resize(cols, rows),
-            Ok(_) => (),
-            // A read error is the terminal going away, as it is for red.
-            Err(_) => return,
-        }
-    }
-}
-
-/// One display row, and the input line it came from. The line is what keeps a
-/// resize from losing the reader's place: every row index changes when the
-/// text is re-wrapped, but the line at the top of the screen stays there.
-struct Row {
-    line: usize,
-    text: String,
-}
-
 struct Pager<'a> {
     name: &'a str,
-    text: &'a str,
-    rows: Vec<Row>,
+    document: Document,
     cols: u16,
-    /// Rows of text on screen: everything but the status line.
     height: usize,
     top: usize,
+    eof: bool,
 }
 
-impl<'a> Pager<'a> {
-    fn new(name: &'a str, text: &'a str, cols: u16, rows: u16) -> Self {
-        Self {
-            name,
-            text,
-            rows: wrap(text, cols),
-            cols,
-            height: usize::from(rows.max(2)) - 1,
-            top: 0,
+impl Pager<'_> {
+    fn page(&mut self) -> io::Result<()> {
+        event::enable_ctrl_c_events()?;
+        let _guard = TerminalGuard::new();
+        let mut stream = if self.eof {
+            None
+        } else {
+            Some(Stream::start()?)
+        };
+        let mut requested_top = 0usize;
+        loop {
+            let bottom = requested_top.saturating_add(self.height);
+            let available = self.document.rows().len();
+            let need_more = !self.eof && bottom >= available;
+            // Paint a complete page before looking for the next row or EOF.
+            if self.eof || bottom <= available {
+                self.top = requested_top.min(self.max_top());
+                requested_top = self.top;
+                self.render(&mut io::stdout().lock())?;
+            }
+            let event = match &mut stream {
+                Some(stream) => match stream.next(need_more)? {
+                    Update::Input(chunk) => {
+                        let chunk = chunk?;
+                        self.eof = chunk.is_empty();
+                        self.document.append(&chunk, self.eof)?;
+                        continue;
+                    }
+                    Update::Terminal(event) => event,
+                },
+                None => event::read(),
+            };
+            match event {
+                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => match command_of(key) {
+                    Some(Command::Quit) => return Ok(()),
+                    Some(Command::Scroll(scroll)) => requested_top = self.scroll(scroll),
+                    None => (),
+                },
+                Ok(Event::Resize(cols, rows)) if cols > 0 && rows > 0 => {
+                    self.resize(cols, rows)?;
+                    requested_top = self.top;
+                }
+                Ok(_) => (),
+                Err(_) => return Ok(()),
+            }
         }
     }
 
     fn max_top(&self) -> usize {
-        self.rows.len().saturating_sub(self.height)
+        self.document.rows().len().saturating_sub(self.height)
     }
 
-    fn resize(&mut self, cols: u16, rows: u16) {
-        let anchor = self.rows.get(self.top).map_or(0, |row| row.line);
+    fn resize(&mut self, cols: u16, rows: u16) -> io::Result<()> {
+        let anchor = self.document.rows().get(self.top).map_or(0, |row| row.line);
 
         self.height = usize::from(rows.max(2)) - 1;
         if cols != self.cols {
             self.cols = cols;
-            self.rows = wrap(self.text, cols);
+            self.document.resize(cols, self.eof)?;
         }
 
         self.top = self
-            .rows
+            .document
+            .rows()
             .iter()
             .position(|row| row.line == anchor)
             .unwrap_or(0)
             .min(self.max_top());
+        Ok(())
     }
 
-    fn scroll(&mut self, scroll: Scroll) {
+    fn scroll(&self, scroll: Scroll) -> usize {
         let half = (self.height / 2).max(1);
-        self.top = match scroll {
-            Scroll::PageDown => (self.top + self.height).min(self.max_top()),
+        match scroll {
+            Scroll::PageDown => self.top + self.height,
             Scroll::PageUp => self.top.saturating_sub(self.height),
-            Scroll::HalfPageDown => (self.top + half).min(self.max_top()),
+            Scroll::HalfPageDown => self.top + half,
             Scroll::HalfPageUp => self.top.saturating_sub(half),
-            Scroll::LineDown => (self.top + 1).min(self.max_top()),
+            Scroll::LineDown => self.top + 1,
             Scroll::LineUp => self.top.saturating_sub(1),
             Scroll::Top => 0,
-            Scroll::Bottom => self.max_top(),
-        };
+            Scroll::Bottom => usize::MAX,
+        }
     }
 
     fn status(&self) -> String {
-        let total = self.rows.len();
+        let total = self.document.rows().len();
         let last = (self.top + self.height).min(total);
         let percent = (last * 100).checked_div(total).unwrap_or(100);
 
-        let mut status = if last >= total {
+        let mut status = if !self.eof {
+            format!("{} {last} lines", self.name)
+        } else if last >= total {
             format!("{} (END) {total} lines", self.name)
         } else {
             format!("{} {last}/{total} lines ({percent}%)", self.name)
@@ -233,105 +243,36 @@ impl<'a> Pager<'a> {
         status.chars().take(usize::from(self.cols)).collect()
     }
 
-    fn paint(&self) -> bool {
-        self.render(&mut std::io::stdout().lock()).is_ok()
-    }
-
     fn render(&self, out: &mut impl Write) -> std::io::Result<()> {
         for idx in 0..self.height {
-            let text = self
-                .rows
-                .get(self.top + idx)
-                .map_or("", |row| row.text.as_str());
-            self.paint_row(out, idx, text)?;
+            queue!(out, cursor::MoveTo(0, idx as u16))?;
+            let mut width = 0;
+            if let Some(row) = self.document.rows().get(self.top + idx) {
+                row.paint(out)?;
+                width = row.width;
+            }
+            self.clear_tail(out, width)?;
         }
 
         queue!(out, cursor::MoveTo(0, self.height as u16))?;
         queue!(out, SetAttribute(Attribute::Reverse))?;
         let status = self.status();
         queue!(out, Print(&status))?;
-        self.clear_tail(out, &status)?;
+        self.clear_tail(out, status.chars().count())?;
         queue!(out, SetAttribute(Attribute::Reset))?;
 
         out.flush()
     }
 
-    fn paint_row(&self, out: &mut impl Write, row: usize, text: &str) -> std::io::Result<()> {
-        queue!(out, cursor::MoveTo(0, row as u16), Print(text))?;
-        self.clear_tail(out, text)
-    }
-
     /// Clears what a shorter previous row left behind — and only then: erasing
     /// from the last column of a full-width row takes the character that was
     /// just written there, because the cursor is still standing on it.
-    fn clear_tail(&self, out: &mut impl Write, painted: &str) -> std::io::Result<()> {
-        if painted.chars().count() < usize::from(self.cols) {
+    fn clear_tail(&self, out: &mut impl Write, width: usize) -> std::io::Result<()> {
+        if width < usize::from(self.cols) {
             queue!(out, Clear(ClearType::UntilNewLine))?;
         }
         Ok(())
     }
-}
-
-/// Splits the text into the rows the terminal will show: control characters
-/// spelled out, tabs expanded, and anything wider than the screen wrapped, so
-/// that paging counts what is displayed rather than what the file contains.
-fn wrap(text: &str, cols: u16) -> Vec<Row> {
-    let cols = usize::from(cols).max(1);
-    let mut rows = Vec::new();
-
-    for (line, source) in text.lines().enumerate() {
-        let source = expand(source);
-        let mut chars = source.chars().peekable();
-        if chars.peek().is_none() {
-            rows.push(Row {
-                line,
-                text: String::new(),
-            });
-            continue;
-        }
-        while chars.peek().is_some() {
-            rows.push(Row {
-                line,
-                text: chars.by_ref().take(cols).collect(),
-            });
-        }
-    }
-
-    rows
-}
-
-/// Tabs to the next stop, and every other control character as `^X`: what the
-/// screen shows is the pager's decision, never the file's. Continuation bytes
-/// of a UTF-8 sequence are all >= 0x80, so this can look at bytes.
-fn expand(line: &str) -> String {
-    fn is_control(byte: u8) -> bool {
-        byte < 0x20 || byte == 0x7f
-    }
-
-    if !line.bytes().any(is_control) {
-        return line.to_owned();
-    }
-
-    let mut expanded = String::with_capacity(line.len());
-    let mut width = 0;
-    for ch in line.chars() {
-        if ch == '\t' {
-            let advance = TAB_WIDTH - (width % TAB_WIDTH);
-            for _ in 0..advance {
-                expanded.push(' ');
-            }
-            width += advance;
-        } else if (ch as u32) < 0x80 && is_control(ch as u8) {
-            expanded.push('^');
-            expanded.push(char::from((ch as u8) ^ 0x40));
-            width += 2;
-        } else {
-            expanded.push(ch);
-            width += 1;
-        }
-    }
-
-    expanded
 }
 
 enum Command {
