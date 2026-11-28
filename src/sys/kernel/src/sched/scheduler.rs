@@ -51,21 +51,20 @@ const INITIAL_QUEUE_SIZE: usize = 64;
 static PERCPU_SCHEDULERS: StaticRef<StaticPerCpu<Scheduler>> = StaticRef::default_const();
 static USER_IRQ_WAITERS: StaticRef<alloc::vec::Vec<Arc<SysObject>>> = StaticRef::default_const();
 
-// The stealable queue. Jobs of woken threads wait at its front, in arrival
+// The stealable queue. Jobs of woken threads are taken first, in arrival
 // order, ahead of everything else: with more runnable threads than CPUs they
 // would otherwise wait a slice for each compute thread ahead of them.
 struct GlobalQueue {
-    jobs: VecDeque<Job>,
-    woken_jobs: usize, // The first woken_jobs entries are of woken threads.
+    woken_jobs: VecDeque<Job>, // Jobs of woken threads.
+    normal_jobs: VecDeque<Job>,
 }
 
 impl GlobalQueue {
     fn push(&mut self, job: Job, woken: bool) {
         if woken {
-            self.jobs.insert(self.woken_jobs, job);
-            self.woken_jobs += 1;
+            self.woken_jobs.push_back(job);
         } else {
-            self.jobs.push_back(job);
+            self.normal_jobs.push_back(job);
         }
     }
 
@@ -73,12 +72,11 @@ impl GlobalQueue {
     // that was not woken. With `past_woken`, that waiting job is taken
     // instead.
     fn pop(&mut self, past_woken: bool) -> Option<(Job, bool)> {
-        let others_wait = self.woken_jobs < self.jobs.len();
-        if self.woken_jobs == 0 || (past_woken && others_wait) {
-            return self.jobs.remove(self.woken_jobs).map(|job| (job, false));
+        let others_wait = !self.normal_jobs.is_empty();
+        if self.woken_jobs.is_empty() || (past_woken && others_wait) {
+            return self.normal_jobs.pop_front().map(|job| (job, false));
         }
-        self.woken_jobs -= 1;
-        self.jobs.pop_front().map(|job| (job, others_wait))
+        self.woken_jobs.pop_front().map(|job| (job, others_wait))
     }
 }
 
@@ -491,7 +489,7 @@ impl Scheduler {
             return None;
         }
         let mut global = GLOBAL_READY_QUEUE_NORMAL.lock(line!());
-        if global.woken_jobs == 0 {
+        if global.woken_jobs.is_empty() {
             return None;
         }
         let (job, _) = global.pop(false)?;
@@ -720,8 +718,8 @@ pub fn start() -> ! {
 
         GLOBAL_READY_QUEUE_NORMAL.set(Box::leak(Box::new(crate::util::SpinLock::new(
             GlobalQueue {
-                jobs: VecDeque::with_capacity(INITIAL_QUEUE_SIZE),
-                woken_jobs: 0,
+                woken_jobs: VecDeque::new(),
+                normal_jobs: VecDeque::with_capacity(INITIAL_QUEUE_SIZE),
             },
         ))));
 
