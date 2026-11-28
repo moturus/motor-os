@@ -60,11 +60,12 @@ required VM networking is already configured.
 ## External sources
 
 The external sources are the userspace programs built beside Motor OS:
-ripgrep, Helix, uutils sed, Lua, QuickJS-NG, tar and zstd, Javy/Wasmi, and
+ripgrep, Helix, rlc, uutils sed, Lua, QuickJS-NG, tar and zstd, Javy/Wasmi, and
 Wasmtime. They are cloned into `external-sources/`, which Git ignores.
 ripgrep, Helix, sed, and motor-os-tar follow one branch of their forks, in
 `external-sources/ripgrep`, `external-sources/helix`, `external-sources/sed`,
-and `external-sources/motor-os-tar`. Javy/Wasmi and Wasmtime are built from
+and `external-sources/motor-os-tar`. The build checks out rlc's `master`
+branch in `external-sources/rlc`. Javy/Wasmi and Wasmtime are built from
 one branch of their forks at the exact revision declared in
 `src/build-scripts/external-sources.sh`, in `external-sources/javy` and
 `external-sources/wasmtime`: a clean checkout is moved to that revision, and
@@ -81,7 +82,7 @@ to a copy of it. See [QuickJS](quickjs.md).
 
 Before building, the script prepares all external sources and checks their
 lockfiles. The shared inventory in `src/build-scripts/external-sources.sh`
-covers ripgrep, Helix, sed, motor-os-tar, Javy, Wasmtime, the independent
+covers ripgrep, Helix, rlc, sed, motor-os-tar, Javy, Wasmtime, the independent
 Motor OS test workspaces in the forks, and the Motor OS smoke/plugin workspaces.
 Upstream-only release and standalone fuzz workspaces are excluded. The
 `--javy-only` and `--wasmtime-only` paths check their selected workspaces
@@ -127,7 +128,7 @@ The workflow performs these stages:
 4. Unpack the native toolchain's overlays into the assembly with
    motor-os-tar's `tar`, built for Linux.
 5. Build the external sources into the assembly: Lua, QuickJS-NG, ripgrep,
-   Helix, sed, tar and zstd, Javy/Wasmi, and Wasmtime. Every run builds
+   Helix, rlc, sed, tar and zstd, Javy/Wasmi, and Wasmtime. Every run builds
    them all again; their Cargo target directories in the assembly keep that
    incremental.
 6. Build the base and standard images with `make images BUILD=release`,
@@ -153,7 +154,7 @@ build/assembly/
     build/       the external sources' build trees
     images/      toolchain overlays (libc, llvm, rustc, rust-analyzer),
                  overlays of the external sources (lua, quickjs, rg, tar,
-                 helix, sed, javy, wasmtime)
+                 helix, rlc, sed, javy, wasmtime)
     tests/       the Javy and Wasmtime test inputs
 ```
 

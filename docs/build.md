@@ -96,8 +96,8 @@ builds stays in the checkout, in directories Git ignores:
 
 ```text
 external-sources/
-    ripgrep/ helix/ sed/ motor-os-tar/
-                 fork checkouts that follow a branch
+    ripgrep/ helix/ rlc/ sed/ motor-os-tar/
+                 checkouts that follow a branch
     javy/ wasmtime/
                  the Javy/Wasmi and Wasmtime fork checkouts, at their revisions
     lua-<version>/

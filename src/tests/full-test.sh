@@ -692,7 +692,7 @@ sources="$(
 	ensure_wasi_sdk() { :; }
 	build_external_sources
 )"
-[ "$sources" = $'lua\nquickjs\nhelix\nsed\njavy\nwasmtime\nripgrep\ntar' ] ||
+[ "$sources" = $'lua\nquickjs\nhelix\nrlc\nsed\njavy\nwasmtime\nripgrep\ntar' ] ||
 	fail 'the image build does not include all external sources'
 case "$(declare -f select_external_sources)" in
 	*'"sed:$SED_BRANCH"'*) ;;
@@ -896,7 +896,7 @@ mkdir -p "$images/libc/system/cfg/libc" "$WORK/host/bin" "$WORK/host/lib"
 for path in llvm/user/lib/llvm/bin/llvm rustc/user/lib/rust/bin/rustc \
     rustc/user/lib/rust/bin/rustfmt rustc/user/lib/rust/bin/clippy-driver \
     rust-analyzer/user/lib/rust/bin/rust-analyzer helix/user/lib/helix/hx \
-    sed/user/bin/dev/sed lua/user/bin/dev/lua quickjs/user/bin/dev/qjs \
+    rlc/user/bin/dev/rlc sed/user/bin/dev/sed lua/user/bin/dev/lua quickjs/user/bin/dev/qjs \
     quickjs/user/bin/dev/qjsc javy/user/bin/dev/javy javy/user/bin/dev/wasmi \
     wasmtime/user/bin/dev/wasmtime wasmtime/user/bin/dev/wasmtime-rt; do
     mkdir -p "$images/${path%/*}"
@@ -947,6 +947,12 @@ fi
 # A failed validation leaves the previous archive intact.
 before="$(sha256sum "$WORK/output/$package.tar.zst")"
 cp -a "$WORK/extracted/$package/images" "$images"
+chmod 644 "$images/rlc/user/bin/dev/rlc"
+if bash "$package_script" "$(command -v tar)" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
+    fail 'packager accepted a non-executable rlc'
+fi
+grep -Fq 'missing executable: rlc/user/bin/dev/rlc' "$WORK/error" || fail 'wrong rlc diagnostic'
+chmod 755 "$images/rlc/user/bin/dev/rlc"
 ln -s payload "$images/quickjs/user/lib/quickjs/link"
 if bash "$package_script" "$(command -v tar)" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
     fail 'packager accepted a symlink'
@@ -975,7 +981,7 @@ cp -a "$WORK/extracted/$package/images" "$repo/build/assembly/"
 ln -s "$(command -v tar)" "$repo/build/assembly/build/motor-os-tar-linux/release/tar"
 printf '[toolchain]\nchannel = "%s"\n' "$name" > "$repo/rust-toolchain.toml"
 repackage() {
-    MOTORH="$WORK/output" MOTOR_TOOLCHAIN_SOURCE="$toolchain_source" \
+    MOTORH="${1:-$WORK/output}" MOTOR_TOOLCHAIN_SOURCE="$toolchain_source" \
         bash "$repo/src/build-scripts/toolchain-archive.sh" release
 }
 original="$WORK/output/$package.tar.zst"
@@ -990,6 +996,13 @@ cmp "$repo/build/bin/release/lorry" "$WORK/lorry" || fail 'repackaged archive ha
 tar -xOf "$repacked" "$package/images/motor/user/lib/imager/imager" > "$WORK/imager"
 cmp "$repo/build/bin/release/imager" "$WORK/imager" || fail 'repackaged archive has a stale host imager'
 [ "$(sha256sum "$original")" = "$before" ] || fail 'repackaging changed the original release'
+
+# Existing releases predate rlc. The checkout supplies its executable.
+mkdir "$WORK/older"
+tar --exclude="$package/images/rlc" -caf "$WORK/older/$package.tar.zst" -C "$WORK/extracted" "$package"
+repacked="$(repackage "$WORK/older")"
+tar -xOf "$repacked" "$package/images/rlc/user/bin/dev/rlc" |
+    cmp - "$repo/build/assembly/images/rlc/user/bin/dev/rlc" || fail 'repackaged archive lacks the staged rlc'
 echo 'test-toolchain-archive PASS'
 
 )
@@ -1067,7 +1080,9 @@ fi
         [ "$SYSROOT" = "$selected/lib/rustlib/x86_64-unknown-motor/sysroot" ] || fail 'wrong C sysroot'
         [ "$TOOLCHAIN_OVERLAY_OUTPUT" = "$temporary/overlays" ] || fail 'wrong overlay destination'
         select_external_sources toolchain
-        [ "${#EXTERNAL_REPOS[@]}" -eq 4 ] || fail 'wrong development source set'
+        [ "${#EXTERNAL_REPOS[@]}" -eq 5 ] || fail 'wrong development source set'
+        [[ " ${EXTERNAL_REPOS[*]} " = *' rlc:master '* && " ${EXTERNAL_WORKSPACES[*]} " = *" $RLC "* ]] ||
+            fail 'rlc source or lockfile missing from the toolchain build'
         case " ${EXTERNAL_REPOS[*]} " in
             *ripgrep:*|*motor-os-tar:*) fail 'selected unrelated image sources';;
         esac

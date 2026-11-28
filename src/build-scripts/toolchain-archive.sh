@@ -21,7 +21,8 @@ work="$(mktemp -d "$output/.repackage.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 "$tar" -x -f "$release" -C "$work"
 original="$work/motor-toolchain-$name"
-toolchain_validate_images "$original/images"
+# A release can predate a development tool built by this checkout.
+toolchain_validate_images "$original/images" --compiler-only
 toolchain_collect_overlays "$ROOT" "$ROOT/build/bin/$profile" \
     "$ROOT/build/assembly/images" "$ROOT/build/bin/$profile/imager" "$work/current"
 for overlay in "${MOTOR_TOOLCHAIN_OVERLAYS[@]}"; do

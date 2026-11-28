@@ -30,6 +30,18 @@ pub fn run() {
     );
     assert_eq!(sed.stdout, b"BETA\n");
 
+    scratch.write("example.rs", "// comment\n\nfn main() {}\n");
+    let rlc = success(
+        command(root, "/user/bin/dev/rlc").args(["--streaming", "simple", "example.rs"]),
+        b"",
+    );
+    let counts = String::from_utf8(rlc.stdout).unwrap();
+    let row = counts.lines().last().unwrap();
+    assert_eq!(
+        row.split_whitespace().collect::<Vec<_>>(),
+        ["Rust", "example.rs", "3", "1", "1", "1"]
+    );
+
     let file = scratch.write("f", "one\ntwo\n");
     let mode = if interactive() {
         "rwxrw----"
@@ -69,7 +81,7 @@ pub fn run() {
     assert_eq!(std::fs::read(&file).unwrap(), b"ONE\ntwo\n");
     assert_eq!(permissions(&file, None), file_mode);
     permissions(&locked, Some(original));
-    println!("installed Lua and sed: PASS");
+    println!("installed Lua, sed, and rlc: PASS");
 }
 
 fn permissions(path: &std::path::Path, new: Option<RolePermissions>) -> RolePermissions {

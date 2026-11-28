@@ -30,8 +30,8 @@ select_external_sources() {
 		EXTERNAL_WORKSPACES+=("$RIPGREP" "$MOTOR_OS_TAR")
 	fi
 	if [ "$selection" = all ] || [ "$selection" = toolchain ]; then
-		EXTERNAL_REPOS+=("helix:$HELIX_BRANCH" "sed:$SED_BRANCH")
-		EXTERNAL_WORKSPACES+=("$HELIX" "$SED")
+		EXTERNAL_REPOS+=("helix:$HELIX_BRANCH" "rlc:$RLC_BRANCH" "sed:$SED_BRANCH")
+		EXTERNAL_WORKSPACES+=("$HELIX" "$RLC" "$SED")
 	fi
 	if [ "$selection" != wasmtime ]; then
 		EXTERNAL_REPOS+=("${JAVY_SOURCES[@]}")

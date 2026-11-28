@@ -490,9 +490,9 @@ point. In order, it:</p>
   in <code>build/external-lockfiles.log</code>; a stale lockfile must be updated in its
   owning repository, and the build does not repair it;</li>
   <li>unpacks the native toolchain's files from its archive;</li>
-  <li>builds the external sources with that toolchain: Lua, ripgrep, Helix, sed, tar and
-  zstd, Javy and Wasmi, and Wasmtime. Lua is a release, the others follow one branch or
-  revision of their fork; every run builds them all again, incrementally;</li>
+  <li>builds Lua, ripgrep, Helix, rlc, sed, tar and zstd, Javy and Wasmi, and Wasmtime
+  with that toolchain. Lua is a release. The other sources follow a branch or revision.
+  Each run rebuilds them incrementally.</li>
   <li>builds the base and standard images into <code>vm_images/release/</code>,
   and repackages the native toolchain archive.</li>
 </ol>
@@ -505,7 +505,7 @@ fetches or builds stays in the checkout, in directories Git ignores:</p>
 <table class="plain">
   <tr><th>Directory</th><th>Contents</th></tr>
   <tr><td><code>external-sources/</code></td><td>The external sources: <code>ripgrep/</code>,
-    <code>helix/</code>, <code>sed/</code>, <code>motor-os-tar/</code>, <code>javy/</code>,
+    <code>helix/</code>, <code>rlc/</code>, <code>sed/</code>, <code>motor-os-tar/</code>, <code>javy/</code>,
     <code>wasmtime/</code>, <code>lua-&lt;version&gt;/</code>, and the wasi-sdk that the Javy
     test plugins need.</td></tr>
   <tr><td><code>build/assembly/</code></td><td>The assembly:

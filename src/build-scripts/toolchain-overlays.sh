@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Payloads owned by this checkout; compiler overlays come from the release.
-MOTOR_TOOLCHAIN_OVERLAYS=(motor helix sed lua quickjs javy wasmtime)
+MOTOR_TOOLCHAIN_OVERLAYS=(motor helix rlc sed lua quickjs javy wasmtime)
 
 toolchain_collect_overlays() (
     set -euo pipefail

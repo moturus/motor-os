@@ -12,7 +12,7 @@
 #     image overlays this script unpacks.
 #
 # Everything else stays in the checkout. The external sources (ripgrep,
-# Helix, uutils sed, Lua, tar and zstd, Javy with Wasmi, and Wasmtime) are
+# Helix, rlc, uutils sed, Lua, tar and zstd, Javy with Wasmi, and Wasmtime) are
 # fetched into external-sources/. The assembly, build/assembly/, holds what
 # the images take from outside the tree: the overlays of the native toolchain,
 # of the external sources, plus the external sources' build trees.
@@ -35,7 +35,7 @@ rust-toolchain.toml names, which must be installed in rustup, and whose
 native archive must be $MOTORH/motor-toolchain-<version>.tar.zst:
   - ripgrep as /user/bin/rg;
   - tar and zstd in /user/bin;
-  - Helix, uutils sed, Lua, QuickJS, Javy and Wasmi in the toolchain archive;
+  - Helix, rlc, uutils sed, Lua, QuickJS, Javy and Wasmi in the toolchain archive;
   - full and runtime-only Wasmtime as /user/bin/dev/wasmtime and wasmtime-rt
     in the toolchain archive;
   - all standard-image Motor OS binaries;
@@ -107,11 +107,12 @@ EXTERNAL_SOURCES="$MOTOR/external-sources"
 
 RIPGREP="$EXTERNAL_SOURCES/ripgrep"
 HELIX="$EXTERNAL_SOURCES/helix"
+RLC="$EXTERNAL_SOURCES/rlc"
 SED="$EXTERNAL_SOURCES/sed"
 MOTOR_OS_TAR="$EXTERNAL_SOURCES/motor-os-tar"
 
 # External sources. Lua is a release; QuickJS-NG is an upstream release tag plus
-# a Motor patch; ripgrep, Helix, sed, and motor-os-tar follow a fork branch.
+# a Motor patch. ripgrep, Helix, rlc, sed, and motor-os-tar follow a branch.
 LUA_VER=5.4.8
 QUICKJS_VER=0.18.0
 QUICKJS_REV=d7215b0ad3fc2c562e8317fd9bca058fd4863804
@@ -119,6 +120,7 @@ QUICKJS_URL=https://github.com/quickjs-ng/quickjs.git
 QUICKJS_PATCH="$SCRIPT_DIR/build-scripts/quickjs-$QUICKJS_VER-motor.patch"
 RIPGREP_BRANCH=master
 HELIX_BRANCH=helix-motor-25.7.1_2026-08-31
+RLC_BRANCH=master
 SED_BRANCH=main
 MOTOR_OS_TAR_BRANCH=master
 
@@ -141,6 +143,7 @@ ASSEMBLY_IMAGE_ROOT="$ASSEMBLY_ROOT/images"
 ASSEMBLY_BUILD_ROOT="$ASSEMBLY_ROOT/build"
 RG_IMG="$ASSEMBLY_IMAGE_ROOT/rg"
 HELIX_IMG="$ASSEMBLY_IMAGE_ROOT/helix"
+RLC_IMG="$ASSEMBLY_IMAGE_ROOT/rlc"
 LUA_IMG="$ASSEMBLY_IMAGE_ROOT/lua"
 QUICKJS_IMG="$ASSEMBLY_IMAGE_ROOT/quickjs"
 SED_IMG="$ASSEMBLY_IMAGE_ROOT/sed"
@@ -153,6 +156,7 @@ LUA_BUILD="$ASSEMBLY_BUILD_ROOT/lua-$LUA_VER"
 QUICKJS_BUILD="$ASSEMBLY_BUILD_ROOT/quickjs"
 RIPGREP_TARGET_DIR="$ASSEMBLY_BUILD_ROOT/ripgrep"
 HELIX_TARGET_DIR="$ASSEMBLY_BUILD_ROOT/helix"
+RLC_TARGET_DIR="$ASSEMBLY_BUILD_ROOT/rlc"
 SED_TARGET_DIR="$ASSEMBLY_BUILD_ROOT/sed"
 TAR_TARGET_DIR="$ASSEMBLY_BUILD_ROOT/motor-os-tar"
 
@@ -312,6 +316,17 @@ build_ripgrep() {
 	chmod 755 "$RG_IMG/user/bin/rg"
 }
 
+# --- external source: rlc -------------------------------------------------------
+build_rlc() {
+	log "building rlc and staging it as /user/bin/dev/rlc"
+	( cd "$RLC" && \
+		CARGO_TARGET_DIR="$RLC_TARGET_DIR" \
+			cargo build --target "$TARGET" --release --locked --bin rlc )
+	mkdir -p "$RLC_IMG/user/bin/dev"
+	"$LLVM_TOOLS/llvm-strip" -o "$RLC_IMG/user/bin/dev/rlc" "$RLC_TARGET_DIR/$TARGET/release/rlc"
+	chmod 755 "$RLC_IMG/user/bin/dev/rlc"
+}
+
 # --- external source: sed (uutils) ---------------------------------------------
 build_sed() {
 	log "building sed and staging it as /user/bin/dev/sed"
@@ -405,6 +420,7 @@ build_development_sources() {
 	build_external_source lua "$LUA_IMG" user/bin/dev/lua build_lua
 	build_external_source quickjs "$QUICKJS_IMG" user/bin/dev/qjs build_quickjs
 	build_external_source helix "$HELIX_IMG" user/lib/helix/hx build_helix
+	build_external_source rlc "$RLC_IMG" user/bin/dev/rlc build_rlc
 	build_external_source sed "$SED_IMG" user/bin/dev/sed build_sed
 	ensure_wasm_guest_toolchain
 	ensure_wasi_sdk
@@ -585,6 +601,7 @@ From the directory containing the Linux-host archive (usually $MOTORH), run
 		"$TAR_IMG/user/bin/tar"
 		"$TAR_IMG/user/bin/zstd"
 		"$HELIX_IMG/user/lib/helix/hx"
+		"$RLC_IMG/user/bin/dev/rlc"
 		"$SED_IMG/user/bin/dev/sed"
 		"$QUICKJS_IMG/user/bin/dev/qjs"
 		"$QUICKJS_IMG/user/bin/dev/qjsc"

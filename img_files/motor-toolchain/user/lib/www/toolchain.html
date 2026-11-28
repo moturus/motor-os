@@ -415,6 +415,7 @@ mlibc, packaged by
   <tr><td>mlibc</td><td><a href="https://github.com/moturus/mlibc">moturus/mlibc</a></td><td>The Motor OS sysdeps and a build configuration that reads its runtime files from <code>/system/cfg/libc</code>. The fork also owns <code>sysdeps/motor/moto-rt-cabi</code>, a C ABI over the published Motor OS runtime crates (see <a href="c-cpp.html">C/C++ on Motor OS</a>).</td></tr>
   <tr><td>Small crate forks</td><td><code>moturus/libc</code>, <code>moturus/stacker</code>, <code>moturus/rust_libloading</code>, <code>moturus/rust-ctrlc</code></td><td>Patched into the Rust fork's own dependency graph; Cargo fetches them, nothing is cloned by hand.</td></tr>
   <tr><td>Lua, ripgrep, Helix, sed</td><td>Lua 5.4.8 from lua.org, unmodified; <code>moturus/ripgrep</code>; <code>moturus/helix</code>; <code>moturus/sed</code> (uutils sed)</td><td>External sources, not parts of the toolchain: built with the finished toolchain on every run of the build. Lua was the first real C program and ripgrep the first large Rust program; they ship as <code>/user/bin/dev/lua</code>, <code>/user/bin/rg</code>, <code>/user/lib/helix/hx</code>, and <code>/user/bin/dev/sed</code>.</td></tr>
+  <tr><td>rlc</td><td><a href="https://github.com/moturus/rlc">moturus/rlc</a>, <code>master</code> branch</td><td>The native archive installs <code>/user/bin/dev/rlc</code>. Run <code>rlc .</code> to count code, comment, and blank lines by language in the current directory.</td></tr>
   <tr><td>tar, zstd, Javy/Wasmi, Wasmtime</td><td><code>moturus/motor-os-tar</code>, <code>moturus/javy</code>, <code>moturus/wasmtime</code></td><td>External sources too. The archive tools ship in <code>/user/bin</code>; the toolchain archive installs the WebAssembly tools in <code>/user/bin/dev</code>. Both builders use motor-os-tar's Linux <code>tar</code> for packaging or extraction.</td></tr>
 </table>
 </div>
@@ -634,7 +635,7 @@ describes the published runtime dependencies and local overrides for unpublished
 payload: <code>toolchain/</code> in the Linux-host archive and <code>images/</code> in the
 native archive. Native overlays carry <code>libc</code>, <code>llvm</code>,
 <code>rustc</code>, <code>rust-analyzer</code>, and the development tools: Lorry,
-gix, mdbg, Helix, sed, Lua, QuickJS, Javy/Wasmi, Wasmtime, the doc site, and the
+gix, mdbg, Helix, rlc, sed, Lua, QuickJS, Javy/Wasmi, Wasmtime, the doc site, and the
 Linux host imager. The standard image takes the libc configuration;
 the native installer adds the tools to a standard image.</p>
 <p><code>make toolchain-archive BUILD=release</code> repackages the native archive

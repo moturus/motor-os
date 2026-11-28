@@ -35,7 +35,7 @@ in that checkout.
 | The Linux-host toolchain: rustc, Cargo, Clang, LLD, the host and Motor OS standard libraries, the C/C++ cross sysroot | installed from `motor-toolchain-<version>-x86_64-linux.tar.zst`, by default in `~/.local/share/motor/toolchains/<version>`, and linked into rustup | no |
 | The native toolchain archive | `$MOTORH/motor-toolchain-<version>.tar.zst` | no |
 | The assembly: the image overlays of the native toolchain and of the external sources, and the external sources' build trees | `build/assembly/` | no |
-| External sources (Lua and wasi-sdk are releases; the others follow a fork branch or revision) | `external-sources/{ripgrep,helix,sed,motor-os-tar,javy,wasmtime,lua-<version>,wasi-sdk-<version>-x86_64-linux}` | no |
+| External sources (releases for Lua and wasi-sdk, branch heads or pinned revisions for the others) | `external-sources/{ripgrep,helix,rlc,sed,motor-os-tar,javy,wasmtime,lua-<version>,wasi-sdk-<version>-x86_64-linux}` | no |
 | Motor OS build outputs | `build/obj/<profile>/…` | no |
 | Images | `vm_images/<profile>/` | no |
 
@@ -127,7 +127,7 @@ original paths. `motor-clang` and `motor-clang++` compile and link C/C++;
 with the rest of `build/`:
 
 - the external sources, built with the toolchain on every run: Lua,
-  ripgrep, Helix, uutils sed, tar and zstd, Javy with Wasmi, and Wasmtime,
+  ripgrep, Helix, rlc, uutils sed, tar and zstd, Javy with Wasmi, and Wasmtime,
   with their Cargo target directories, and dependencies for native builds;
 - the native toolchain's overlays `llvm`, `rustc`, `rust-analyzer`, and
   `libc`, unpacked from the native archive with motor-os-tar's `tar` built
@@ -146,11 +146,14 @@ under `/system/cfg/libc`. The toolchain archive packages all four overlays:
 | `/user/bin/dev/` | Rush launchers: cc, c++, ar, rustc, rustfmt, clippy-driver, rust-analyzer |
 | `/none/dev/hello-world/` | C, C++, and Rust examples |
 
-The native archive also contains Lorry, gix, mdbg, Helix, sed, Lua, QuickJS,
+The native archive also contains Lorry, gix, mdbg, Helix, rlc, sed, Lua, QuickJS,
 Javy/Wasmi, Wasmtime, the documentation site, the host imager, and configuration
 defaults. Compiler launchers and mlibc use `/user/bin/rush` and `/user/bin/sh`.
 The shared Cargo home is `/user/cfg/cargo`; its `config.toml` supplies Motor's
 C/C++ target flags for Cargo and Lorry.
+
+After installation, run `rlc .` to count code, comment, and blank lines by
+language in the current directory. The executable is `/user/bin/dev/rlc`.
 
 `make toolchain-archive BUILD=release` rebuilds this checkout's development
 programs and repackages the selected native archive with those programs and
