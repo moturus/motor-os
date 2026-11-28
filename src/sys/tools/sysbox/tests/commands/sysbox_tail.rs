@@ -3,9 +3,12 @@
 //! Every expected output here is what GNU `tail` (coreutils 9.7) printed for
 //! the same fixture and arguments.
 
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 const SYSBOX: &str = env!("CARGO_BIN_EXE_sysbox");
 
@@ -228,6 +231,107 @@ fn test_zero_count(root: &Path) {
     println!("sysbox_tail::test_zero_count PASS");
 }
 
+/// Drive the writer only after the child has flushed the preceding output.
+fn follow(
+    root: &Path,
+    args: &[&str],
+    stdin: Stdio,
+    exercise: impl FnOnce(&Receiver<u8>),
+) -> String {
+    let mut child = Command::new(SYSBOX)
+        .arg("tail")
+        .args(args)
+        .current_dir(root)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (send, bytes) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for byte in BufReader::new(stdout).bytes() {
+            send.send(byte.unwrap()).unwrap();
+        }
+    });
+    exercise(&bytes);
+    child.kill().unwrap();
+    let output = child.wait_with_output().unwrap();
+    reader.join().unwrap();
+    assert_eq!(bytes.try_iter().next(), None, "unexpected trailing output");
+    messages(&output.stderr)
+}
+
+#[track_caller]
+fn expect_live(bytes: &Receiver<u8>, expected: &[u8]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for &byte in expected {
+        assert_eq!(
+            bytes.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            Ok(byte)
+        );
+    }
+}
+
+fn test_follow(root: &Path) {
+    let log = root.join("log");
+    let rotated = root.join("log.1");
+    std::fs::write(&log, b"old\nlast\n").unwrap();
+    let other = root.join("other");
+    File::create(&other).unwrap();
+    let mut writer = OpenOptions::new().append(true).open(&log).unwrap();
+    let stderr = follow(
+        root,
+        &["-f", "-n1", "log", "other"],
+        Stdio::null(),
+        |bytes| {
+            expect_live(bytes, b"==> log <==\nlast\n\n==> other <==\n");
+            std::fs::rename(&log, &rotated).unwrap();
+            std::fs::write(&log, b"replacement").unwrap();
+            writer.write_all(b"partial\xff").unwrap();
+            expect_live(bytes, b"\n==> log <==\npartial\xff");
+            std::fs::write(&rotated, b"x").unwrap();
+            expect_live(bytes, b"x");
+            std::fs::write(&other, b"other\n").unwrap();
+            expect_live(bytes, b"\n==> other <==\nother\n");
+        },
+    );
+    assert_eq!(stderr, "tail: log: file truncated\n");
+
+    // A verbose header acknowledges the initial EOF even with count zero.
+    for (args, stdin, header) in [
+        (vec!["--follow", "-vn0", "log"], Stdio::null(), "log"),
+        (
+            vec!["--follow=descriptor", "-vc0"],
+            File::open(&log).unwrap().into(),
+            "standard input",
+        ),
+    ] {
+        let stderr = follow(root, &args, stdin, |bytes| {
+            expect_live(bytes, format!("==> {header} <==\n").as_bytes());
+            OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .unwrap()
+                .write_all(b"new")
+                .unwrap();
+            expect_live(bytes, b"new");
+        });
+        assert!(stderr.is_empty(), "{stderr}");
+    }
+    let mut stdin = File::open(other).unwrap();
+    stdin.seek(SeekFrom::Start(2)).unwrap();
+    assert!(follow(root, &["-f"], stdin.into(), |bytes| {
+        expect_live(bytes, b"her\n");
+    })
+    .is_empty());
+    expect(
+        &run_stdin(root, &["-2f"], b"one\ntwo\nthree\n"),
+        "two\nthree\n",
+    );
+    println!("sysbox_tail::test_follow PASS");
+}
+
 /// A failed input is reported and skipped; the rest are still printed.
 fn test_errors(root: &Path) {
     expect_failure(
@@ -246,14 +350,14 @@ fn test_errors(root: &Path) {
         "tail: invalid number of lines: 'abc'\n",
     );
     expect_failure(
-        &run(root, &["-f", "three"]),
+        &run(root, &["-F", "three"]),
         "",
-        "tail: invalid option -- 'f'\nTry 'tail --help' for more information.\n",
+        "tail: invalid option -- 'F'\nTry 'tail --help' for more information.\n",
     );
     expect_failure(
-        &run(root, &["--follow", "three"]),
+        &run(root, &["--follow=name", "three"]),
         "",
-        "tail: unrecognized option '--follow'\nTry 'tail --help' for more information.\n",
+        "tail: unsupported follow mode 'name'\nTry 'tail --help' for more information.\n",
     );
 
     println!("sysbox_tail::test_errors PASS");
@@ -283,6 +387,7 @@ pub fn run_test() {
     test_headers(&root);
     test_large_input(&root);
     test_zero_count(&root);
+    test_follow(&root);
     test_errors(&root);
     test_bin_shim(&root);
 

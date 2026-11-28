@@ -3,8 +3,7 @@
 //! The options, headers and messages follow GNU `head` (coreutils 9.7), which
 //! this was checked against; uutils `head` differs only in its usage errors.
 //!
-//! `tail` takes the same options and prints its inputs the same way, so the
-//! option parser and the loop over inputs here are shared with it.
+//! The option parser and the loop over inputs are shared with `tail`.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Read, Write};
@@ -52,7 +51,7 @@ pub(super) enum Headers {
     Always,
 }
 
-/// The options `head` and `tail` share. What a sign on the count means is
+/// The options for `head` and `tail`. What a sign on the count means is
 /// each command's own business.
 pub(super) struct Options {
     pub unit: Unit,
@@ -60,6 +59,7 @@ pub(super) struct Options {
     pub sign: Option<char>,
     pub headers: Headers,
     pub delimiter: u8,
+    pub follow: bool,
 }
 
 /// A command's view of its options: its name, and the forms of them it alone
@@ -136,7 +136,10 @@ pub fn do_command(args: &[String]) {
         (Unit::Lines, true) => all_but_last_lines(input, out, options.count, options.delimiter),
     };
 
-    if !print_inputs(&HEAD, &operands, options.headers, print) {
+    let mut printer = Printer::new(&operands, options.headers);
+    if !print_inputs(&HEAD, &mut printer, |_, mut input, out| {
+        print(&mut input, out)
+    }) {
         std::process::exit(1);
     }
 }
@@ -150,6 +153,7 @@ pub(super) fn parse_args(command: &Command, args: &[String]) -> (Options, Vec<St
         sign: None,
         headers: Headers::Auto,
         delimiter: b'\n',
+        follow: false,
     };
     let mut operands = Vec::new();
     let mut args = args.iter();
@@ -192,6 +196,10 @@ pub(super) fn parse_args(command: &Command, args: &[String]) -> (Options, Vec<St
                 {
                     command.fail(&format!("option '--{name}' doesn't allow an argument"))
                 }
+                "follow" if command.name == "tail" => match value {
+                    None | Some("descriptor") => options.follow = true,
+                    Some(mode) => command.fail(&format!("unsupported follow mode '{mode}'")),
+                },
                 "quiet" | "silent" => options.headers = Headers::Never,
                 "verbose" => options.headers = Headers::Always,
                 "zero-terminated" => options.delimiter = 0,
@@ -220,6 +228,7 @@ pub(super) fn parse_args(command: &Command, args: &[String]) -> (Options, Vec<St
                         set_count(command, &mut options, unit, value);
                         break;
                     }
+                    'f' if command.name == "tail" => options.follow = true,
                     'q' => options.headers = Headers::Never,
                     'v' => options.headers = Headers::Always,
                     'z' => options.delimiter = 0,
@@ -345,29 +354,72 @@ fn print_version_and_exit(command: &Command) -> ! {
     std::process::exit(0);
 }
 
-/// Prints each operand with `print`, under a header when `headers` asks for
-/// one, and reports the ones that fail. Returns whether none did.
+/// Header state persists across the initial output and any later appends.
+pub(super) struct Printer<'a> {
+    operands: &'a [String],
+    headers: bool,
+    last_header: Option<usize>,
+    pub out: Output,
+}
+
+impl<'a> Printer<'a> {
+    pub(super) fn new(operands: &'a [String], headers: Headers) -> Self {
+        Self {
+            operands,
+            headers: headers == Headers::Always || (headers == Headers::Auto && operands.len() > 1),
+            last_header: None,
+            out: Output::with_capacity(BUFFER_SIZE, std::io::stdout().lock()),
+        }
+    }
+
+    pub(super) fn name(&self, index: usize) -> &'a str {
+        match self.operands[index].as_str() {
+            "-" => "standard input",
+            name => name,
+        }
+    }
+
+    pub(super) fn header(&mut self, index: usize) -> Result<(), Failure> {
+        if self.headers && self.last_header != Some(index) {
+            let separator = if self.last_header.is_some() { "\n" } else { "" };
+            let name = self.name(index);
+            writeln!(self.out, "{separator}==> {name} <==").map_err(Failure::Write)?;
+            self.last_header = Some(index);
+        }
+        Ok(())
+    }
+
+    pub(super) fn report(&mut self, command: &Command, index: usize, error: Failure) {
+        match error {
+            Failure::Read(err) => {
+                let _ = self.out.flush();
+                eprintln!(
+                    "{}: error reading '{}': {}",
+                    command.name,
+                    self.name(index),
+                    strerror(&err)
+                );
+            }
+            Failure::Write(err) => write_failed(command, &err),
+        }
+    }
+
+    pub(super) fn flush(&mut self, command: &Command) {
+        if let Err(err) = self.out.flush() {
+            write_failed(command, &err);
+        }
+    }
+}
+
+/// Prints each operand with its header and reports any failures. The callback
+/// owns the input so `tail -f` can keep the descriptor at its current offset.
 pub(super) fn print_inputs(
     command: &Command,
-    operands: &[String],
-    headers: Headers,
-    mut print: impl FnMut(&mut Input, &mut Output) -> Result<(), Failure>,
+    printer: &mut Printer<'_>,
+    mut print: impl FnMut(usize, Input, &mut Output) -> Result<(), Failure>,
 ) -> bool {
-    let headers = match headers {
-        Headers::Auto => operands.len() > 1,
-        Headers::Never => false,
-        Headers::Always => true,
-    };
-    let mut out = std::io::BufWriter::with_capacity(BUFFER_SIZE, std::io::stdout().lock());
-    let mut first = true;
     let mut ok = true;
-
-    for operand in operands {
-        let name = if operand == "-" {
-            "standard input"
-        } else {
-            operand.as_str()
-        };
+    for (index, operand) in printer.operands.iter().enumerate() {
         let input = if operand == "-" {
             Ok(Input::Stdin(std::io::stdin().lock()))
         } else {
@@ -375,17 +427,20 @@ pub(super) fn print_inputs(
         };
 
         let result = match input {
-            Ok(mut input) => print_header(&mut out, headers, &mut first, name)
-                .and_then(|_| print(&mut input, &mut out)),
+            Ok(input) => printer
+                .header(index)
+                .and_then(|_| print(index, input, &mut printer.out)),
             // Motor OS refuses to open a directory at all; Linux opens it and
             // fails the read, which is what gets reported.
             Err(_) if std::fs::metadata(Path::new(operand)).is_ok_and(|meta| meta.is_dir()) => {
-                print_header(&mut out, headers, &mut first, name).and(Err(Failure::Read(
-                    std::io::Error::from(std::io::ErrorKind::IsADirectory),
-                )))
+                printer
+                    .header(index)
+                    .and(Err(Failure::Read(std::io::Error::from(
+                        std::io::ErrorKind::IsADirectory,
+                    ))))
             }
             Err(err) => {
-                let _ = out.flush();
+                let _ = printer.out.flush();
                 eprintln!(
                     "{}: cannot open '{operand}' for reading: {}",
                     command.name,
@@ -396,40 +451,14 @@ pub(super) fn print_inputs(
             }
         };
 
-        match result {
-            Ok(()) => {}
-            Err(Failure::Read(err)) => {
-                let _ = out.flush();
-                eprintln!(
-                    "{}: error reading '{name}': {}",
-                    command.name,
-                    strerror(&err)
-                );
-                ok = false;
-            }
-            Err(Failure::Write(err)) => write_failed(command, &err),
+        if let Err(err) = result {
+            printer.report(command, index, err);
+            ok = false;
         }
     }
 
-    if let Err(err) = out.flush() {
-        write_failed(command, &err);
-    }
+    printer.flush(command);
     ok
-}
-
-/// `==> NAME <==`, separated from the previous file's output by a blank line.
-fn print_header(
-    out: &mut impl Write,
-    headers: bool,
-    first: &mut bool,
-    name: &str,
-) -> Result<(), Failure> {
-    if !headers {
-        return Ok(());
-    }
-    let separator = if *first { "" } else { "\n" };
-    *first = false;
-    writeln!(out, "{separator}==> {name} <==").map_err(Failure::Write)
 }
 
 /// A broken pipe is the reader having seen enough, as `head file | head -1`

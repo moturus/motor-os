@@ -173,11 +173,13 @@ The shell is somewhat barebones now (contributions are welcome!).
   lines of each file, or the first NUM lines or bytes; a leading `-` on NUM
   prints all but the last NUM instead. NUM takes the GNU multiplier suffixes
   (`b`, `K`, `kB`, `KiB`, `M`, ...), and the obsolete `head -NUM` form works;
-- `tail [-n [+]NUM | -c [+]NUM] [-q | -v] [-z] [FILE]...` prints the last 10
-  lines of each file, or the last NUM lines or bytes; a leading `+` on NUM
+- `tail [-f] [-n [+]NUM | -c [+]NUM] [-q | -v] [-z] [FILE]...` prints the last 10
+  lines of each file, or the last NUM lines or bytes. A leading `+` on NUM
   starts at line or byte NUM instead. It takes the same NUM suffixes as `head`
-  and the obsolete `tail -NUM` and `tail +NUM` forms, but cannot follow a
-  growing file (`-f`, `-F`);
+  and the obsolete `tail -NUM` and `tail +NUM` forms. With `-f` or `--follow`,
+  it checks each open regular file once a second and prints appended bytes.
+  It follows the original file across a rename and reads from the start if
+  it sees the file shrink below its read position.
 - `diff [-u | -U NUM | -c | -C NUM] [-q] [-s] [-r] [-N] [-i] [-b] [-w] [-a] [-d]
   [--label LABEL]... FILE1 FILE2` compares files, or directories, line by line.
   The output formats, messages and exit status (0 same, 1 different, 2
