@@ -20,10 +20,41 @@ use crate::{
     tracked_filters, tree_index,
 };
 
+mod stat;
+
+enum Output<'a, W> {
+    Patch(&'a mut W),
+    Stat(Vec<stat::FileStat>),
+}
+
+pub struct Options {
+    pub staged: bool,
+    pub stat: bool,
+}
+
 /// Write selected worktree-versus-index or index-versus-HEAD differences.
 pub fn run(
     opened: &OpenedRepository,
     staged: bool,
+    paths: &[String],
+    cancellation: &Cancellation,
+    out: impl Write,
+) -> crate::Result {
+    run_with_options(
+        opened,
+        Options {
+            staged,
+            stat: false,
+        },
+        paths,
+        cancellation,
+        out,
+    )
+}
+
+pub fn run_with_options(
+    opened: &OpenedRepository,
+    Options { staged, stat }: Options,
     paths: &[String],
     cancellation: &Cancellation,
     out: impl Write,
@@ -86,6 +117,11 @@ pub fn run(
     }
 
     let mut out = BufWriter::new(out);
+    let mut output = if stat {
+        Output::Stat(Vec::new())
+    } else {
+        Output::Patch(&mut out)
+    };
     let mut loader = Loader::new(opened, &index);
     let mut resolver = Resolver::new(opened, &index)?;
     if let Some(head) = &head {
@@ -96,7 +132,7 @@ pub fn run(
             &mut loader,
             &mut resolver,
             cancellation,
-            &mut out,
+            &mut output,
         )?;
     } else {
         render_worktree(
@@ -105,10 +141,13 @@ pub fn run(
             &mut loader,
             &mut resolver,
             cancellation,
-            &mut out,
+            &mut output,
         )?;
     }
     cancellation.check()?;
+    if let Output::Stat(files) = output {
+        stat::write(&files, cancellation, &mut out)?;
+    }
     out.flush()?;
     cancellation.check()
 }
@@ -176,7 +215,7 @@ fn render_worktree<'a>(
     loader: &mut Loader<'_, '_>,
     resolver: &mut Resolver<'_>,
     cancellation: &Cancellation,
-    out: &mut impl Write,
+    out: &mut Output<'_, impl Write>,
 ) -> crate::Result {
     for entry in entries {
         cancellation.check()?;
@@ -219,7 +258,7 @@ fn render_staged(
     loader: &mut Loader<'_, '_>,
     resolver: &mut Resolver<'_>,
     cancellation: &Cancellation,
-    out: &mut impl Write,
+    out: &mut Output<'_, impl Write>,
 ) -> crate::Result {
     // Advance unselected entries here too so every scan step checks cancellation.
     let mut old = head.entries().iter().peekable();
@@ -298,7 +337,14 @@ pub fn render_pair(
     cancellation: &Cancellation,
     out: &mut impl Write,
 ) -> crate::Result {
-    render(path, pair, (None, None), resolver, cancellation, out)
+    render(
+        path,
+        pair,
+        (None, None),
+        resolver,
+        cancellation,
+        &mut Output::Patch(out),
+    )
 }
 
 /// As `render_pair()`. `ids` has the names of the sides that are known to be objects of
@@ -309,12 +355,22 @@ fn render(
     ids: (Option<gix::ObjectId>, Option<gix::ObjectId>),
     resolver: &mut Resolver<'_>,
     cancellation: &Cancellation,
-    out: &mut impl Write,
+    out: &mut Output<'_, impl Write>,
 ) -> crate::Result {
     cancellation.check()?;
     if pair.old == pair.new {
         return Ok(());
     }
+    let out = match out {
+        Output::Stat(files) => {
+            let same_object = ids.0.is_some() && ids.0 == ids.1;
+            let file = stat::FileStat::new(path, &pair, same_object, resolver, cancellation)?;
+            files.try_reserve(1)?;
+            files.push(file);
+            return Ok(());
+        }
+        Output::Patch(out) => &mut **out,
+    };
     let (old, new) = ((&pair.old, ids.0), (&pair.new, ids.1));
     // As Git: a file, a link and a submodule are never compared with one another. The
     // old one is deleted and the new one is created.
@@ -393,16 +449,7 @@ fn render_change(
         out.write_all(&header)?;
         return cancellation.check();
     }
-    // The text of a link or of a submodule is never binary and has no attributes.
-    let mode = new_mode.or(old_mode).expect("a changed pair has one side");
-    let policy = if matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE) {
-        resolver.resolve(path, mode, cancellation)?
-    } else {
-        PathPolicy {
-            algorithm: resolver.default_algorithm(),
-            binary: BinaryMode::Text,
-        }
-    };
+    let policy = path_policy(path, old_mode, new_mode, resolver, cancellation)?;
     if policy.binary.is_binary(&before, &after) {
         out.write_all(&header)?;
         out.write_all(b"Binary files ")?;
@@ -417,6 +464,25 @@ fn render_change(
         diff_render::prepare_text(path, &before, &after, policy.algorithm, cancellation)?;
     out.write_all(&header)?;
     prepared.write_to(labels, cancellation, out)
+}
+
+fn path_policy(
+    path: &BStr,
+    old: Option<Mode>,
+    new: Option<Mode>,
+    resolver: &mut Resolver<'_>,
+    cancellation: &Cancellation,
+) -> crate::Result<PathPolicy> {
+    for mode in [old, new].into_iter().flatten() {
+        if matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE) {
+            return resolver.resolve(path, mode, cancellation);
+        }
+    }
+    // The target of a link and the commit of a submodule are always diffed as text.
+    Ok(PathPolicy {
+        algorithm: resolver.default_algorithm(),
+        binary: BinaryMode::Text,
+    })
 }
 
 fn mode(input: &Loaded) -> Option<Mode> {

@@ -132,6 +132,12 @@ fn run() -> Result {
                 .about("Show worktree or staged changes")
                 .arg(Arg::new("staged").long("staged").action(ArgAction::SetTrue))
                 .arg(
+                    Arg::new("stat")
+                        .long("stat")
+                        .action(ArgAction::SetTrue)
+                        .help("Show per-file change statistics and a total"),
+                )
+                .arg(
                     Arg::new("paths")
                         .value_name("PATH")
                         .action(ArgAction::Append)
@@ -471,9 +477,12 @@ fn run() -> Result {
                 .flatten()
                 .cloned()
                 .collect::<Vec<_>>();
-            diff::run(
+            diff::run_with_options(
                 &opened,
-                command.get_flag("staged"),
+                diff::Options {
+                    staged: command.get_flag("staged"),
+                    stat: command.get_flag("stat"),
+                },
                 &paths,
                 &cancellation,
                 io::stdout().lock(),

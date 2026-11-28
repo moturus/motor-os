@@ -60,7 +60,7 @@ directory. Put `--` in front of a name that starts with a dash.
 | `pull [OPTIONS] [REMOTE [BRANCH]]` | Fetch, then merge the remote branch into the current branch or rebase onto it. |
 | `status` | Show what has changed, and whether a merge or another operation is unfinished. |
 | `log` | Show the history of the current branch. |
-| `diff [--staged] [PATH…]` | Show your unstaged changes, or with `--staged` what the next commit will contain, as a patch in the format of `git diff`. |
+| `diff [--staged] [--stat] [PATH…]` | Show unstaged or staged changes as a patch. Use `--stat` for a per-file summary. |
 | `apply [OPTIONS] [PATCH…]` | Apply a patch to your files, to the index, or to both, as `git apply` does. |
 | `add PATH…`, `add -A` | Stage the named files, or with `-A` every new, changed and deleted file. `-A` skips new files that match an ignore rule; naming such a file yourself is an error. |
 | `unstage PATH…` | Take files out of the next commit without touching the files themselves. |
@@ -109,6 +109,9 @@ gix apply change.diff      # and put them back
 `diff` uses the patch format of `git diff --no-renames`, including shortened
 object IDs in the `index` line and Git's quoting for file names. `core.abbrev`,
 `core.quotePath` and `diff.algorithm` are honored.
+
+`gix diff --stat` shows a graph of the lines added and removed in each text file,
+byte sizes for binary changes, and totals for the selected paths.
 
 - A renamed file is shown as a deleted file and a new file.
 - An absent file marked `skip-worktree` is omitted from an unstaged diff.

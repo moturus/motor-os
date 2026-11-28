@@ -65,6 +65,10 @@ pub fn prepare_text<'a>(
 }
 
 impl PreparedText<'_> {
+    pub(crate) fn line_counts(&self) -> (u32, u32) {
+        (self.diff.count_additions(), self.diff.count_removals())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.diff.count_removals() == 0 && self.diff.count_additions() == 0
     }

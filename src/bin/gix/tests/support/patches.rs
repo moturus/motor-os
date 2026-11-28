@@ -12,6 +12,69 @@ fn repository() -> (Client, PathBuf) {
 }
 
 #[test]
+fn diff_stat_summarizes_only_the_selected_changes() -> Result {
+    let (client, root) = repository();
+    fs::create_dir(root.join("sub"))?;
+    fs::write(root.join("sub/note"), "keep\nold")?;
+    fs::write(root.join("empty"), "")?;
+    fs::write(root.join("bin"), b"a\0b")?;
+    client.ok(&root, &["add", "-A"]);
+    assert_eq!(client.ok(&root, &["diff", "--stat"]), "");
+
+    fs::write(root.join("sub/note"), "keep\nnew\nlast")?;
+    fs::write(root.join("bin"), b"a\0bc")?;
+    fs::remove_file(root.join("empty"))?;
+    fs::write(root.join("untracked"), "untracked\n")?;
+    assert_eq!(
+        client.ok(&root, &["diff", "--stat"]),
+        concat!(
+            " bin      | Bin 3 -> 4 bytes\n",
+            " empty    |   0\n",
+            " sub/note |   3 ++-\n",
+            " 3 files changed, 2 insertions(+), 1 deletion(-)\n",
+        )
+    );
+    assert_eq!(
+        client.ok(&root, &["diff", "--staged", "--stat"]),
+        concat!(
+            " bin      | Bin 0 -> 3 bytes\n",
+            " empty    |   0\n",
+            " sub/note |   2 ++\n",
+            " 3 files changed, 2 insertions(+)\n",
+        )
+    );
+    assert_eq!(
+        client.ok(&root.join("sub"), &["diff", "--stat", "--", "note"]),
+        " sub/note | 3 ++-\n 1 file changed, 2 insertions(+), 1 deletion(-)\n"
+    );
+    assert_eq!(
+        client.ok(&root, &["diff", "--stat", "bin"]),
+        " bin | Bin 3 -> 4 bytes\n 1 file changed, 0 insertions(+), 0 deletions(-)\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn diff_stat_scales_large_changes_and_shortens_long_paths() -> Result {
+    let (client, root) = repository();
+    let directory = "long-directory-name".repeat(4);
+    fs::create_dir(root.join(&directory))?;
+    let path = root.join(directory).join("many");
+    fs::write(&path, "old\n".repeat(119))?;
+    client.ok(&root, &["add", "-A"]);
+    fs::write(path, "new\n")?;
+    assert_eq!(
+        client.ok(&root, &["diff", "--stat"]),
+        format!(
+            " {:<50} | 120 +{}\n 1 file changed, 1 insertion(+), 119 deletions(-)\n",
+            ".../many",
+            "-".repeat(20)
+        )
+    );
+    Ok(())
+}
+
+#[test]
 fn diff_tracks_both_states_of_an_intent_to_add_file() -> Result {
     use gix::index::entry::{Flags, Mode};
 
