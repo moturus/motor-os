@@ -631,8 +631,11 @@ impl ThreadControlBlock {
             TOCR_PAUSED => ThreadOffCpuReason::Paused,
             TOCR_PREEMPTED => {
                 // If the timer fires when the CPU is running a userspace thread,
-                // it is preempted and ends up here.
-                crate::sched::on_timer_irq();
+                // it is preempted and ends up here. A page fault is not a tick:
+                // the armed deadline stays, and still ends the thread's slice.
+                if self.pf_addr.is_none() {
+                    crate::sched::on_timer_irq();
+                }
                 ThreadOffCpuReason::Preempted
             }
             TOCR_EXITED => ThreadOffCpuReason::Exited,

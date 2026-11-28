@@ -644,7 +644,7 @@ pub extern "C" fn irq_handler_inner(rsp: u64, irq_num: u64) {
         }
         IRQ_WAKEUP => {
             crate::xray::stats::kernel_stats().adjust_metric(MetricType::IrqWakeupFired, 1);
-            crate::sched::local_wake(); // Wakeup.
+            crate::sched::on_wake_ipi();
             crate::xray::tracing::trace_irq(irq_num, irq_stack.rip, 2);
             eoi();
         }
@@ -697,12 +697,9 @@ naked_irq_handler!(irq_handler_193, 193); // IRQ_WAKEUP.
 naked_irq_handler!(irq_handler_194, 194); // IRQ_TLB_SHOOTDOWN.
 
 pub fn set_timer(when: super::time::Instant) {
-    use x86_64::instructions::interrupts;
-
-    interrupts::without_interrupts(|| {
-        use x86::apic::ApicControl;
-        x2apic().tsc_set(when.raw_tsc());
-    });
+    use x86::apic::ApicControl;
+    debug_assert!(!x86_64::instructions::interrupts::are_enabled());
+    x2apic().tsc_set(when.raw_tsc());
 }
 
 /*

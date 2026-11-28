@@ -13,6 +13,14 @@
 // Sched groups: none: everything within a priority is round robin, so
 // a process with many threads will negatively affect a process with few threads.
 //
+// Wakes: a thread that another thread or an interrupt wakes while every CPU
+// is busy goes ahead of the threads waiting for their turn, and a busy CPU
+// reschedules within WAKE_SLICE instead of at its next tick (see
+// post_runnable).
+//
+// Page faults: a thread goes on after its page fault without waiting for a
+// queue turn (see post_resolved_pf).
+//
 // This should be OK for most situations: if there is a need for isolation,
 // just use another VM.
 
@@ -24,6 +32,7 @@ use alloc::collections::VecDeque;
 use alloc::string::ToString;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::*;
+use core::time::Duration;
 
 use alloc::boxed::Box;
 
@@ -32,6 +41,7 @@ use crate::config::uCpus;
 use crate::util::StaticRef;
 use crate::util::{SpinLock, StaticPerCpu};
 use moto_sys::ErrorCode;
+use x86_64::instructions::interrupts;
 
 use super::timers::Timers;
 use super::Timer;
@@ -41,10 +51,43 @@ const INITIAL_QUEUE_SIZE: usize = 64;
 static PERCPU_SCHEDULERS: StaticRef<StaticPerCpu<Scheduler>> = StaticRef::default_const();
 static USER_IRQ_WAITERS: StaticRef<alloc::vec::Vec<Arc<SysObject>>> = StaticRef::default_const();
 
-// Currently set timers.
-static PERCPU_TIMERS: StaticRef<StaticPerCpu<Instant>> = StaticRef::default_const();
+// The stealable queue. Jobs of woken threads wait at its front, in arrival
+// order, ahead of everything else: with more runnable threads than CPUs they
+// would otherwise wait a slice for each compute thread ahead of them.
+struct GlobalQueue {
+    jobs: VecDeque<Job>,
+    woken_jobs: usize, // The first woken_jobs entries are of woken threads.
+}
 
-static GLOBAL_READY_QUEUE_NORMAL: StaticRef<crate::util::SpinLock<VecDeque<Job>>> =
+impl GlobalQueue {
+    fn push(&mut self, job: Job, woken: bool) {
+        if woken {
+            self.jobs.insert(self.woken_jobs, job);
+            self.woken_jobs += 1;
+        } else {
+            self.jobs.push_back(job);
+        }
+    }
+
+    // Returns the job and whether it went ahead of a waiting job of a thread
+    // that was not woken. With `past_woken`, that waiting job is taken
+    // instead.
+    fn pop(&mut self, past_woken: bool) -> Option<(Job, bool)> {
+        let others_wait = self.woken_jobs < self.jobs.len();
+        if self.woken_jobs == 0 || (past_woken && others_wait) {
+            return self.jobs.remove(self.woken_jobs).map(|job| (job, false));
+        }
+        self.woken_jobs -= 1;
+        self.jobs.pop_front().map(|job| (job, others_wait))
+    }
+}
+
+// A CPU that took this many jobs of woken threads in a row ahead of another
+// waiting job takes that job next, so that a stream of wakes cannot starve
+// the rest.
+const MAX_WOKEN_IN_A_ROW: u32 = 8;
+
+static GLOBAL_READY_QUEUE_NORMAL: StaticRef<crate::util::SpinLock<GlobalQueue>> =
     StaticRef::default_const();
 
 // The number of jobs in GLOBAL_READY_QUEUE_NORMAL, maintained on push/pop.
@@ -122,6 +165,17 @@ struct Scheduler {
     wake: AtomicBool,
 
     queue_length: AtomicU32,
+    // The job at the front of the local queue runs on the next pass, whatever
+    // the queue turns say (see post_resolved_pf).
+    resolved_pf_waiting: AtomicBool,
+    // True while this CPU runs a job rather than looks for one. A wake
+    // shortens the slice of a running job only: a CPU between jobs takes the
+    // woken thread at once, and short slices there would be pure overhead.
+    running_a_job: AtomicBool,
+    // Raw TSC deadlines. Only the owning CPU programs its hardware timer.
+    armed_timer: AtomicU64,
+    // If now() < serve_woken_intil, the CPU will be using short slices.
+    serve_woken_until: AtomicU64,
     idle: AtomicBool,
     // True while this idle CPU polls `wake` before halting; wake() then
     // skips the IPI (see halt_poll).
@@ -139,7 +193,8 @@ struct Scheduler {
     load_curr: u64,
 
     /// Set by every timer tick, cleared by the loop: drives the load
-    /// accounting and the syscall-exit yield.
+    /// accounting and the syscall-exit yield, and ends the slice of a thread
+    /// that takes a page fault (see post_resolved_pf).
     timer_irq_tick: AtomicBool,
 
     #[cfg(debug_assertions)]
@@ -157,6 +212,10 @@ impl Scheduler {
             cpu: crate::arch::current_cpu(),
             wake: AtomicBool::new(false),
             queue_length: AtomicU32::new(0),
+            resolved_pf_waiting: AtomicBool::new(false),
+            running_a_job: AtomicBool::new(false),
+            armed_timer: AtomicU64::new(0),
+            serve_woken_until: AtomicU64::new(0),
             idle: AtomicBool::new(false),
             polling: AtomicBool::new(false),
             poll_misses: AtomicU32::new(0),
@@ -257,7 +316,7 @@ impl Scheduler {
 
     fn wake(&self) {
         if self.cpu == crate::arch::current_cpu() {
-            self.local_wake();
+            self.on_queue_wake();
             return;
         }
         self.wake.store(true, Ordering::SeqCst);
@@ -385,21 +444,59 @@ impl Scheduler {
     // on_timer_irq() re-arms a tick, the sched loop runs, and the next call
     // here re-programs the timer from self.timers, the ground truth.
     // Over-waking is fine; sleeping through a deadline is not, and cannot
-    // happen: PERCPU_TIMERS may only hold a future deadline if the hardware
+    // happen: armed_timer may only hold a future deadline if the hardware
     // timer is actually armed for it.
     fn program_idle_timer(&self) {
         if self.cpu == crate::arch::bsp() {
             return;
         }
 
-        let percpu_timer = PERCPU_TIMERS.get_per_cpu();
         // Instant::nan() is raw TSC zero, and writing zero to the TSC-deadline
         // MSR disarms the timer, so set_timer(nan) means "no timer IRQs at all".
         let deadline = self.timers.next_deadline().unwrap_or(Instant::nan());
-        if *percpu_timer != deadline {
-            crate::arch::irq::set_timer(deadline);
-            *percpu_timer = deadline;
+        if self.armed_timer.load(Ordering::Relaxed) != deadline.as_u64() {
+            self.set_timer(deadline);
         }
+    }
+
+    fn run_job(&self, job: Job) {
+        // A CPU that runs jobs keeps the full poll window.
+        self.poll_misses.store(0, Ordering::Relaxed);
+        self.running_a_job.store(true, Ordering::Relaxed);
+        job.run();
+        // A thread that goes on after a page fault (see post_resolved_pf) still
+        // has this CPU: a wake in between must shorten its slice.
+        self.running_a_job.store(
+            self.resolved_pf_waiting.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+
+    // With a thread about to go on after its page fault (see post_resolved_pf) and
+    // a wake window open here: the fault is a chance to run a woken thread
+    // at once, and the faulting thread goes on right after it. Returns the
+    // woken thread's job: one that waits for this CPU behind the faulting
+    // thread's own (as a rule the I/O manager's thread, on CPU 0), or the
+    // first of the global queue.
+    fn take_woken_job(&self, now: Instant) -> Option<Job> {
+        if !self.short_slices(now) {
+            return None;
+        }
+        if self.queue_length.load(Ordering::Acquire) > 1 {
+            let job = self.local_queue.lock(line!()).remove(1)?;
+            self.queue_length.fetch_sub(1, Ordering::Relaxed);
+            return Some(job);
+        }
+        if GLOBAL_QUEUE_LENGTH.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut global = GLOBAL_READY_QUEUE_NORMAL.lock(line!());
+        if global.woken_jobs == 0 {
+            return None;
+        }
+        let (job, _) = global.pop(false)?;
+        GLOBAL_QUEUE_LENGTH.fetch_sub(1, Ordering::Relaxed);
+        Some(job)
     }
 
     fn sched_loop(&mut self) -> ! {
@@ -407,6 +504,16 @@ impl Scheduler {
 
         let mut curr_iteration = 0_u64;
         let mut last_job_iter = 0_u64;
+
+        // The I/O manager's thread is pinned to CPU 0 (see sys_affine_cpu).
+        // Local work gets two turns per global turn there, so that sys-io
+        // with more work pending does not sit out a compute slice each time
+        // it waits. Elsewhere local and global work alternate.
+        let local_turns: u64 = if self.cpu == 0 { 2 } else { 1 };
+        let mut woken_in_a_row = 0_u32;
+        // A woken thread ran ahead of the thread that goes on after its page
+        // fault: one such job per fault, so that the thread goes on too.
+        let mut woken_job_ahead = false;
 
         let now_tsc = crate::arch::time::Instant::now().as_u64();
         let percpu_stats = crate::xray::stats::kernel_stats_ref().get_percpu_stats_entry(self.cpu);
@@ -446,47 +553,11 @@ impl Scheduler {
                 self.update_load(true);
             }
 
-            // Round robit between queues.
-            //
-            // Both queues are peeked via their (atomic) length counters before
-            // taking the spinlock: other CPUs push to both queues, and locking
-            // an empty queue on every iteration bounces the lock cacheline
-            // across CPUs for nothing. A job pushed right after the peek is
-            // not lost: the pusher either wakes this CPU (local queue) or
-            // keeps polling itself (global queue), and the next iteration
-            // sees the counter.
-            if curr_iteration.is_multiple_of(3) && self.queue_length.load(Ordering::Acquire) != 0 {
-                // Note: we cannot combine the two statements below into one, like this:
-                //     if let Some(job) = self.normal_queue.lock().pop_front() {
-                //         job.run();
-                //         continue;
-                //     }
-                // because job.run() will be called with the lock held, leading
-                // to a deadlock.
-                let maybe_job = self.local_queue.lock(line!()).pop_front();
-                if let Some(job) = maybe_job {
-                    self.queue_length.fetch_sub(1, Ordering::Relaxed);
-                    // A CPU that runs jobs keeps the full poll window.
-                    self.poll_misses.store(0, Ordering::Relaxed);
-                    job.run();
-                    last_job_iter = curr_iteration;
-                    continue;
-                }
-            }
-
-            if curr_iteration % 3 == 1 && GLOBAL_QUEUE_LENGTH.load(Ordering::Acquire) != 0 {
-                let maybe_job = { GLOBAL_READY_QUEUE_NORMAL.lock(line!()).pop_front() };
-                if let Some(job) = maybe_job {
-                    GLOBAL_QUEUE_LENGTH.fetch_sub(1, Ordering::Relaxed);
-                    self.poll_misses.store(0, Ordering::Relaxed);
-                    job.run();
-                    last_job_iter = curr_iteration;
-                    continue;
-                }
-            }
-
-            if curr_iteration % 3 == 2 {
-                let now = Instant::now();
+            // Due timers are popped on every pass, so a sleeper waits for the
+            // slice in progress at most, whatever the queue turns below. The
+            // deadline mirror keeps the common case (nothing due) lock-free.
+            let now = Instant::now();
+            if self.timers.next_deadline_tsc() <= now.as_u64() {
                 let mut timers_iter = 0_u64;
                 loop {
                     timers_iter += 1;
@@ -497,13 +568,78 @@ impl Scheduler {
                         Ok(timer) => {
                             timer.job().run();
                             last_job_iter = curr_iteration;
-                            continue;
                         }
                         Err(next) => {
                             maybe_program_timer(next);
                             break;
                         }
                     }
+                }
+            }
+
+            // Local work (pinned threads, jobs handed to this CPU) and global,
+            // stealable work take turns, `local_turns` to one. The first pass
+            // after idling is a local one: a job handed to an idle CPU waits
+            // in its local queue. A thread that goes on after a page fault
+            // does not wait for a turn (see post_resolved_pf).
+            //
+            // Both queues are peeked via their (atomic) length counters before
+            // taking the spinlock: other CPUs push to both queues, and locking
+            // an empty queue on every iteration bounces the lock cacheline
+            // across CPUs for nothing. A job pushed right after the peek is
+            // not lost: the pusher either wakes this CPU (local queue) or
+            // keeps polling itself (global queue), and the next iteration
+            // sees the counter.
+            let local_next = self.resolved_pf_waiting.load(Ordering::Relaxed);
+            if local_next {
+                let woken_job = if woken_job_ahead {
+                    None
+                } else {
+                    self.take_woken_job(now)
+                };
+                woken_job_ahead = woken_job.is_some();
+                if let Some(job) = woken_job {
+                    self.run_job(job);
+                    curr_iteration -= 1; // No queue turn taken (see below).
+                    last_job_iter = curr_iteration;
+                    continue;
+                }
+                self.resolved_pf_waiting.store(false, Ordering::Relaxed);
+            }
+            let turn = (curr_iteration - 1) % (local_turns + 1);
+            if (turn < local_turns || local_next) && self.queue_length.load(Ordering::Acquire) != 0
+            {
+                // Note: we cannot combine the two statements below into one, like this:
+                //     if let Some(job) = self.normal_queue.lock().pop_front() {
+                //         job.run();
+                //         continue;
+                //     }
+                // because job.run() will be called with the lock held, leading
+                // to a deadlock.
+                let maybe_job = self.local_queue.lock(line!()).pop_front();
+                if let Some(job) = maybe_job {
+                    self.queue_length.fetch_sub(1, Ordering::Relaxed);
+                    self.run_job(job);
+                    // A thread that went on after a page fault took no queue
+                    // turn: the next pass has the turn that this one had.
+                    curr_iteration -= local_next as u64;
+                    last_job_iter = curr_iteration;
+                    continue;
+                }
+            }
+
+            if turn == local_turns && GLOBAL_QUEUE_LENGTH.load(Ordering::Acquire) != 0 {
+                let maybe_job = {
+                    GLOBAL_READY_QUEUE_NORMAL
+                        .lock(line!())
+                        .pop(woken_in_a_row >= MAX_WOKEN_IN_A_ROW)
+                };
+                if let Some((job, ahead)) = maybe_job {
+                    woken_in_a_row = if ahead { woken_in_a_row + 1 } else { 0 };
+                    GLOBAL_QUEUE_LENGTH.fetch_sub(1, Ordering::Relaxed);
+                    self.run_job(job);
+                    last_job_iter = curr_iteration;
+                    continue;
                 }
             }
 
@@ -517,15 +653,13 @@ impl Scheduler {
             crate::arch::install_kernel_page_table();
             self.idle_start();
             if nosleep {
-                self.program_idle_timer();
+                interrupts::without_interrupts(|| self.program_idle_timer());
                 self.idle.store(true, Ordering::Release);
                 while !self.wake.load(Ordering::Relaxed) {
                     core::hint::spin_loop();
                 }
                 self.idle.store(false, Ordering::Release);
             } else {
-                use x86_64::instructions::interrupts;
-
                 // A hit means a job is queued already: resume the loop.
                 if !self.halt_poll() {
                     interrupts::disable();
@@ -585,10 +719,11 @@ pub fn start() -> ! {
         USER_IRQ_WAITERS.set(Box::leak(vec));
 
         GLOBAL_READY_QUEUE_NORMAL.set(Box::leak(Box::new(crate::util::SpinLock::new(
-            VecDeque::with_capacity(INITIAL_QUEUE_SIZE),
+            GlobalQueue {
+                jobs: VecDeque::with_capacity(INITIAL_QUEUE_SIZE),
+                woken_jobs: 0,
+            },
         ))));
-
-        PERCPU_TIMERS.set(Box::leak(Box::new(StaticPerCpu::init())));
 
         PERCPU_SCHEDULERS.set(Box::leak(Box::new(StaticPerCpu::init())));
     } else {
@@ -596,7 +731,6 @@ pub fn start() -> ! {
         PERCPU_SCHEDULERS.spin_until_set();
     }
 
-    PERCPU_TIMERS.set_per_cpu(Box::leak(Box::new(Instant::nan())));
     PERCPU_SCHEDULERS.set_per_cpu(Box::leak(Box::new(Scheduler::new())));
 
     if cpu == crate::arch::bsp() {
@@ -658,6 +792,28 @@ const HALT_POLL_IDLE: core::time::Duration = core::time::Duration::from_micros(1
 const HALT_POLL_IDLE_AFTER: u32 = 3;
 
 pub fn post(job: Job) {
+    post_runnable(job, false);
+}
+
+// Posts the job of a thread that goes on after a page fault. A fault is not
+// a scheduling point: the job runs next on this CPU, whatever the queue turns
+// say; waiting for a turn would cost the thread a slice per fault when every
+// CPU is busy. If a tick came since the thread got the CPU and other work
+// waits, its slice is over: it queues like a preempted thread instead.
+//
+// Called from a job on this CPU, so the loop takes another pass.
+pub fn post_resolved_pf(job: Job) {
+    let scheduler = PERCPU_SCHEDULERS.get_per_cpu();
+    if scheduler.timer_irq_tick.load(Ordering::Relaxed) && !this_cpu_queues_empty() {
+        post(job);
+        return;
+    }
+    scheduler.local_queue.lock(line!()).push_front(job);
+    scheduler.queue_length.fetch_add(1, Ordering::Release);
+    scheduler.resolved_pf_waiting.store(true, Ordering::Relaxed);
+}
+
+pub fn post_runnable(job: Job, woken: bool) {
     if job.cpu == uCpus::MAX {
         // Placement policy (W2): prefer the CPU the thread last ran on — its
         // caches are warm there, and without PCID a migration means a fully
@@ -698,18 +854,33 @@ pub fn post(job: Job) {
             }
         }
 
-        // No idle CPUs: post to the global queue. It's OK that nobody is
-        // woken, because _this_ cpu, the cpu on which this code is currently
-        // running, is not sleeping and will eventually pop the job.
-        GLOBAL_READY_QUEUE_NORMAL.lock(line!()).push_back(job);
+        // We are here if the loop above didn't find an idle CPU, so we need
+        // to shorten the slice of a busy CPU so that it can take the woken job.
+        // The job stays available to all.
+        GLOBAL_READY_QUEUE_NORMAL.lock(line!()).push(job, woken);
         GLOBAL_QUEUE_LENGTH.fetch_add(1, Ordering::Release);
+        if woken {
+            let here = current_cpu() as usize;
+            let target = if start == here {
+                (here + 1) % num_cpus
+            } else {
+                start
+            };
+            let scheduler = PERCPU_SCHEDULERS.get_for_cpu(target as uCpus);
+            if scheduler.running_a_job.load(Ordering::Relaxed) && scheduler.serve_woken() {
+                scheduler.wake();
+            }
+        }
         crate::xray::stats::kernel_stats()
             .adjust_metric(crate::xray::stats::MetricType::PlacementQueueGlobal, 1);
     } else {
         assert!(job.cpu < crate::arch::num_cpus());
         let scheduler = PERCPU_SCHEDULERS.get_for_cpu(job.cpu);
         scheduler.local_queue.lock(line!()).push_back(job);
-        scheduler.queue_length.fetch_add(1, Ordering::Relaxed);
+        scheduler.queue_length.fetch_add(1, Ordering::Release);
+        if woken && scheduler.running_a_job.load(Ordering::Relaxed) {
+            scheduler.serve_woken();
+        }
         scheduler.wake();
     }
 }
@@ -782,31 +953,100 @@ pub fn get_irq_wait_handle(
     Ok(USER_IRQ_WAITERS[idx as usize].clone())
 }
 
-const SCHED_TICK_MILLIS: u64 = 10;
+const SCHED_SLICE: Duration = Duration::from_millis(10);
+// A wake makes a busy target CPU reschedule within WAKE_SLICE and keeps that
+// CPU's slices this short, while work is queued, for WAKE_WINDOW, so that
+// the wakes that follow it are served as fast. A shorter slice buys wake
+// latency with compute throughput. Measured with every CPU busy: 200 us
+// instead of 1 ms cut a loopback connect from 1.9 ms to 0.35 ms and cost a
+// mix of computing and file-system calls about 2% of its throughput; 100 us
+// cost it about 10%.
+const WAKE_SLICE: Duration = Duration::from_micros(200);
+const WAKE_WINDOW: Duration = Duration::from_millis(2);
+
+impl Scheduler {
+    // Publish the hardware deadline to remote posters. Local IRQs stay
+    // masked across the hardware write and its software copy.
+    fn set_timer(&self, when: Instant) {
+        crate::arch::irq::set_timer(when);
+        self.armed_timer.store(when.as_u64(), Ordering::Release);
+    }
+
+    fn advance_timer(&self, when: Instant) {
+        let needs_update = || {
+            let armed = self.armed_timer.load(Ordering::Relaxed);
+            armed == 0 || armed > when.as_u64()
+        };
+        if needs_update() {
+            interrupts::without_interrupts(|| {
+                if needs_update() {
+                    self.set_timer(when);
+                }
+            });
+        }
+    }
+
+    fn short_slices(&self, now: Instant) -> bool {
+        self.serve_woken_until.load(Ordering::Acquire) > now.as_u64()
+            && (self.queue_length.load(Ordering::Acquire) != 0
+                || GLOBAL_QUEUE_LENGTH.load(Ordering::Acquire) != 0)
+    }
+
+    fn next_tick(&self, now: Instant) -> Instant {
+        now + if self.short_slices(now) {
+            WAKE_SLICE
+        } else {
+            SCHED_SLICE
+        }
+    }
+
+    // Returns true if must be poked.
+    fn serve_woken(&self) -> bool {
+        let now = Instant::now();
+        self.serve_woken_until
+            .fetch_max((now + WAKE_WINDOW).as_u64(), Ordering::Release);
+        let armed = self.armed_timer.load(Ordering::Acquire);
+        armed <= now.as_u64() || armed > (now + WAKE_SLICE).as_u64()
+    }
+
+    fn on_queue_wake(&self) {
+        self.local_wake();
+        let now = Instant::now();
+        if self.short_slices(now) {
+            self.advance_timer(now + WAKE_SLICE);
+        }
+    }
+}
+
+pub fn on_wake_ipi() {
+    PERCPU_SCHEDULERS.get_per_cpu().on_queue_wake();
+}
 
 // Note: may be called from IRQ. Always called, exactly once, when a timer IRQ happens:
 // if the timer IRQ happens in the kernel context, on_timer_irq() is called
 // from the IRQ handler directly; if the timer IRQ happens in the user context,
 // the user thread is preempted and then on_timer_irq() is called when the
-// context switches to the kernel (in syscall.rs).
+// context switches to the kernel (in syscall.rs). The latter call also
+// follows a device IRQ that took the thread off the CPU.
 pub fn on_timer_irq() {
     let scheduler = PERCPU_SCHEDULERS.get_per_cpu();
     scheduler.timer_irq_tick.store(true, Ordering::Relaxed);
 
-    let when =
-        crate::arch::time::Instant::now() + core::time::Duration::from_millis(SCHED_TICK_MILLIS);
-
-    // Unlike the conditional vs curr_timer in maybe_program_timer() below, we set the timer
-    // unconditionally here, because on_timer_irq() is called from the irq, that is the current timer
-    // has fired.
-    //
-    // Re-arming here (rather than only when userspace work is present) is what
-    // guarantees preemption: a thread in user mode always has a live deadline
-    // armed, because the chain can only be broken in program_idle_timer(),
-    // when no thread is on this CPU. If the tick fired mid-syscall, this
-    // re-arm is what the thread returns to userspace with.
-    crate::arch::irq::set_timer(when);
-    *PERCPU_TIMERS.get_per_cpu() = when;
+    // A short tick after a wake may have displaced a later software timer.
+    // Keep that deadline on rearm. Already-due timers belong to the scheduler
+    // loop: rearming a past deadline mid-syscall could repeatedly interrupt it.
+    interrupts::without_interrupts(|| {
+        let now = Instant::now();
+        let tick = scheduler.next_tick(now);
+        let soft = Instant::from_u64(scheduler.timers.next_deadline_tsc());
+        let when = if soft > now { tick.min(soft) } else { tick };
+        // After a device IRQ the armed deadline is still ahead: keep it, as
+        // each hardware write is a VM exit.
+        let armed = scheduler.armed_timer.load(Ordering::Relaxed);
+        if armed <= now.as_u64() || armed > when.as_u64() {
+            scheduler.set_timer(when);
+        }
+    });
 
     scheduler.local_wake();
 }
@@ -815,16 +1055,10 @@ pub fn on_timer_irq() {
 // armed. It may be disarmed (non-BSP CPUs kill the tick chain when they go
 // idle, see program_idle_timer()), or armed for a software timer too far in
 // the future to bound this thread's timeslice. In the common case (the armed
-// deadline is at most a tick away) this costs a load and rdtsc, no wrmsr.
+// deadline is at most a tick away) the hardware needs no write.
 pub fn ensure_preemption_timer() {
-    let percpu_timer = PERCPU_TIMERS.get_per_cpu();
-    let curr = *percpu_timer;
-    let deadline =
-        crate::arch::time::Instant::now() + core::time::Duration::from_millis(SCHED_TICK_MILLIS);
-    if curr.is_nan() || curr > deadline {
-        crate::arch::irq::set_timer(deadline);
-        *percpu_timer = deadline;
-    }
+    let scheduler = PERCPU_SCHEDULERS.get_per_cpu();
+    scheduler.advance_timer(scheduler.next_tick(Instant::now()));
 }
 
 // ---- IRQ fast-return (W1, scheduler-work.md). Everything below is called
@@ -887,8 +1121,7 @@ pub fn rearm_tick_from_irq() {
     let scheduler = PERCPU_SCHEDULERS.get_per_cpu();
     scheduler.timer_irq_tick.store(true, Ordering::Relaxed);
 
-    let tick =
-        crate::arch::time::Instant::now() + core::time::Duration::from_millis(SCHED_TICK_MILLIS);
+    let tick = scheduler.next_tick(Instant::now());
     // Without the sched loop's maybe_program_timer() pass, an armed-early
     // software deadline must be preserved here, or a wait-timeout could
     // silently stretch to the next tick.
@@ -898,8 +1131,7 @@ pub fn rearm_tick_from_irq() {
     } else {
         tick
     };
-    crate::arch::irq::set_timer(when);
-    *PERCPU_TIMERS.get_per_cpu() = when;
+    scheduler.set_timer(when);
 
     // The debug watchdog tracks liveness via sched-loop iterations; a CPU
     // fast-returning for a long time is alive but never iterates.
@@ -967,12 +1199,7 @@ fn maybe_program_timer(when: Instant) {
         local_wake();
         return;
     }
-    let percpu_timer = PERCPU_TIMERS.get_per_cpu();
-    let curr_timer = *percpu_timer;
-    if curr_timer.is_nan() || curr_timer > when {
-        crate::arch::irq::set_timer(when);
-        *percpu_timer = when;
-    }
+    PERCPU_SCHEDULERS.get_per_cpu().advance_timer(when);
 }
 
 pub fn get_usage(buf: &mut [f32]) {

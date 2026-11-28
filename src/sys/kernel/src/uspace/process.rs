@@ -2086,7 +2086,7 @@ impl Thread {
             ThreadStatus::Live(LiveThreadStatus::InWait(nr, op)) => {
                 self.diag.w_in.fetch_add(1, Ordering::Relaxed);
                 *status = ThreadStatus::Live(LiveThreadStatus::Runnable(nr, op));
-                self.post_wake_locked(this_cpu);
+                self.post_resume(this_cpu, true);
             }
             ThreadStatus::Created => {
                 self.post_start(0);
@@ -2150,7 +2150,7 @@ impl Thread {
     // have.
     pub fn release_switch_claim(&self) {
         let _status = self.status.lock(line!());
-        self.post_wake_locked(true);
+        self.post_resume(true, true);
     }
 
     fn process_live_thread_status_locked(
@@ -2289,23 +2289,27 @@ impl Thread {
     }
 
     fn post_wake_locked(&self, this_cpu: bool) {
+        self.post_resume(this_cpu, false);
+    }
+
+    // `woken`: another thread or an interrupt woke this thread from its wait
+    // (not a timeout, and not a requeue of a thread that did not sleep): it
+    // goes ahead of preempted threads (see sched::post_runnable).
+    fn post_resume(&self, this_cpu: bool, woken: bool) {
         self.trace("thread::post_wake_locked", 0, 0);
         self.tcb.validate_rsp();
-        if this_cpu {
-            crate::sched::post(crate::sched::Job::new(
-                Self::job_fn_resume_in_kernel,
-                self.get_weak(),
-                self.tid.as_u64(),
-                current_cpu(),
-            ));
+        let cpu = if this_cpu {
+            current_cpu()
         } else {
-            crate::sched::post(crate::sched::Job::new(
-                Self::job_fn_resume_in_kernel,
-                self.get_weak(),
-                self.tid.as_u64(),
-                self.get_cpu_affinity(),
-            ));
-        }
+            self.get_cpu_affinity()
+        };
+        let job = crate::sched::Job::new(
+            Self::job_fn_resume_in_kernel,
+            self.get_weak(),
+            self.tid.as_u64(),
+            cpu,
+        );
+        crate::sched::post_runnable(job, woken);
     }
 
     pub fn wake_by_object(&self, handle: SysHandle, this_cpu: bool) {
@@ -2322,7 +2326,7 @@ impl Thread {
                 self.diag.o_in.fetch_add(1, Ordering::Relaxed);
                 *status = ThreadStatus::Live(LiveThreadStatus::Runnable(nr, op));
                 self.trace("thread::wake_by_object", handle.as_u64(), 0);
-                self.post_wake_locked(this_cpu);
+                self.post_resume(this_cpu, true);
             }
             _ => {
                 self.diag.o_run.fetch_add(1, Ordering::Relaxed);
@@ -2562,31 +2566,29 @@ impl Thread {
         }
 
         if resume_in_userspace {
-            // Page faults should not lead to CPU migrations.
             self.post_resume_in_userspace(true);
         } else if call_on_exited {
             self.on_thread_exited();
         }
     }
 
-    fn post_resume_in_userspace(&self, this_cpu: bool) {
-        let cpu = if this_cpu {
-            current_cpu()
-        } else {
-            self.get_cpu_affinity()
-        };
-        crate::sched::post(crate::sched::Job::new(
+    fn post_resume_in_userspace(&self, in_fault_handler: bool) {
+        let job = crate::sched::Job::new(
             Self::job_fn_resume_in_userspace,
             self.get_weak(),
             self.tid.as_u64(),
-            cpu,
-        ));
+            self.get_cpu_affinity(),
+        );
+        if in_fault_handler {
+            crate::sched::post_resolved_pf(job);
+        } else {
+            crate::sched::post(job);
+        }
     }
 
     /// Resumes a parked pager/OOM fault, or kills it if its page cannot be provided.
     /// The queue's removal owns this call: the status check does not deduplicate jobs.
-    /// Only faults resolved in the fault handler itself use local placement.
-    pub(super) fn resume_file_fault(&self, this_cpu: bool, success: bool) {
+    pub(super) fn resume_file_fault(&self, in_fault_handler: bool, success: bool) {
         if !success {
             self.post_kill(ThreadKilledReason::PageFault);
             return;
@@ -2596,7 +2598,7 @@ impl Thread {
             if self.owner().paused_debuggee.load(Ordering::Relaxed) {
                 *status = ThreadStatus::PausedDebuggee(LiveThreadStatus::Preempted);
             } else {
-                self.post_resume_in_userspace(this_cpu);
+                self.post_resume_in_userspace(in_fault_handler);
             }
         }
     }
