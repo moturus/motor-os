@@ -12,6 +12,9 @@ pub const MAX_ADVERTISED_IDS: usize = 65_536;
 /// The remote objects advertised as available and the exact old destination ID.
 pub struct Advertisement {
     pub advertised: Vec<gix::ObjectId>,
+    pub named: std::collections::BTreeMap<gix::bstr::BString, gix::ObjectId>,
+    pub delete_refs: bool,
+    pub push_options: bool,
     pub destination_old: Option<gix::ObjectId>,
 }
 
@@ -25,8 +28,9 @@ pub fn discover(
     if !matches!(
         destination.category(),
         Some(gix::refs::Category::LocalBranch | gix::refs::Category::Tag)
-    ) {
-        return Err(invalid("push destination must be under refs/heads/ or refs/tags/").into());
+    ) && !destination.as_bstr().starts_with(b"refs/for/")
+    {
+        return Err(invalid("unsupported push ref namespace").into());
     }
     let result = discover_inner(transport, destination, cancellation);
     match result {
@@ -69,6 +73,7 @@ fn parse(
         .ok_or_else(|| invalid("receive-pack did not advertise refs"))?;
     let mut advertised = Vec::new();
     let mut destination_old = None;
+    let mut named = std::collections::BTreeMap::new();
     for reference in refs {
         cancellation.check()?;
         match reference {
@@ -78,6 +83,9 @@ fn parse(
             } => {
                 let ordinary = validate_name(full_ref_name.as_bstr())?;
                 retain(&mut advertised, object)?;
+                if ordinary && named.insert(full_ref_name.clone(), object).is_some() {
+                    return Err(invalid("duplicate advertised reference").into());
+                }
                 if ordinary && full_ref_name.as_bstr() == destination.as_bstr() {
                     set_destination(&mut destination_old, object)?;
                 }
@@ -92,6 +100,9 @@ fn parse(
                 }
                 retain(&mut advertised, tag)?;
                 retain(&mut advertised, object)?;
+                if named.insert(full_ref_name.clone(), tag).is_some() {
+                    return Err(invalid("duplicate advertised reference").into());
+                }
                 if full_ref_name.as_bstr() == destination.as_bstr() {
                     set_destination(&mut destination_old, tag)?;
                 }
@@ -104,6 +115,9 @@ fn parse(
     Ok(Advertisement {
         advertised,
         destination_old,
+        named,
+        delete_refs: handshake.capabilities.contains("delete-refs"),
+        push_options: handshake.capabilities.contains("push-options"),
     })
 }
 

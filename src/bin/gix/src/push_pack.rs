@@ -8,6 +8,7 @@ use crate::{cancellation::Cancellation, object_database::Reader, push_objects::S
 
 pub(crate) const MAX_PACK_BYTES: u64 = 128 * 1024 * 1024;
 const WRITER_BUFFER_BYTES: usize = 64 * 1024;
+#[cfg(test)]
 const SHA1_BYTES: usize = 20;
 
 type Tempfile = gix::tempfile::Handle<gix::tempfile::handle::Writable>;
@@ -66,16 +67,17 @@ pub fn write(
     staging: &Path,
     cancellation: &Cancellation,
 ) -> crate::Result<FinishedPack> {
-    let pack = write_ids(repo, selection.ids(), staging, cancellation)
+    let pack = write_ids(repo, selection.ids(), staging, MAX_PACK_BYTES, cancellation)
         .map_err(|error| cancellation.normalize_error(error))?;
     cancellation.check()?;
     Ok(pack)
 }
 
-fn write_ids(
+pub(crate) fn write_ids(
     repo: &gix::Repository,
     ids: &[gix::ObjectId],
     staging: &Path,
+    byte_limit: u64,
     cancellation: &Cancellation,
 ) -> crate::Result<FinishedPack> {
     cancellation.check()?;
@@ -90,6 +92,7 @@ fn write_ids(
         ExtentWriter {
             inner: file,
             written: 0,
+            limit: byte_limit,
         },
     );
     let objects = Reader::new(repo, cancellation);
@@ -99,7 +102,7 @@ fn write_ids(
         output,
         object_count,
         gix_pack::data::Version::V2,
-        gix::hash::Kind::Sha1,
+        repo.object_hash(),
     );
     for written in encoder.by_ref() {
         written?;
@@ -158,25 +161,24 @@ fn verify_pack(
     cancellation: &Cancellation,
 ) -> crate::Result {
     let payload = length
-        .checked_sub(SHA1_BYTES as u64)
-        .ok_or_else(|| invalid("push pack is shorter than its SHA-1 trailer"))?;
+        .checked_sub(expected.kind().len_in_bytes() as u64)
+        .ok_or_else(|| invalid("push pack is shorter than its checksum trailer"))?;
     let mut reader = file.with_mut(|file| file.as_file().try_clone())??;
     reader.seek(io::SeekFrom::Start(0))?;
     let actual = gix::hash::bytes(
         &mut reader,
         payload,
-        gix::hash::Kind::Sha1,
+        expected.kind(),
         &mut gix::progress::Discard,
         cancellation.flag(),
     )?;
-    let mut trailer = [0u8; SHA1_BYTES];
-    reader.read_exact(&mut trailer)?;
+    let mut trailer = gix::ObjectId::null(expected.kind());
+    reader.read_exact(trailer.as_mut_slice())?;
     if reader.read(&mut [0u8; 1])? != 0 {
-        return Err(invalid("push pack has bytes after its SHA-1 trailer").into());
+        return Err(invalid("push pack has bytes after its checksum trailer").into());
     }
-    let stored = gix::ObjectId::try_from(trailer.as_slice())?;
-    if actual != expected || stored != expected {
-        return Err(invalid("push pack SHA-1 trailer does not match its contents").into());
+    if actual != expected || trailer != expected {
+        return Err(invalid("push pack checksum trailer does not match its contents").into());
     }
     cancellation.check()?;
     Ok(())
@@ -185,6 +187,7 @@ fn verify_pack(
 struct ExtentWriter<W> {
     inner: W,
     written: u64,
+    limit: u64,
 }
 
 impl<W: Write> Write for ExtentWriter<W> {
@@ -192,8 +195,8 @@ impl<W: Write> Write for ExtentWriter<W> {
         let requested = self
             .written
             .checked_add(u64::try_from(bytes.len()).map_err(io::Error::other)?)
-            .filter(|length| *length <= MAX_PACK_BYTES)
-            .ok_or_else(|| invalid("push pack exceeds the 128 MiB byte limit"))?;
+            .filter(|length| *length <= self.limit)
+            .ok_or_else(|| invalid("pack exceeds its byte limit"))?;
         let written = self.inner.write(bytes)?;
         debug_assert!(self.written + written as u64 <= requested);
         self.written += written as u64;
@@ -239,7 +242,7 @@ mod tests {
         fs::create_dir(&staging)?;
         let cancellation = Cancellation::new();
 
-        let pack = write_ids(&repo, &[], &staging, &cancellation)?;
+        let pack = write_ids(&repo, &[], &staging, MAX_PACK_BYTES, &cancellation)?;
         assert_eq!(pack.object_count(), 0);
         let (mut reader, length) = pack.into_reader()?;
         let mut bytes = Vec::new();
@@ -251,12 +254,13 @@ mod tests {
         assert!(fs::read_dir(&staging)?.next().is_none());
 
         let missing = gix::ObjectId::from_bytes_or_panic(&[1; SHA1_BYTES]);
-        assert!(write_ids(&repo, &[missing], &staging, &cancellation).is_err());
+        assert!(write_ids(&repo, &[missing], &staging, MAX_PACK_BYTES, &cancellation).is_err());
         assert!(fs::read_dir(&staging)?.next().is_none());
 
         let mut extent = ExtentWriter {
             inner: Vec::new(),
             written: MAX_PACK_BYTES - 1,
+            limit: MAX_PACK_BYTES,
         };
         assert_eq!(extent.write(&[1])?, 1);
         assert_eq!(extent.inner, vec![1]);

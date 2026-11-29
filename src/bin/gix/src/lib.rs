@@ -20,6 +20,7 @@ pub mod http;
 pub mod http_request;
 pub mod https_url;
 pub mod init;
+pub mod maintenance;
 pub mod merge;
 pub mod merge_policy;
 pub mod mutation;
@@ -50,6 +51,7 @@ pub mod ssh;
 pub mod stage_blob;
 pub mod status;
 pub mod switch;
+pub mod sync;
 #[cfg(feature = "native-test-support")]
 pub mod test_support;
 mod tracked_filters;

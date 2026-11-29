@@ -87,6 +87,7 @@ mod host {
                 "bad-protocol",
                 "stall",
                 "fast-forward-only",
+                "lost-report",
                 "auth",
             ]
             .into_iter()
@@ -196,6 +197,17 @@ mod host {
                     &request,
                 )?,
             };
+            if case == "lost-report" && service == "receive-pack" && !advertisement {
+                // Git has published the update. Close before the client can learn the result.
+                stream.conn.send_close_notify();
+                stream.flush()?;
+                println!(
+                    "{} {} -> closed before report",
+                    request.method, request.path
+                );
+                io::stdout().flush()?;
+                continue;
+            }
             write!(
                 stream,
                 "HTTP/1.1 {status} Fixture\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n",

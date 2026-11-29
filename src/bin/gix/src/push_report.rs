@@ -14,45 +14,62 @@ pub enum Report {
 
 /// Read the complete report-status response for exactly one requested ref.
 pub fn read<'a>(reader: &mut dyn ExtendedBufRead<'a>, destination: &BStr) -> crate::Result<Report> {
+    Ok(read_many(reader, &[destination])?.remove(0))
+}
+
+/// Check every requested ref exactly once before reporting the outcome.
+pub fn read_many<'a>(
+    reader: &mut dyn ExtendedBufRead<'a>,
+    destinations: &[&BStr],
+) -> crate::Result<Vec<Report>> {
     let unpack = line(reader)?;
     let unpack = unpack
         .strip_prefix(b"unpack ")
         .filter(|value| !value.is_empty())
         .ok_or_else(|| invalid("missing or malformed unpack result"))?;
-    let status = line(reader)?;
-    let rejection = if let Some(name) = status.strip_prefix(b"ok ") {
-        if name != destination.as_bytes() {
-            return Err(invalid("report named an unexpected ref").into());
+    let mut results = std::collections::BTreeMap::new();
+    for _ in destinations {
+        let status = line(reader)?;
+        let (name, report) = if let Some(name) = status.strip_prefix(b"ok ") {
+            if unpack != b"ok" {
+                return Err(invalid("ref accepted after unpack failure").into());
+            }
+            (name, Report::Accepted)
+        } else if let Some(value) = status.strip_prefix(b"ng ") {
+            let (name, reason) = value
+                .split_once_str(b" ")
+                .filter(|(_, reason)| !reason.is_empty())
+                .ok_or_else(|| invalid("malformed ref rejection"))?;
+            let reason = reason.as_bstr().to_str_lossy().escape_debug().to_string();
+            let reason = if unpack == b"ok" {
+                reason
+            } else {
+                format!(
+                    "unpack: {}; ref: {reason}",
+                    unpack.as_bstr().to_str_lossy().escape_debug()
+                )
+            };
+            (name, Report::Rejected(reason))
+        } else {
+            return Err(invalid("missing or malformed ref result").into());
+        };
+        if results.insert(name.to_vec(), report).is_some() {
+            return Err(invalid("duplicate ref result").into());
         }
-        if unpack != b"ok" {
-            return Err(invalid("report accepted the ref after an unpack failure").into());
-        }
-        None
-    } else if let Some(value) = status.strip_prefix(b"ng ") {
-        let (name, reason) = value
-            .split_once_str(b" ")
-            .filter(|(_, reason)| !reason.is_empty())
-            .ok_or_else(|| invalid("malformed ref rejection"))?;
-        if name != destination.as_bytes() {
-            return Err(invalid("report named an unexpected ref").into());
-        }
-        Some(reason.as_bstr().to_str_lossy().escape_debug().to_string())
-    } else {
-        return Err(invalid("missing or malformed ref result").into());
-    };
+    }
     if reader.readline().transpose()?.transpose()?.is_some()
         || reader.stopped_at() != Some(MessageKind::Flush)
     {
-        return Err(invalid("report must end after one ref result with a flush packet").into());
+        return Err(invalid("report must end with a flush packet").into());
     }
-    Ok(match rejection {
-        None => Report::Accepted,
-        Some(reason) if unpack == b"ok" => Report::Rejected(reason),
-        Some(reason) => Report::Rejected(format!(
-            "unpack: {}; ref: {reason}",
-            unpack.as_bstr().to_str_lossy().escape_debug()
-        )),
-    })
+    destinations
+        .iter()
+        .map(|name| {
+            results
+                .remove(name.as_bytes())
+                .ok_or_else(|| invalid("missing requested ref result").into())
+        })
+        .collect()
 }
 
 fn line<'a>(reader: &mut dyn ExtendedBufRead<'a>) -> crate::Result<BString> {
@@ -72,6 +89,14 @@ mod tests {
     use gix_transport::packetline::blocking_io::{StreamingPeekableIter, encode};
 
     fn parse(lines: &[&[u8]], flush: bool) -> crate::Result<Report> {
+        Ok(parse_many(lines, flush, &[b"refs/heads/main".as_bstr()])?.remove(0))
+    }
+
+    fn parse_many(
+        lines: &[&[u8]],
+        flush: bool,
+        destinations: &[&BStr],
+    ) -> crate::Result<Vec<Report>> {
         let mut bytes = Vec::new();
         for line in lines {
             encode::write_packet_line(&PacketLineRef::Data(line), &mut bytes)?;
@@ -81,10 +106,29 @@ mod tests {
         }
         let mut packets =
             StreamingPeekableIter::new(bytes.as_slice(), &[PacketLineRef::Flush], false);
-        read(
-            &mut packets.as_read_without_sidebands(),
-            b"refs/heads/main".as_bstr(),
-        )
+        read_many(&mut packets.as_read_without_sidebands(), destinations)
+    }
+
+    #[test]
+    fn batch_status_is_matched_by_name() -> crate::Result {
+        let refs = [b"refs/heads/a".as_bstr(), b"refs/heads/b".as_bstr()];
+        let reports = parse_many(
+            &[
+                b"unpack ok",
+                b"ng refs/heads/b hook declined",
+                b"ok refs/heads/a",
+            ],
+            true,
+            &refs,
+        )?;
+        assert_eq!(
+            reports,
+            [Report::Accepted, Report::Rejected("hook declined".into())]
+        );
+        for bad in [b"ok refs/heads/a".as_slice(), b"ok refs/heads/unknown"] {
+            assert!(parse_many(&[b"unpack ok", b"ok refs/heads/a", bad], true, &refs).is_err());
+        }
+        Ok(())
     }
 
     #[test]

@@ -38,6 +38,49 @@ pub struct Guard {
     _operation_lock: fs::File,
 }
 
+/// Acquire the worktree's persistent advisory lock before touching its files.
+pub fn lock_operation(repo: &gix::Repository) -> crate::Result<fs::File> {
+    let lock_path = repo.git_dir().join(OPERATION_LOCK_FILE);
+    reject_non_file(&lock_path)?;
+    let operation_lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    let metadata = operation_lock.metadata()?;
+    if !metadata.is_file() || metadata.len() != 0 {
+        return unsupported("the persistent gix operation lock is not an empty regular file");
+    }
+    match operation_lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another mutation holds the repository operation lock",
+            )
+            .into());
+        }
+        Err(TryLockError::Error(error)) => return Err(error.into()),
+    }
+
+    Ok(operation_lock)
+}
+
+/// Check whether a colocated client may operate on this worktree.
+pub fn require_idle(repo: &gix::Repository) -> crate::Result {
+    let dir = repo.git_dir();
+    for name in [OPERATION_FILE, OPERATION_UPDATE_LOCK_FILE] {
+        if exists(&dir.join(name))? {
+            return unsupported(format!(
+                "finish the Git operation at {} first",
+                dir.join(name).display()
+            ));
+        }
+    }
+    reject_operation_state(dir, false)
+}
+
 impl Guard {
     pub fn acquire(repo: &gix::Repository) -> crate::Result<Self> {
         let (guard, _) = Self::acquire_with(repo, Admission::Ordinary)?;
@@ -88,29 +131,7 @@ impl Guard {
         repo: &gix::Repository,
         admission: Admission,
     ) -> crate::Result<(Self, Option<Record>)> {
-        let lock_path = repo.git_dir().join(OPERATION_LOCK_FILE);
-        reject_non_file(&lock_path)?;
-        let operation_lock = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        let metadata = operation_lock.metadata()?;
-        if !metadata.is_file() || metadata.len() != 0 {
-            return unsupported("the persistent gix operation lock is not an empty regular file");
-        }
-        match operation_lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "another gix mutation holds the repository operation lock",
-                )
-                .into());
-            }
-            Err(TryLockError::Error(error)) => return Err(error.into()),
-        }
+        let operation_lock = lock_operation(repo)?;
 
         let index_lock = gix::lock::File::acquire_to_update_resource(
             repo.index_path(),

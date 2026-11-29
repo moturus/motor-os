@@ -24,7 +24,7 @@ harness = false
 
 [dependencies]
 base64 = "0.22.1"
-clap = { version = "=4.6.0", default-features = false, features = [
+clap = { version = "4.6", default-features = false, features = [
     "error-context",
     "help",
     "std",
@@ -51,6 +51,7 @@ gix-pack = { git = "https://github.com/moturus/gitoxide.git", branch = "gix-motu
     "generate",
     "sha1",
 ] }
+gix-shallow = { git = "https://github.com/moturus/gitoxide.git", branch = "gix-moturus-cli" }
 gix-quote = { git = "https://github.com/moturus/gitoxide.git", branch = "gix-moturus-cli" }
 gix-transport = { git = "https://github.com/moturus/gitoxide.git", branch = "gix-moturus-cli", default-features = false, features = [
     "http-client",

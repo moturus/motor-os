@@ -579,7 +579,7 @@ mod tests {
         let staging = std::env::temp_dir();
         for (service, limit) in [
             (Service::UploadPack, 8 << 20),
-            (Service::ReceivePack, (128 << 20) + 65_524),
+            (Service::ReceivePack, (128 << 20) + (1 << 20) + 8),
         ] {
             let client = Client::new("/unused-ca.pem", &staging, 16, service, Cancellation::new())?;
             assert_eq!(client.upload_limit(), limit);

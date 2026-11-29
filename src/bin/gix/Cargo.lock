@@ -1375,6 +1375,7 @@ dependencies = [
  "gix-features",
  "gix-pack",
  "gix-quote",
+ "gix-shallow",
  "gix-transport",
  "moto-rt",
  "rustls",
