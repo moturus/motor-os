@@ -4,7 +4,7 @@ use std::{
 };
 
 fn print_usage_and_exit(exit_code: i32) -> ! {
-    eprintln!("usage:\n\tcp [-r] $OLD_NAME $NEW_NAME\n");
+    eprintln!("usage:\n\tcp [-r] SOURCE DEST\n\tcp [-r] SOURCE... DIRECTORY");
     std::process::exit(exit_code);
 }
 
@@ -12,61 +12,68 @@ fn invalid_input(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidInput, message.into())
 }
 
-pub fn canonicalize_pair(old: &str, new: &str) -> Result<(PathBuf, PathBuf)> {
-    let old = old.trim();
-    let new = new.trim();
-
-    if old.is_empty() || new.is_empty() {
-        return Err(invalid_input("source and destination must not be empty"));
-    }
-
-    let old = std::fs::canonicalize(old)?;
-    if old.parent().is_none() {
-        return Err(invalid_input(
-            "operations on the root directory are not supported",
-        ));
-    }
-
-    let new_path = Path::new(new);
-    if !new_path.exists() {
-        if new.ends_with('/') {
-            return Err(Error::new(
-                ErrorKind::NotFound,
-                format!("destination directory '{new}' does not exist"),
-            ));
-        }
-
-        return Ok((old, new_path.to_owned()));
-    }
-
-    let mut new = std::fs::canonicalize(new_path)?;
-    if new.is_dir() {
-        new.push(
-            old.file_name()
-                .ok_or_else(|| invalid_input("the source has no file name"))?,
-        );
-    }
-
-    Ok((old, new))
-}
-
 pub fn do_command(args: &[String]) {
     assert_eq!(args[0], "cp");
 
-    let (recursive, old, new) = match args {
-        [_, old, new] => (false, old, new),
-        [_, option, old, new] if option == "-r" => (true, old, new),
-        _ => print_usage_and_exit(1),
+    let [_, sources @ .., destination] = args else {
+        print_usage_and_exit(1);
     };
+    let (recursive, sources) = match sources {
+        [option, rest @ ..] if option == "-r" => (true, rest),
+        _ => (false, sources),
+    };
+    if sources.is_empty() {
+        print_usage_and_exit(1);
+    }
 
-    if let Err(err) = copy(old, new, recursive) {
-        eprintln!("cp failed: {err}");
+    let (destination, into_directory) = resolve_destination(destination.trim(), sources.len() > 1)
+        .unwrap_or_else(|err| {
+            eprintln!("cp failed: {err}");
+            std::process::exit(1);
+        });
+    let mut failed = false;
+    for source in sources {
+        if let Err(err) = copy(source, &destination, into_directory, recursive) {
+            eprintln!("cp failed: '{source}': {err}");
+            failed = true;
+        }
+    }
+    if failed {
         std::process::exit(1);
     }
 }
 
-fn copy(old: &str, new: &str, recursive: bool) -> Result<()> {
-    let (old, new) = canonicalize_pair(old, new)?;
+fn resolve_destination(new: &str, multiple: bool) -> Result<(PathBuf, bool)> {
+    let require_directory = multiple || new.ends_with('/');
+    let path = match std::fs::canonicalize(new) {
+        Ok(path) => path,
+        Err(err) if err.kind() == ErrorKind::NotFound && !require_directory => {
+            return Ok((PathBuf::from(new), false));
+        }
+        Err(err) => return Err(Error::new(err.kind(), format!("'{new}': {err}"))),
+    };
+    let is_dir = path.is_dir();
+    if require_directory && !is_dir {
+        return Err(invalid_input(format!(
+            "destination '{new}' is not a directory"
+        )));
+    }
+    Ok((path, is_dir))
+}
+
+fn copy(old: &str, destination: &Path, into_directory: bool, recursive: bool) -> Result<()> {
+    let old = std::fs::canonicalize(old.trim())?;
+    let name = old
+        .file_name()
+        .ok_or_else(|| invalid_input("operations on the root directory are not supported"))?;
+    let new = if into_directory {
+        destination.join(name)
+    } else {
+        destination.to_owned()
+    };
+    if new == old {
+        return Err(invalid_input("source and destination are the same"));
+    }
     let old_meta = std::fs::metadata(&old)?;
 
     if old_meta.is_dir() {

@@ -6,6 +6,7 @@ use format::format_bytes;
 mod sysbox_caps;
 mod sysbox_cat;
 mod sysbox_chmod;
+mod sysbox_cp;
 mod sysbox_diff;
 mod sysbox_find;
 mod sysbox_findmnt;
@@ -47,6 +48,7 @@ fn main() {
     sysbox_caps::run_test();
     sysbox_cat::run_test();
     sysbox_chmod::run_all_tests();
+    sysbox_cp::run_test();
     sysbox_diff::run_test();
     sysbox_find::run_test();
     sysbox_findmnt::run_test(env!("CARGO_BIN_EXE_sysbox"));
