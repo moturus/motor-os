@@ -2740,12 +2740,20 @@ impl<'a> Socket<'a> {
                     }
 
                     // RFC 2883: data entirely below the window arrived
-                    // twice; the challenge ACK reports the duplicate span.
+                    // twice; the ACK reports the duplicate span.
                     if self.remote_has_sack
                         && !repr.payload.is_empty()
                         && segment_end <= window_start
                     {
                         self.pending_dsack = Some((segment_start, segment_end));
+                    }
+
+                    // Data or a FIN outside the window is a retransmission
+                    // whose sender waits for this ACK, so every one is
+                    // answered, as in Linux. Only empty segments can keep an
+                    // ACK loop going, and those stay rate-limited.
+                    if repr.segment_len() > 0 && repr.control != TcpControl::Syn {
+                        return Some(self.ack_reply(ip_repr, repr));
                     }
 
                     return self.challenge_ack_reply(cx, ip_repr, repr);
