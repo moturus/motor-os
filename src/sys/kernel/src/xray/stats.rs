@@ -178,7 +178,9 @@ pub enum MetricType {
     OomKills = 74,
     OomParkedSyscalls = 75,
     OomParkedFaults = 76,
-    TotalMetricTypes = 77,
+    /// Resolved page faults that yielded to queued work after a tick, by process.
+    SchedPageFaultTickYields = 77,
+    TotalMetricTypes = 78,
 }
 
 impl MetricType {
@@ -278,6 +280,7 @@ impl MetricType {
             MetricType::OomKills => "mem.oom_kills",
             MetricType::OomParkedSyscalls => "mem.oom_parked_syscalls",
             MetricType::OomParkedFaults => "mem.oom_parked_faults",
+            MetricType::SchedPageFaultTickYields => "sched.page_fault_tick_yields",
             MetricType::TotalMetricTypes => "total_metric_types",
         }
     }

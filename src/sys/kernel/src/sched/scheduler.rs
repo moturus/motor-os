@@ -803,9 +803,10 @@ pub fn post(job: Job) {
 // waits, its slice is over: it queues like a preempted thread instead.
 //
 // Called from a job on this CPU, so the loop takes another pass.
-pub fn post_resolved_pf(job: Job) {
+pub fn post_resolved_pf(job: Job, stats: &crate::xray::stats::KProcessStats) {
     let scheduler = PERCPU_SCHEDULERS.get_per_cpu();
     if scheduler.timer_irq_tick.load(Ordering::Relaxed) && !this_cpu_queues_empty() {
+        stats.adjust_metric(crate::xray::stats::MetricType::SchedPageFaultTickYields, 1);
         post(job);
         return;
     }

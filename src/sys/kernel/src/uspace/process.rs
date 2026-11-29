@@ -2580,7 +2580,7 @@ impl Thread {
             self.get_cpu_affinity(),
         );
         if in_fault_handler {
-            crate::sched::post_resolved_pf(job);
+            crate::sched::post_resolved_pf(job, &self.process_stats);
         } else {
             crate::sched::post(job);
         }

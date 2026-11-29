@@ -45,29 +45,48 @@ pub fn run_all_tests() {
 
     // The syscall-bound thread: each iteration zeroes 16 pages in the kernel
     // and spends a few instructions in user mode.
-    let (median, worst) = sleeps_beside(cpu, "syscall-bound", || {
-        let addr = SysMem::alloc(PAGE_SIZE_SMALL, 16).unwrap();
-        SysMem::free(addr).unwrap();
-    });
+    let worst = with_pinned_worker(
+        cpu,
+        || {
+            let addr = SysMem::alloc(PAGE_SIZE_SMALL, 16).unwrap();
+            SysMem::free(addr).unwrap();
+        },
+        || worst_sleep("syscall-bound"),
+    );
     let yields =
         crate::memory::kernel_metric_at("sched.syscall_exit_yields", moto_sys::stats::PID_KERNEL)
             - yields_before;
     assert!(yields > 0, "no syscall gave the CPU up at its exit");
 
-    // The fault-bound thread: a page fault per page, two syscalls per 1024.
-    // A tick that lands in a page fault must end its slice as one that
-    // lands in a syscall does, or most sleeps wait for several ticks.
-    let (median_faulting, worst_faulting) = sleeps_beside(cpu, "fault-bound", || {
-        SysMem::free(map_and_touch(1024)).unwrap();
-    });
-    assert!(
-        median_faulting < median * 3 / 2,
-        "a 1 ms sleep next to a fault-bound thread took {median_faulting:?} as a rule, \
-        and {median:?} next to a syscall-bound one"
+    let (worst_faulting, fault_yields) = with_pinned_worker(
+        cpu,
+        || {
+            SysMem::free(map_and_touch(1024)).unwrap();
+        },
+        || {
+            let fault_yields = || {
+                crate::memory::kernel_metric_at(
+                    "sched.page_fault_tick_yields",
+                    moto_sys::current_pid(),
+                )
+            };
+            // Yielding leaves this peer runnable on the faulting worker's CPU.
+            // Its next turn can then come from a tick inside a page fault.
+            let before = fault_yields();
+            for _ in 0..16 {
+                SysCpu::sched_yield();
+            }
+            let yields = fault_yields() - before;
+            assert!(
+                yields > 0,
+                "no page fault yielded on a tick while its peer was runnable"
+            );
+            (worst_sleep("fault-bound"), yields)
+        },
     );
     println!(
-        "sched_fairness::run_all_tests PASS: sleep {median:?}, worst {worst:?}, {yields} yields; \
-        next to page faults {median_faulting:?}, worst {worst_faulting:?}"
+        "sched_fairness::run_all_tests PASS: worst sleep {worst:?}, {yields} syscall yields; \
+        next to page faults {worst_faulting:?}, {fault_yields} page-fault tick yields"
     );
 }
 
@@ -89,41 +108,42 @@ fn map_and_touch(pages: u64) -> u64 {
     addr
 }
 
-/// 50 one-millisecond sleeps on `cpu` while a thread pinned to it runs
-/// `work` in a loop: the median and the longest. The sleeper's timeouts are
-/// that CPU's software timers, popped only when its scheduler loop runs.
-fn sleeps_beside(cpu: u32, what: &str, work: fn()) -> (Duration, Duration) {
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker = std::thread::spawn({
-        let stop = stop.clone();
-        move || {
-            // Affinity takes effect at the next scheduling; a thread that
-            // then never reschedules would stay where it was.
-            SysCpu::affine_to_cpu(Some(cpu)).unwrap();
-            SysCpu::sched_yield();
-            while !stop.load(Ordering::Relaxed) {
-                work();
-            }
+fn with_pinned_worker<T: Send>(cpu: u32, work: fn(), peer: impl FnOnce() -> T + Send) -> T {
+    let pin = || {
+        // Affinity takes effect the next time the thread is scheduled.
+        SysCpu::affine_to_cpu(Some(cpu)).unwrap();
+        while moto_sys::current_cpu() != cpu {
+            std::thread::sleep(Duration::from_millis(1));
         }
-    });
+    };
+    pin();
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            pin();
+            peer()
+        });
+        while !peer.is_finished() {
+            work();
+        }
+        SysCpu::affine_to_cpu(None).unwrap();
+        peer.join().unwrap()
+    })
+}
 
-    SysCpu::affine_to_cpu(Some(cpu)).unwrap();
-    SysCpu::sched_yield();
-    let mut sleeps = [Duration::ZERO; 50];
-    for sleep in &mut sleeps {
+/// The timeout belongs to the CPU shared with the worker.
+fn worst_sleep(what: &str) -> Duration {
+    let mut worst = Duration::ZERO;
+    for _ in 0..50 {
         let started = Instant::now();
         std::thread::sleep(Duration::from_millis(1));
-        *sleep = started.elapsed();
+        let elapsed = started.elapsed();
         assert!(
-            *sleep < WORST_SLEEP,
-            "a 1 ms sleep next to a {what} thread took {sleep:?}"
+            elapsed < WORST_SLEEP,
+            "a 1 ms sleep next to a {what} thread took {elapsed:?}"
         );
+        worst = worst.max(elapsed);
     }
-    SysCpu::affine_to_cpu(None).unwrap();
-    stop.store(true, Ordering::Relaxed);
-    worker.join().unwrap();
-    sleeps.sort();
-    (sleeps[sleeps.len() / 2], sleeps[sleeps.len() - 1])
+    worst
 }
 
 /// Runs `work` while `per_cpu` compute threads per CPU keep the CPUs busy.

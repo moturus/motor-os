@@ -202,23 +202,24 @@ The kernel counts what the scheduler does. Read the counters with
 `stats get` before and after a run and take the difference
 ([profiling](recipes/profiling.md)).
 
-| Metric                      | Counts                                                   |
-|-----------------------------|----------------------------------------------------------|
-| `placement_hint_idle`       | Runnable threads given to their last CPU, which was idle |
-| `placement_other_idle`      | Runnable threads given to another idle CPU               |
-| `placement_queue_global`    | Runnable threads put on the global queue                 |
-| `irq_fast_return_timer`     | Timer interrupts that left the running thread alone      |
-| `irq_preempt_timer`         | Timer interrupts that preempted it                       |
-| `irq_fast_return_wake`      | Device interrupts that left the running thread alone     |
-| `irq_preempt_wake`          | Device interrupts that preempted it                      |
-| `sched.syscall_exit_yields` | Threads that gave up the CPU at the end of a syscall     |
-| `wait_fast_path`            | Waits that returned at once                              |
-| `wait_paused`               | Waits that gave up the CPU                               |
-| `direct_switch`             | Swap waits that switched to their target directly        |
-| `direct_switch_miss`        | Swap waits that could not                                |
-| `sched.poll_hit`            | Idle spins that found work                               |
-| `sched.poll_miss`           | Idle spins that ended in a halt                          |
-| `sched.ipi_elided`          | Work given to a spinning CPU without an interrupt        |
+| Metric                         | Counts                                                   |
+|--------------------------------|----------------------------------------------------------|
+| `placement_hint_idle`          | Runnable threads given to their last CPU, which was idle |
+| `placement_other_idle`         | Runnable threads given to another idle CPU               |
+| `placement_queue_global`       | Runnable threads put on the global queue                 |
+| `irq_fast_return_timer`        | Timer interrupts that left the running thread alone      |
+| `irq_preempt_timer`            | Timer interrupts that preempted it                       |
+| `irq_fast_return_wake`         | Device interrupts that left the running thread alone     |
+| `irq_preempt_wake`             | Device interrupts that preempted it                      |
+| `sched.syscall_exit_yields`    | Threads that gave up the CPU at the end of a syscall     |
+| `sched.page_fault_tick_yields` | Yields after a tick during fault resolution, per process |
+| `wait_fast_path`               | Waits that returned at once                              |
+| `wait_paused`                  | Waits that gave up the CPU                               |
+| `direct_switch`                | Swap waits that switched to their target directly        |
+| `direct_switch_miss`           | Swap waits that could not                                |
+| `sched.poll_hit`               | Idle spins that found work                               |
+| `sched.poll_miss`              | Idle spins that ended in a halt                          |
+| `sched.ipi_elided`             | Work given to a spinning CPU without an interrupt        |
 
 ## Code
 
@@ -248,6 +249,8 @@ that 512 page faults take less than 500 ms and that 64 message exchanges
 between two threads take less than 300 ms. With two or more CPUs it also
 checks that a 1 ms sleep on a CPU shared with a thread that spends nearly
 all its time in syscalls, or with one that takes page faults all the time,
-never takes longer than 150 ms. `futex_stress.rs` in the same directory
+never takes longer than 150 ms. In the page-fault check, a peer yields 16
+times on the same CPU. At least one of the faulting thread's slices must
+end on a tick during those turns. `futex_stress.rs` in the same directory
 exercises waits and wakes under load; `full-test.sh` runs it briefly and
 `stress-soak.sh` for longer.

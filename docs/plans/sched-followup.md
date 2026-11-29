@@ -122,22 +122,6 @@ of the faulting thread.
 
 ## Scheduler tests
 
-In a four-vCPU debug guest, both busy-CPU checks in `systest sched-fairness`
-passed. The subsequent check compares median elapsed times for a 1 ms
-sleep alongside each worker on the same CPU.
-
-| Four-vCPU debug run                     | Syscall-bound worker | Fault-bound worker | Ratio check |
-|-----------------------------------------|---------------------:|-------------------:|-------------|
-| Overlapping sys-io boot self-tests      |             3.900 ms |          11.826 ms | Failed      |
-| After all 94 boot self-tests completed  |            11.031 ms |          11.019 ms | Passed      |
-
-The test requires the second median to be below 1.5 times the first.
-The faster syscall-bound sleeps during boot set a 5.850 ms threshold for
-the separate fault-bound phase.
-Test directly whether a runnable peer gets CPU time when a tick lands
-during a page fault. Keep the existing worst-sleep check.
-[Fairness test](../../src/sys/tests/systest/src/sched_fairness.rs#L45)
-
 On `a43d01bb`, `systest sched-fairness` and `systest futex-stress 1`
 passed in release guests with one and four vCPUs. The one-vCPU fairness
 run exercises the two busy-CPU checks. Futex stress also passed on four
