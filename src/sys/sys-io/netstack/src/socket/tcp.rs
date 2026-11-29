@@ -339,6 +339,18 @@ impl RttEstimator {
         }
     }
 
+    /// A SACK block covering the timed segment reports its arrival too. During
+    /// loss the cumulative ACK waits behind a hole, and the retransmission
+    /// that fills it discards the sample. Linux takes RTT from SACK likewise.
+    fn on_sack(&mut self, timestamp: Instant, start: TcpSeqNumber, end: TcpSeqNumber) {
+        if let Some((_, sent_seq)) = self.timestamp
+            && start < sent_seq
+            && sent_seq <= end
+        {
+            self.on_ack(timestamp, sent_seq);
+        }
+    }
+
     fn on_retransmit(&mut self, rto_expired: bool) {
         if self.timestamp.is_some() {
             tcp_trace!("rtte: abort sampling due to retransmit");
@@ -3088,6 +3100,7 @@ impl<'a> Socket<'a> {
                     let end = TcpSeqNumber(*e as i32);
                     if start < end && self.tx_scoreboard.mark_sacked(start, end) {
                         newly_sacked = true;
+                        self.rtte.on_sack(cx.now(), start, end);
                     }
                 }
             }
