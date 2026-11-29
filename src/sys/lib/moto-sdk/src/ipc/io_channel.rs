@@ -575,6 +575,25 @@ impl RawChannel {
         self.client_waits
             .fetch_and(!(wait_type as u64), Ordering::AcqRel);
     }
+
+    fn should_wake_receiver(&self, sender: EndpointType) -> bool {
+        let waits = match sender {
+            EndpointType::Client => &self.server_waits,
+            EndpointType::Server => &self.client_waits,
+        };
+        let bit = WaitType::WaitingToRecv as u64;
+        // Pair queue publication with the receiver's set-and-recheck ordering.
+        fence(Ordering::SeqCst);
+        if waits.load(Ordering::Acquire) & bit == 0 {
+            return false;
+        }
+        // On one CPU the receiver cannot drain the burst while this sender runs.
+        // Let one sender wake it after it publishes a new wait.
+        if moto_sys::num_cpus() == 1 {
+            return waits.fetch_and(!bit, Ordering::AcqRel) & bit != 0;
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1636,14 +1655,10 @@ impl Sender {
                 }
                 Err(err) => return Err(err),
                 Ok(()) => {
-                    if match self.inner.endpoint_type {
-                        EndpointType::Client => self
-                            .raw_channel()
-                            .is_server_waiting(WaitType::WaitingToRecv),
-                        EndpointType::Server => self
-                            .raw_channel()
-                            .is_client_waiting(WaitType::WaitingToRecv),
-                    } {
+                    if self
+                        .raw_channel()
+                        .should_wake_receiver(self.inner.endpoint_type)
+                    {
                         moto_sys::SysCpu::wake(self.inner.remote_handle)?;
                     }
                     return Ok(());
