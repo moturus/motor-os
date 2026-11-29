@@ -4,25 +4,6 @@ Open questions left by the change that runs woken threads first and lets a
 thread keep its CPU after a page fault (commit `1dbf27d4`).
 [scheduler.md](../scheduler.md) describes the behaviour.
 
-## Queue turns and idle CPUs
-
-A non-boot CPU could halt with a pinned job waiting as far back as
-`dbfd27c3`, before the wake changes. A remote CPU could queue the job and
-deliver its wake IPI after the last local queue check. The next pass could
-clear `wake`, take an empty global turn and enter halt polling. The poll
-watches `wake` and the global queue. With no pending software timer, the
-job could wait for an unrelated interrupt. The scheduler now rechecks the
-local queue before either idle path and takes another turn if work is pending.
-[Halt poll](../../src/sys/kernel/src/sched/scheduler.rs#L348)
-[Idle entry](../../src/sys/kernel/src/sched/scheduler.rs#L646)
-
-With only global work waiting, CPU 0 can run the loop's housekeeping twice
-on empty local turns before dispatching a job. The release build also emits
-a hardware divide for `(curr_iteration - 1) % (local_turns + 1)`. A small
-turn counter and a probe of the other queue on a miss would avoid both
-costs while preserving CPU 0's 2:1 share when both queues have work.
-[Queue selection](../../src/sys/kernel/src/sched/scheduler.rs#L607)
-
 ## Cost for threads that wake each other often
 
 With every CPU busy, wakes can interrupt a CPU and shorten its slices.
@@ -52,13 +33,13 @@ The compute job can then start a normal 10 ms slice with the woken thread
 already waiting. Publish the short-slice window for a contended wake and
 check it as the target commits to running a job.
 [Job entry](../../src/sys/kernel/src/sched/scheduler.rs#L460)
-[Wake placement](../../src/sys/kernel/src/sched/scheduler.rs#L858)
+[Wake placement](../../src/sys/kernel/src/sched/scheduler.rs#L868)
 
 A wake for a pinned thread always calls `wake()`, even when `serve_woken()`
 finds that the busy target's timer will fire within 200 µs. Coalescing
 those IPIs could reduce the cost of remote pinned wakes. Preserve the
 polling and halted CPU wake protocol when deciding whether to send the IPI.
-[Pinned wake path](../../src/sys/kernel/src/sched/scheduler.rs#L875)
+[Pinned wake path](../../src/sys/kernel/src/sched/scheduler.rs#L879)
 
 The architecture guide says a woken thread runs within about 0.2 ms.
 Describe that figure as the requested slice on one busy CPU. Earlier
@@ -102,14 +83,14 @@ of the faulting thread.
   check, the next pass clears it for load accounting and still gives the
   thread its continuation. A runnable peer can wait another 10 ms. Decide
   whether to resume after draining due timers, while the loop still knows
-  whether a tick occurred. [Fault posting](../../src/sys/kernel/src/sched/scheduler.rs#L803)
-  [Tick consumption](../../src/sys/kernel/src/sched/scheduler.rs#L550)
+  whether a tick occurred. [Fault posting](../../src/sys/kernel/src/sched/scheduler.rs#L804)
+  [Tick consumption](../../src/sys/kernel/src/sched/scheduler.rs#L572)
 - **The fault path bypasses the eight-wake limit.** `take_woken_job()`
   takes a global woken job without consulting or updating
   `woken_in_a_row`. If the eighth preferred job faults, a ninth can run
   ahead of the same waiting ordinary job. Apply the same budget at both
-  global dequeue sites. [Fault dequeue](../../src/sys/kernel/src/sched/scheduler.rs#L491)
-  [Ordinary dequeue](../../src/sys/kernel/src/sched/scheduler.rs#L629)
+  global dequeue sites. [Fault dequeue](../../src/sys/kernel/src/sched/scheduler.rs#L495)
+  [Ordinary dequeue](../../src/sys/kernel/src/sched/scheduler.rs#L516)
 - **A second fault can displace the first continuation.** When A faults,
   the scheduler can run B ahead of it. The local selection takes the job
   at index 1, which can be an ordinary pinned compute job. If B also
@@ -118,7 +99,7 @@ of the faulting thread.
   turn. An explicit per-CPU slot could hold A's continuation and let B
   queue normally while that slot is occupied.
   [Local selection](../../src/sys/kernel/src/sched/scheduler.rs#L483)
-  [Continuation dispatch](../../src/sys/kernel/src/sched/scheduler.rs#L591)
+  [Continuation dispatch](../../src/sys/kernel/src/sched/scheduler.rs#L602)
 
 ## Scheduler tests
 

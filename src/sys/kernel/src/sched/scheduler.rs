@@ -497,17 +497,39 @@ impl Scheduler {
         Some(job)
     }
 
+    // Check the queue lengths first so empty probes leave the locks' cache lines shared.
+    fn take_local_job(&self) -> Option<Job> {
+        if self.queue_length.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let job = self.local_queue.lock(line!()).pop_front()?;
+        self.queue_length.fetch_sub(1, Ordering::Relaxed);
+        Some(job)
+    }
+
+    fn take_global_job(woken_in_a_row: &mut u32) -> Option<Job> {
+        if GLOBAL_QUEUE_LENGTH.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let (job, ahead) = GLOBAL_READY_QUEUE_NORMAL
+            .lock(line!())
+            .pop(*woken_in_a_row >= MAX_WOKEN_IN_A_ROW)?;
+        GLOBAL_QUEUE_LENGTH.fetch_sub(1, Ordering::Relaxed);
+        *woken_in_a_row = if ahead { *woken_in_a_row + 1 } else { 0 };
+        Some(job)
+    }
+
     fn sched_loop(&mut self) -> ! {
         let nosleep = crate::config::get().nosleep;
 
-        let mut curr_iteration = 0_u64;
-        let mut last_job_iter = 0_u64;
+        let mut idle_iterations = 0_u8;
 
         // The I/O manager's thread is pinned to CPU 0 (see sys_affine_cpu).
         // Local work gets two turns per global turn there, so that sys-io
         // with more work pending does not sit out a compute slice each time
         // it waits. Elsewhere local and global work alternate.
-        let local_turns: u64 = if self.cpu == 0 { 2 } else { 1 };
+        let local_turns: u8 = if self.cpu == 0 { 2 } else { 1 };
+        let mut local_turns_left = local_turns;
         let mut woken_in_a_row = 0_u32;
         // A woken thread ran ahead of the thread that goes on after its page
         // fault: one such job per fault, so that the thread goes on too.
@@ -526,7 +548,7 @@ impl Scheduler {
 
         LAST_SYSTEM_TIME_UPDATE.store(now_tsc, Ordering::Relaxed);
 
-        loop {
+        'schedule: loop {
             #[cfg(debug_assertions)]
             self.alive();
 
@@ -545,7 +567,7 @@ impl Scheduler {
             crate::uspace::process_wake_events(); // May add jobs to queues.
             crate::uspace::oom::attend(); // Allocator attention, outside MM/queue locks.
 
-            curr_iteration += 1;
+            idle_iterations = idle_iterations.saturating_add(1);
 
             if self.timer_irq_tick.swap(false, Ordering::Relaxed) {
                 self.update_load(true);
@@ -565,7 +587,7 @@ impl Scheduler {
                     match self.timers.pop(now) {
                         Ok(timer) => {
                             timer.job().run();
-                            last_job_iter = curr_iteration;
+                            idle_iterations = 0;
                         }
                         Err(next) => {
                             maybe_program_timer(next);
@@ -575,76 +597,50 @@ impl Scheduler {
                 }
             }
 
-            // Local work (pinned threads, jobs handed to this CPU) and global,
-            // stealable work take turns, `local_turns` to one. The first pass
-            // after idling is a local one: a job handed to an idle CPU waits
-            // in its local queue. A thread that goes on after a page fault
-            // does not wait for a turn (see post_resolved_pf).
-            //
-            // Both queues are peeked via their (atomic) length counters before
-            // taking the spinlock: other CPUs push to both queues, and locking
-            // an empty queue on every iteration bounces the lock cacheline
-            // across CPUs for nothing. A job pushed right after the peek is
-            // not lost: the pusher either wakes this CPU (local queue) or
-            // keeps polling itself (global queue), and the next iteration
-            // sees the counter.
-            let local_next = self.resolved_pf_waiting.load(Ordering::Relaxed);
-            if local_next {
+            // A fault continuation and the job allowed ahead of it take no
+            // ordinary queue turn (see post_resolved_pf).
+            if self.resolved_pf_waiting.load(Ordering::Relaxed) {
                 let woken_job = if woken_job_ahead {
                     None
                 } else {
                     self.take_woken_job(now)
                 };
                 woken_job_ahead = woken_job.is_some();
-                if let Some(job) = woken_job {
+                if let Some(job) = woken_job.or_else(|| {
+                    self.resolved_pf_waiting.store(false, Ordering::Relaxed);
+                    self.take_local_job()
+                }) {
                     self.run_job(job);
-                    curr_iteration -= 1; // No queue turn taken (see below).
-                    last_job_iter = curr_iteration;
-                    continue;
-                }
-                self.resolved_pf_waiting.store(false, Ordering::Relaxed);
-            }
-            let turn = (curr_iteration - 1) % (local_turns + 1);
-            if (turn < local_turns || local_next) && self.queue_length.load(Ordering::Acquire) != 0
-            {
-                // Note: we cannot combine the two statements below into one, like this:
-                //     if let Some(job) = self.normal_queue.lock().pop_front() {
-                //         job.run();
-                //         continue;
-                //     }
-                // because job.run() will be called with the lock held, leading
-                // to a deadlock.
-                let maybe_job = self.local_queue.lock(line!()).pop_front();
-                if let Some(job) = maybe_job {
-                    self.queue_length.fetch_sub(1, Ordering::Relaxed);
-                    self.run_job(job);
-                    // A thread that went on after a page fault took no queue
-                    // turn: the next pass has the turn that this one had.
-                    curr_iteration -= local_next as u64;
-                    last_job_iter = curr_iteration;
+                    idle_iterations = 0;
                     continue;
                 }
             }
 
-            if turn == local_turns && GLOBAL_QUEUE_LENGTH.load(Ordering::Acquire) != 0 {
-                let maybe_job = {
-                    GLOBAL_READY_QUEUE_NORMAL
-                        .lock(line!())
-                        .pop(woken_in_a_row >= MAX_WOKEN_IN_A_ROW)
+            // If the preferred queue is empty, or another CPU took its last
+            // job, try the other queue on this pass.
+            let local_first = local_turns_left != 0;
+            for local in [local_first, !local_first] {
+                let job = if local {
+                    self.take_local_job()
+                } else {
+                    Self::take_global_job(&mut woken_in_a_row)
                 };
-                if let Some((job, ahead)) = maybe_job {
-                    woken_in_a_row = if ahead { woken_in_a_row + 1 } else { 0 };
-                    GLOBAL_QUEUE_LENGTH.fetch_sub(1, Ordering::Relaxed);
+                if let Some(job) = job {
+                    local_turns_left = if local {
+                        local_turns_left.saturating_sub(1)
+                    } else {
+                        local_turns
+                    };
                     self.run_job(job);
-                    last_job_iter = curr_iteration;
-                    continue;
+                    idle_iterations = 0;
+                    continue 'schedule;
                 }
             }
 
             // If HALT_POLLING_ITERS is very small (e.g. two), there are noticeable delays.
-            const HALT_POLLING_ITERS: u64 = 5;
-            // A global turn may have cleared a local job's wake without checking its queue.
-            if curr_iteration - last_job_iter < HALT_POLLING_ITERS
+            const HALT_POLLING_ITERS: u8 = 5;
+            // A pinned job can arrive between the queue probes and idle entry.
+            if idle_iterations < HALT_POLLING_ITERS
                 || self.queue_length.load(Ordering::Acquire) != 0
             {
                 continue;
@@ -693,8 +689,8 @@ impl Scheduler {
                 }
             }
             self.idle_stop();
-            curr_iteration = 0; // Prevent overflows.
-            last_job_iter = curr_iteration; // Reset the interval.
+            idle_iterations = 0;
+            local_turns_left = local_turns; // Work handed to an idle CPU is queued locally.
         }
     }
 }
