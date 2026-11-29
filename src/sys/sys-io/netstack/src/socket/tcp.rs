@@ -339,11 +339,17 @@ impl RttEstimator {
         }
     }
 
-    fn on_retransmit(&mut self) {
+    fn on_retransmit(&mut self, rto_expired: bool) {
         if self.timestamp.is_some() {
             tcp_trace!("rtte: abort sampling due to retransmit");
         }
         self.timestamp = None;
+        // Only an expired timer backs off (RFC 6298 5.5). Doubling for
+        // every fast retransmit as well grew the RTO with each repair, and
+        // a repair that was lost again then waited up to a minute.
+        if !rto_expired {
+            return;
+        }
 
         // RFC 6298 (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").  The
         // maximum value discussed in (2.5) above may be used to provide
@@ -3733,10 +3739,11 @@ impl<'a> Socket<'a> {
                 self.tx_scoreboard.mark_lost(una, una + self.remote_mss);
             }
 
-            // Use the old RTO for a persist probe and the backed-off RTO for
-            // the retransmission timer. A RACK decision can defer emission.
+            // Use the old RTO for a persist probe. The retransmission timer
+            // restarts with the current RTO, which only an expired timer has
+            // backed off. A RACK decision can defer emission.
             let previous_rto = self.rtte.retransmission_timeout();
-            self.rtte.on_retransmit();
+            self.rtte.on_retransmit(rto_expired);
             if self.remote_win_len == 0 && !self.tx_buffer.is_empty() && data_state {
                 // A zero window blocks the staged retransmission from going
                 // out below. Hand the flight to the probe timer -- it sends
@@ -9979,6 +9986,52 @@ mod test {
         });
         assert_eq!(s.recovery_point, None);
         assert!(!matches!(s.timer, Timer::FastRetransmit));
+    }
+
+    // The same two-hole flight: one episode, two fast retransmits. Neither
+    // is a timeout, so the RTO stays; it used to double with every repair.
+    // The second repair is then lost, and only that timeout backs off.
+    #[test]
+    fn fast_retransmits_do_not_back_off_the_rto() {
+        let mut s = socket_established();
+        s.remote_mss = 6;
+        s.send_slice(b"aaaaaabbbbbbccccccddddddeeeeee").unwrap();
+        for i in 0..5 {
+            recv(&mut s, Instant::from_millis(1000), |packet| {
+                assert_eq!(packet.unwrap().seq_number, LOCAL_SEQ + 1 + i * 6);
+            });
+        }
+        let rto = s.rtte.retransmission_timeout();
+
+        // The first ACK gives the three after it something to repeat.
+        for t in [1045, 1050, 1055, 1060] {
+            send!(s, time t, TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            });
+        }
+        recv(&mut s, Instant::from_millis(1100), |packet| {
+            assert_eq!(packet.unwrap().payload, b"aaaaaa");
+        });
+        assert_eq!(s.rtte.retransmission_timeout(), rto);
+
+        send!(s, time 1200, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 12),
+            ..SEND_TEMPL
+        });
+        recv(&mut s, Instant::from_millis(1210), |packet| {
+            assert_eq!(packet.unwrap().payload, b"cccccc");
+        });
+        assert_eq!(s.rtte.retransmission_timeout(), rto);
+        let expires_at = Instant::from_millis(1210) + rto;
+        assert_eq!(s.timer, Timer::Retransmit { expires_at });
+
+        recv(&mut s, expires_at, |packet| {
+            assert_eq!(packet.unwrap().payload, b"cccccc");
+        });
+        assert_eq!(s.rtte.retransmission_timeout(), rto * 2);
     }
 
     #[test]

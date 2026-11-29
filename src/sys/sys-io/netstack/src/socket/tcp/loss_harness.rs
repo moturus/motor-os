@@ -451,6 +451,27 @@ fn heavy_loss_with_reordering_still_completes() {
     }
 }
 
+/// A fast retransmit used to double the RTO the way a timeout does. A
+/// recovery with several repairs then waited out the inflated timer when
+/// one repair was lost again: these seeds took 30 to 60 seconds.
+#[test]
+fn repeated_repairs_do_not_inflate_the_rto() {
+    for (seed, loss_per_mille) in [(40, 50), (3, 100), (20, 100)] {
+        // The deadline is the assertion: run_transfer panics past it.
+        run_transfer(
+            seed,
+            LinkParams {
+                delay: Duration::from_millis(20),
+                jitter_ms: 15,
+                loss_per_mille,
+                min_rto: None,
+            },
+            64 * 1024,
+            Duration::from_secs(10),
+        );
+    }
+}
+
 /// The RTO-floor measurement matrix: not a regression test but the
 /// instrument of the step 3 tuning round. Run it explicitly:
 /// `cargo test -- --ignored rto_floor --nocapture`
