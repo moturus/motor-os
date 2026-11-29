@@ -52,14 +52,32 @@ impl MotoSocket {
         subchannel_mask: u64,
         physical_transport: bool,
     ) -> std::io::Result<Rc<RefCell<MotoSocket>>> {
-        let rx_buffer = moto_netstack::socket::udp::PacketBuffer::new(
-            vec![moto_netstack::socket::udp::PacketMetadata::EMPTY; 64],
-            vec![0; 65536],
-        );
-        let tx_buffer = moto_netstack::socket::udp::PacketBuffer::new(
-            vec![moto_netstack::socket::udp::PacketMetadata::EMPTY; 64],
-            vec![0; 65536],
-        );
+        fn buffer(
+            slots: usize,
+            bytes: usize,
+        ) -> std::io::Result<moto_netstack::socket::udp::PacketBuffer<'static>> {
+            let mut metadata = Vec::new();
+            metadata
+                .try_reserve_exact(slots)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            metadata.resize(slots, moto_netstack::socket::udp::PacketMetadata::EMPTY);
+            let mut payload = Vec::new();
+            payload
+                .try_reserve_exact(bytes)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            payload.resize(bytes, 0);
+            Ok(moto_netstack::socket::udp::PacketBuffer::new(
+                metadata, payload,
+            ))
+        }
+        // Device polling can deliver a burst before the tunnel transport's
+        // receive task runs. Reserve room for it only on these bindings.
+        let rx_buffer = if physical_transport {
+            buffer(256, 256 * 1024)?
+        } else {
+            buffer(64, 64 * 1024)?
+        };
+        let tx_buffer = buffer(64, 64 * 1024)?;
 
         let netstack_socket = moto_netstack::socket::udp::Socket::new(rx_buffer, tx_buffer);
         let runtime = runtime.clone();

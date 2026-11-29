@@ -60,6 +60,7 @@ pub struct TestingDevice {
     /// When set, `transmit()` refuses once `tx_queue` holds this many
     /// frames, the way a full TX ring does.
     pub(crate) tx_capacity: Option<usize>,
+    pub(crate) max_tso_size: usize,
     max_transmission_unit: usize,
     medium: Medium,
 }
@@ -75,6 +76,7 @@ impl TestingDevice {
             tx_queue: VecDeque::new(),
             rx_queue: VecDeque::new(),
             tx_capacity: None,
+            max_tso_size: 0,
             max_transmission_unit: match medium {
                 #[cfg(feature = "medium-ethernet")]
                 Medium::Ethernet => 1514,
@@ -115,6 +117,7 @@ impl Device for TestingDevice {
         DeviceCapabilities {
             medium: self.medium,
             max_transmission_unit: self.max_transmission_unit,
+            max_tso_size: self.max_tso_size,
             ..DeviceCapabilities::default()
         }
     }

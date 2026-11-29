@@ -69,14 +69,18 @@ impl Parker {
             }
         }
 
-        // Spin before committing to the syscall.
-        let tsc_in_sec = moto_sys::KernelStaticPage::get().tsc_in_sec;
-        let spin_deadline = Instant::now().as_u64() + tsc_in_sec * PARK_SPIN_NS / 1_000_000_000;
-        while self.state.load(Ordering::Acquire) == SPINNING {
-            if Instant::now().as_u64() >= spin_deadline {
-                break;
+        // A short spin can catch a concurrent unpark. On one CPU, the
+        // signaling thread gets to run when this thread gives up the CPU.
+        let machine = moto_sys::KernelStaticPage::get();
+        if machine.num_cpus > 1 {
+            let spin_deadline =
+                Instant::now().as_u64() + machine.tsc_in_sec * PARK_SPIN_NS / 1_000_000_000;
+            while self.state.load(Ordering::Acquire) == SPINNING {
+                if Instant::now().as_u64() >= spin_deadline {
+                    break;
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
         }
         if self
             .state

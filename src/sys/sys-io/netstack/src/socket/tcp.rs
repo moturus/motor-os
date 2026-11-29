@@ -2089,6 +2089,13 @@ impl<'a> Socket<'a> {
         pipe + seg <= self.congestion_controller.window()
     }
 
+    fn finish_staged_retransmit(&mut self) {
+        if let Some(resume) = self.retransmit_resume.take() {
+            self.remote_last_seq = self.remote_last_seq.max(resume);
+        }
+        self.retransmit_cap = None;
+    }
+
     fn set_state(&mut self, state: State) {
         if self.state != state {
             tcp_trace!("state={}=>{}", self.state, state);
@@ -2807,7 +2814,9 @@ impl<'a> Socket<'a> {
                     ack_len = self.tx_buffer.len();
                 }
 
-                ack_all = self.remote_last_seq <= ack_number;
+                // A retransmit may have rewound the send cursor into the
+                // flight. Only an ACK reaching SND.MAX drains the flight.
+                ack_all = self.local_seq_max <= ack_number;
             }
 
             self.rtte.on_ack(cx.now(), ack_number);
@@ -3196,6 +3205,9 @@ impl<'a> Socket<'a> {
             // We've processed everything in the incoming segment, so advance the local
             // sequence number past it.
             self.local_seq_no = ack_number;
+            if self.retransmit_cap.is_some_and(|end| end <= ack_number) {
+                self.finish_staged_retransmit();
+            }
             // During retransmission, if an earlier segment got lost but later was
             // successfully received, self.local_seq_no can move past self.remote_last_seq.
             // Do not attempt to retransmit the latter segments; not only this is pointless
@@ -3407,6 +3419,12 @@ impl<'a> Socket<'a> {
     /// was bounded by the remote window alone. Every congestion signal was
     /// being delivered and acted on; none of it reached the wire.
     fn congestion_window_headroom(&self) -> usize {
+        if let Some(end) = self.retransmit_cap {
+            // Loss recovery already admitted this repair using pipe. SACKed
+            // bytes between SND.UNA and the hole consume no pipe credit.
+            // Stop at the run's end. Dispatch limits it to one wire segment.
+            return end.checked_sub(self.remote_last_seq).unwrap_or(0);
+        }
         let cwnd = self.congestion_controller.window();
 
         // Sequence-number subtraction panics on underflow, and sys-io aborts on
@@ -3474,7 +3492,12 @@ impl<'a> Socket<'a> {
         // * There's no data in flight
         // * We can send a full packet
         // * We have all the data we'll ever send (we're closing send)
-        if self.nagle && data_in_flight && !can_send_full && !want_fin {
+        if self.nagle
+            && self.retransmit_cap.is_none()
+            && data_in_flight
+            && !can_send_full
+            && !want_fin
+        {
             can_send = false;
         }
 
@@ -3674,6 +3697,9 @@ impl<'a> Socket<'a> {
             );
 
             if rto_expired {
+                // Re-evaluate the whole outstanding flight, including a repair
+                // whose earlier send was blocked by the peer's receive window.
+                self.finish_staged_retransmit();
                 if !data_state
                     || self.tx_scoreboard.is_empty()
                     || self.last_rto_una == Some(self.local_seq_no)
@@ -3707,24 +3733,23 @@ impl<'a> Socket<'a> {
                 self.tx_scoreboard.mark_lost(una, una + self.remote_mss);
             }
 
-            // Clear the `should_retransmit` state. If we can't retransmit right
-            // now for whatever reason (like zero window), this avoids an
-            // infinite polling loop where `poll_at` returns `Now` but `dispatch`
-            // can't actually do anything.
+            // Use the old RTO for a persist probe and the backed-off RTO for
+            // the retransmission timer. A RACK decision can defer emission.
+            let previous_rto = self.rtte.retransmission_timeout();
+            self.rtte.on_retransmit();
             if self.remote_win_len == 0 && !self.tx_buffer.is_empty() && data_state {
                 // A zero window blocks the staged retransmission from going
                 // out below. Hand the flight to the probe timer -- it sends
                 // from the rewound edge, so it carries the head byte the
                 // peer waits for -- or a lost reopening ACK leaves the
                 // connection driverless.
-                let delay = self.rtte.retransmission_timeout();
-                self.timer.set_for_zero_window_probe(cx.now(), delay);
+                self.timer.set_for_zero_window_probe(cx.now(), previous_rto);
+            } else if data_state && self.local_seq_max > self.local_seq_no {
+                self.timer
+                    .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
             } else {
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
-
-            // Inform RTTE, so that it can avoid bogus measurements.
-            self.rtte.on_retransmit();
 
             if rto_expired {
                 self.congestion_controller
@@ -3896,20 +3921,15 @@ impl<'a> Socket<'a> {
                 // tells it the per-segment payload size). The remote window
                 // still bounds the total, and the IPv4 total-length field
                 // bounds a single packet to u16::MAX.
-                let max_seg = match cx.max_tso_size() {
-                    0 => effective_mss,
-                    tso_max => tso_max
+                // Recovery admitted one wire segment even if the recorded
+                // lost run spans a whole TSO submission.
+                let max_seg = match (self.retransmit_cap, cx.max_tso_size()) {
+                    (Some(_), _) | (_, 0) => effective_mss,
+                    (None, tso_max) => tso_max
                         .min(65535 - ip_repr.header_len() - tcp_header_len)
                         .max(effective_mss),
                 };
-                let mut size = win_limit.min(max_seg);
-                // A staged lost-run retransmission stops at the run's end:
-                // what follows may be in the peer's hands already.
-                if let Some(cap) = self.retransmit_cap
-                    && cap > self.remote_last_seq
-                {
-                    size = size.min(cap - self.remote_last_seq);
-                }
+                let size = win_limit.min(max_seg);
 
                 let offset = self.remote_last_seq - self.local_seq_no;
                 repr.payload = self.tx_buffer.get_allocated(offset, size);
@@ -4047,9 +4067,7 @@ impl<'a> Socket<'a> {
         // a zero window) must not consume the pending resume.
         if repr.segment_len() > 0 {
             if let Some(resume) = self.retransmit_resume.take() {
-                if resume > self.remote_last_seq {
-                    self.remote_last_seq = resume;
-                }
+                self.remote_last_seq = self.remote_last_seq.max(resume);
             }
             self.retransmit_cap = None;
         }
@@ -10534,6 +10552,138 @@ mod test {
             ..RECV_TEMPL
         }));
         recv_nothing!(s, time 2115);
+    }
+
+    #[test]
+    fn sack_recovery_sends_a_late_hole_within_pipe_credit() {
+        for nagle in [false, true] {
+            let mut s = socket_established();
+            s.remote_has_sack = true;
+            s.remote_mss = 6;
+            s.congestion_controller.set_mss(6);
+            s.set_nagle_enabled(false);
+            let una = s.local_seq_no;
+            for bytes in [&b"a"[..], b"bbbbbb", b"cccccc", b"d"] {
+                s.send_slice(bytes).unwrap();
+                recv(&mut s, Instant::from_millis(1000), |packet| {
+                    assert_eq!(packet.unwrap().payload, bytes);
+                });
+            }
+            // The receiver already has the two full middle segments. An RTO
+            // leaves one MSS of credit for the two missing one-byte writes.
+            assert!(s.tx_scoreboard.mark_sacked(una + 1, una + 13));
+            s.set_nagle_enabled(nagle);
+            recv(&mut s, Instant::from_millis(2100), |packet| {
+                assert_eq!(packet.unwrap().payload, b"a");
+            });
+            assert_eq!(s.congestion_controller.window(), 6);
+            recv(&mut s, Instant::from_millis(2101), |packet| {
+                let packet = packet.unwrap();
+                assert_eq!(packet.seq_number, una + 13);
+                assert_eq!(packet.payload, b"d");
+            });
+            assert_eq!(s.remote_last_seq, una + 14);
+            recv_nothing!(s, time 2102);
+        }
+    }
+
+    #[test]
+    fn deferred_fast_retransmit_keeps_the_flight_timer() {
+        let mut s = socket_established();
+        s.remote_has_sack = true;
+        s.send_slice(b"data").unwrap();
+        recv(&mut s, Instant::from_millis(1000), |packet| {
+            assert_eq!(packet.unwrap().payload, b"data");
+        });
+        // Duplicate ACKs can ask for fast recovery before RACK marks a run.
+        // If no further ACK arrives, the outstanding bytes still need an RTO.
+        s.timer.set_for_fast_retransmit();
+        recv_nothing!(s, time 1100);
+        let Timer::Retransmit { expires_at } = s.timer else {
+            panic!("unacked data lost its retransmission timer");
+        };
+        recv(&mut s, expires_at, |packet| {
+            assert_eq!(packet.unwrap().payload, b"data")
+        });
+    }
+
+    #[test]
+    fn ack_covering_a_staged_repair_keeps_the_rest_of_the_flight() {
+        let mut s = socket_established();
+        let una = s.local_seq_no;
+        s.send_slice(b"abcdefghijklmnop").unwrap();
+        recv(&mut s, Instant::from_millis(1000), |packet| {
+            assert_eq!(packet.unwrap().payload, b"abcdefghijklmnop");
+        });
+        // An ACK can arrive while a device has no room to emit the repair.
+        s.retransmit_resume = Some(una + 16);
+        s.retransmit_cap = Some(una + 8);
+        s.remote_last_seq = una + 4;
+        send!(s, time 1050, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(una + 8),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.remote_last_seq, una + 16);
+        assert_eq!(s.retransmit_resume, None);
+        assert_eq!(s.retransmit_cap, None);
+        assert!(matches!(s.timer, Timer::Retransmit { .. }));
+    }
+
+    #[test]
+    fn staged_repair_obeys_the_peer_window_and_restarts_at_rto() {
+        let mut s = socket_established();
+        let una = s.local_seq_no;
+        s.remote_mss = 6;
+        s.congestion_controller.set_mss(6);
+        s.set_nagle_enabled(false);
+        s.send_slice(b"aaaaaabbbbbbcccccc").unwrap();
+        for start in [0, 6, 12] {
+            recv(&mut s, Instant::from_millis(1000), |packet| {
+                assert_eq!(packet.unwrap().seq_number, una + start);
+            });
+        }
+        // The window shrank after the flight was sent. A selected late
+        // repair is outside it, but the first unacked bytes still fit.
+        s.retransmit_resume = Some(una + 18);
+        s.retransmit_cap = Some(una + 18);
+        s.remote_last_seq = una + 12;
+        s.remote_win_len = 6;
+        recv_nothing!(s, time 1100);
+        recv(&mut s, Instant::from_millis(2100), |packet| {
+            let packet = packet.unwrap();
+            assert_eq!(packet.seq_number, una);
+            assert_eq!(packet.payload, b"aaaaaa");
+        });
+        recv_nothing!(s, time 2101);
+    }
+
+    #[test]
+    fn staged_repair_sends_one_wire_segment_on_a_tso_device() {
+        let mut dev = crate::tests::TestingDevice::new(crate::phy::Medium::Ip);
+        dev.max_tso_size = 8192;
+        let config = crate::iface::Config::new(crate::wire::HardwareAddress::Ip);
+        let mut s = socket_established_with_buffer_sizes(8192, 8192);
+        let mut iface = crate::iface::Interface::new(config, &mut dev, Instant::ZERO);
+        iface.update_ip_addrs(|addresses| {
+            addresses.push(crate::wire::IpCidr::new(LOCAL_END.addr, 24))
+        });
+        s.cx = iface.inner;
+        s.remote_mss = 8192;
+        s.remote_win_len = 8192;
+        s.set_tsval_generator(Some(|| 1));
+        s.send_slice(&[0; 2048]).unwrap();
+        let una = s.local_seq_no;
+        recv(&mut s, Instant::from_millis(1000), |packet| {
+            assert_eq!(packet.unwrap().payload.len(), 2048);
+        });
+        s.tx_scoreboard.mark_lost(una, una + 2048);
+        recv(&mut s, Instant::from_millis(1001), |packet| {
+            let packet = packet.unwrap();
+            assert_eq!(packet.seq_number, una);
+            assert_eq!(packet.payload.len(), usize::from(BASE_MSS) - 12);
+        });
+        assert_eq!(s.remote_last_seq, una + 2048);
     }
 
     /// A second RTO with SND.UNA pinned means the receiver reneged on

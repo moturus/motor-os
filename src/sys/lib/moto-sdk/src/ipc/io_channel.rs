@@ -1917,10 +1917,12 @@ impl Receiver {
                                 self.recv_future = None;
                             }
                             core::task::Poll::Pending => {
-                                // Let the executor poll this queue before it
-                                // parks.
-                                let idle = tsc_now().wrapping_sub(self.last_recv_tsc);
-                                if idle < ns_to_tsc(ACTIVE_WINDOW_NS) {
+                                // Poll a recently active queue when its peer can
+                                // run concurrently. On one CPU, park so it can run.
+                                if moto_sys::num_cpus() > 1
+                                    && tsc_now().wrapping_sub(self.last_recv_tsc)
+                                        < ns_to_tsc(ACTIVE_WINDOW_NS)
+                                {
                                     crate::async_runtime::register_spin_source(
                                         alloc::boxed::Box::new(RecvSpin {
                                             inner: self.inner.clone(),
