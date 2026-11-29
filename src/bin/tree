@@ -1,0 +1,352 @@
+#!/user/bin/rush
+# On Linux, run this script with sh tree [directory].
+
+if [ "$#" -gt 1 ]; then
+    printf 'Usage: %s [directory]\n' "${0##*/}" >&2
+    exit 2
+fi
+
+newline='
+'
+case ${LC_ALL:-${LC_CTYPE:-${LANG:-C}}} in
+    C|POSIX) byte_locale=yes ;;
+    *) byte_locale=no ;;
+esac
+
+# Rush supplies Unicode character values. In the C locale tree escapes each UTF-8 byte.
+print_octal_utf8() {
+    if [ "$1" -lt 2048 ]; then
+        printf '\\%03o' "$((192 | ($1 >> 6)))"
+    elif [ "$1" -lt 65536 ]; then
+        printf '\\%03o' "$((224 | ($1 >> 12)))" "$((128 | (($1 >> 6) & 63)))"
+    else
+        printf '\\%03o' "$((240 | ($1 >> 18)))" "$((128 | (($1 >> 12) & 63)))" \
+            "$((128 | (($1 >> 6) & 63)))"
+    fi
+    printf '\\%03o' "$((128 | ($1 & 63)))"
+}
+
+print_motor_name() {
+    case $byte_locale:$1 in
+        *[!\ -~]*|yes:*' '*|yes:*'\'*) ;;
+        *) printf '%s' "$1"; return ;;
+    esac
+
+    while [ -n "$1" ]; do
+        # The dot keeps printf from trimming a trailing whitespace character.
+        code=$(printf '%d' "'$1.")
+        case $byte_locale:$code in
+            yes:7) printf '\\a' ;;
+            yes:8) printf '\\b' ;;
+            yes:9) printf '\\t' ;;
+            yes:10) printf '\\n' ;;
+            yes:11) printf '\\v' ;;
+            yes:12) printf '\\f' ;;
+            yes:13) printf '\\r' ;;
+            yes:32|yes:92) printf '\\%.1s' "$1" ;;
+            *)
+                if [ "$byte_locale" = yes ] && [ "$code" -ge 128 ]; then
+                    print_octal_utf8 "$code"
+                elif [ "$code" -lt 32 ] || { [ "$code" -ge 127 ] && [ "$code" -lt 160 ]; } ||
+                     [ "$code" -eq 8232 ] || [ "$code" -eq 8233 ]; then
+                    # Controls and Unicode line and paragraph separators.
+                    printf '\\%03o' "$code"
+                else
+                    printf '%.1s' "$1"
+                fi ;;
+        esac
+        set -- "${1#?}"
+    done
+}
+
+print_linux_name() {
+    case $byte_locale:$1 in
+        *[![:print:]]*|yes:*' '*|yes:*'\'*) ;;
+        *) printf '%s' "$1"; return ;;
+    esac
+
+    # tree escapes the whole name bytewise if it cannot decode it.
+    if [ "$byte_locale" = yes ] || ! "$system_env" expr "x$1" : 'x.*$' >/dev/null; then
+        printf '%s' "$1" | od -A n -v -t u1 | LC_ALL=C awk '{
+            for (i = 1; i <= NF; i++) {
+                byte = $i + 0
+                if (byte >= 7 && byte <= 13)
+                    printf "\\%s", substr("abtnvfr", byte - 6, 1)
+                else if (byte < 32 || byte > 126)
+                    printf "\\%03o", byte
+                else {
+                    if (byte == 32 || byte == 92) printf "\\"
+                    printf "%c", byte
+                }
+            }
+        }'
+        return
+    fi
+
+    while [ -n "$1" ]; do
+        printable=$("$system_env" expr "x$1" : 'x\([[:print:]]*\)')
+        printf '%s' "$printable"
+        set -- "${1#"$printable"}"
+        [ -n "$1" ] || break
+
+        # Keep a literal newline through command substitution.
+        char=$("$system_env" expr "x$1" : 'x\(.\)' && printf .)
+        char=${char%"$newline."}
+        "$system_env" printf '\\%03o' "'$char"
+        set -- "${1#"$char"}"
+    done
+}
+
+configure_colors() {
+    palette=
+    [ -z "${NO_COLOR-}" ] || return 0
+    [ -t 1 ] || [ "${CLICOLOR_FORCE+x}" ] || return 0
+
+    palette=${TREE_COLORS-${LS_COLORS-}}
+    [ -z "$palette" ] || return 0
+    [ "${CLICOLOR+x}${CLICOLOR_FORCE+x}" ] || return 0
+
+    palette='no=00:rs=0:fi=00:di=01;34:ln=01;36:pi=40;33:so=01;35:bd=40;33;01:cd=40;33;01:or=40;31;01:ex=01;32'
+    for ext in bat BAT btm BTM cmd CMD com COM dll DLL exe EXE; do
+        palette="$palette:*.$ext=01;32"
+    done
+    for ext in arj bz2 deb gz lzh rpm tar taz tb2 tbz2 tbz tgz tz2 z Z zip ZIP zoo; do
+        palette="$palette:*.$ext=01;31"
+    done
+    for ext in asf ASF avi AVI bmp BMP flac FLAC gif GIF jpg JPG jpeg JPEG m2a M2a \
+               m2v M2V mov MOV mp3 MP3 mpeg MPEG mpg MPG ogg OGG ppm rm RM tga TGA \
+               tif TIF wav WAV wmv WMV xbm xpm; do
+        palette="$palette:*.$ext=01;35"
+    done
+}
+
+configure_motor_colors() {
+    # Motor FS has directories and regular files. Later suffix rules win.
+    dir_color= exe_color= file_color= suffixes= left= right= reset= end=
+    rules=$palette:
+    while [ -n "$rules" ]; do
+        rule=${rules%%:*}
+        rules=${rules#*:}
+        value=${rule#*=}
+        case $rule in
+            di=*) dir_color=$value ;;
+            ex=*) exe_color=$value ;;
+            fi=*) file_color=$value ;;
+            \**=*) suffixes=${rule#?}:$suffixes ;;
+            lc=*) left=$value ;;
+            rc=*) right=$value ;;
+            rs=*) reset=$value ;;
+            ec=*) end=$value ;;
+        esac
+    done
+    left=${left:-$(printf '\033[')}
+    right=${right:-m}
+    end=${end:-$left${reset:-0}$right}
+}
+
+print_motor_label() {
+    if [ -z "$palette" ]; then
+        print_motor_name "$1"
+        return
+    fi
+    if [ -d "$2" ]; then
+        color=$dir_color
+    elif [ ! -f "$2" ]; then
+        color=
+    elif [ -n "$exe_color" ] && [ -x "$2" ]; then
+        color=$exe_color
+    else
+        color=$file_color
+        rules=$suffixes
+        while [ -n "$rules" ]; do
+            rule=${rules%%:*}
+            rules=${rules#*:}
+            suffix=${rule%%=*}
+            case $1 in *"$suffix") color=${rule#*=}; break ;; esac
+        done
+    fi
+    [ -z "$color" ] || printf '%s%s%s' "$left" "$color" "$right"
+    print_motor_name "$1"
+    [ -z "$color" ] || printf '%s' "$end"
+}
+
+# $1 is the displayed name, $2 is the path, and $3 is root, entry, or target.
+print_linux_label() {
+    if [ -z "$palette" ]; then
+        print_linux_name "$1"
+        return
+    fi
+
+    if [ "$3" = target ]; then
+        metadata=$(LC_ALL=C ls -Lldn "$2" 2>/dev/null)
+    else
+        metadata=$(LC_ALL=C ls -ldn "$2" 2>/dev/null)
+    fi
+    referent=
+    case $metadata in
+        l*) referent=$(LC_ALL=C ls -Lldn "$2" 2>/dev/null) ;;
+    esac
+
+    label=$(print_linux_name "$1")
+    tree_palette=$palette tree_name=$1 tree_label=$label tree_role=$3 \
+        tree_mode=${metadata%% *} tree_referent=${referent%% *} LC_ALL=C awk '
+        function file_color(mode, name,    i, sticky, writable, type) {
+            type = substr(mode, 1, 1)
+            if (type == "d") {
+                sticky = substr(mode, 10, 1) ~ /[tT]/
+                writable = substr(mode, 9, 1) == "w"
+                if (sticky && writable && c["tw"] != "") return c["tw"]
+                if (writable && c["ow"] != "") return c["ow"]
+                if (sticky && c["st"] != "") return c["st"]
+                return c["di"]
+            }
+            if (type == "-") {
+                if (substr(mode, 4, 1) ~ /[sS]/ && c["su"] != "") return c["su"]
+                if (substr(mode, 7, 1) ~ /[sS]/ && c["sg"] != "") return c["sg"]
+                if (mode ~ /[xst]/ && c["ex"] != "") return c["ex"]
+                for (i = suffixes; i > 0; i--) {
+                    if (length(name) >= length(suffix[i]) &&
+                        substr(name, length(name) - length(suffix[i]) + 1) == suffix[i])
+                        return suffix_color[i]
+                }
+                return c["fi"]
+            }
+            if (type == "p") return c["pi"]
+            if (type == "s") return c["so"]
+            if (type == "b") return c["bd"]
+            if (type == "c") return c["cd"]
+            return c["no"]
+        }
+        BEGIN {
+            n = split(ENVIRON["tree_palette"], rules, ":")
+            for (i = 1; i <= n; i++) {
+                eq = index(rules[i], "=")
+                if (!eq) continue
+                key = substr(rules[i], 1, eq - 1)
+                value = substr(rules[i], eq + 1)
+                if (substr(key, 1, 1) == "*") {
+                    suffix[++suffixes] = substr(key, 2)
+                    suffix_color[suffixes] = value
+                } else c[key] = value
+            }
+
+            mode = ENVIRON["tree_mode"]
+            target = ENVIRON["tree_referent"]
+            role = ENVIRON["tree_role"]
+            name = ENVIRON["tree_name"]
+            if (substr(mode, 1, 1) == "l") {
+                if (role == "entry" && target == "" && c["or"] != "") color = c["or"]
+                else if (c["ln"] == "target")
+                    color = role == "root" ? "01;36" : file_color(target, name)
+                else color = c["ln"]
+            } else if (mode != "") color = file_color(mode, name)
+            else if (role == "target") color = c["mi"] != "" ? c["mi"] : c["no"]
+
+            if (color != "") {
+                left = c["lc"] != "" ? c["lc"] : sprintf("%c[", 27)
+                right = c["rc"] != "" ? c["rc"] : "m"
+                reset = c["rs"] != "" ? c["rs"] : "0"
+                end = c["ec"] != "" ? c["ec"] : left reset right
+                printf "%s", left color right
+            }
+            printf "%s%s", ENVIRON["tree_label"], end
+        }'
+}
+
+list_directory() {
+    if [ ! "$dir_access" "$1" ]; then
+        printf '  [error opening dir]\n'
+        status=2
+        return
+    fi
+
+    printf '\n'
+    # Save the parent's indentation in $2 across recursive calls.
+    indent=$2$3
+    list_entries "${1%/}"/*
+    indent=$2
+}
+
+list_entries() {
+    while [ "$#" -gt 0 ]; do
+        if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+            shift
+            continue
+        fi
+
+        if [ "$#" -eq 1 ]; then
+            printf '%s└── ' "$indent"
+            guide='    '
+        else
+            printf '%s├── ' "$indent"
+            # tree uses two nonbreaking spaces after the vertical line.
+            guide='│   '
+        fi
+        "$print_label" "${1##*/}" "$1" entry
+
+        # Directory totals include symbolic links to directories.
+        if [ -d "$1" ]; then
+            directories=$((directories + 1))
+        else
+            files=$((files + 1))
+        fi
+
+        if [ -L "$1" ]; then
+            printf ' -> '
+            target=$(readlink "$1" && printf .)
+            "$print_label" "${target%"$newline."}" "$1" target
+            printf '\n'
+        elif [ -d "$1" ]; then
+            list_directory "$1" "$indent" "$guide"
+        else
+            printf '\n'
+        fi
+        shift
+    done
+}
+
+root=${1-.}
+directories=0
+files=0
+status=0
+
+# Keep the root label as supplied and protect dash-prefixed utility arguments.
+case $root in
+    -*) path=./$root ;;
+    *) path=$root ;;
+esac
+configure_colors
+if [ "$(uname)" = 'Motor OS' ]; then
+    # Directory execute permission grants both listing and traversal on Motor OS.
+    dir_access=-x
+    print_label=print_motor_label
+    [ -z "$palette" ] || configure_motor_colors
+else
+    dir_access=-r
+    print_label=print_linux_label
+    # Some shells have built-in expr and printf applets that only handle bytes.
+    system_env=/usr/bin/env
+    [ -x "$system_env" ] || system_env=env
+fi
+"$print_label" "$root" "$path" root
+if [ -d "$path" ] && [ "$dir_access" "$path" ]; then
+    list_directory "$path" '' ''
+    # tree counts the root when it contains at least one visible entry.
+    if [ "$directories" -gt 0 ] || [ "$files" -gt 0 ]; then
+        directories=$((directories + 1))
+    fi
+else
+    printf '  [error opening dir]\n'
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        files=1
+    else
+        status=2
+    fi
+fi
+
+dir_label=directories
+file_label=files
+[ "$directories" -eq 1 ] && dir_label=directory
+[ "$files" -eq 1 ] && file_label=file
+printf '\n%d %s, %d %s\n' "$directories" "$dir_label" "$files" "$file_label"
+exit "$status"
