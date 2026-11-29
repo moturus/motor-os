@@ -60,7 +60,7 @@ core: kernel vdso
 sys-base: strobe sys-io sys-init sys-tty
 sys: sys-base dns-resolver
 user-base: sysbox rush red rmux russhd
-user: user-base kibim httpd httpd-axum ssh wg curl
+user: user-base kibim httpd httpd-axum ssh wg curl $(BIN_DIR)/tree
 
 .PHONY: all images boot core sys-base sys user-base user
 .PHONY: base.img main.img raw.img
@@ -168,6 +168,9 @@ rush:
 	mkdir -p $(BIN_DIR)
 	cd src/bin/rush && CARGO_TARGET_DIR="$(OBJ_DIR)/rush" $(DO_BUILD)
 	strip -o "$(BIN_DIR)/rush" "$(OBJ_DIR)/rush/$(SUB_DIR)/rush"
+
+$(BIN_DIR)/tree: src/bin/tree
+	install -D -m 755 "$<" "$@"
 
 wg:
 	mkdir -p $(BIN_DIR)

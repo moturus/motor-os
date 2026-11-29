@@ -8,6 +8,7 @@ input_files:
   - "/system/services/sys-tty"
   - "/user/bin/rush"
   - "/user/bin/sysbox"
+  - "/user/bin/tree"
   - "/user/bin/curl"
   - "/user/bin/red"
   - "/user/bin/rmux"
