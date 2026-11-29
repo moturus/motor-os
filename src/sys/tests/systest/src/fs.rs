@@ -136,6 +136,32 @@ fn create_dir_with_children(root: &std::path::Path, depth: u8) {
     }
 }
 
+fn remove_dir_test() {
+    use std::io::ErrorKind;
+
+    for dir in [
+        crate::temp_path("systest-rmdir"),
+        crate::disk_temp_path("systest-rmdir"),
+    ] {
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("file");
+        std::fs::write(&file, b"keep").unwrap();
+
+        let err = std::fs::remove_dir(&file).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotADirectory, "{file:?}");
+        assert!(std::fs::remove_dir(&dir).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(
+            std::fs::remove_dir(&dir).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+    }
+    println!("    ---- FS: remove_dir_test PASS");
+}
+
 fn remove_dir_all_test() {
     let root = temp_dir();
     let _ = std::fs::remove_dir_all(&root);
@@ -1850,6 +1876,7 @@ pub fn run_tests() {
     copy_ceiling_test();
     directory_data_requests_test();
     readdir_error_exhausts_stream_test();
+    remove_dir_test();
     remove_dir_all_test();
     resize_test();
     seek_test();

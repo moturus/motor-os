@@ -686,14 +686,17 @@ impl AsyncFsClient {
         Ok(offset)
     }
 
-    fn unlink(&self, path: &str) -> Result<()> {
+    fn unlink(&self, path: &str, directory_only: bool) -> Result<()> {
         let path = CanonicalPath::parse(path)?;
         if path.is_root() {
             return Err(moto_rt::Error::NotAllowed);
         }
 
         self.blocking_run(move |fs_client| async move {
-            let (entry_id, _) = fs_client.stat(&path.abs_path).await?;
+            let (entry_id, kind) = fs_client.stat(&path.abs_path).await?;
+            if directory_only && kind != EntryKind::Directory {
+                return Err(moto_rt::Error::NotADirectory);
+            }
             fs_client.delete_entry(entry_id).await
         })
     }
@@ -1429,12 +1432,19 @@ pub extern "C" fn truncate(rt_fd: i32, size: u64) -> moto_rt::ErrorCode {
 }
 
 pub extern "C" fn unlink(path_ptr: *const u8, path_size: usize) -> moto_rt::ErrorCode {
+    unlink_path(path_ptr, path_size, false)
+}
+
+pub extern "C" fn rmdir(path_ptr: *const u8, path_size: usize) -> moto_rt::ErrorCode {
+    unlink_path(path_ptr, path_size, true)
+}
+
+fn unlink_path(path_ptr: *const u8, path_size: usize, directory_only: bool) -> moto_rt::ErrorCode {
     let path_bytes = unsafe { core::slice::from_raw_parts(path_ptr, path_size) };
     let path = unsafe { core::str::from_utf8_unchecked(path_bytes) };
 
     AsyncFsClient::get()
-        .unwrap()
-        .unlink(path)
+        .and_then(|client| client.unlink(path, directory_only))
         .map_or_else(|err| err as moto_rt::ErrorCode, |_| 0)
 }
 
@@ -1723,10 +1733,6 @@ pub extern "C" fn fsync(rt_fd: i32) -> moto_rt::ErrorCode {
 pub extern "C" fn datasync(rt_fd: i32) -> moto_rt::ErrorCode {
     // The native flush also persists metadata; use that stronger operation.
     crate::posix::posix_flush(rt_fd)
-}
-
-pub extern "C" fn rmdir(path_ptr: *const u8, path_size: usize) -> moto_rt::ErrorCode {
-    unlink(path_ptr, path_size)
 }
 
 pub extern "C" fn set_perm(path_ptr: *const u8, path_size: usize, perm: u64) -> moto_rt::ErrorCode {
