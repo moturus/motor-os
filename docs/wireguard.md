@@ -214,8 +214,7 @@ a lost startup connection after readiness. A timed-out stop can still finish.
 
 WireGuard uses MTU 1420. Each instance accepts at most 16 peers, 16 local
 addresses and 128 allowed prefixes in total, with each input file limited to
-64 KiB. See the design below for routing and resource-lifetime details, and
-[the measurements](wireguard-measurements.md) for throughput and its limits.
+64 KiB. See the design below for routing and resource-lifetime details.
 
 ## Architecture and scope
 
@@ -838,21 +837,16 @@ API tests are reached through `src/tests/full-test.sh` in the selected build
 mode. WireGuard uses Cargo on Linux and Lorry on Motor; Linux `cdylib`
 support in Lorry is outside the image-layout migration. WireGuard tests use
 local peers and do not require Internet access.
-Use the existing [benchmark procedure](wireguard-measurements.md) when changing
-forwarding or statistics publication.
+When changing forwarding or statistics publication, run the
+[WireGuard benchmark](testing.md#cross-testsh).
 
 ## Tradeoffs and reuse
 
 This keeps WireGuard failures outside sys-io while retaining one socket
 implementation and its admission policies. It adds packet IPC, device
 lifecycle and routing work; it does not eliminate sys-io TCP/IP processing.
-The [measurements](wireguard-measurements.md) compare an unencrypted packet
-device and WireGuard with matched guest-client/host-server endpoints, plus
-a physical-network reference, on default and small VMs. Their interpretation
-accounts for different forwarding schedules and host TCP stacks. V1 retains
-one packet per IPC message; batching is a possible profiling follow-up.
-Shared pages do not imply zero-copy. Single-vCPU WireGuard receive throughput
-was variable in those measurements and remains a profiling limitation.
+V1 copies packet data into shared pages and sends one packet per IPC message.
+Batching is a possible profiling follow-up.
 
 The same IP-device contract could support other VPN/mesh transports, a host
 link over vsock, controlled loss/delay/reordering test links, or packet

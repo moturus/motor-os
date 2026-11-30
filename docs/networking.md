@@ -82,9 +82,6 @@ configuration example, file permissions, starting and stopping tunnels,
 routing behavior and diagnostics. Each `wg` process registers one IP device
 with sys-io; applications use the normal TCP, UDP and ICMP APIs.
 
-[Initial measurements](wireguard-measurements.md) cover physical, unencrypted
-packet-device and WireGuard paths, including the limits on small VMs.
-
 ## Admission and response limits
 
 `max_half_open_global` and `max_half_open_per_listener` bound sockets in
