@@ -9,6 +9,9 @@ if "$installer" wrong.pkg >log 2>&1; then exit 1; fi
 /user/bin/rg 'signature verification failed' log
 if /user/bin/rg 'unsigned' log; then exit 1; fi
 if [ -f /none/tmp/pkg-test/local/nested/data ] || [ -f script-hook ]; then exit 1; fi
+if echo yes | "$installer" malformed.pkg >log 2>&1; then exit 1; fi
+/user/bin/rg 'missing declared payload member' log
+[ ! -f /none/tmp/pkg-test/early ]
 
 "$installer" host.pkg </dev/null
 [ "$(cat script-hook)" = interactive ]

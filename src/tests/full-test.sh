@@ -251,13 +251,18 @@ full_package_inputs() (
     "$crate/tests/fixtures/hook.rs" -o system-hook
   printf 'version = "1"\ninstall = {local = "system-hook"}\n' > system.toml
   "$packager" system.toml --signing-key test.key --output system.pkg
+  mkdir -p malformed/none/tmp/pkg-test
+  printf "version = '1'\n[[files]]\ndestination = '/none/tmp/pkg-test/early'\nmode = 'rwxrw-r--'\n[[files]]\ndestination = '/missing'\nmode = 'rwxrw-r--'\n" > malformed/package.toml
+  touch malformed/none/tmp/pkg-test/early
+  tar --zstd -cf payload.tar.zst -C malformed package.toml none/tmp/pkg-test/early
+  tar --zstd -cf malformed.pkg payload.tar.zst
   "$imager" put "$VM_DIR/$MOTO_IMAGE" test.pub /system/cfg/packaging.pub
 )
 
 full_package_guest() {
   local work="$RUN_DIR/packages" guest=/user/tmp/pkg-test
   vm_ssh "mkdir $guest && MOTOR_OS_CAPS=0x204 mkdir /none/tmp/pkg-test"
-  tar -C "$work" -cf - repo tree package.toml install.sh guest.sh test.key host.pkg wrong.pkg system.pkg |
+  tar -C "$work" -cf - repo tree package.toml install.sh guest.sh test.key host.pkg wrong.pkg system.pkg malformed.pkg |
     vm_ssh "tar -xf - -C $guest"
   vm_ssh "/user/bin/rush $guest/guest.sh"
   guest_mode /none/tmp/pkg-test/local/nested/data '-rwxrw-rw-'
@@ -269,9 +274,11 @@ full_package_guest() {
 }
 
 full_native_guest() {
+  local console=()
+  [ "$VMM" != chv ] || console=(--system-tty)
   copy_test_image "$FULL_IMAGE" native
   full_package_inputs
-  boot_test_image native
+  boot_test_image native "${console[@]}"
   wait_vm_ssh
   full_package_guest
   check_guest_image_layout
