@@ -142,6 +142,7 @@ native_crates() {
   test_crate external-sources/motor-os-tar
   test_crate src/bin/rnetbench
   test_crate src/sys/tools/wg
+  core_crate src/bin/packager
   core_crate src/sys/sys-init --lib
   core_crate src/sys/lib/moto-rt
   core_crate src/sys/lib/moto-sys
