@@ -235,11 +235,12 @@ lorry:
 		CARGO_TARGET_DIR="$(OBJ_DIR)/lorry" $(DO_BUILD)
 	strip -o "$(BIN_DIR)/lorry" "$(OBJ_DIR)/lorry/$(SUB_DIR)/lorry"
 
+installer: PACKAGER_FLAGS = --no-default-features
 packager installer:
 	mkdir -p $(BIN_DIR)
 	cd src/bin/packager && \
 		CARGO_TARGET_X86_64_UNKNOWN_MOTOR_LINKER="$(MOTOR_SYSROOT)/bin/motor-clang" \
-		CARGO_TARGET_DIR="$(OBJ_DIR)/packager" $(DO_BUILD) --locked --bin $@
+		CARGO_TARGET_DIR="$(OBJ_DIR)/packager" $(DO_BUILD) --locked $(PACKAGER_FLAGS) --bin $@
 	strip -o "$(BIN_DIR)/$@" "$(OBJ_DIR)/packager/$(SUB_DIR)/$@"
 
 # ring's Git checkout generates packaged assembly on the Linux host. Curl is

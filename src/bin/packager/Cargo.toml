@@ -14,6 +14,9 @@ name = "packager"
 path = "src/bin/packager.rs"
 required-features = ["git"]
 
+[profile.test]
+debug = "line-tables-only"
+
 [dependencies]
 gix-hash = { optional = true, git = "https://github.com/moturus/gitoxide.git", rev = "69ab532c83e36745128d58fd38043478ca36a1cd", features = ["sha1"] }
 gix-object = { optional = true, git = "https://github.com/moturus/gitoxide.git", rev = "69ab532c83e36745128d58fd38043478ca36a1cd" }
