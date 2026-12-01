@@ -1,6 +1,9 @@
 pub mod archive;
 pub mod crypto;
 pub mod format;
+#[cfg(target_os = "motor")]
+pub mod motor;
+pub mod temp;
 
 use std::io::{self, ErrorKind};
 
