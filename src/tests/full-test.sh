@@ -231,7 +231,7 @@ full_package_inputs() (
   local imager="$ROOT_DIR/build/obj/$BUILD/imager/$BUILD/imager"
   local packager="$crate/target/debug/packager"
   mkdir -p "$work/tree/nested" "$work/repo/nested"
-  (cd "$crate" && cargo build --locked --offline --bin packager --example test_keys)
+  (cd "$crate" && cargo build --locked --offline --target-dir "$crate/target" --bin packager --example test_keys)
   cp "$crate/tests/fixtures/"{install.sh,guest.sh,package.toml} "$work/"
   cd "$work"
   "$crate/target/debug/examples/test_keys" test.key
@@ -254,7 +254,14 @@ full_package_inputs() (
   "$packager" sign wrong.pkg --signing-key test.key --output host.pkg
   rustc --edition=2024 --target x86_64-unknown-motor -C strip=symbols \
     "$crate/tests/fixtures/hook.rs" -o system-hook
-  printf 'version = "1"\ninstall = {local = "system-hook"}\n' > system.toml
+  cat > system.toml <<'EOF'
+version = "1"
+install = {local = "system-hook"}
+[[files]]
+source = {local = "tree/nested/data"}
+destination = "/system/tmp/pkg-system-data"
+mode = "r--------"
+EOF
   "$packager" system.toml --signing-key test.key --output system.pkg
   mkdir -p malformed/none/tmp/pkg-test
   printf "version = '1'\n[[files]]\ndestination = '/none/tmp/pkg-test/early'\nmode = 'rwxrw-r--'\n[[files]]\ndestination = '/missing'\nmode = 'rwxrw-r--'\n" > malformed/package.toml
