@@ -14,12 +14,29 @@ pub const MAX_PAYLOAD: u64 = 1024 * 1024 * 1024;
 pub const MAX_INNER: u64 = 4 * MAX_PAYLOAD;
 const OUTER_LIMIT: u64 = MAX_PAYLOAD + 64 * 1024;
 
+struct LimitedWriter<W>(W, u64);
+
+impl<W: Write> Write for LimitedWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.1 {
+            return Err(invalid("package exceeds archive size limit"));
+        }
+        let n = self.0.write(bytes)?;
+        self.1 -= n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 pub fn write_tar(
     out: impl Write,
     write: impl FnOnce(&mut Writer<&mut dyn Write>) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut compressed = zst::encoder(out, zst::DEFAULT_LEVEL, None)?;
-    let mut tar = Writer::new(&mut compressed as &mut dyn Write);
+    let mut limited = LimitedWriter(&mut compressed, MAX_INNER);
+    let mut tar = Writer::new(&mut limited as &mut dyn Write);
     write(&mut tar)?;
     tar.finish()?;
     compressed.finish()?.flush()

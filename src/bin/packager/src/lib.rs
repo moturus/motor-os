@@ -6,6 +6,7 @@ pub mod git_tree;
 pub mod inputs;
 #[cfg(target_os = "motor")]
 pub mod motor;
+pub mod package;
 pub mod spec;
 pub mod temp;
 

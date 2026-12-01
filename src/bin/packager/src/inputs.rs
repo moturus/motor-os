@@ -40,6 +40,17 @@ enum Content {
     Git(Rc<gix_odb::Handle>, ObjectId),
 }
 
+pub(crate) fn check_key_output(key: &Path, out: &Path) -> io::Result<()> {
+    match File::open(out) {
+        Ok(file) if identity(&file)? == identity(&File::open(key)?)? => {
+            Err(invalid("output would overwrite the signing key"))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 pub struct Input(Content);
 
 impl Input {
