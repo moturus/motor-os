@@ -552,6 +552,24 @@ fn test_fit_and_color(root: &Path) {
         assert_eq!(text, expected);
     }
 
+    std::fs::write(
+        root.join("palette.txt"),
+        b"\x1b[1;38;5;13;48;2;4;5;6m12345678abcdefgh\x1b[22;39;49m!",
+    )
+    .unwrap();
+    let mut palette = spawn_terminal_command(root, SYSBOX, &["less", "-R", "palette.txt"], 4, 8);
+    let frame = palette.read_frame();
+    assert!(
+        frame.contains("\x1b[1;38;5;13;48;2;4;5;6m12345678\x1b[m"),
+        "{frame:?}"
+    );
+    assert!(
+        frame.contains("\x1b[2;1H\x1b[1m\x1b[38;5;13m\x1b[48;2;4;5;6mabcdefgh\x1b[22;39;49m"),
+        "{frame:?}"
+    );
+    assert!(frame.contains("\x1b[3;1H!"), "{frame:?}");
+    palette.quit();
+
     let mut pager = spawn_terminal_command(
         root,
         std::env::current_exe().unwrap().to_str().unwrap(),

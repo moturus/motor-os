@@ -11,6 +11,7 @@
 //! stdin.
 
 mod document;
+mod sgr;
 mod stream;
 
 use std::io::{self, IsTerminal, Read, Write};

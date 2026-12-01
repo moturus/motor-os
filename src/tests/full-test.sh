@@ -4,6 +4,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT_DIR/src/tests/cross-test.sh"
+source "$ROOT_DIR/src/tests/jj-workflow.sh"
 source "$ROOT_DIR/src/build-scripts/toolchain-version.sh"
 
 full_options() {
@@ -229,6 +230,8 @@ full_native_guest() {
   boot_test_image native
   wait_vm_ssh
   check_guest_image_layout
+  toolchain_test_jj /user/bin/dev/jj "$RUN_DIR/gix/host-artifacts.json" \
+    "$ROOT_DIR/external-sources/gix/tests/https-test-ca.pem"
   full_upload_native_inputs
   cross_upload_wasm_inputs
   local caps
@@ -769,7 +772,7 @@ done
 for path in llvm/user/lib/llvm/bin/llvm rustc/user/lib/rust/bin/rustc \
     rustc/user/lib/rust/bin/rustfmt rustc/user/lib/rust/bin/clippy-driver \
     rust-analyzer/user/lib/rust/bin/rust-analyzer helix/user/lib/helix/hx \
-    rg/user/bin/rg tar/user/bin/tar tar/user/bin/zstd \
+    rg/user/bin/rg tar/user/bin/tar tar/user/bin/zstd jj/user/bin/dev/jj \
     rlc/user/bin/dev/rlc sed/user/bin/dev/sed lua/user/bin/dev/lua quickjs/user/bin/dev/qjs \
     quickjs/user/bin/dev/qjsc javy/user/bin/dev/javy javy/user/bin/dev/wasmi \
     wasmtime/user/bin/dev/wasmtime wasmtime/user/bin/dev/wasmtime-rt; do
@@ -781,7 +784,7 @@ printf '#!/bin/sh\necho "host compiler"\n' > "$WORK/expected-rustc"
 install -m 755 "$WORK/expected-rustc" "$WORK/host/bin/rustc"
 # LLVM's Android linker names are unrelated to the retired Motor layout.
 printf '/system/bin/linker64\0' >> "$images/llvm/user/lib/llvm/bin/llvm"
-name=x86_64-unknown-motor-1.99.1-3
+name=x86_64-unknown-motor-1.99.1-5
 package="motor-toolchain-$name"
 cp -a "$images" "$WORK/expected-images"
 bash "$package_script" "$WORK/output" "$name" "$images" "$WORK/host"
@@ -852,6 +855,14 @@ if bash "$package_script" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1;
 fi
 grep -Fq 'missing executable: rlc/user/bin/dev/rlc' "$WORK/error" || fail 'wrong rlc diagnostic'
 chmod 755 "$images/rlc/user/bin/dev/rlc"
+mv "$images/jj" "$WORK/omitted-jj"
+if bash "$package_script" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
+    fail 'packager accepted a release without jj'
+fi
+grep -Fq 'missing overlay: jj' "$WORK/error" || fail 'wrong missing-jj diagnostic'
+(source "$package_script" && toolchain_validate_images "$images" x86_64-unknown-motor-1.99.1-4) ||
+    fail 'a published release predating jj could not be repackaged'
+mv "$WORK/omitted-jj" "$images/jj"
 ln -s payload "$images/quickjs/user/lib/quickjs/link"
 if bash "$package_script" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
     fail 'packager accepted a symlink'
@@ -895,9 +906,11 @@ tar -xOf "$repacked" "$package/images/motor/user/bin/dev/lorry" > "$WORK/lorry"
 cmp "$repo/build/bin/release/lorry" "$WORK/lorry" || fail 'repackaged archive has stale guest bytes'
 tar -xOf "$repacked" "$package/images/motor/user/lib/imager/imager" > "$WORK/imager"
 cmp "$repo/build/bin/release/imager" "$WORK/imager" || fail 'repackaged archive has a stale host imager'
-tar -xOf "$repacked" "$package/images/motor/user/bin/dev/gix" |
-    cmp - "$WORK/extracted/$package/images/motor/user/bin/dev/gix" ||
-    fail 'repackaging replaced the release gix'
+for path in motor/user/bin/dev/gix jj/user/bin/dev/jj; do
+    tar -xOf "$repacked" "$package/images/$path" |
+        cmp - "$WORK/extracted/$package/images/$path" ||
+        fail "repackaging replaced the release ${path##*/}"
+done
 tar -xOf "$repacked" "$package/images/rlc/user/bin/dev/rlc" |
     cmp - "$WORK/extracted/$package/images/rlc/user/bin/dev/rlc" ||
     fail 'repackaging changed a program of the release'
@@ -2024,6 +2037,7 @@ full_check_installation() {
   }
   vm_ssh "$package/install.sh"
   check_ssh_config
+  guest_mode /user/bin/dev/jj -rwxrwxr-x
   guest_mode /user/lib/install-probe/data -rwxrw-r--
   for source in hello.c hello.cpp hello.rs; do
     guest_mode "/none/dev/hello-world/$source" -rwxrw-rw-

@@ -1,6 +1,7 @@
 use std::io::{self, Write};
 
 use super::super::wc::char_width;
+use super::sgr::{Escape, Style};
 
 pub(super) struct Row {
     pub line: usize,
@@ -86,8 +87,7 @@ struct Layout {
     cols: usize,
     line: usize,
     line_width: usize,
-    bold: bool,
-    foreground: &'static str,
+    style: Style,
 }
 
 impl Layout {
@@ -97,8 +97,7 @@ impl Layout {
             cols: usize::from(cols.max(1)),
             line: 0,
             line_width: 0,
-            bold: false,
-            foreground: "",
+            style: Style::default(),
         }
     }
 
@@ -106,16 +105,11 @@ impl Layout {
         if self.rows.last().is_none_or(|row| {
             row.line != self.line || (width != 0 && row.width != 0 && row.width + width > self.cols)
         }) {
-            let mut text = String::new();
-            if self.bold {
-                text.push_str("\x1b[1m");
-            }
-            text.push_str(self.foreground);
             self.rows.push(Row {
                 line: self.line,
                 width: 0,
-                text,
-                ends_styled: self.bold || !self.foreground.is_empty(),
+                text: self.style.prefix(),
+                ends_styled: self.style != Style::default(),
             });
         }
         self.rows.last_mut().unwrap()
@@ -134,30 +128,20 @@ impl Layout {
     }
 
     fn append(&mut self, text: &str, color: bool, eof: bool) -> usize {
-        // Only these complete SGR sequences may reach the terminal. In particular,
-        // an incomplete sequence at a pipe boundary needs the next read to decide.
-        const SGR: &[&str] = &[
-            "\x1b[m", "\x1b[0m", "\x1b[1m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[36m",
-        ];
         let mut rest = text;
         while !rest.is_empty() {
             if color && rest.starts_with('\x1b') {
-                if let Some(&sgr) = SGR.iter().find(|sgr| rest.starts_with(**sgr)) {
-                    let (bold, foreground) = match sgr {
-                        "\x1b[m" | "\x1b[0m" => (false, ""),
-                        "\x1b[1m" => (true, self.foreground),
-                        _ => (self.bold, sgr),
-                    };
-                    let row = self.row(0);
-                    row.text.push_str(sgr);
-                    row.ends_styled = bold || !foreground.is_empty();
-                    self.bold = bold;
-                    self.foreground = foreground;
-                    rest = &rest[sgr.len()..];
-                    continue;
-                }
-                if !eof && SGR.iter().any(|sgr| sgr.starts_with(rest)) {
-                    break;
+                match self.style.read(rest) {
+                    Escape::Style(sgr, style) => {
+                        let row = self.row(0);
+                        row.text.push_str(sgr);
+                        row.ends_styled = style != Style::default();
+                        self.style = style;
+                        rest = &rest[sgr.len()..];
+                        continue;
+                    }
+                    Escape::Incomplete if !eof => break,
+                    _ => {}
                 }
             }
             if !eof && rest == "\r" {
