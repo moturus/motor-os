@@ -22,7 +22,7 @@ impl Scratch {
         #[cfg(unix)]
         let path = {
             use std::os::unix::fs::DirBuilderExt;
-            let path = std::env::temp_dir().join(unique_name()?);
+            let path = fs::canonicalize(std::env::temp_dir())?.join(unique_name()?);
             fs::DirBuilder::new().mode(0o700).create(&path)?;
             path
         };

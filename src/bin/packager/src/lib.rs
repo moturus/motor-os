@@ -1,18 +1,18 @@
 pub mod archive;
-pub mod crypto;
+mod crypto;
 pub mod format;
-pub mod git_refs;
-pub mod git_tree;
+mod git_refs;
+mod git_tree;
 #[cfg(target_os = "motor")]
 mod hook;
-pub mod inputs;
+mod inputs;
 pub mod installation;
 #[cfg(target_os = "motor")]
-pub mod motor;
+mod motor;
 pub mod package;
 #[cfg(target_os = "motor")]
-pub mod place;
-pub mod spec;
+mod place;
+mod spec;
 pub mod temp;
 
 use std::io::{self, ErrorKind};

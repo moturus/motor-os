@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
+#[cfg(target_os = "motor")]
 pub const TRUSTED_KEY: &str = "/system/cfg/packaging.pub";
 
 fn key_bytes(path: &Path) -> io::Result<Vec<u8>> {
