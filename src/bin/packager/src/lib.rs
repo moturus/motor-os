@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod crypto;
 pub mod format;
 
 use std::io::{self, ErrorKind};
