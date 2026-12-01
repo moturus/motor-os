@@ -1,0 +1,12 @@
+version = "1"
+install = { local = "install.sh" }
+
+[[files]]
+source = { local = "tree" }
+destination = "/none/tmp/pkg-test/local"
+mode = "rwxrw-rw-"
+
+[[files]]
+source = { git = "repo", tag = "v1" }
+destination = "/user/tmp/pkg-test/git"
+mode = "rwxrw-r--"

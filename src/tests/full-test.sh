@@ -225,10 +225,55 @@ full_upload_native_inputs() {
   fi
 }
 
+full_package_inputs() (
+  set -euo pipefail
+  local crate="$ROOT_DIR/src/bin/packager" work="$RUN_DIR/packages"
+  local imager="$ROOT_DIR/build/obj/$BUILD/imager/$BUILD/imager"
+  local packager="$crate/target/debug/packager"
+  mkdir -p "$work/tree/nested" "$work/repo/nested"
+  (cd "$crate" && cargo build --locked --offline --bin packager --example test_keys)
+  cp "$crate/tests/fixtures/"{install.sh,guest.sh,package.toml} "$work/"
+  cd "$work"
+  "$crate/target/debug/examples/test_keys" test.key
+  "$crate/target/debug/examples/test_keys" wrong.key
+  printf 'local\n' > tree/nested/data
+  git init -q --template= -b main repo
+  git -C repo config user.name 'Package Test'
+  git -C repo config user.email 'test@localhost'
+  printf 'tagged\n' > repo/nested/data
+  git -C repo add nested/data
+  git -C repo -c commit.gpgsign=false commit -qm initial
+  git -C repo -c tag.gpgsign=false tag -am pinned v1
+  printf 'working copy\n' > repo/nested/data
+  "$packager" package.toml --signing-key wrong.key --output wrong.pkg
+  "$packager" sign wrong.pkg --signing-key test.key --output host.pkg
+  rustc --edition=2024 --target x86_64-unknown-motor -C strip=symbols \
+    "$crate/tests/fixtures/hook.rs" -o system-hook
+  printf 'version = "1"\ninstall = {local = "system-hook"}\n' > system.toml
+  "$packager" system.toml --signing-key test.key --output system.pkg
+  "$imager" put "$VM_DIR/$MOTO_IMAGE" test.pub /system/cfg/packaging.pub
+)
+
+full_package_guest() {
+  local work="$RUN_DIR/packages" guest=/user/tmp/pkg-test
+  vm_ssh "mkdir $guest && MOTOR_OS_CAPS=0x204 mkdir /none/tmp/pkg-test"
+  tar -C "$work" -cf - repo tree package.toml install.sh guest.sh test.key host.pkg wrong.pkg system.pkg |
+    vm_ssh "tar -xf - -C $guest"
+  vm_ssh "/user/bin/rush $guest/guest.sh"
+  guest_mode /none/tmp/pkg-test/local/nested/data '-rwxrw-rw-'
+  guest_mode "$guest/git/nested/data" '-rwxrw-r--'
+  if [ "$VMM" = chv ]; then
+    console_status "MOTOR_OS_CAPS=0x205 /user/bin/installer $guest/system.pkg" PACKAGE_SYSTEM_STATUS
+    [ "$(vm_ssh 'cat /none/tmp/pkg-test/system-hook')" = System ] || cross_fail 'System ELF hook did not run'
+  fi
+}
+
 full_native_guest() {
   copy_test_image "$FULL_IMAGE" native
+  full_package_inputs
   boot_test_image native
   wait_vm_ssh
+  full_package_guest
   check_guest_image_layout
   toolchain_test_jj /user/bin/dev/jj "$RUN_DIR/gix/host-artifacts.json" \
     "$ROOT_DIR/external-sources/gix/tests/https-test-ca.pem"
