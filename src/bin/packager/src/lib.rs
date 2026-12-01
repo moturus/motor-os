@@ -3,6 +3,7 @@ pub mod crypto;
 pub mod format;
 pub mod git_refs;
 pub mod git_tree;
+pub mod inputs;
 #[cfg(target_os = "motor")]
 pub mod motor;
 pub mod spec;

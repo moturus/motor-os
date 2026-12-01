@@ -8,6 +8,7 @@ description = "Build and install Motor OS packages"
 [dependencies]
 gix-hash = { git = "https://github.com/moturus/gitoxide.git", rev = "69ab532c83e36745128d58fd38043478ca36a1cd", features = ["sha1"] }
 gix-object = { git = "https://github.com/moturus/gitoxide.git", rev = "69ab532c83e36745128d58fd38043478ca36a1cd" }
+gix-odb = { git = "https://github.com/moturus/gitoxide.git", rev = "69ab532c83e36745128d58fd38043478ca36a1cd", features = ["sha1"] }
 gix-ref = { git = "https://github.com/moturus/gitoxide.git", rev = "69ab532c83e36745128d58fd38043478ca36a1cd" }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8", "zeroize"] }
 motor-os-tar = { git = "https://github.com/moturus/motor-os-tar.git", rev = "6978ab826d323fe368cfdebae538e3520f9a47e0" }

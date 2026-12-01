@@ -9,6 +9,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "arc-swap"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c049c0be4daef0b145cb3555416b3b8ef5b7888a38aea1a3a155801fe7b0810b"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -145,6 +154,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crc32fast"
+version = "1.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01a7799fd6b852db0e61728dde9a204c423b44d689dbd432522543614b490e78"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]
@@ -342,6 +360,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gix-chunk"
+version = "0.7.3"
+source = "git+https://github.com/moturus/gitoxide.git?rev=69ab532c83e36745128d58fd38043478ca36a1cd#69ab532c83e36745128d58fd38043478ca36a1cd"
+dependencies = [
+ "gix-error",
+]
+
+[[package]]
 name = "gix-date"
 version = "0.15.6"
 source = "git+https://github.com/moturus/gitoxide.git?rev=69ab532c83e36745128d58fd38043478ca36a1cd#69ab532c83e36745128d58fd38043478ca36a1cd"
@@ -365,6 +391,7 @@ name = "gix-features"
 version = "0.49.0"
 source = "git+https://github.com/moturus/gitoxide.git?rev=69ab532c83e36745128d58fd38043478ca36a1cd#69ab532c83e36745128d58fd38043478ca36a1cd"
 dependencies = [
+ "crc32fast",
  "gix-path",
  "gix-trace",
  "gix-utils",
@@ -441,6 +468,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "gix-odb"
+version = "0.83.0"
+source = "git+https://github.com/moturus/gitoxide.git?rev=69ab532c83e36745128d58fd38043478ca36a1cd#69ab532c83e36745128d58fd38043478ca36a1cd"
+dependencies = [
+ "arc-swap",
+ "gix-features",
+ "gix-fs",
+ "gix-hash",
+ "gix-hashtable",
+ "gix-motor-tempfile",
+ "gix-object",
+ "gix-pack",
+ "gix-path",
+ "gix-quote",
+ "gix-zlib",
+ "memmap2",
+ "parking_lot",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "gix-pack"
+version = "0.73.0"
+source = "git+https://github.com/moturus/gitoxide.git?rev=69ab532c83e36745128d58fd38043478ca36a1cd#69ab532c83e36745128d58fd38043478ca36a1cd"
+dependencies = [
+ "gix-chunk",
+ "gix-error",
+ "gix-features",
+ "gix-hash",
+ "gix-object",
+ "gix-path",
+ "gix-zlib",
+ "memmap2",
+ "smallvec",
+ "thiserror",
+]
+
+[[package]]
 name = "gix-path"
 version = "0.12.4"
 source = "git+https://github.com/moturus/gitoxide.git?rev=69ab532c83e36745128d58fd38043478ca36a1cd#69ab532c83e36745128d58fd38043478ca36a1cd"
@@ -449,6 +515,16 @@ dependencies = [
  "gix-trace",
  "gix-validate",
  "thiserror",
+]
+
+[[package]]
+name = "gix-quote"
+version = "0.7.2"
+source = "git+https://github.com/moturus/gitoxide.git?rev=69ab532c83e36745128d58fd38043478ca36a1cd#69ab532c83e36745128d58fd38043478ca36a1cd"
+dependencies = [
+ "bstr",
+ "gix-error",
+ "gix-utils",
 ]
 
 [[package]]
@@ -503,6 +579,15 @@ version = "0.11.3"
 source = "git+https://github.com/moturus/gitoxide.git?rev=69ab532c83e36745128d58fd38043478ca36a1cd#69ab532c83e36745128d58fd38043478ca36a1cd"
 dependencies = [
  "bstr",
+]
+
+[[package]]
+name = "gix-zlib"
+version = "0.1.0"
+source = "git+https://github.com/moturus/gitoxide.git?rev=69ab532c83e36745128d58fd38043478ca36a1cd#69ab532c83e36745128d58fd38043478ca36a1cd"
+dependencies = [
+ "thiserror",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -768,6 +853,7 @@ version = "0.1.0"
 dependencies = [
  "gix-hash",
  "gix-object",
+ "gix-odb",
  "gix-ref",
  "ml-dsa",
  "moto-sdk",
@@ -890,6 +976,12 @@ dependencies = [
  "linux-raw-sys",
  "windows-sys",
 ]
+
+[[package]]
+name = "rustversion"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "same-file"
@@ -1229,3 +1321,9 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34b31d188d9d685a4f9c7b46d6e36631b07058d2cfe190267adce54dc230bf12"
