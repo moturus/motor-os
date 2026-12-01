@@ -1,9 +1,9 @@
+use crate::{archive, installation, package, temp::Scratch};
 use ml_dsa::{
     MlDsa65, SigningKey,
     pkcs8::{EncodePrivateKey, EncodePublicKey},
     signature::Keypair,
 };
-use packager::{archive, installation, package, temp::Scratch};
 use std::fs::{self, File};
 use std::io::{self, Cursor};
 use std::path::Path;

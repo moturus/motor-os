@@ -16,6 +16,8 @@ pub mod package;
 mod place;
 mod spec;
 pub mod temp;
+#[cfg(test)]
+mod tests;
 
 use std::io::{self, ErrorKind};
 

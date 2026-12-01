@@ -93,8 +93,8 @@ test_crate() (
   echo "full-native-test: $OS $crate $* ($BUILD)"
   if [ "$OS" = linux ]; then
     cargo "$subcommand" --locked --offline $profile "$@"
-    # The core gate tests the OS crates; Lorry on Linux is not part of it.
-    [ "$CORE" = 0 ] || exit 0
+    # Core and packaging run Cargo on Linux and Lorry on Motor.
+    if [ "$CORE" = 1 ] || [ "$crate" = src/bin/packager ]; then exit 0; fi
     if [ "$crate" = src/sys/tools/wg ]; then
       # Linux cdylib support in Lorry is outside the image-layout migration.
       echo 'full-native-test: WireGuard uses Cargo only on Linux'
@@ -143,7 +143,7 @@ native_crates() {
   test_crate src/bin/rnetbench
   test_crate src/sys/tools/wg
   # The image and toolchain checks exercise Git. The unit fixtures use local files.
-  core_crate src/bin/packager --no-default-features --lib --test packages
+  core_crate src/bin/packager --no-default-features --lib
   core_crate src/sys/sys-init --lib
   core_crate src/sys/lib/moto-rt
   core_crate src/sys/lib/moto-sys
