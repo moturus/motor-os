@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The native archive's payloads that this checkout builds, all in the motor
-# overlay: Lorry, mdbg, the Linux imager, the launchers, the documentation
+# overlay: Lorry, packager, mdbg, the Linux imager, the launchers, the documentation
 # site, and configuration defaults. The release supplies every other overlay
 # and the programs named below.
 MOTOR_TOOLCHAIN_OVERLAYS=(motor)
@@ -21,7 +21,7 @@ toolchain_collect_overlays() (
     # The image owns these; the installer extends the profile's PATH instead.
     rm -f "$motor/user/cfg/profile" "$motor/user/cfg/sshd.toml"
     cp -a "$defaults/none/cfg" "$motor/none/"
-    for command in lorry mdbg; do
+    for command in lorry packager mdbg; do
         install -m 755 "$binaries/$command" "$motor/user/bin/dev/$command"
     done
     for command in "${MOTOR_TOOLCHAIN_RELEASE_PROGRAMS[@]}"; do

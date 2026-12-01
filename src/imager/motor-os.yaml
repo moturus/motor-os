@@ -7,6 +7,7 @@ input_files:
   - "/system/services/sys-init"
   - "/system/services/sys-tty"
   - "/user/bin/rush"
+  - "/user/bin/installer"
   - "/user/bin/sysbox"
   - "/user/bin/tree"
   - "/user/bin/curl"

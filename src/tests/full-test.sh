@@ -724,7 +724,7 @@ fail() { echo "test-toolchain-archive: $*" >&2; exit 1; }
 defaults="$WORK/repo/img_files/motor-toolchain"
 mkdir -p "$defaults/user/bin/dev" "$defaults/user/lib/www" \
     "$defaults/user/cfg/cargo" "$defaults/none/cfg" "$WORK/bin"
-for command in lorry mdbg imager; do
+for command in lorry packager mdbg imager; do
     printf '%s\n' "$command" > "$WORK/bin/$command"
 done
 printf 'launcher\n' > "$defaults/user/bin/dev/www"
@@ -751,7 +751,7 @@ if (toolchain_collect_overlays "$WORK/repo" "$WORK/bin" "$release" \
     fail 'collected a motor overlay without the release gix'
 fi
 grep -q 'the release lacks gix' "$WORK/error" || fail 'wrong missing-program diagnostic'
-for path in user/bin/dev/lorry user/bin/dev/gix user/bin/dev/mdbg user/bin/dev/www \
+for path in user/bin/dev/lorry user/bin/dev/packager user/bin/dev/gix user/bin/dev/mdbg user/bin/dev/www \
     user/lib/www/index.html user/lib/imager/imager user/cfg/cargo/config.toml \
     none/cfg/lorry.toml; do
     [ -f "$WORK/current/motor/$path" ] || fail "missing $path"

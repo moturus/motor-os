@@ -60,7 +60,7 @@ core: kernel vdso
 sys-base: strobe sys-io sys-init sys-tty
 sys: sys-base dns-resolver
 user-base: sysbox rush red rmux russhd
-user: user-base kibim httpd httpd-axum ssh wg curl $(BIN_DIR)/tree
+user: user-base kibim httpd httpd-axum ssh wg curl installer $(BIN_DIR)/tree
 
 .PHONY: all images boot core sys-base sys user-base user
 .PHONY: base.img main.img raw.img
@@ -68,7 +68,7 @@ user: user-base kibim httpd httpd-axum ssh wg curl $(BIN_DIR)/tree
 .PHONY: strobe sys-io sys-init sys-tty dns-resolver
 .PHONY: sysbox systest mio-test tokio-tests crossterm-smoke
 .PHONY: rush kibim red rmux russhd ssh httpd httpd-axum
-.PHONY: lorry curl wg wg-self-test
+.PHONY: lorry packager installer curl wg wg-self-test
 .PHONY: mdbg rnetbench crossbench
 .PHONY: clean clippy
 .PHONY: toolchain-payloads toolchain-archive
@@ -235,6 +235,13 @@ lorry:
 		CARGO_TARGET_DIR="$(OBJ_DIR)/lorry" $(DO_BUILD)
 	strip -o "$(BIN_DIR)/lorry" "$(OBJ_DIR)/lorry/$(SUB_DIR)/lorry"
 
+packager installer:
+	mkdir -p $(BIN_DIR)
+	cd src/bin/packager && \
+		CARGO_TARGET_X86_64_UNKNOWN_MOTOR_LINKER="$(MOTOR_SYSROOT)/bin/motor-clang" \
+		CARGO_TARGET_DIR="$(OBJ_DIR)/packager" $(DO_BUILD) --locked --bin $@
+	strip -o "$(BIN_DIR)/$@" "$(OBJ_DIR)/packager/$(SUB_DIR)/$@"
+
 # ring's Git checkout generates packaged assembly on the Linux host. Curl is
 # therefore cross-built by Cargo and is not part of the native Lorry surface.
 curl:
@@ -262,7 +269,7 @@ BUILD_IMAGER = CARGO_TARGET_DIR="$(IMAGER_TARGET_DIR)" cargo rustc $(CARGO_RELEA
 
 # The native archive takes every other program from the release. Rebuild this
 # checkout's payloads without rebuilding either compiler or booting a VM.
-toolchain-payloads: lorry mdbg
+toolchain-payloads: lorry mdbg packager
 	mkdir -p "$(BIN_DIR)"
 	cd src/imager && ( flock 9 && $(BUILD_IMAGER) && \
 		install -m 755 $(IMAGER_INSTALL_STRIP) "$(IMAGER_BIN)" "$(BIN_DIR)/imager" ) 9>"$(IMAGER_LOCK)"
@@ -325,6 +332,7 @@ clippy: vdso
 	cd src/bin/rmux && $(DO_CLIPPY)
 	cd src/bin/rnetbench && $(DO_CLIPPY)
 	cd src/bin/lorry && $(DO_CLIPPY)
+	cd src/bin/packager && $(DO_CLIPPY)
 	cd src/imager && CARGO_TARGET_DIR="$(IMAGER_TARGET_DIR)" cargo clippy $(CARGO_RELEASE)
 
 clean:
