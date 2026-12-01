@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod crypto;
 pub mod format;
+pub mod git_tree;
 #[cfg(target_os = "motor")]
 pub mod motor;
 pub mod spec;
