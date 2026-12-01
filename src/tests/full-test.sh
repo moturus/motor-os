@@ -826,6 +826,23 @@ fi
         fail 'rustup did not link the installed compiler under the target name'
 )
 
+# build-toolchain.sh --install installs from the archive it has just written,
+# with the installer inside it, into the default directory.
+(
+    export HOME="$WORK/home" RUSTUP_HOME="$WORK/rustup of the build"
+    source "$package_script"
+    toolchain_require_rustup || fail 'the builder did not find rustup'
+    toolchain_install_linux_archive "$WORK/output" "$name" "$WORK/install scratch"
+    cmp "$WORK/expected-rustc" "$HOME/.local/share/motor/toolchains/$name/bin/rustc" ||
+        fail 'the builder did not install the host toolchain from its archive'
+    [ "$(rustup run x86_64-unknown-motor rustc)" = 'host compiler' ] ||
+        fail 'the builder did not link the installed toolchain into rustup'
+    [ ! -e "$WORK/install scratch" ] || fail 'the builder left its unpacked archive behind'
+    if (CARGO_HOME="$WORK/no cargo" PATH="$WORK/install-bin" toolchain_require_rustup) 2> /dev/null; then
+        fail 'the builder found a rustup that is not there'
+    fi
+)
+
 # A failed validation leaves the previous archive intact.
 before="$(sha256sum "$WORK/output/$package.tar.zst")"
 cp -a "$WORK/extracted/$package/images" "$images"
@@ -930,6 +947,23 @@ grep -q 'outside the disposable build directory' "$temporary/error" || fail 'wro
 if (parse_options --motor-os) > "$temporary/error" 2>&1; then
     fail 'accepted --motor-os without a path'
 fi
+
+# A build installs its result only when asked to, and one that could not
+# says so before it fetches anything.
+[ "$INSTALL" = false ] || fail 'a build installs its result without --install'
+mkdir "$temporary/tools"
+for tool in tar grep zstd; do
+    ln -s "$(type -P "$tool")" "$temporary/tools/$tool"
+done
+if (
+    fetch_sources() { echo 'fetched the sources'; }
+    export CARGO_HOME="$temporary/no cargo" PATH="$temporary/tools"
+    main --install
+) > "$temporary/error" 2>&1; then
+    fail 'started a build that could not install its result'
+fi
+grep -q -- '--install needs rustup' "$temporary/error" && ! grep -q 'fetched the sources' "$temporary/error" ||
+    fail 'a build without rustup did not refuse --install before fetching'
 
 # A local checkout is copied with its uncommitted work and without ignored
 # build outputs. The builder only reads it.

@@ -622,7 +622,9 @@ because each layer is built with the one before it:</p>
   toolchain or VM.</li>
   <li>Everything is packaged into two archives, written by GNU tar in the format that
   Motor OS's <code>tar</code> writes: the Linux-host toolchain, and the native
-  toolchain's files for the images, each with an <code>install.sh</code>.</li>
+  toolchain's files for the images, each with an <code>install.sh</code>. With
+  <code>--install</code>, the builder then installs the Linux-host toolchain from
+  its archive, which links it into rustup.</li>
 </ol>
 <p>This repository's <code>src/build-motor-os.sh</code> then builds the images, which
 take the native toolchain's files from its archive: the standard image's libc

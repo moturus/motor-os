@@ -24,7 +24,8 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
 ```
 
 If rustup is already installed, ensure it is on `PATH`. With the two
-toolchain archives downloaded into the development root:
+toolchain archives downloaded into the development root, or built there
+without `--install`:
 
 ```sh
 mkdir motor-dev
@@ -36,6 +37,9 @@ tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst &&
   cd motor-os &&
   src/build-motor-os.sh
 ```
+
+A toolchain built with `build-toolchain.sh --install` is installed already:
+only the `git clone` and `src/build-motor-os.sh` lines remain.
 
 The native archive of the same version,
 `motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst`, stays in the

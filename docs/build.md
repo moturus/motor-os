@@ -7,9 +7,9 @@ tested on Ubuntu 24.04 and 26.04. It needs a Motor OS toolchain, such as
 release, or a build of that repository. `rust-toolchain.toml` names no
 version: it selects the Motor toolchain that was installed last.
 
-First build the toolchain, which clones its own Motor OS checkout. On
-Ubuntu 24.04 or 26.04, create the development root and clone the toolchain
-repository inside it:
+First build and install the toolchain. Its build clones its own Motor OS
+checkout. On Ubuntu 24.04 or 26.04, create the development root and clone the
+toolchain repository inside it:
 
 ```sh
 sudo apt-get update
@@ -18,11 +18,14 @@ mkdir motor-dev
 cd motor-dev
 git clone https://github.com/moturus/motor-os-toolchain.git
 cd motor-os-toolchain
-./build-toolchain.sh --provision
+./build-toolchain.sh --provision --install
 cd ..
 ```
 
-`--provision` installs missing build packages with `sudo` and installs rustup.
+`--provision` installs missing build packages with `sudo` and installs rustup,
+without a toolchain. `--install` installs the Linux-host toolchain when the
+build is done, which makes it the toolchain that the Motor OS checkout builds
+with; without it, the build only writes the archives.
 The build fetches the sources selected by the toolchain repository's
 `versions.sh` and builds both the Linux-host cross toolchain and the native
 Motor OS toolchain. It writes these files into its parent directory,
@@ -40,8 +43,15 @@ and removes its `build/` directory after success. `--motor-os PATH` copies the
 working tree of an existing Motor OS checkout, including its uncommitted
 changes, instead of cloning it; the checkout is only read.
 See its [build instructions](https://github.com/moturus/motor-os-toolchain#building)
-for details. Installing the result makes it the toolchain that the Motor OS
-checkout builds with.
+for details.
+
+With the toolchain installed, clone and build Motor OS from `motor-dev`:
+
+```sh
+git clone https://github.com/moturus/motor-os.git
+cd motor-os
+src/build-motor-os.sh
+```
 
 Alternatively, download both archives and their checksum files from a matching
 toolchain release into `motor-dev`, then enter that directory. GNU tar needs
@@ -49,7 +59,8 @@ toolchain release into `motor-dev`, then enter that directory. GNU tar needs
 Keep a `motor-os-toolchain` checkout beside Motor OS for archive repackaging
 and its offline tests; `MOTOR_TOOLCHAIN_SOURCE` can name another location.
 
-Install rustup before the host toolchain. If it is not installed yet:
+Downloaded archives, and those of a build without `--install`, are installed
+by hand. Install rustup before the host toolchain. If it is not installed yet:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
@@ -74,10 +85,10 @@ tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst &&
 
 `install.sh` installs the Linux-host toolchain and links it into rustup; the
 native archive, `motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst`, stays
-in the development root ([toolchain.md](toolchain.md)). The script installs
-missing host packages and rustup, configures the VM host, unpacks the native
-toolchain, and creates the base and standard release images and the native
-toolchain archive with this checkout's Lorry, mdbg, imager, and
+in the development root ([toolchain.md](toolchain.md)). `src/build-motor-os.sh`
+installs missing host packages and rustup, configures the VM host, unpacks the
+native toolchain, and creates the base and standard release images and the
+native toolchain archive with this checkout's Lorry, mdbg, imager, and
 documentation. Everything else comes with the toolchain: ripgrep, tar, and
 zstd in the standard image, and the other development programs.
 Package installation and VM networking setup use `sudo`, and both run at the

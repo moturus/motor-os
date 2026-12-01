@@ -433,10 +433,13 @@ mkdir motor-dev
 cd motor-dev
 git clone https://github.com/moturus/motor-os-toolchain.git
 cd motor-os-toolchain
-./build-toolchain.sh --provision
+./build-toolchain.sh --provision --install
 cd ..</code></pre>
 <p><code>--provision</code> installs missing build packages with <code>sudo</code>
-and installs rustup. The build fetches the sources selected by the toolchain
+and installs rustup, without a toolchain. <code>--install</code> installs the
+Linux-host toolchain when the build is done, which makes it the toolchain that the
+Motor OS checkout builds with; without it, the build only writes the archives.
+The build fetches the sources selected by the toolchain
 repository's <code>versions.sh</code> and builds both the Linux-host cross
 toolchain and the native Motor OS toolchain. Pass <code>--motor-os PATH</code>
 to copy the working tree of a local Motor OS checkout, including its uncommitted
@@ -451,14 +454,20 @@ and removes its <code>build/</code> directory after success. Allow about 30 GB o
 disk space during the build; the toolchain README estimates about 50 minutes on
 24 cores. See its
 <a href="https://github.com/moturus/motor-os-toolchain#building">build instructions</a>
-for details. Installing the result makes it the toolchain that the Motor OS checkout
-builds with.</p>
+for details.</p>
 <p>Alternatively, download both archives and their checksum files from a matching
 toolchain release into <code>motor-dev</code>, then enter that directory. GNU tar
 needs <code>zstd</code> on the host to extract the <code>.tar.zst</code> archive.</p>
 
 <h2>The one-script build</h2>
-<p>Install rustup before the host toolchain. If it is not installed yet:</p>
+<p>With the toolchain installed, clone and build Motor OS from
+<code>motor-dev</code>:</p>
+<pre><code>git clone https://github.com/moturus/motor-os.git
+cd motor-os
+src/build-motor-os.sh</code></pre>
+<p>Downloaded archives, and those of a build without <code>--install</code>, are
+installed by hand. Install rustup before the host toolchain. If it is not installed
+yet:</p>
 <pre><code>curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
   sh -s -- -y --default-toolchain none
 . "$HOME/.cargo/env"</code></pre>

@@ -70,7 +70,9 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
 Download the two archives of a release from the toolchain repository into
 `$MOTORH`, or build them
 with its `build-toolchain.sh`, which writes them next to its checkout: in
-`$MOTORH` when the checkout is there. Then install the host toolchain:
+`$MOTORH` when the checkout is there. `build-toolchain.sh --install` also
+installs the host toolchain when the build is done, as below. Otherwise
+install it by hand:
 
 ```sh
 cd "$MOTORH"
