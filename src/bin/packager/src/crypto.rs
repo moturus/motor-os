@@ -10,7 +10,10 @@ pub const TRUSTED_KEY: &str = "/system/cfg/packaging.pub";
 
 fn key_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path)?.take(8193).read_to_end(&mut bytes)?;
+    File::open(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("opening key {:?}: {e}", path)))?
+        .take(8193)
+        .read_to_end(&mut bytes)?;
     if bytes.len() > 8192 {
         return Err(invalid("oversized DER key"));
     }

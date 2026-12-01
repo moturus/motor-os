@@ -26,7 +26,9 @@ pub fn accept(
         prompt.flush()?;
         let mut line = String::new();
         input.take(32).read_line(&mut line)?;
-        if line.len() >= 32 || !matches!(line.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
+        if !line.ends_with('\n')
+            || !matches!(line.trim().to_ascii_lowercase().as_str(), "yes" | "y")
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "unsigned installation declined",

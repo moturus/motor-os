@@ -73,7 +73,12 @@ fn rotate_and_strip_signatures_without_changing_contents() -> io::Result<()> {
     let mut stripped = Vec::new();
     assert!(archive::unpack_outer(File::open(&bundle)?, &mut stripped)?.is_none());
     assert_eq!(stripped, original);
-    for (reply, accepted) in [(&b"yes\n"[..], true), (b"n\n", false), (b"", false)] {
+    for (reply, accepted) in [
+        (&b"yes\n"[..], true),
+        (b"n\n", false),
+        (b"yes", false),
+        (b"", false),
+    ] {
         check(&new_pub, reply, accepted, true);
     }
     let valid = signature.clone();
