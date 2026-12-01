@@ -249,6 +249,7 @@ full_package_inputs() (
   printf "\n[[files]]\nsource = {git = 'repo', commit = '%s', path = 'nested/data'}\ndestination = '/user/tmp/pkg-test/commit-file'\nmode = 'rwxrw-r--'\n" \
     "$(git -C repo rev-parse HEAD)" >> package.toml
   printf 'working copy\n' > repo/nested/data
+  git -C repo gc --quiet
   "$packager" package.toml --signing-key wrong.key --output wrong.pkg
   "$packager" sign wrong.pkg --signing-key test.key --output host.pkg
   rustc --edition=2024 --target x86_64-unknown-motor -C strip=symbols \
