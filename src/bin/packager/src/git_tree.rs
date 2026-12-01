@@ -23,7 +23,7 @@ pub fn files(
             let entry = tree
                 .entries
                 .iter()
-                .find(|e| &e.filename[..] == part.as_bytes())
+                .find(|e| e.filename == part.as_bytes())
                 .ok_or_else(|| invalid(format!("missing Git path {path:?}")))?;
             root = (entry.mode.kind(), entry.oid.to_owned());
         }

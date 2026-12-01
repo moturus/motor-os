@@ -80,7 +80,8 @@ fn read_tar(
 pub fn unpack_outer(input: impl Read, output: &mut impl Write) -> io::Result<Option<Vec<u8>>> {
     let mut payload = false;
     let mut signature = None;
-    read_tar(input, OUTER_LIMIT, |member, data| {
+    let mut input = input.take(OUTER_LIMIT + OUTER_LIMIT / 100 + 1);
+    read_tar(&mut input, OUTER_LIMIT, |member, data| {
         match member.name.as_str() {
             PAYLOAD if !payload && member.size <= MAX_PAYLOAD => {
                 io::copy(data, output)?;
@@ -100,6 +101,9 @@ pub fn unpack_outer(input: impl Read, output: &mut impl Write) -> io::Result<Opt
         }
         Ok(())
     })?;
+    if input.limit() == 0 {
+        return Err(invalid("oversized outer package"));
+    }
     if !payload {
         return Err(invalid("missing payload.tar.zst"));
     }
