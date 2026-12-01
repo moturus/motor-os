@@ -1,23 +1,8 @@
 use crate::format::{MAX_FILES, check_path};
 use crate::invalid;
 use gix_hash::ObjectId;
-use gix_object::{Find, FindExt, ObjectRef, tree::EntryKind};
+use gix_object::{Find, FindExt, tree::EntryKind};
 use std::io;
-
-/// Peel annotated tags to a commit and select its tree, independent of the
-/// worktree and index. A commit selector itself must identify a commit.
-pub fn commit_tree(db: &impl Find, mut id: ObjectId, allow_tag: bool) -> io::Result<ObjectId> {
-    let mut buffer = Vec::new();
-    for _ in 0..32 {
-        let object = db.find(&id, &mut buffer).map_err(io::Error::other)?;
-        match object.decode().map_err(io::Error::other)? {
-            ObjectRef::Commit(commit) => return Ok(commit.tree()),
-            ObjectRef::Tag(tag) if allow_tag => id = tag.target(),
-            _ => return Err(invalid(format!("{id} does not name a Git commit"))),
-        }
-    }
-    Err(invalid("too many nested Git tags"))
-}
 
 pub fn files(
     db: &impl Find,
