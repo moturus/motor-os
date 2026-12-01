@@ -1,22 +1,16 @@
 use crate::archive::MAX_INNER;
 use crate::format::{MAX_FILES, check_path};
-use crate::spec::{GitSpec, Revision, Source};
+use crate::invalid;
+use crate::spec::Source;
 use crate::temp::{Scratch, output_path};
-use crate::{git_refs, git_tree, invalid};
-use gix_hash::ObjectId;
-use gix_object::FindExt;
 use motor_os_tar::archive::Writer;
+#[cfg(feature = "git")]
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-
-struct Repository {
-    refs: gix_ref::file::Store,
-    objects: Rc<gix_odb::Handle>,
-    trees: BTreeMap<Revision, ObjectId>,
-}
+#[cfg(feature = "git")]
+mod git;
 
 /// File identity catches hard links to excluded inputs as well as path aliases.
 #[cfg(unix)]
@@ -35,9 +29,10 @@ fn identity(file: &File) -> io::Result<FileId> {
     crate::motor::file_id(file)
 }
 
-enum Content {
+pub enum Input {
     Local(PathBuf, FileId),
-    Git(Rc<gix_odb::Handle>, ObjectId),
+    #[cfg(feature = "git")]
+    Git(git::Blob),
 }
 
 pub(crate) fn check_key_output(key: &Path, out: &Path) -> io::Result<()> {
@@ -51,12 +46,10 @@ pub(crate) fn check_key_output(key: &Path, out: &Path) -> io::Result<()> {
     }
 }
 
-pub struct Input(Content);
-
 impl Input {
     pub fn append(&self, tar: &mut Writer<&mut dyn Write>, name: &str) -> io::Result<()> {
-        match &self.0 {
-            Content::Local(path, expected) => {
+        match self {
+            Input::Local(path, expected) => {
                 let file = File::open(path)?;
                 if identity(&file)? != *expected {
                     return Err(invalid(format!("input changed: {}", path.display())));
@@ -67,11 +60,8 @@ impl Input {
                 }
                 tar.append_file(name, false, size, file)
             }
-            Content::Git(db, oid) => {
-                let mut buffer = Vec::new();
-                let blob = db.find_blob(oid, &mut buffer).map_err(io::Error::other)?;
-                tar.append_file(name, false, blob.data.len() as u64, blob.data)
-            }
+            #[cfg(feature = "git")]
+            Input::Git(blob) => blob.append(tar, name),
         }
     }
 }
@@ -81,7 +71,8 @@ pub struct Inputs<'a> {
     scratch: &'a Scratch,
     excluded: Vec<PathBuf>,
     excluded_ids: Vec<FileId>,
-    repos: BTreeMap<String, Repository>,
+    #[cfg(feature = "git")]
+    repos: BTreeMap<String, git::Repository>,
 }
 
 impl<'a> Inputs<'a> {
@@ -111,6 +102,7 @@ impl<'a> Inputs<'a> {
             scratch,
             excluded,
             excluded_ids,
+            #[cfg(feature = "git")]
             repos: BTreeMap::new(),
         })
     }
@@ -118,6 +110,7 @@ impl<'a> Inputs<'a> {
     pub fn expand(&mut self, source: &Source) -> io::Result<Vec<(String, Input)>> {
         match source {
             Source::Local { local } => self.local(local),
+            #[cfg(feature = "git")]
             Source::Git(git) => self.git(git),
         }
     }
@@ -166,7 +159,7 @@ impl<'a> Inputs<'a> {
                 if !suffix.is_empty() {
                     check_path(&suffix)?;
                 }
-                files.push((suffix, Input(Content::Local(path, id))));
+                files.push((suffix, Input::Local(path, id)));
             } else {
                 return Err(invalid(format!(
                     "expected regular file or directory: {}",
@@ -175,63 +168,5 @@ impl<'a> Inputs<'a> {
             }
         }
         Ok(files)
-    }
-
-    fn git(&mut self, git: &GitSpec) -> io::Result<Vec<(String, Input)>> {
-        let revision = git.revision()?;
-        let remote = git.git.contains("://") && !git.git.starts_with("file://");
-        let (key, path) = if remote {
-            (
-                git.git.clone(),
-                self.scratch
-                    .path()
-                    .join(format!("git-{}", self.repos.len())),
-            )
-        } else {
-            let path = fs::canonicalize(
-                self.base
-                    .join(git.git.strip_prefix("file://").unwrap_or(&git.git)),
-            )?;
-            (
-                path.to_str()
-                    .ok_or_else(|| invalid("non-UTF-8 repository path"))?
-                    .to_owned(),
-                path,
-            )
-        };
-        let repo = match self.repos.entry(key) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                if remote {
-                    git_refs::clone_remote(&git.git, &path)?;
-                }
-                let refs = git_refs::refs(&path)?;
-                let objects = gix_odb::at_opts(
-                    refs.common_dir_resolved().join("objects"),
-                    gix_hash::Kind::Sha1,
-                    [],
-                    gix_odb::store::init::Options {
-                        alloc_limit_bytes: Some(256 << 20),
-                        ..Default::default()
-                    },
-                )?;
-                e.insert(Repository {
-                    refs,
-                    objects: Rc::new(objects),
-                    trees: BTreeMap::new(),
-                })
-            }
-        };
-        let tree = match repo.trees.entry(revision) {
-            std::collections::btree_map::Entry::Occupied(e) => *e.get(),
-            std::collections::btree_map::Entry::Vacant(e) => {
-                let tree = git_refs::resolve(&repo.refs, &*repo.objects, e.key(), remote)?;
-                *e.insert(tree)
-            }
-        };
-        Ok(git_tree::files(&*repo.objects, tree, git.path.as_deref())?
-            .into_iter()
-            .map(|(suffix, id)| (suffix, Input(Content::Git(repo.objects.clone(), id))))
-            .collect())
     }
 }

@@ -1,7 +1,9 @@
 pub mod archive;
 mod crypto;
 pub mod format;
+#[cfg(feature = "git")]
 mod git_refs;
+#[cfg(feature = "git")]
 mod git_tree;
 #[cfg(target_os = "motor")]
 mod hook;

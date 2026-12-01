@@ -1,6 +1,6 @@
-use crate::format::{MAX_MANIFEST, check_path};
+use crate::format::MAX_MANIFEST;
 use crate::invalid;
-use gix_hash::ObjectId;
+
 use serde::Deserialize;
 use std::fs::File;
 use std::io::{self, Read};
@@ -26,41 +26,54 @@ pub struct FileSpec {
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Source {
-    Local { local: PathBuf },
+    Local {
+        local: PathBuf,
+    },
+    #[cfg(feature = "git")]
     Git(GitSpec),
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GitSpec {
-    pub git: String,
-    pub branch: Option<String>,
-    pub commit: Option<String>,
-    pub tag: Option<String>,
-    pub path: Option<String>,
-}
+#[cfg(feature = "git")]
+pub use git::{GitSpec, Revision};
 
-#[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
-pub enum Revision {
-    Head,
-    Branch(String),
-    Commit(ObjectId),
-    Tag(String),
-}
+#[cfg(feature = "git")]
+mod git {
+    use super::*;
+    use crate::format::check_path;
+    use gix_hash::ObjectId;
 
-impl GitSpec {
-    pub fn revision(&self) -> io::Result<Revision> {
-        if let Some(path) = &self.path {
-            check_path(path)?;
-        }
-        match (&self.commit, &self.tag, &self.branch) {
-            (Some(_), Some(_), _) => Err(invalid("choose one Git commit or tag")),
-            (Some(id), _, _) => ObjectId::from_hex(id.as_bytes())
-                .map(Revision::Commit)
-                .map_err(|_| invalid(format!("invalid Git commit {id:?}"))),
-            (_, Some(tag), _) => Ok(Revision::Tag(tag.clone())),
-            (_, _, Some(branch)) => Ok(Revision::Branch(branch.clone())),
-            _ => Ok(Revision::Head),
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct GitSpec {
+        pub git: String,
+        pub branch: Option<String>,
+        pub commit: Option<String>,
+        pub tag: Option<String>,
+        pub path: Option<String>,
+    }
+
+    #[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
+    pub enum Revision {
+        Head,
+        Branch(String),
+        Commit(ObjectId),
+        Tag(String),
+    }
+
+    impl GitSpec {
+        pub fn revision(&self) -> io::Result<Revision> {
+            if let Some(path) = &self.path {
+                check_path(path)?;
+            }
+            match (&self.commit, &self.tag, &self.branch) {
+                (Some(_), Some(_), _) => Err(invalid("choose one Git commit or tag")),
+                (Some(id), _, _) => ObjectId::from_hex(id.as_bytes())
+                    .map(Revision::Commit)
+                    .map_err(|_| invalid(format!("invalid Git commit {id:?}"))),
+                (_, Some(tag), _) => Ok(Revision::Tag(tag.clone())),
+                (_, _, Some(branch)) => Ok(Revision::Branch(branch.clone())),
+                _ => Ok(Revision::Head),
+            }
         }
     }
 }
