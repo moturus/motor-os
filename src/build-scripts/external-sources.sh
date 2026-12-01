@@ -1,65 +1,102 @@
 #!/usr/bin/env bash
-# Shared inventory of the external sources and their workspaces, for the build
-# and its lockfile validation.
+# The external sources of the tests: their inventory, their checkouts in
+# external-sources/, and their lockfile validation. Sourced by
+# external-test-inputs.sh. What the checkouts depend on is pinned by their
+# lockfiles; external-sources/ keeps no checkout of it.
 
-# Javy and Wasmtime are built from one Motor branch of their forks at the exact
-# revision declared here, so every Motor OS branch names the fork revisions it
-# was gated with. To take new fork work: push the fork, then set its revision
-# (an exported MOTOR_JAVY_REV or MOTOR_WASMTIME_REV wins, for a build before
-# the pin is committed). What the forks depend on — Tokio, Mio,
-# target-lexicon, Wasmi and Wizer by git, the Motor OS crates from crates.io —
-# is pinned by the forks' lockfiles; external-sources/ keeps no checkout of
-# them.
-MOTOR_JAVY_BRANCH=motor-9.1.0
-MOTOR_JAVY_REV="${MOTOR_JAVY_REV:-36bd317110dae63e8447d9a9e4d01384415cbb99}"
-MOTOR_WASMTIME_BRANCH=motor-50.0.0
-MOTOR_WASMTIME_REV="${MOTOR_WASMTIME_REV:-a7d3ac2395d1200c21ee4160e5ecbdc38b34443a}"
+# The fixtures are compiled for the Wasmtime in the native toolchain, whose
+# overlay records the fork, branch, and revision it was built from.
+wasmtime_release_source() {
+	local record="$ASSEMBLY_IMAGE_ROOT/wasmtime/user/lib/wasmtime/sources.txt" source
+	[ -f "$record" ] ||
+		die "the native toolchain is not unpacked: run src/build-motor-os.sh first ($record)"
+	source="$(sed -n 's#^wasmtime=\([^ |]*\) \([^ |]*\) \([0-9a-f]\{40\}\)$#wasmtime|\2|\1|\3#p' "$record")"
+	[[ "$source" == wasmtime\|?*\|?*\|?* ]] ||
+		die "the native toolchain does not record its Wasmtime revision: $record"
+	printf '%s\n' "$source"
+}
 
-# "repo:branch" follows the branch head; "repo:branch:revision" builds that
-# revision of the branch.
-JAVY_SOURCES=("javy:$MOTOR_JAVY_BRANCH:$MOTOR_JAVY_REV")
-WASMTIME_SOURCES=("wasmtime:$MOTOR_WASMTIME_BRANCH:$MOTOR_WASMTIME_REV")
-
+# Each source is "name|branch|url|revision": an empty revision follows the
+# branch head. gix and motor-os-tar supply their own test suites, Wasmtime the
+# test fixtures, and Helix, with "full", the optional native build test.
 select_external_sources() {
-	local selection="$1" spec repo
-	local -A seen=()
-	EXTERNAL_REPOS=()
-	EXTERNAL_WORKSPACES=()
-	if [ "$selection" = all ]; then
-		EXTERNAL_REPOS+=("ripgrep:$RIPGREP_BRANCH" "motor-os-tar:$MOTOR_OS_TAR_BRANCH")
-		EXTERNAL_WORKSPACES+=("$RIPGREP" "$MOTOR_OS_TAR")
+	local selection="$1" wasmtime
+	EXTERNAL_REPOS=("gix|$GIX_BRANCH|$GIX_URL|" "motor-os-tar|$TAR_BRANCH|$TAR_URL|")
+	EXTERNAL_WORKSPACES=("$EXTERNAL_SOURCES/gix" "$EXTERNAL_SOURCES/motor-os-tar")
+	if [ "$selection" = full ]; then
+		EXTERNAL_REPOS+=("helix|$HELIX_BRANCH|$HELIX_URL|")
+		EXTERNAL_WORKSPACES+=("$EXTERNAL_SOURCES/helix")
 	fi
-	if [ "$selection" = all ] || [ "$selection" = toolchain ]; then
-		EXTERNAL_REPOS+=("helix:$HELIX_BRANCH" "rlc:$RLC_BRANCH" "sed:$SED_BRANCH")
-		EXTERNAL_WORKSPACES+=("$HELIX" "$RLC" "$SED")
+	wasmtime="$(wasmtime_release_source)" || return 1
+	EXTERNAL_REPOS+=("$wasmtime")
+	EXTERNAL_WORKSPACES+=("$EXTERNAL_SOURCES/wasmtime"
+		"$EXTERNAL_SOURCES/wasmtime/motor-tests"
+		"$MOTOR/src/sys/tests/javy-smoke"
+		"$MOTOR/src/sys/tests/wasmtime-smoke")
+}
+
+# One branch of a repository, at its head or at a revision. A checkout with
+# edited files or with commits that are not in the repository is left alone;
+# files that the tests leave beside the sources do not count.
+update_external_source() {
+	local name="$1" checkout="$2" url="$3" branch="$4" revision="${5:-}" head remote
+	if [ ! -e "$checkout" ]; then
+		log "cloning $name ($branch)"
+		mkdir -p "$(dirname "$checkout")"
+		git clone --branch "$branch" --single-branch "$url" "$checkout"
+		[ -n "$revision" ] || return 0
 	fi
-	if [ "$selection" != wasmtime ]; then
-		EXTERNAL_REPOS+=("${JAVY_SOURCES[@]}")
-		EXTERNAL_WORKSPACES+=("$EXTERNAL_SOURCES/javy" "$EXTERNAL_SOURCES/javy/motor-tests"
-			"$MOTOR/src/sys/tests/javy-smoke")
+	# It sits inside the Motor OS checkout, so it needs a .git of its own.
+	[ -e "$checkout/.git" ] && git -C "$checkout" rev-parse --is-inside-work-tree >/dev/null 2>&1 ||
+		die "$checkout exists but is not a Git checkout"
+	[ -n "$revision" ] || [ "$(git -C "$checkout" branch --show-current)" = "$branch" ] ||
+		die "$name checkout must be on branch $branch: $checkout"
+	[ -z "$(git -C "$checkout" status --porcelain --untracked-files=no)" ] ||
+		die "$name checkout is dirty — preserve its changes and re-run: $checkout"
+
+	git -C "$checkout" fetch "$url" "$branch"
+	head="$(git -C "$checkout" rev-parse HEAD)"
+	remote="$(git -C "$checkout" rev-parse FETCH_HEAD)"
+	if [ -z "$revision" ]; then
+		[ "$head" != "$remote" ] || return 0
+		git -C "$checkout" merge-base --is-ancestor "$head" "$remote" ||
+			die "$name checkout has local or diverged commits — update it manually: $checkout"
+		log "updating $name ($branch)"
+		git -C "$checkout" merge --ff-only "$remote"
+		return
 	fi
-	if [ "$selection" != javy ]; then
-		EXTERNAL_REPOS+=("${WASMTIME_SOURCES[@]}")
-		EXTERNAL_WORKSPACES+=("$EXTERNAL_SOURCES/wasmtime"
-			"$EXTERNAL_SOURCES/wasmtime/motor-tests"
-			"$MOTOR/src/sys/tests/wasmtime-smoke")
-	fi
-	local repos=("${EXTERNAL_REPOS[@]}")
-	EXTERNAL_REPOS=()
-	for spec in "${repos[@]}"; do
-		repo=${spec%%:*}
-		[ -z "${seen[$repo]:-}" ] || continue
-		seen[$repo]=1
-		EXTERNAL_REPOS+=("$spec")
+	[ "$head" != "$revision" ] || return 0
+	# The declared revision may be ahead of the branch, or on another branch.
+	git -C "$checkout" cat-file -e "$revision^{commit}" 2>/dev/null ||
+		git -C "$checkout" fetch "$url" "$revision" ||
+		die "$name revision $revision is not in $url"
+	# Commits that are on no branch of the repository are local work: never
+	# leave them.
+	local pushed=false tip
+	git -C "$checkout" fetch "$url" $(git ls-remote --heads "$url" | cut -f2)
+	for tip in $(cut -f1 "$(git -C "$checkout" rev-parse --absolute-git-dir)/FETCH_HEAD"); do
+		if git -C "$checkout" merge-base --is-ancestor "$head" "$tip"; then
+			pushed=true
+			break
+		fi
 	done
+	[ "$pushed" = true ] ||
+		die "$name checkout has commits that are not in $url — push them or check out $revision: $checkout"
+	if [ "$(git -C "$checkout" branch --show-current)" = "$branch" ] &&
+		git -C "$checkout" merge-base --is-ancestor "$head" "$revision"; then
+		log "updating $name ($branch) to $revision"
+		git -C "$checkout" merge --ff-only "$revision"
+		return
+	fi
+	log "checking out $name at $revision (git checkout $branch resumes work on the branch)"
+	git -C "$checkout" checkout --detach "$revision"
 }
 
 prepare_external_sources() {
-	local spec repo branch revision
+	local spec name branch url revision
 	for spec in "${EXTERNAL_REPOS[@]}"; do
-		IFS=: read -r repo branch revision <<< "$spec"
-		update_external_source "$repo" "$EXTERNAL_SOURCES/$repo" "https://github.com/moturus/$repo.git" \
-			"$branch" "$revision"
+		IFS='|' read -r name branch url revision <<< "$spec"
+		update_external_source "$name" "$EXTERNAL_SOURCES/$name" "$url" "$branch" "$revision"
 	done
 }
 
@@ -70,7 +107,7 @@ report_external_lockfiles() {
 	printf 'Lockfile validation of the external sources: %s\n' "$output"
 	printf 'Rust toolchain: %s\n' "$RUSTUP_TOOLCHAIN"
 	for spec in motor-os "${EXTERNAL_REPOS[@]}"; do
-		repo=${spec%%:*}
+		repo=${spec%%|*}
 		checkout="$EXTERNAL_SOURCES/$repo"
 		[ "$repo" != motor-os ] || checkout="$MOTOR"
 		if output="$(git -C "$checkout" rev-parse HEAD 2>&1)"; then
@@ -108,7 +145,7 @@ report_external_lockfiles() {
 		printf '  %s\n' "${failed[@]}"
 		printf '%s\n' 'Review and update stale lockfiles in their owning repositories.' \
 			'For incomplete validation, resolve the source/cache errors reported above.' \
-			'No lockfiles were modified; the external sources have not been built.'
+			'No lockfiles were modified; the test inputs have not been built.'
 		return 1
 	fi
 	printf '\nAll selected lockfiles of the external sources are consistent.\n'

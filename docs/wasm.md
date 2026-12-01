@@ -1,6 +1,6 @@
 # WebAssembly on Motor OS
 
-The native toolchain archive (`make toolchain-archive BUILD=release`)
+The native toolchain archive
 includes Javy 9.1.0, Wasmi 1.1.0 and full and runtime-only
 Wasmtime 50.0.0. Javy also uses v50 Wizer through its Wasmi backend. Javy compiles
 JavaScript into a WebAssembly module containing the QuickJS runtime.
@@ -82,8 +82,9 @@ WASI p3 remains experimental and is enabled by the build's
 
 The tools are built from Motor OS branches of their upstream repositories:
 `moturus/wasmtime` branch `motor-50.0.0`, `moturus/javy` branch `motor-9.1.0`
-and `moturus/wasmi` branch `motor-1.1.0`. The main tree pins the Javy and
-Wasmtime revisions in `src/build-scripts/external-sources.sh`; each fork's
+and `moturus/wasmi` branch `motor-1.1.0`. The toolchain build follows those
+branches and records the built revisions in the two `sources.txt` files; the
+main tree builds the Wasmtime test fixtures from the recorded revision. Each fork's
 `MOTOR.md` describes its port. The ports keep upstream behavior and defaults
 wherever Motor's APIs allow: store limits, p3 enablement, HTTP concurrency and
 deadlines, the TCP write budget and artifact versioning are all upstream's.

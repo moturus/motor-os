@@ -4230,7 +4230,7 @@ cross_gix() (
     echo 'SKIP Firecracker: installed gix HTTPS/SSH transports and Git format comparisons'
     exit
   fi
-  local APP_DIR="$ROOT_DIR/src/bin/gix" temporary="$RUN_DIR/gix" guest_root=/none/tmp/gix-cross
+  local APP_DIR="$ROOT_DIR/external-sources/gix" temporary="$RUN_DIR/gix" guest_root=/none/tmp/gix-cross
   local guest_created=0 https_pid= https_out_fd= gix_pty_pid= gix_pty_out= gix_pty_in=
   local native_port_binary https_server guest_gix=/user/bin/dev/gix
   mkdir "$temporary"

@@ -54,7 +54,7 @@ export MOTORH
 # Everything the complete build installs with sudo is listed here: provisioning
 # runs first, so an unattended build never stops later at a password prompt.
 PACKAGES=(git build-essential nasm clang cmake ninja-build meson \
-          zlib1g-dev libssl-dev pkg-config curl qemu-system qemu-utils)
+          zlib1g-dev libssl-dev pkg-config curl zstd qemu-system qemu-utils)
 
 # --- 1. host packages -------------------------------------------------------
 install_packages() {

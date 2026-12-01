@@ -1019,7 +1019,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
     ),
     (
         "plugins/Cargo.toml",
-        r####"# Test-only Javy plugins for javy-smoke. src/build-scripts/build-javy.sh
+        r####"# Test-only Javy plugins for javy-smoke. src/build-scripts/javy-test-inputs.sh
 # builds them on the host into the assembly's tests/javy and test-wasm.sh
 # uploads them; they are part of no image.
 [workspace]

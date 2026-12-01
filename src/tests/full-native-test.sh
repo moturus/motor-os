@@ -129,14 +129,17 @@ native_crates() {
     NO_COLOR= test_crate build/crossterm-host/source --lib --no-default-features --features events
     NO_COLOR= test_crate build/crossterm-host/source --lib --no-default-features --features events,use-dev-tty
     test_crate src/sys/tests/cross-peer
-    test_crate src/bin/gix --test https-server
+    test_crate external-sources/gix --test https-server
   fi
   test_crate src/sys/tests/rust-analyzer
   for crate in red rmux rush russhd curl lorry; do
     test_crate "src/bin/$crate"
   done
   test_crate src/bin/httpd-axum --tests
-  test_crate src/bin/gix --features native-test-support --lib --test native-port --test cli
+  # gix, and tar with zstd, come from the native toolchain. Their own tests run
+  # here from their repositories, which src/tests/full-test.sh fetches.
+  test_crate external-sources/gix --features native-test-support --lib --test native-port --test cli
+  test_crate external-sources/motor-os-tar
   test_crate src/bin/rnetbench
   test_crate src/sys/tools/wg
   core_crate src/sys/sys-init --lib

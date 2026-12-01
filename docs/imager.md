@@ -132,7 +132,7 @@ the bundle's certificate count and SHA-256.
 Configurations with assembly inputs require `MOTOR_ASSEMBLY_IMAGE_ROOT` to
 name a normalized absolute host directory. Assembly paths in YAML must be
 normalized relative paths. The Make recipes pass `build/assembly/images`,
-which holds the overlays of the native toolchain and of the external sources;
+which holds the overlays of the native toolchain;
 see [toolchain.md](toolchain.md#4-the-assembly) for the build workflow.
 
 ## Change guest permissions

@@ -158,7 +158,7 @@ core_motor_tests() {
 }
 
 core_main() {
-  local channel
+  local version
   core_options "$@"
   cd "$ROOT_DIR"
   mkdir -p build
@@ -172,10 +172,10 @@ core_main() {
   trap core_exit EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  channel="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
-  [[ "$channel" =~ ^[A-Za-z0-9._-]+$ ]] || cross_fail 'expected one toolchain channel in rust-toolchain.toml'
+  version="$(motor_toolchain_version "$ROOT_DIR")" ||
+    cross_fail 'rust-toolchain.toml does not select an installed Motor toolchain'
 
-  core_step 'host: toolchain identity check' full_check_toolchain "$channel"
+  core_step 'host: toolchain identity check' full_check_toolchain "$version"
   core_step 'host: make images and test programs' make -C "$ROOT_DIR" -j"$(nproc)" BUILD="$BUILD" \
     images systest crossterm-smoke wg-self-test rnetbench
   core_step 'host: make mio-test and tokio-tests' make -C "$ROOT_DIR" -j"$(nproc)" BUILD="$TEST_BUILD" \
@@ -190,7 +190,7 @@ core_main() {
   trap core_exit EXIT
   core_step 'host: build console test programs' cross_prepare_console_programs
   core_step 'vm: base image boot' cross_base
-  core_step 'vm: toolchain install' full_install_toolchain "$channel"
+  core_step 'vm: toolchain install' full_install_toolchain "$version"
   CROSS_IMAGE="$FULL_IMAGE"
   core_step 'vm: fresh boot checks (mem-placement, kernel-log-boot)' core_fresh_boot
   core_step 'vm: systest' core_vm_program systest 'systest: ALL PASS'

@@ -4,6 +4,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT_DIR/src/tests/cross-test.sh"
+source "$ROOT_DIR/src/build-scripts/toolchain-version.sh"
 
 full_options() {
   # The gate builds and boots the release image. --release selects the release
@@ -57,7 +58,7 @@ full_options() {
 }
 
 full_check_toolchain() (
-  local channel="$1" package="motor-toolchain-$1"
+  local version="$1" package="motor-toolchain-$1"
   local archive="${MOTORH:-$ROOT_DIR/..}/$package.tar.zst"
   local rustlib=lib/rustlib/x86_64-unknown-motor crt=user/lib/llvm/lib/crt1.o
   local sysroot rustc_version clang_version lld_version expected work images
@@ -65,7 +66,7 @@ full_check_toolchain() (
   fail() { echo "full-test: $*" >&2; exit 1; }
 
   [ -f "$archive" ] || fail "missing native toolchain archive: $archive"
-  rustup_compiler="$(rustup which rustc)" || fail "cannot locate the installed $channel toolchain"
+  rustup_compiler="$(rustup which rustc)" || fail "cannot locate the installed $version toolchain"
   mismatch() {
     fail "toolchain at $sysroot differs from $archive. Install the matching $package-x86_64-linux.tar.zst (see docs/toolchain.md)."
   }
@@ -96,7 +97,7 @@ full_check_toolchain() (
   for compiler in "${compilers[@]}"; do
     sysroot="$("$compiler" --print sysroot)" || fail "cannot locate the sysroot for $compiler"
     rustc_version="$("$compiler" --version)" || mismatch
-    [[ "$rustc_version" == *" ($channel)" ]] || { echo "$rustc_version" >&2; mismatch; }
+    [[ "$rustc_version" == *" ($version)" ]] || { echo "$rustc_version" >&2; mismatch; }
     check_stamp "rustc version ${rustc_version#rustc }"
     [[ "$sysroot" -ef "$checked_sysroot" ]] && continue
     checked_sysroot="$sysroot"
@@ -107,7 +108,7 @@ full_check_toolchain() (
     cmp "$images/llvm/$crt" "$sysroot/$rustlib/sysroot/$crt" || mismatch
     diff -qr "$images/rustc/user/lib/rust/$rustlib/lib" "$sysroot/$rustlib/lib" || mismatch
   done
-  echo "full-test: installed toolchain matches $channel"
+  echo "full-test: installed toolchain matches $version"
 )
 
 full_prepare() {
@@ -119,6 +120,11 @@ full_prepare() {
   if [ "$VMM" != fc ]; then
     make -C "$ROOT_DIR" -j"$(nproc)" BUILD=release toolchain-archive
   fi
+  # The tests of the native toolchain's programs need sources and inputs from
+  # outside the tree. Only this gate fetches them, into external-sources/.
+  local external=()
+  [ "$FULL" != 1 ] || external=(--full)
+  "$ROOT_DIR/src/build-scripts/external-test-inputs.sh" "${external[@]}"
   "$ROOT_DIR/src/build-scripts/native-test-inputs.sh" "${NATIVE_ARGS[@]}"
   for crate in src/imager src/sys/tools/wg/host-peer; do
     cargo fetch --locked --manifest-path "$ROOT_DIR/$crate/Cargo.toml"
@@ -127,14 +133,16 @@ full_prepare() {
 }
 
 host_path_locks() {
-  local crate metadata source= resolved
+  local crate manifest metadata source= resolved
   for crate in curl lorry; do
     # --locked rejects a local package/version change before building anything.
     cargo metadata --manifest-path "$ROOT_DIR/src/bin/$crate/Cargo.toml" \
       --format-version 1 --locked --offline > /dev/null
   done
   for crate in gix lorry; do
-    metadata="$(cargo metadata --manifest-path "$ROOT_DIR/src/bin/$crate/Cargo.toml" --format-version 1 --locked --offline)"
+    manifest="$ROOT_DIR/src/bin/$crate/Cargo.toml"
+    [ "$crate" != gix ] || manifest="$ROOT_DIR/external-sources/gix/Cargo.toml"
+    metadata="$(cargo metadata --manifest-path "$manifest" --format-version 1 --locked --offline)"
     resolved="$(jq -er '[.packages[].source // empty | select(startswith("git+https://github.com/moturus/gitoxide.git?"))] | unique | if length == 1 then .[0] else error("multiple gitoxide sources") end' <<< "$metadata")"
     [[ "$resolved" =~ ^git\+https://github.com/moturus/gitoxide.git\?branch=gix-moturus-cli#[0-9a-f]{40}$ ]] ||
       cross_fail "$crate does not pin the shared gitoxide branch"
@@ -184,8 +192,8 @@ full_upload_native_inputs() {
   echo 'full-test: uploading native working-tree snapshot'
   vm_ssh 'MOTOR_OS_CAPS=0x204 mkdir -p /none/dev/motor-os'
   vm_ssh 'MOTOR_OS_CAPS=0x204 tar -xf - -C /none/dev/motor-os' < "$inputs/working-tree.tar"
-  if [ "$FULL" = 1 ]; then
-    vm_ssh 'MOTOR_OS_CAPS=0x204 tar -xf - -C /none/dev/motor-os' < "$inputs/helix-source.tar"
+  if [ "$CORE" = 0 ]; then
+    vm_ssh 'MOTOR_OS_CAPS=0x204 tar -xf - -C /none/dev/motor-os' < "$inputs/external-sources.tar"
   fi
   # Git exports include executable source files. Extract as None so their
   # provenance hashes are identical to the verified sources on the host.
@@ -258,10 +266,12 @@ full_host_checks() {
 full_main() {
   full_options "$@"
   cd "$ROOT_DIR"
-  local channel
-  channel="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"
-  [[ "$channel" =~ ^[A-Za-z0-9._-]+$ ]] || cross_fail 'expected one toolchain channel in rust-toolchain.toml'
-  full_check_toolchain "$channel" || return 1
+  # rust-toolchain.toml selects the toolchain by its target; the compiler
+  # reports the release, which names the native archive.
+  local version
+  version="$(motor_toolchain_version "$ROOT_DIR")" ||
+    cross_fail 'rust-toolchain.toml does not select an installed Motor toolchain'
+  full_check_toolchain "$version" || return 1
   full_prepare
   full_host_checks
   "$ROOT_DIR/src/tests/full-native-test.sh" "${NATIVE_ARGS[@]}"
@@ -271,7 +281,7 @@ full_main() {
     FULL_IMAGE="$CROSS_IMAGE"
     echo 'SKIP Firecracker: toolchain archive installation'
   else
-    full_install_toolchain "$channel"
+    full_install_toolchain "$version"
   fi
   CROSS_IMAGE="$FULL_IMAGE"
   cross_run
@@ -425,39 +435,6 @@ grep -qF -- "$failing" "$temporary/out" || fail 'dry run hides the first goal'
 grep -q 'x64.mbr' "$temporary/out" || fail 'dry run hides the second goal'
 [ ! -e "$MOTOR_MAKE_LOG" ] || fail 'dry run wrote a log'
 
-# A fresh gix cache must be populated before the offline build starts. Stub
-# Cargo so this also checks fetch failures without accessing the network.
-mkdir -p "$temporary/bin"
-export MOTOR_TEST_CARGO_LOG="$temporary/cargo.log"
-export MOTOR_TEST_FETCH_STATUS=0
-cat > "$temporary/bin/cargo" <<'EOF'
-#!/bin/bash
-printf '%s\n' "$*" >> "$MOTOR_TEST_CARGO_LOG"
-case "$1" in
-  fetch) exit "$MOTOR_TEST_FETCH_STATUS" ;;
-  build) exit 42 ;; # Stop before ELF validation and installation.
-  *) exit 99 ;;
-esac
-EOF
-chmod +x "$temporary/bin/cargo"
-status="$(PATH="$temporary/bin:$PATH" run_make gix \
-  "BIN_DIR=$temporary/output" "OBJ_DIR=$temporary/objects")"
-[ "$status" -ne 0 ] || fail 'stub build unexpectedly succeeded'
-printf '%s\n' 'fetch --locked' \
-  'build --target x86_64-unknown-motor --locked --offline' > "$temporary/expected-cargo.log"
-cmp -s "$temporary/expected-cargo.log" "$MOTOR_TEST_CARGO_LOG" ||
-  fail 'gix did not fetch locked sources before its offline build'
-grep -q 'gix\] Error 42' "$temporary/err" || fail 'gix did not reach the build'
-
-: > "$MOTOR_TEST_CARGO_LOG"
-export MOTOR_TEST_FETCH_STATUS=43
-status="$(PATH="$temporary/bin:$PATH" run_make gix \
-  "BIN_DIR=$temporary/output" "OBJ_DIR=$temporary/objects")"
-[ "$status" -ne 0 ] || fail 'failed gix fetch left make successful'
-printf '%s\n' 'fetch --locked' > "$temporary/expected-cargo.log"
-cmp -s "$temporary/expected-cargo.log" "$MOTOR_TEST_CARGO_LOG" ||
-  fail 'gix started building after a failed fetch'
-grep -q 'gix\] Error 43' "$temporary/err" || fail 'gix did not report the fetch failure'
 echo 'test-make-driver PASS'
 
 )
@@ -497,16 +474,22 @@ echo "test-kloader-image ($BUILD) PASS"
 
 host_external_sources() (
 
-# Offline checks of the external-source stage of src/build-motor-os.sh: the
-# branch-following and revision-pinned checkouts, Helix staging and ELF
-# validation, and the rule that every run builds each external source into an
-# empty overlay.
+# Offline checks of src/build-scripts/external-test-inputs.sh, which fetches
+# the sources of the tests of the native toolchain's programs and builds their
+# inputs: the branch-following and revision-pinned checkouts, what is fetched,
+# and how the inputs are built.
 
 set -euo pipefail
-. "$ROOT_DIR/src/build-motor-os.sh"
+. "$ROOT_DIR/src/build-scripts/external-test-inputs.sh"
 fail() { echo "test-external-sources: $*" >&2; exit 1; }
 temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
+
+# The toolchain repository names the branches the native archive is built from.
+[ "$GIX_URL $GIX_BRANCH" = "$(toolchain_recipe MOTOR_GIX_REPOSITORY) $(toolchain_recipe MOTOR_GIX_BRANCH)" ] &&
+	[ "$TAR_URL $TAR_BRANCH" = "$(toolchain_recipe MOTOR_TAR_REPOSITORY) $(toolchain_recipe MOTOR_TAR_BRANCH)" ] &&
+	[ "$HELIX_BRANCH" = "$(toolchain_recipe MOTOR_HELIX_BRANCH)" ] ||
+	fail "the test sources do not follow the toolchain repository's branches"
 
 remote="$temporary/remote"
 seed="$temporary/seed"
@@ -542,6 +525,11 @@ if (update_external_source helix "$HELIX" "$remote" helix-test) >/dev/null 2>&1;
 	fail "a dirty external source checkout was updated"
 fi
 git -C "$HELIX" checkout -q -- source
+# Files that the tests leave beside the sources do not block an update.
+printf output > "$HELIX/test-output"
+update_external_source helix "$HELIX" "$remote" helix-test >/dev/null 2>&1 ||
+	fail "an untracked file blocked the update of a checkout"
+rm "$HELIX/test-output"
 # The checkouts sit inside the Motor OS checkout: a directory there that is
 # not a checkout of its own must not be taken for that one.
 outer="$temporary/outer"
@@ -604,162 +592,69 @@ update_external_source helix "$HELIX" "$remote" helix-test "$local_head" >/dev/n
 	fail "a pinned local commit was refused"
 git -C "$HELIX" reset -q --hard "$third"
 case "$(declare -f prepare_external_sources)" in
-	*'IFS=: read -r repo branch revision <<< "$spec"'*'"$branch" "$revision"'*) ;;
+	*"IFS='|' read -r name branch url revision"*'"$url" "$branch" "$revision"'*) ;;
 	*) fail "external sources are not prepared at their declared revisions" ;;
 esac
-[[ "$MOTOR_JAVY_REV" =~ ^[0-9a-f]{40}$ ]] && [[ "$MOTOR_WASMTIME_REV" =~ ^[0-9a-f]{40}$ ]] ||
-	fail "Javy and Wasmtime do not declare full fork revisions"
-
+# The Wasmtime fixtures follow the native toolchain: its overlay names the
+# fork, branch, and revision, and this checkout declares none.
 ASSEMBLY_ROOT="$temporary/assembly"
 ASSEMBLY_BUILD_ROOT="$ASSEMBLY_ROOT/build"
 ASSEMBLY_IMAGE_ROOT="$ASSEMBLY_ROOT/images"
-LLVM_TOOLS="$temporary/llvm/bin"
-HELIX_IMG="$ASSEMBLY_IMAGE_ROOT/helix"
-HELIX_TARGET_DIR="$ASSEMBLY_BUILD_ROOT/helix"
-TARGET=x86_64-unknown-motor
-mkdir -p "$HELIX_TARGET_DIR/$TARGET/release" "$HELIX/runtime/queries/rust" \
-	"$HELIX/runtime/themes" "$LLVM_TOOLS"
-printf binary > "$HELIX_TARGET_DIR/$TARGET/release/hx"
-chmod 755 "$HELIX_TARGET_DIR/$TARGET/release/hx"
-printf query > "$HELIX/runtime/queries/rust/highlights.scm"
-printf theme > "$HELIX/runtime/themes/default.toml"
-printf tutor > "$HELIX/runtime/tutor"
-mkdir -p "$HELIX/runtime/grammars/sources/rust"
-printf source > "$HELIX/runtime/grammars/sources/rust/parser.c"
-cat > "$LLVM_TOOLS/llvm-strip" <<'EOF'
-#!/usr/bin/env bash
-if [ "$1" = -o ]; then cp "$3" "$2"; else exit 1; fi
-EOF
-chmod +x "$LLVM_TOOLS/llvm-strip"
-saved_validator="$(declare -f validate_helix_elf)"
-validate_helix_elf() { :; }
-stage_helix
-[ -x "$HELIX_IMG/user/lib/helix/hx" ] || fail "staged hx is not executable"
-for component in queries themes tutor; do
-	[ -e "$HELIX_IMG/user/lib/helix/runtime/$component" ] ||
-		fail "runtime component was not staged: $component"
+if (wasmtime_release_source) > /dev/null 2>&1; then
+	fail "Wasmtime was selected without an unpacked native toolchain"
+fi
+mkdir -p "$ASSEMBLY_IMAGE_ROOT/wasmtime/user/lib/wasmtime"
+printf 'rustc=fixture\nwasmtime=%s motor-test %s\n  "git+fixture"\n' "$remote" "$first" \
+	> "$ASSEMBLY_IMAGE_ROOT/wasmtime/user/lib/wasmtime/sources.txt"
+[ "$(wasmtime_release_source)" = "wasmtime|motor-test|$remote|$first" ] ||
+	fail "the Wasmtime source is not the revision the native toolchain records"
+GIX_URL="$remote" GIX_BRANCH=gix-test TAR_URL="$remote" TAR_BRANCH=tar-test
+HELIX_URL="$remote" HELIX_BRANCH=helix-test
+select_external_sources all
+[ "${EXTERNAL_REPOS[*]}" = "gix|gix-test|$remote| motor-os-tar|tar-test|$remote| wasmtime|motor-test|$remote|$first" ] ||
+	fail "the test sources are not gix, tar, and the native toolchain's Wasmtime"
+select_external_sources full
+[[ " ${EXTERNAL_REPOS[*]} " = *" helix|helix-test|$remote| "* ]] ||
+	fail "the full gate does not add Helix"
+
+# The toolchain build builds every program that the images and the archive take
+# from outside this repository; this checkout has no recipe for any of them.
+for recipe in build_lua build_quickjs build_helix build_rlc build_sed build_javy \
+	build_wasmtime build_ripgrep build_tar build_external_sources; do
+	! declare -F "$recipe" > /dev/null || fail "this checkout builds an external program: $recipe"
 done
-[ ! -e "$HELIX_IMG/user/lib/helix/runtime/grammars" ] ||
-	fail "grammar sources were staged"
-
-eval "$saved_validator"
-elf_tools="$temporary/elf-tools"
-mkdir -p "$elf_tools"
-ln -s "$(command -v readelf)" "$elf_tools/llvm-readelf"
-ln -s "$(command -v nm)" "$elf_tools/llvm-nm"
-ln -s "$(command -v strip)" "$elf_tools/llvm-strip"
-LLVM_TOOLS="$elf_tools"
-printf 'int main(void) { return 0; }\n' > "$temporary/static.c"
-cc -fPIE -ffreestanding -c "$temporary/static.c" -o "$temporary/static.o"
-cc -nostdlib -static-pie -Wl,-e,main "$temporary/static.o" -o "$temporary/static-pie"
-validate_helix_elf "$temporary/static-pie"
-cc -fPIE -pie "$temporary/static.c" -o "$temporary/dynamic-pie"
-if (validate_helix_elf "$temporary/dynamic-pie") 2>/dev/null; then
-	fail "ELF validation accepted a dynamic library dependency"
-fi
-printf '_Thread_local int value; int main(void) { return value; }\n' > \
-	"$temporary/tls.c"
-cc -fPIE -ffreestanding -c "$temporary/tls.c" -o "$temporary/tls.o"
-cc -nostdlib -static-pie -Wl,-e,main "$temporary/tls.o" -o "$temporary/tls-pie"
-if (validate_helix_elf "$temporary/tls-pie") 2>/dev/null; then
-	fail "ELF validation accepted a TLS segment"
-fi
-
-case "$(declare -f build_helix)" in
-	*'fetch --locked'*'CARGO_TARGET_X86_64_UNKNOWN_MOTOR_LINKER="$SYSROOT/bin/motor-clang"'*\
-*'build --target "$TARGET" --release --locked'*'--offline -p helix-term --bin hx'*) ;;
-	*) fail "Helix build is not an explicit fetch followed by an offline locked build" ;;
-esac
-# QuickJS-NG is the pinned upstream tag plus a checked patch on a fresh copy.
-[ -f "$QUICKJS_PATCH" ] || fail "QuickJS patch is missing: $QUICKJS_PATCH"
+# The Test262 runner is compiled against QuickJS-NG as the toolchain build
+# makes it: the release and patch that the toolchain repository names, on a
+# fresh copy of the checked tag.
+[ "$QUICKJS_PATCH" = "$TOOLCHAIN_SOURCE/patches/quickjs-$QUICKJS_VER-motor.patch" ] &&
+	[ -f "$QUICKJS_PATCH" ] || fail "QuickJS patch is missing: $QUICKJS_PATCH"
+[[ "$QUICKJS_REV" =~ ^[0-9a-f]{40}$ ]] || fail "the toolchain repository names no QuickJS commit"
 case "$(declare -f fetch_quickjs)" in
 	*'"$QUICKJS_REV"'*'status --porcelain'*) ;;
 	*) fail "QuickJS checkout is not checked against its pinned commit and cleanliness" ;;
 esac
-case "$(declare -f build_quickjs)" in
-	*'fetch_quickjs'*'git apply --check "$QUICKJS_PATCH"'*'git apply "$QUICKJS_PATCH"'*) ;;
-	*) fail "QuickJS is not built from the checked tag with its checked patch" ;;
+case "$(declare -f prepare_quickjs_test_source)" in
+	*'fetch_quickjs'*'git apply --check "$QUICKJS_PATCH"'*'git apply "$QUICKJS_PATCH"'*'test262-revision'*) ;;
+	*) fail "the Test262 runner source is not the checked tag with its checked patch" ;;
 esac
-# The native toolchain is unpacked from its archive before the external sources
-# are built, so a bad archive fails the build early; the images take both.
+# The sources are fetched and their lockfiles checked before any input is built.
 case "$(declare -f main)" in
-	*'unpack_native_toolchain'*'build_external_sources'*'build_images'*) ;;
-	*) fail "the images are not built after the native toolchain and the external sources" ;;
-esac
-sources="$(
-	build_external_source() { echo "$1"; }
-	ensure_wasm_guest_toolchain() { :; }
-	ensure_wasi_sdk() { :; }
-	build_external_sources
-)"
-[ "$sources" = $'lua\nquickjs\nhelix\nrlc\nsed\njavy\nwasmtime\nripgrep\ntar' ] ||
-	fail 'the image build does not include all external sources'
-case "$(declare -f select_external_sources)" in
-	*'"sed:$SED_BRANCH"'*) ;;
-	*) fail "sed does not follow its fork branch" ;;
-esac
-case "$(declare -f build_sed)" in
-	*'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1'*'build --target "$TARGET" --release --locked'*\
-*'"$SED_IMG/user/bin/dev/sed"'*) ;;
-	*) fail "sed is not a single-codegen-unit locked release build staged as /user/bin/dev/sed" ;;
-esac
-case "$(declare -f select_external_sources)" in
-	*'"motor-os-tar:$MOTOR_OS_TAR_BRANCH"'*) ;;
-	*) fail "motor-os-tar does not follow its fork branch" ;;
-esac
-case "$(declare -f build_tar)" in
-	*'build --target "$TARGET" --release --locked'*'for tool in tar zstd'*\
-*'"$TAR_IMG/user/bin/$tool"'*) ;;
-	*) fail "tar and zstd are not locked release builds staged in /user/bin" ;;
+	*'select_external_sources'*'prepare_external_sources'*'check_external_lockfiles'*'build_test_inputs'*) ;;
+	*) fail "the test inputs are not built after the sources are prepared and checked" ;;
 esac
 
-# Every run builds each external source into an empty overlay, and a build
-# that stages nothing fails.
-builds=0
-overlay="$ASSEMBLY_IMAGE_ROOT/external-test"
-build_test_source() {
-	builds=$((builds + 1))
-	mkdir -p "$overlay/bin"
-	printf '%s' "$builds" > "$overlay/bin/tool"
-	chmod 755 "$overlay/bin/tool"
-}
-build_external_source test "$overlay" bin/tool build_test_source
-: > "$overlay/stale"
-build_external_source test "$overlay" bin/tool build_test_source
-[ "$builds" -eq 2 ] || fail "an unchanged external source was not built again"
-[ ! -e "$overlay/stale" ] || fail "an external source was staged over its previous overlay"
-build_nothing() { :; }
-if (build_external_source test "$overlay" bin/tool build_nothing) 2>/dev/null; then
-	fail "an external source build that staged nothing was accepted"
-fi
-
-# Javy and Wasmtime build with the selected toolchain, which their provenance
-# records.
-case "$(declare -f build_development_sources)" in
-	*'build_external_source javy'*'build_external_source wasmtime'*) ;;
-	*) fail "Javy/Wasmi and Wasmtime are not both external sources" ;;
-esac
+# The Javy and Wasmtime test inputs are built with the selected toolchain.
 javy_root="$temporary/javy"
 javy_log="$javy_root/toolchains.log"
-mkdir -p "$javy_root/external-sources/javy" "$javy_root/external-sources/wasmtime"
-for tool in javy wasmtime; do
-	cat > "$javy_root/external-sources/$tool/motor-build.sh" <<'EOF'
-#!/usr/bin/env bash
-printf 'build %s %s\n' "$RUSTUP_TOOLCHAIN" "$*" >> "$JAVY_TOOLCHAIN_LOG"
-EOF
-	chmod +x "$javy_root/external-sources/$tool/motor-build.sh"
-done
+mkdir -p "$javy_root/external-sources/wasmtime"
 for selection in first-probe second-probe; do
 	(
 		export RUSTUP_TOOLCHAIN="$selection" JAVY_TOOLCHAIN_LOG="$javy_log"
 		EXTERNAL_SOURCES="$javy_root/external-sources"
 		SYSROOT="$javy_root/sysroot"
 		ASSEMBLY_BUILD_ROOT="$javy_root/build"
-		JAVY_IMG="$javy_root/images/javy" JAVY_TESTS="$javy_root/tests/javy"
-		WASMTIME_IMG="$javy_root/images/wasmtime" WASMTIME_TESTS="$javy_root/tests/wasmtime"
+		JAVY_TESTS="$javy_root/tests/javy" WASMTIME_TESTS="$javy_root/tests/wasmtime"
 		JAVY_PLUGIN_SHA=plugin JAVY_TYPESCRIPT_SHA=typescript
-		javy_source_manifest() { echo manifest; }
-		wasmtime_source_manifest() { echo manifest; }
 		javy_download() { : > "$3"; }
 		cargo() {
 			printf 'cargo %s %s %s\n' "$RUSTUP_TOOLCHAIN" "${PWD##*/}" "$*" >> "$JAVY_TOOLCHAIN_LOG"
@@ -770,25 +665,23 @@ for selection in first-probe second-probe; do
 		}
 		gzip() { :; }
 		tar() { :; }
-		install() { :; }
 		sha256sum() { cat > /dev/null; }
 		build_wasmtime_fixtures() { printf 'fixtures %s\n' "$RUSTUP_TOOLCHAIN" >> "$JAVY_TOOLCHAIN_LOG"; }
 		javy_linux_reference() { :; }
 		build_javy_test_plugins() { :; }
-		build_javy
-		build_wasmtime
-	) < /dev/null > /dev/null 2>&1 || fail "the Javy or Wasmtime build failed with selection $selection"
+		build_javy_tests
+		build_wasmtime_tests
+	) < /dev/null > /dev/null 2>&1 || fail "the Javy or Wasmtime test inputs failed with selection $selection"
 done
 expected=""
 for selection in first-probe second-probe; do
 	expected+="cargo $selection ${PWD##*/} run --locked --offline --manifest-path $MOTOR/src/sys/tests/javy-smoke/Cargo.toml --bin prepare-inputs -- $javy_root/build/javy-inputs/source"$'\n'
-	expected+="cargo $selection javy fetch --locked"$'\n'"build $selection "$'\n'
 	expected+="cargo $selection wasmtime fetch --locked"$'\n'
 	expected+="cargo $selection wasmtime fetch --locked --manifest-path motor-tests/Cargo.toml"$'\n'
-	expected+="build $selection all"$'\n'"fixtures $selection"$'\n'
+	expected+="fixtures $selection"$'\n'
 done
 [ "$(cat "$javy_log")"$'\n' = "$expected" ] ||
-	fail "Javy and Wasmtime did not fetch and build with the selected toolchain"
+	fail "the Javy and Wasmtime test inputs did not fetch and build with the selected toolchain"
 # The normal host CLI compiler uses the selected toolchain; guest programs use the
 # pinned upstream one with wasm32 targets, which the Motor toolchain lacks.
 case "$(declare -f build_wasmtime_fixtures)" in
@@ -796,10 +689,9 @@ case "$(declare -f build_wasmtime_fixtures)" in
 *'--target wasm32-wasip2 -p test-programs --features motor'*) ;;
 	*) fail "the Wasmtime fixtures are not built with the expected toolchains" ;;
 esac
-case "$(declare -f build_development_sources)" in
-	*'ensure_wasm_guest_toolchain'*'ensure_wasi_sdk'*'build_external_source javy'*\
-*'build_external_source wasmtime'*) ;;
-	*) fail "the guest toolchain and wasi-sdk are not provided before Javy and Wasmtime" ;;
+case "$(declare -f build_test_inputs)" in
+	*'ensure_wasm_guest_toolchain'*'ensure_wasi_sdk'*'build_javy_tests'*'build_wasmtime_tests'*) ;;
+	*) fail "the guest toolchain and wasi-sdk are not provided before the Javy and Wasmtime test inputs" ;;
 esac
 # javy-smoke's test plugins are guests too, and their QuickJS C code is built
 # with the pinned wasi-sdk, checked before it is unpacked.
@@ -812,40 +704,6 @@ case "$(declare -f ensure_wasi_sdk)" in
 	*'"$WASI_SDK_SHA"'*'sha256sum -c'*'tar -xzf'*) ;;
 	*) fail "wasi-sdk is not checked before it is unpacked" ;;
 esac
-javy_manifest() (
-	RUSTUP_TOOLCHAIN="$1"
-	local selected="$1" reported="${2:-$1}"
-	rustc() {
-		if [ "$RUSTUP_TOOLCHAIN" = "$selected" ]; then
-			printf 'rustc for %s\n' "$reported"
-		else
-			printf 'rustc for %s\n' "$RUSTUP_TOOLCHAIN"
-		fi
-	}
-	JAVY_SOURCES=()
-	JAVY_PLUGIN_SHA=plugin
-	JAVY_TYPESCRIPT_SHA=typescript
-	javy_source_manifest
-)
-first_manifest="$(javy_manifest first-probe)"
-second_manifest="$(javy_manifest second-probe)"
-case "$second_manifest" in
-	*'rustc=rustc for second-probe'*) ;;
-	*) fail "the Javy manifest does not name the selected toolchain" ;;
-esac
-[ "$(javy_manifest "$temporary/compiler build" second-probe)" = "$second_manifest" ] ||
-	fail "selecting the same compiler by path changes the shipped provenance"
-# The Linux reference digests come from the pinned Linux Javy and the fixtures
-# javy-smoke compiles, so the Javy provenance names each.
-case "$first_manifest" in
-	*'javy-smoke/src/inputs.rs'*"javy-linux=$JAVY_LINUX_SHA"*) ;;
-	*) fail "the Javy manifest does not name the Linux reference inputs" ;;
-esac
-case "$first_manifest" in
-	*'javy-smoke/src/inputs.rs'*'guest-toolchain=rustc for '"$WASM_GUEST_TOOLCHAIN"*\
-*"wasi-sdk=$WASI_SDK_SHA"*) ;;
-	*) fail "the Javy manifest does not name the test plugin inputs" ;;
-esac
 
 host_wasmtime_fetch
 echo "test-external-sources PASS"
@@ -853,7 +711,7 @@ echo "test-external-sources PASS"
 )
 
 host_toolchain_archive() (
-# Offline contracts for collecting and repackaging native development payloads.
+# Offline contracts for collecting this checkout's payloads and repackaging a release with them.
 set -euo pipefail
 ROOT="$ROOT_DIR"
 source "$ROOT/src/build-scripts/toolchain-overlays.sh"
@@ -863,7 +721,7 @@ fail() { echo "test-toolchain-archive: $*" >&2; exit 1; }
 defaults="$WORK/repo/img_files/motor-toolchain"
 mkdir -p "$defaults/user/bin/dev" "$defaults/user/lib/www" \
     "$defaults/user/cfg/cargo" "$defaults/none/cfg" "$WORK/bin"
-for command in lorry gix mdbg imager; do
+for command in lorry mdbg imager; do
     printf '%s\n' "$command" > "$WORK/bin/$command"
 done
 printf 'launcher\n' > "$defaults/user/bin/dev/www"
@@ -872,13 +730,24 @@ printf 'Cargo defaults\n' > "$defaults/user/cfg/cargo/config.toml"
 printf 'user PATH\n' > "$defaults/user/cfg/profile"
 printf 'SSH PATH\n' > "$defaults/user/cfg/sshd.toml"
 printf 'None defaults\n' > "$defaults/none/cfg/lorry.toml"
-for overlay in "${MOTOR_TOOLCHAIN_OVERLAYS[@]}"; do
-    [ "$overlay" != motor ] || continue
-    mkdir -p "$WORK/assembly/$overlay/user/lib/$overlay"
-    printf '%s\n' "$overlay" > "$WORK/assembly/$overlay/user/lib/$overlay/payload"
-done
-toolchain_collect_overlays "$WORK/repo" "$WORK/bin" "$WORK/assembly" \
+# The release supplies gix; this checkout's Lorry replaces the release's.
+release="$WORK/release"
+mkdir -p "$release/motor/user/bin/dev"
+printf 'release gix\n' > "$release/motor/user/bin/dev/gix"
+printf 'release Lorry\n' > "$release/motor/user/bin/dev/lorry"
+chmod 755 "$release/motor/user/bin/dev/gix"
+toolchain_collect_overlays "$WORK/repo" "$WORK/bin" "$release" \
     "$WORK/bin/imager" "$WORK/current"
+cmp "$release/motor/user/bin/dev/gix" "$WORK/current/motor/user/bin/dev/gix" ||
+    fail 'the release gix was not kept'
+cmp "$WORK/bin/lorry" "$WORK/current/motor/user/bin/dev/lorry" ||
+    fail 'the checkout Lorry did not replace the release one'
+rm "$release/motor/user/bin/dev/gix"
+if (toolchain_collect_overlays "$WORK/repo" "$WORK/bin" "$release" \
+    "$WORK/bin/imager" "$WORK/rejected") 2> "$WORK/error"; then
+    fail 'collected a motor overlay without the release gix'
+fi
+grep -q 'the release lacks gix' "$WORK/error" || fail 'wrong missing-program diagnostic'
 for path in user/bin/dev/lorry user/bin/dev/gix user/bin/dev/mdbg user/bin/dev/www \
     user/lib/www/index.html user/lib/imager/imager user/cfg/cargo/config.toml \
     none/cfg/lorry.toml; do
@@ -893,9 +762,14 @@ toolchain_source="${MOTOR_TOOLCHAIN_SOURCE:-$ROOT/../motor-os-toolchain}"
 package_script="$toolchain_source/lib/toolchain-package.sh"
 images="$WORK/current"
 mkdir -p "$images/libc/system/cfg/libc" "$WORK/host/bin" "$WORK/host/lib"
+for overlay in helix rlc sed lua quickjs javy wasmtime; do
+    mkdir -p "$images/$overlay/user/lib/$overlay"
+    printf '%s\n' "$overlay" > "$images/$overlay/user/lib/$overlay/payload"
+done
 for path in llvm/user/lib/llvm/bin/llvm rustc/user/lib/rust/bin/rustc \
     rustc/user/lib/rust/bin/rustfmt rustc/user/lib/rust/bin/clippy-driver \
     rust-analyzer/user/lib/rust/bin/rust-analyzer helix/user/lib/helix/hx \
+    rg/user/bin/rg tar/user/bin/tar tar/user/bin/zstd \
     rlc/user/bin/dev/rlc sed/user/bin/dev/sed lua/user/bin/dev/lua quickjs/user/bin/dev/qjs \
     quickjs/user/bin/dev/qjsc javy/user/bin/dev/javy javy/user/bin/dev/wasmi \
     wasmtime/user/bin/dev/wasmtime wasmtime/user/bin/dev/wasmtime-rt; do
@@ -910,8 +784,14 @@ printf '/system/bin/linker64\0' >> "$images/llvm/user/lib/llvm/bin/llvm"
 name=x86_64-unknown-motor-1.99.1-3
 package="motor-toolchain-$name"
 cp -a "$images" "$WORK/expected-images"
-bash "$package_script" "$(command -v tar)" "$WORK/output" "$name" "$images" "$WORK/host"
+bash "$package_script" "$WORK/output" "$name" "$images" "$WORK/host"
 (cd "$WORK/output" && sha256sum -c "$package.tar.zst.sha256" "$package-x86_64-linux.tar.zst.sha256")
+# Motor OS's tar writes the same: no times or owners, and modes reduced to
+# executable or not.
+TZ=UTC0 tar -tvf "$WORK/output/$package.tar.zst" > "$WORK/listing"
+if grep -v -E '^(drwxr-xr-x|-rwxr-xr-x|-rw-r--r--) 0/0 +[0-9]+ 1970-01-01 00:00 ' "$WORK/listing" | grep -q .; then
+    fail 'the archive records times, owners, or modes that Motor tar would not write'
+fi
 mkdir "$WORK/extracted"
 tar -xaf "$WORK/output/$package.tar.zst" -C "$WORK/extracted"
 tar -xaf "$WORK/output/$package-x86_64-linux.tar.zst" -C "$WORK/extracted"
@@ -942,46 +822,49 @@ fi
     ln -s "$(command -v rustup)" "$CARGO_HOME/bin/rustup"
     PATH="$WORK/install-bin" "$installer" --prefix "$WORK/installed"
     [ "$(rustup run "$name" rustc)" = 'host compiler' ] || fail 'rustup did not run the installed host compiler'
+    [ "$(rustup run x86_64-unknown-motor rustc)" = 'host compiler' ] ||
+        fail 'rustup did not link the installed compiler under the target name'
 )
 
 # A failed validation leaves the previous archive intact.
 before="$(sha256sum "$WORK/output/$package.tar.zst")"
 cp -a "$WORK/extracted/$package/images" "$images"
 chmod 644 "$images/rlc/user/bin/dev/rlc"
-if bash "$package_script" "$(command -v tar)" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
+if bash "$package_script" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
     fail 'packager accepted a non-executable rlc'
 fi
 grep -Fq 'missing executable: rlc/user/bin/dev/rlc' "$WORK/error" || fail 'wrong rlc diagnostic'
 chmod 755 "$images/rlc/user/bin/dev/rlc"
 ln -s payload "$images/quickjs/user/lib/quickjs/link"
-if bash "$package_script" "$(command -v tar)" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
+if bash "$package_script" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
     fail 'packager accepted a symlink'
 fi
 grep -q 'unsupported archive member' "$WORK/error" || fail 'wrong symlink diagnostic'
 [ "$(sha256sum "$WORK/output/$package.tar.zst")" = "$before" ] || fail 'failed packaging changed the archive'
 rm "$images/quickjs/user/lib/quickjs/link"
 printf '/system/bin/sh\0' >> "$images/llvm/user/lib/llvm/bin/llvm"
-if bash "$package_script" "$(command -v tar)" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
+if bash "$package_script" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
     fail 'packager accepted an obsolete compiled shell path'
 fi
 grep -q 'obsolete compiled path' "$WORK/error" || fail 'wrong compiled-path diagnostic'
 cp -a "$WORK/extracted/$package/images/llvm/user/lib/llvm/bin/llvm" "$images/llvm/user/lib/llvm/bin/llvm"
 mkdir "$images/llvm/devtools"
-if bash "$package_script" "$(command -v tar)" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
+if bash "$package_script" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
     fail 'packager accepted the obsolete layout'
 fi
 grep -q 'obsolete image layout' "$WORK/error" || fail 'wrong legacy-layout diagnostic'
 
 # Always repackage, including unchanged payloads, without modifying the release.
+# The selected compiler names the release; rust-toolchain.toml names no version.
 repo="$WORK/repo"
-mkdir -p "$repo/src/build-scripts" "$repo/build/bin" "$repo/build/assembly/build/motor-os-tar-linux/release"
-cp "$ROOT/src/build-scripts/"toolchain-{archive,overlays}.sh "$repo/src/build-scripts/"
+mkdir -p "$repo/src/build-scripts" "$repo/build/bin" "$WORK/compiler"
+cp "$ROOT/src/build-scripts/"toolchain-{archive,overlays,version}.sh "$repo/src/build-scripts/"
 cp -a "$WORK/bin" "$repo/build/bin/release"
-cp -a "$WORK/extracted/$package/images" "$repo/build/assembly/"
-ln -s "$(command -v tar)" "$repo/build/assembly/build/motor-os-tar-linux/release/tar"
-printf '[toolchain]\nchannel = "%s"\n' "$name" > "$repo/rust-toolchain.toml"
+printf '#!/bin/sh\necho "rustc 1.0 (abc123 2026-01-01) (%s)"\n' "$name" > "$WORK/compiler/rustc"
+chmod 755 "$WORK/compiler/rustc"
 repackage() {
-    MOTORH="${1:-$WORK/output}" MOTOR_TOOLCHAIN_SOURCE="$toolchain_source" \
+    PATH="$WORK/compiler:$PATH" MOTORH="${1:-$WORK/output}" \
+        MOTOR_TOOLCHAIN_SOURCE="$toolchain_source" \
         bash "$repo/src/build-scripts/toolchain-archive.sh" release
 }
 original="$WORK/output/$package.tar.zst"
@@ -995,62 +878,52 @@ tar -xOf "$repacked" "$package/images/motor/user/bin/dev/lorry" > "$WORK/lorry"
 cmp "$repo/build/bin/release/lorry" "$WORK/lorry" || fail 'repackaged archive has stale guest bytes'
 tar -xOf "$repacked" "$package/images/motor/user/lib/imager/imager" > "$WORK/imager"
 cmp "$repo/build/bin/release/imager" "$WORK/imager" || fail 'repackaged archive has a stale host imager'
+tar -xOf "$repacked" "$package/images/motor/user/bin/dev/gix" |
+    cmp - "$WORK/extracted/$package/images/motor/user/bin/dev/gix" ||
+    fail 'repackaging replaced the release gix'
+tar -xOf "$repacked" "$package/images/rlc/user/bin/dev/rlc" |
+    cmp - "$WORK/extracted/$package/images/rlc/user/bin/dev/rlc" ||
+    fail 'repackaging changed a program of the release'
 [ "$(sha256sum "$original")" = "$before" ] || fail 'repackaging changed the original release'
 
-# Existing releases predate rlc. The checkout supplies its executable.
+# This checkout builds none of the other programs: a release without one is refused.
 mkdir "$WORK/older"
 tar --exclude="$package/images/rlc" -caf "$WORK/older/$package.tar.zst" -C "$WORK/extracted" "$package"
-repacked="$(repackage "$WORK/older")"
-tar -xOf "$repacked" "$package/images/rlc/user/bin/dev/rlc" |
-    cmp - "$repo/build/assembly/images/rlc/user/bin/dev/rlc" || fail 'repackaged archive lacks the staged rlc'
+if repackage "$WORK/older" > "$WORK/error" 2>&1; then
+    fail 'repackaged a release that lacks rlc'
+fi
+grep -Fq 'missing overlay: rlc' "$WORK/error" || fail 'wrong incomplete-release diagnostic'
 echo 'test-toolchain-archive PASS'
 
 )
 
 host_toolchain_bootstrap() (
-# Offline checks of the release builder's Motor OS checkout and compiler handoff.
+# Offline checks of how the release builder takes Motor OS sources, and of this
+# checkout's diagnostic for a missing host toolchain.
 set -euo pipefail
 ROOT="$ROOT_DIR"
-source "${MOTOR_TOOLCHAIN_SOURCE:-$ROOT/../motor-os-toolchain}/build-toolchain.sh"
+toolchain_source="${MOTOR_TOOLCHAIN_SOURCE:-$ROOT/../motor-os-toolchain}"
+source "$toolchain_source/build-toolchain.sh"
 temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
 fail() { echo "test-toolchain-bootstrap: $*" >&2; exit 1; }
 log() { :; }
 WORK="$temporary/build"
+MOTOR_SOURCE="$WORK/motor-os"
 seed="$temporary/local Motor OS"
-mkdir -p "$seed/src" "$WORK"
+mkdir -p "$seed/src/bin/lorry" "$WORK"
 git init -q -b main "$seed"
-cat > "$seed/src/build-motor-os.sh" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$@" >> "$HANDOFF"
-EOF
-git -C "$seed" add src
+printf 'target\n' > "$seed/.gitignore"
+printf '[package]\nname = "lorry"\n' > "$seed/src/bin/lorry/Cargo.toml"
+git -C "$seed" add .gitignore src
 git -C "$seed" -c user.name=Test -c user.email=test@example.com commit -qm fixture
 MOTOR_OS_REPOSITORY="$seed"
 MOTOR_OS_BRANCH=main
 parse_options
 fetch_motor_source
-[ "$MOTOR_SOURCE" = "$WORK/motor-os" ] || fail 'default checkout is outside the build tree'
 [ "$(git -C "$MOTOR_SOURCE" rev-parse HEAD)" = "$(git -C "$seed" rev-parse HEAD)" ] ||
-    fail 'default checkout did not clone the selected branch'
-
-# A local override uses the actual working tree, preserving uncommitted work.
-printf 'local changes\n' > "$seed/uncommitted"
-parse_options --motor-os "$seed" --dev
-toolchain_fetch_branch() { fail 'local override unexpectedly fetched sources'; }
-fetch_motor_source
-[ "$MOTOR_SOURCE" = "$seed" ] && [ "$DEV" = true ] || fail 'local override was lost'
-[ "$(cat "$seed/uncommitted")" = 'local changes' ] || fail 'local work was changed'
-export HANDOFF="$temporary/handoff"
-TOOLCHAIN_PREFIX="$temporary/new compiler"
-TOOLCHAIN_IMAGES="$temporary/images"
-run_motor_cargo() { printf '%s\n' "$@" >> "$HANDOFF"; }
-build_motor_tools
-printf '%s\n' fetch --locked --manifest-path "$seed/src/sys/tests/javy-smoke/Cargo.toml" \
-    --toolchain-overlays "$TOOLCHAIN_PREFIX" "$TOOLCHAIN_IMAGES" > "$temporary/expected"
-cmp "$temporary/expected" "$HANDOFF" || fail 'wrong dependency fetch or overlay handoff'
-
-if (parse_options --motor-os "$WORK/motor-os") > "$temporary/error" 2>&1; then
+    fail 'default build did not clone the selected branch'
+if (parse_options --motor-os "$MOTOR_SOURCE") > "$temporary/error" 2>&1; then
     fail 'accepted a local checkout that the build would delete'
 fi
 grep -q 'outside the disposable build directory' "$temporary/error" || fail 'wrong checkout diagnostic'
@@ -1058,43 +931,65 @@ if (parse_options --motor-os) > "$temporary/error" 2>&1; then
     fail 'accepted --motor-os without a path'
 fi
 
-# The main checkout selects the compiler by path before running its overlay
-# stage, even though rust-toolchain.toml names an older release. No VM or
-# native archive is required for this mode.
+# A local checkout is copied with its uncommitted work and without ignored
+# build outputs. The builder only reads it.
+printf 'edited\n' >> "$seed/src/bin/lorry/Cargo.toml"
+printf 'new source\n' > "$seed/src/untracked"
+mkdir "$seed/target"
+printf 'build output\n' > "$seed/target/artifact"
+checkout_files() { (cd "$seed" && find . -type f -not -path './.git/*' -exec sha256sum {} + | sort); }
+before="$(checkout_files)"
+rm -rf "$MOTOR_SOURCE"
+parse_options --motor-os "$seed" --dev
+toolchain_fetch_branch() { fail 'local checkout unexpectedly fetched sources'; }
+fetch_motor_source
+[ "$MOTOR_CHECKOUT" = "$seed" ] && [ "$DEV" = true ] || fail 'local checkout option was lost'
+cmp "$seed/src/bin/lorry/Cargo.toml" "$MOTOR_SOURCE/src/bin/lorry/Cargo.toml" &&
+    cmp "$seed/src/untracked" "$MOTOR_SOURCE/src/untracked" || fail 'uncommitted work was not copied'
+[ ! -e "$MOTOR_SOURCE/target" ] && [ ! -e "$MOTOR_SOURCE/.git" ] ||
+    fail 'copied build outputs or Git metadata'
+[ "$(checkout_files)" = "$before" ] || fail 'the local checkout was changed'
+
+# The release builder holds the recipes of the development programs itself.
+if grep -rnE 'build-motor-os|build-scripts|make -C' "$toolchain_source/build-toolchain.sh" \
+    "$toolchain_source/lib"; then
+    fail "the release builder refers to this repository's build scripts"
+fi
+
+# rust-toolchain.toml selects the compiler this checkout builds with; a missing
+# one is reported with how to install or link it.
 (
     source "$ROOT/src/build-motor-os.sh"
     if (
         export RUSTUP_HOME="$temporary/empty-rustup"
-        prepare_external_sources() { fail 'reached external sources without a host toolchain'; }
-        main --javy-only
+        motor_select_toolchain "$MOTOR" "$MOTORH"
     ) > "$temporary/error" 2>&1; then
         fail 'accepted an uninstalled host toolchain'
     fi
-    package="motor-toolchain-$TOOLCHAIN-x86_64-linux"
-    grep -Fq "$package.tar.zst" "$temporary/error" && grep -Fq "$package/install.sh" "$temporary/error" ||
-        fail 'missing host toolchain diagnostic did not name the archive and its installer'
-    selected="$(rustc --print sysroot)"
-    build_toolchain_overlays() {
-        [ "$RUSTUP_TOOLCHAIN" = "$selected" ] || fail 'used the checkout toolchain selector'
-        [ "$(rustc --print sysroot)" = "$selected" ] || fail 'rustup did not use the compiler directory'
-        [ "$SYSROOT" = "$selected/lib/rustlib/x86_64-unknown-motor/sysroot" ] || fail 'wrong C sysroot'
-        [ "$TOOLCHAIN_OVERLAY_OUTPUT" = "$temporary/overlays" ] || fail 'wrong overlay destination'
-        select_external_sources toolchain
-        [ "${#EXTERNAL_REPOS[@]}" -eq 5 ] || fail 'wrong development source set'
-        [[ " ${EXTERNAL_REPOS[*]} " = *' rlc:master '* && " ${EXTERNAL_WORKSPACES[*]} " = *" $RLC "* ]] ||
-            fail 'rlc source or lockfile missing from the toolchain build'
-        case " ${EXTERNAL_REPOS[*]} " in
-            *ripgrep:*|*motor-os-tar:*) fail 'selected unrelated image sources';;
-        esac
-        printf done > "$temporary/built"
-    }
-    NATIVE_ARCHIVE="$temporary/no-native-archive"
-    main --toolchain-overlays "$selected" "$temporary/overlays"
-    [ -f "$temporary/built" ] || fail 'overlay stage was skipped'
-    if (main --javy-only --toolchain-overlays "$selected" "$temporary/overlays") > "$temporary/error" 2>&1; then
-        fail 'accepted incompatible build modes'
+    grep -Fq "'$TOOLCHAIN'" "$temporary/error" && grep -Fq 'x86_64-linux/install.sh' "$temporary/error" &&
+        grep -Fq "rustup toolchain link $TOOLCHAIN" "$temporary/error" ||
+        fail 'missing host toolchain diagnostic did not say how to install or link one'
+    if (main --toolchain-overlays "$temporary" "$temporary/overlays") > "$temporary/error" 2>&1; then
+        fail 'accepted the retired toolchain overlay mode'
     fi
+    # The build takes every external program from the native toolchain: it
+    # fetches no sources and has no recipe for one.
+    for recipe in update_external_source select_external_sources build_ripgrep build_tar build_test_inputs; do
+        ! declare -F "$recipe" > /dev/null || fail "the build script still has $recipe"
+    done
+    case "$(declare -f unpack_native_toolchain)" in
+        *'tar -x'*'toolchain_validate_images'*) ;;
+        *) fail 'the native toolchain is not unpacked with tar and checked for every program' ;;
+    esac
 )
+# Builds and the core gate never use external-sources/; only the full gate
+# fetches into it, and make clean removes it.
+if grep -n 'external-sources' "$ROOT/Makefile" "$ROOT/src/build-motor-os.sh" "$ROOT/src/tests/core-test.sh" \
+    "$ROOT/src/build-scripts/"{build-base,make-driver,toolchain-archive,toolchain-overlays,toolchain-version}.sh; then
+    fail 'a build script or the core gate refers to external-sources/'
+fi
+grep -q 'rm -rf external-sources' "$ROOT/src/build-scripts/clean.sh" ||
+    fail 'make clean does not remove external-sources/'
 echo 'test-toolchain-bootstrap PASS'
 
 )
@@ -1164,7 +1059,7 @@ echo "network async and production feature contracts PASS"
 host_wasmtime_fetch() (
 # Exercise the producer's fetch with an empty cache and a file-only registry.
 set -euo pipefail
-. "$ROOT_DIR/src/build-motor-os.sh"
+. "$ROOT_DIR/src/build-scripts/external-test-inputs.sh"
 temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
 fail() { echo "test-wasmtime-fetch: $*" >&2; exit 1; }
@@ -1175,9 +1070,7 @@ EXTERNAL_SOURCES="$temporary/external-sources"
 SYSROOT="$temporary/sysroot"
 ASSEMBLY_ROOT="$temporary/assembly"
 ASSEMBLY_BUILD_ROOT="$temporary/build"
-WASMTIME_IMG="$temporary/image"
 WASMTIME_TESTS="$temporary/tests"
-wasmtime_source_manifest() { echo fixture; }
 registry="$temporary/registry"
 runtime="$EXTERNAL_SOURCES/wasmtime"
 mkdir -p "$registry/fe/tc" "$temporary/downloads" "$CARGO_HOME" \
@@ -1255,13 +1148,15 @@ chmod +x "$EXTERNAL_SOURCES/wasmtime/motor-build.sh"
 )
 # The registry leaf is still uncached. Separate target walks miss this host
 # dependency below the Motor-only bridge; the producer must fetch it first.
-# Run the real producer fetch and offline build; image staging is unrelated.
-install() { :; }
+# Run the real producer fetch and offline builds: the host compiler builds the
+# root workspace and the policy tests their own.
 sha256sum() { :; }
+log() { :; }
 build_wasmtime_fixtures() {
-	(cd "$runtime" && CARGO_NET_OFFLINE=true ./motor-build.sh tests)
+	(cd "$runtime" && CARGO_NET_OFFLINE=true ./motor-build.sh all &&
+		CARGO_NET_OFFLINE=true ./motor-build.sh tests)
 }
-build_wasmtime
+build_wasmtime_tests
 cmp "$runtime/Cargo.lock" "$temporary/original.lock" || fail "the producer changed the lockfile"
 cmp "$runtime/motor-tests/Cargo.lock" "$temporary/original-tests.lock" ||
 	fail "the producer changed the test lockfile"
@@ -1956,7 +1851,7 @@ host_tool_sizes() (
 )
 
 host_full_toolchain() (
-  local work channel=x86_64-unknown-motor-test
+  local work channel=x86_64-unknown-motor-1.0-test
   unset RUSTC
   work="$(mktemp -d)"
   trap 'rm -r -- "$work"' EXIT
@@ -1969,7 +1864,6 @@ host_full_toolchain() (
   mkdir -p "$ROOT_DIR" "$MOTORH" "${clang%/*}" "${lld%/*}" "$installed/$rustlib/lib" \
     "$installed/$rustlib/sysroot/${crt%/*}" "$images/llvm/${crt%/*}" \
     "$images/rustc/user/lib/rust/$rustlib/lib" "$images/motor/user/bin/dev"
-  printf '[toolchain]\nchannel = "%s"\n' "$channel" > "$ROOT_DIR/rust-toolchain.toml"
   rustc() {
     case "$*" in
       '--print sysroot') echo "$installed" ;;

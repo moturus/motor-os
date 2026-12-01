@@ -1,10 +1,11 @@
 # Building Motor OS
 
 Motor OS is cross-compiled on Linux. The supported build entry point has been
-tested on Ubuntu 24.04 and 26.04. It needs the Motor OS toolchain that
-`rust-toolchain.toml` names, `x86_64-unknown-motor-1.99.1-3`, as two archives
-from [motor-os-toolchain](https://github.com/moturus/motor-os-toolchain): its
-release, or a build of that repository.
+tested on Ubuntu 24.04 and 26.04. It needs a Motor OS toolchain, such as
+`x86_64-unknown-motor-1.99.1-4`, as two archives from
+[motor-os-toolchain](https://github.com/moturus/motor-os-toolchain): its
+release, or a build of that repository. `rust-toolchain.toml` names no
+version: it selects the Motor toolchain that was installed last.
 
 First build the toolchain, which clones its own Motor OS checkout. On
 Ubuntu 24.04 or 26.04, create the development root and clone the toolchain
@@ -28,18 +29,19 @@ Motor OS toolchain. It writes these files into its parent directory,
 `motor-dev`, where the commands above leave you:
 
 ```text
-motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux.tar.zst.sha256
-motor-toolchain-x86_64-unknown-motor-1.99.1-3.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-3.tar.zst.sha256
+motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst.sha256
+motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst.sha256
 ```
 
 Each toolchain build starts from scratch, replaces archives of the same name,
-and removes its `build/` directory after success. `--motor-os PATH` uses an
-existing Motor OS checkout for the development programs instead of cloning it.
+and removes its `build/` directory after success. `--motor-os PATH` copies the
+working tree of an existing Motor OS checkout, including its uncommitted
+changes, instead of cloning it; the checkout is only read.
 See its [build instructions](https://github.com/moturus/motor-os-toolchain#building)
-for details. The resulting toolchain name must match `rust-toolchain.toml`
-in the Motor OS checkout.
+for details. Installing the result makes it the toolchain that the Motor OS
+checkout builds with.
 
 Alternatively, download both archives and their checksum files from a matching
 toolchain release into `motor-dev`, then enter that directory. GNU tar needs
@@ -60,22 +62,24 @@ If rustup was installed by `--provision`, load it into your current shell with
 verify both archives, install the host toolchain, and build Motor OS:
 
 ```sh
-sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux.tar.zst.sha256
-sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-3.tar.zst.sha256
+sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst.sha256
+sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst.sha256
 git clone https://github.com/moturus/motor-os.git
-tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux.tar.zst &&
-  motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux/install.sh &&
-  rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux &&
+tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst &&
+  motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux/install.sh &&
+  rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux &&
   cd motor-os &&
   src/build-motor-os.sh
 ```
 
 `install.sh` installs the Linux-host toolchain and links it into rustup; the
-native archive, `motor-toolchain-x86_64-unknown-motor-1.99.1-3.tar.zst`, stays
+native archive, `motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst`, stays
 in the development root ([toolchain.md](toolchain.md)). The script installs
-missing host packages and rustup, configures the VM host, builds the external
-sources, and creates the base and standard release images and the native
-toolchain archive.
+missing host packages and rustup, configures the VM host, unpacks the native
+toolchain, and creates the base and standard release images and the native
+toolchain archive with this checkout's Lorry, mdbg, imager, and
+documentation. Everything else comes with the toolchain: ripgrep, tar, and
+zstd in the standard image, and the other development programs.
 Package installation and VM networking setup use `sudo`, and both run at the
 very start, so the rest of the build can be left unattended; the external
 sources and dependencies come from the network. If the build is interrupted or
@@ -91,23 +95,20 @@ cargo fmt --manifest-path src/sys/Cargo.toml --all --check
 ```
 
 The build reads the native archive from the parent of the Motor OS checkout
-(the development root) and writes nothing there. Everything it fetches or
-builds stays in the checkout, in directories Git ignores:
+(the development root) and writes nothing there. Everything it builds stays in
+the checkout, in directories Git ignores. It fetches no sources; the full test
+gate fetches the ones its tests need:
 
 ```text
-external-sources/
-    ripgrep/ helix/ rlc/ sed/ motor-os-tar/
-                 checkouts that follow a branch
-    javy/ wasmtime/
-                 the Javy/Wasmi and Wasmtime fork checkouts, at their revisions
-    lua-<version>/
-                 the Lua release
-    wasi-sdk-24.0-x86_64-linux/
-                 pinned wasi-sdk for the QuickJS code of the Javy test plugins
-build/assembly/  the image overlays of the native toolchain and of the
-                 external sources, and the external sources' build trees
+build/assembly/  the unpacked native toolchain: the image overlays of the
+                 standard image's programs, the compilers, and the
+                 development programs; the full gate adds its test inputs
 build/obj/       the Motor OS build trees
 vm_images/       the images
+external-sources/
+                 only after src/tests/full-test.sh: sources that the tests of
+                 the toolchain's programs need (gix, motor-os-tar, wasmtime,
+                 quickjs-<version>, the wasi-sdk, and helix with --full)
 ```
 
 If the native archive lives elsewhere, set its directory explicitly:
@@ -117,29 +118,33 @@ export MOTORH=/absolute/path/to/motor-dev
 src/build-motor-os.sh
 ```
 
-The build exports the selected name as `RUSTUP_TOOLCHAIN`, so external
+The gate exports the selected name as `RUSTUP_TOOLCHAIN`, so external
 sources that carry their own selectors use the same Motor OS toolchain.
 It checks the external workspaces' lockfiles before compiling; failures
 are collected in `build/external-lockfiles.log`. Update a stale lockfile in
-its owning repository; the build does not repair it. See the
-[external-source guide](build-motor-os.md#external-sources).
+its owning repository; the gate does not repair it. See the
+[external-source guide](build-motor-os.md#external-sources-of-the-tests).
 
-Every run of `src/build-motor-os.sh` builds all external sources again, which
-Cargo keeps incremental. After installing a different or rebuilt toolchain,
+Every run of `src/build-motor-os.sh` unpacks the native toolchain and builds
+the images again, which Cargo keeps incremental. After installing a different or rebuilt toolchain,
 run `make clean` first. It removes build artifacts, including the assembly,
-images, and downloaded releases, while keeping external Git checkouts. There
+the images, and `external-sources/`. There
 are no toolchain or assembly content keys to isolate old objects. Follow the
 [toolchain update procedure](toolchain.md#7-changing-the-toolchain), including
 its validation gates, for either a new version or a replacement `-dev` build.
 
-With a built assembly, rebuild Javy, Wasmtime, and the toolchain archive with:
+With a built assembly, rebuild the toolchain archive with this checkout's
+payloads, and the tests' external sources and inputs, with:
 
 ```sh
-src/build-motor-os.sh --javy-only --wasmtime-only
 make toolchain-archive BUILD=release -j"$(nproc)"
+src/build-scripts/external-test-inputs.sh
 ```
 
-The archive installs `/user/bin/dev/javy`, `/user/bin/dev/wasmi`, the full
+The second command is what `src/tests/full-test.sh` runs before its tests.
+
+Javy, Wasmi, and Wasmtime themselves come from the toolchain release, which
+builds them. The archive installs `/user/bin/dev/javy`, `/user/bin/dev/wasmi`, the full
 `/user/bin/dev/wasmtime` and runtime-only `/user/bin/dev/wasmtime-rt`, with Javy's
 default plugin at
 `/user/lib/javy/plugins/default.wasm` and build provenance under
@@ -161,11 +166,13 @@ MOTOR_OS_CAPS=0 /user/bin/dev/wasmi /none/tmp/hello.wasm
 MOTOR_OS_CAPS=0 /user/bin/dev/wasmtime run /none/tmp/hello.wasm
 ```
 
-Javy and Wasmtime follow published `moturus` branches and record resolved
-revisions, the toolchain, native library content, and input digests in
+Javy and Wasmtime follow published `moturus` branches and record the built
+revisions and the toolchain in
 `/user/lib/javy/sources.txt` and `/user/lib/wasmtime/sources.txt`. Their test
-inputs are staged outside the images, in the assembly's `tests/javy` and
-`tests/wasmtime`, and uploaded by the tests; the Wasmtime fixtures and two
+inputs are built here, staged outside the images, in the assembly's
+`tests/javy` and `tests/wasmtime`, and uploaded by the tests. The Wasmtime
+fixtures are compiled from the fork revision that the installed Wasmtime
+records; they and two
 custom Javy plugins are built with a pinned upstream Rust that has the
 `wasm32-wasip1`/`wasm32-wasip2` targets, the plugins' QuickJS code with the
 pinned wasi-sdk. Build-time downloads are
@@ -197,8 +204,8 @@ with `svc:256:` to a disposable image copy. The client
 checks their None role and sys-init parent, serves requests, and shuts them
 down. These service checks also run at 256 MiB.
 
-For the external sources, the build stages, and their outputs, see
-[Building Motor OS with its external sources](build-motor-os.md); for how the
+For the build stages, their outputs, and the tests' external sources, see
+[Building Motor OS](build-motor-os.md); for how the
 toolchain is installed, selected, and changed, see [toolchain.md](toolchain.md).
 The C/C++ and Rust toolchains on Linux and on Motor OS are described in
 [build-llvm.md](build-llvm.md) and [build-rustc.md](build-rustc.md). Which

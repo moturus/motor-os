@@ -68,12 +68,21 @@ mkdir -p "$staging/build/crossterm-host"
 mkdir "$staging/build/crossterm-host/source"
 tar -C "$crossterm" --exclude=./target --exclude=./.lorry -cf - . |
   tar -xf - -C "$staging/build/crossterm-host/source"
-if [ "$full" = 1 ]; then
-  helix="$ROOT_DIR/external-sources/helix"
-  [ -f "$helix/Cargo.toml" ] || { echo 'missing pinned Helix checkout' >&2; exit 1; }
-  mkdir -p "$staging/external-sources/helix"
-  git -C "$helix" archive HEAD | tar -xf - -C "$staging/external-sources/helix"
-fi
+# The gate tests gix, and tar with zstd, from their own repositories, and
+# --full builds Helix: the committed trees of the checkouts that
+# src/tests/full-test.sh fetched. The core gate uses none of them.
+external=()
+[ "$core" = 1 ] || external=(gix motor-os-tar)
+[ "$full" = 0 ] || external+=(helix)
+for name in "${external[@]}"; do
+  checkout="$ROOT_DIR/external-sources/$name"
+  [ -f "$checkout/Cargo.toml" ] || {
+    echo "native-test-inputs: external source $name is missing; src/tests/full-test.sh fetches it" >&2
+    exit 1
+  }
+  mkdir -p "$staging/external-sources/$name"
+  git -C "$checkout" archive HEAD | tar -xf - -C "$staging/external-sources/$name"
+done
 
 # Preserve only prepared Git objects when replacing the snapshot. Each fetch
 # verifies their provenance against the current lockfile before using them.
@@ -129,18 +138,18 @@ while IFS= read -r manifest; do
   fi
 done < "$inputs/workspaces"
 printf '%s\n' "$fetch_key" > "$inputs/fetch-key"
-if [ "$full" = 1 ]; then
-  tar -C "$source_tree" -cf "$inputs/helix-source.tar" external-sources/helix
+if [ "${#external[@]}" -ne 0 ]; then
+  tar -C "$source_tree" -cf "$inputs/external-sources.tar" external-sources
 fi
 
 if [ "$release" = 1 ] && [ "$core" = 0 ]; then
-  checkout="$ROOT_DIR/external-sources/quickjs-0.18.0"
-  quickjs="$ROOT_DIR/build/assembly/build/quickjs/src"
-  [ -f "$quickjs/run-test262.c" ] && [ -d "$checkout/.git" ] || {
-    echo 'native-test-inputs: build QuickJS before preparing Test262' >&2; exit 1;
+  # src/build-motor-os.sh prepares QuickJS-NG as the native toolchain builds
+  # it, and records the Test262 revision that release pins.
+  quickjs="$ROOT_DIR/build/assembly/build/quickjs"
+  [ -f "$quickjs/src/run-test262.c" ] && [ -s "$quickjs/test262-revision" ] || {
+    echo 'native-test-inputs: run src/build-motor-os.sh to prepare the QuickJS Test262 source' >&2; exit 1;
   }
-  revision="$(git -C "$checkout" ls-tree HEAD test262 | awk '$2 == "commit" { print $3 }')"
-  [ -n "$revision" ] || { echo 'QuickJS pins no Test262 revision' >&2; exit 1; }
+  revision="$(cat "$quickjs/test262-revision")"
   corpus="$ROOT_DIR/external-sources/test262-$revision"
   if [ ! -e "$corpus" ]; then
     git init --quiet "$corpus.part"
@@ -152,7 +161,7 @@ if [ "$release" = 1 ] && [ "$core" = 0 ]; then
     [ -z "$(git -C "$corpus" status --porcelain)" ] || {
     echo "Test262 checkout differs from $revision" >&2; exit 1;
   }
-  (cd "$quickjs" && tar --format=gnu -cf "$inputs/quickjs-source.tar" \
+  (cd "$quickjs/src" && tar --format=gnu -cf "$inputs/quickjs-source.tar" \
     run-test262.c test262.conf test262_errors.txt ./*.h)
   tar --format=gnu -C "$corpus" --transform 's,^,test262/,' -cf - harness test |
     zstd -q -f -o "$inputs/quickjs-test262.tar.zst"

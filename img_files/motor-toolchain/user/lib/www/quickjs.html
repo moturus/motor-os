@@ -491,10 +491,11 @@ Test262 run below take about 3.5 minutes on 4 vCPUs, against 35 seconds on a Lin
 host.</p>
 
 <h2>How it is built and tested</h2>
-<p>There is no QuickJS fork. The Motor OS build fetches the upstream
-<code>v0.18.0</code> tag, applies a small patch from the repository, and compiles it
-with the Motor OS Clang and mlibc. It builds and caches a host <code>qjsc</code>
-from the pinned revision to regenerate the patched REPL bytecode.</p>
+<p>There is no QuickJS fork. The toolchain build fetches the upstream
+<code>v0.18.0</code> tag, applies a small patch from the toolchain repository, and
+compiles it with the new Motor OS Clang and mlibc. It builds a host <code>qjsc</code>
+from the pinned revision to regenerate the patched REPL bytecode. The Motor OS
+repository's full test gate prepares the same patched source for the Test262 run.</p>
 <ul>
   <li>The native Cargo harness in <code>src/sys/tests/toolchain</code> runs through
   <code>full-native-test.sh</code>. It covers the language and modules, <code>qjsc</code> and standalone builds,

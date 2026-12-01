@@ -68,10 +68,10 @@ user: user-base kibim httpd httpd-axum ssh wg curl
 .PHONY: strobe sys-io sys-init sys-tty dns-resolver
 .PHONY: sysbox systest mio-test tokio-tests crossterm-smoke
 .PHONY: rush kibim red rmux russhd ssh httpd httpd-axum
-.PHONY: gix lorry curl wg wg-self-test
+.PHONY: lorry curl wg wg-self-test
 .PHONY: mdbg rnetbench crossbench
 .PHONY: clean clippy
-.PHONY: toolchain-payloads toolchain-tar toolchain-archive
+.PHONY: toolchain-payloads toolchain-archive
 
 mbr.bin:
 	mkdir -p $(BIN_DIR)
@@ -232,16 +232,6 @@ lorry:
 		CARGO_TARGET_DIR="$(OBJ_DIR)/lorry" $(DO_BUILD)
 	strip -o "$(BIN_DIR)/lorry" "$(OBJ_DIR)/lorry/$(SUB_DIR)/lorry"
 
-gix:
-	mkdir -p $(BIN_DIR)
-	cd src/bin/gix && \
-		cargo fetch --locked && \
-		CARGO_TARGET_X86_64_UNKNOWN_MOTOR_LINKER="$(MOTOR_SYSROOT)/bin/motor-clang" \
-		CARGO_TARGET_DIR="$(OBJ_DIR)/gix" $(DO_BUILD) --locked --offline
-	src/build-scripts/validate-native-elf.sh "$(OBJ_DIR)/gix/$(SUB_DIR)/gix"
-	strip -o "$(BIN_DIR)/gix" "$(OBJ_DIR)/gix/$(SUB_DIR)/gix"
-	src/build-scripts/validate-native-elf.sh "$(BIN_DIR)/gix"
-
 # ring's Git checkout generates packaged assembly on the Linux host. Curl is
 # therefore cross-built by Cargo and is not part of the native Lorry surface.
 curl:
@@ -267,22 +257,18 @@ endef
 BUILD_IMAGER = CARGO_TARGET_DIR="$(IMAGER_TARGET_DIR)" cargo rustc $(CARGO_RELEASE) \
 	--bin imager -- -C target-feature=+crt-static -A linker-messages
 
-# External development overlays are staged by src/build-motor-os.sh. Rebuild
-# this checkout's payloads without rebuilding either compiler or booting a VM.
-toolchain-payloads: lorry gix mdbg
+# The native archive takes every other program from the release. Rebuild this
+# checkout's payloads without rebuilding either compiler or booting a VM.
+toolchain-payloads: lorry mdbg
 	mkdir -p "$(BIN_DIR)"
 	cd src/imager && ( flock 9 && $(BUILD_IMAGER) && \
 		install -m 755 $(IMAGER_INSTALL_STRIP) "$(IMAGER_BIN)" "$(BIN_DIR)/imager" ) 9>"$(IMAGER_LOCK)"
 
-toolchain-tar:
-	CARGO_TARGET_DIR="$(ROOT_DIR)/build/assembly/build/motor-os-tar-linux" \
-		cargo build --manifest-path external-sources/motor-os-tar/Cargo.toml \
-		--release --locked --offline --bin tar
-
-toolchain-archive: toolchain-payloads toolchain-tar
+toolchain-archive: toolchain-payloads
 	bash "$(ROOT_DIR)/src/build-scripts/toolchain-archive.sh" "$(IMG_CMD)"
 
-# The standard image adds production networking and user programs to base.
+# The standard image adds production networking and user programs to base, and
+# takes ripgrep, tar, and zstd from the native toolchain in the assembly.
 main.img: boot core sys user
 	mkdir -p "$(ROOT_DIR)/vm_images/$(IMG_CMD)" && \
 	rm -f "$(ROOT_DIR)/vm_images/$(IMG_CMD)/motor-os.qcow2" && \
@@ -335,10 +321,6 @@ clippy: vdso
 	cd src/bin/red && $(DO_CLIPPY)
 	cd src/bin/rmux && $(DO_CLIPPY)
 	cd src/bin/rnetbench && $(DO_CLIPPY)
-	cd src/bin/gix && \
-		cargo fetch --locked && \
-		CARGO_TARGET_X86_64_UNKNOWN_MOTOR_LINKER="$(MOTOR_SYSROOT)/bin/motor-clang" \
-		CARGO_TARGET_DIR="$(OBJ_DIR)/gix" $(DO_CLIPPY) --locked --offline
 	cd src/bin/lorry && $(DO_CLIPPY)
 	cd src/imager && CARGO_TARGET_DIR="$(IMAGER_TARGET_DIR)" cargo clippy $(CARGO_RELEASE)
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# The full and runtime-only Wasmtime tools and their test inputs,
-# sourced by build-motor-os.sh after toolchain selection and after
-# build-javy.sh, whose helpers and inputs it shares.
+# The inputs of wasmtime-smoke, sourced by build-motor-os.sh after toolchain
+# selection and after javy-test-inputs.sh, whose helpers and inputs they
+# share. Wasmtime itself comes from the native toolchain; the fixtures are
+# built from the fork revision that it records.
 
 # Motor variants of upstream p2 socket programs, built from the fork.
 WASMTIME_GUEST_PROGRAMS=(p2_tcp_bind p2_tcp_bind_listen_order p2_tcp_connect
@@ -97,37 +98,18 @@ build_wasmtime_fixtures() {
 		"$out/engine-tests"
 }
 
-wasmtime_source_manifest() {
-	wasm_source_manifest "${WASMTIME_SOURCES[*]}" src/build-scripts/build-wasmtime.sh
-	printf 'guest-toolchain=%s\n' "$(RUSTUP_TOOLCHAIN="$WASM_GUEST_TOOLCHAIN" rustc --version)"
-	printf 'plugin=%s\ntypescript=%s\njavy-linux=%s\n' "$JAVY_PLUGIN_SHA" \
-		"$JAVY_TYPESCRIPT_SHA" "$JAVY_LINUX_SHA"
-}
-
-build_wasmtime() {
-	local manifest
-	manifest="$(wasmtime_source_manifest)"
+# Test inputs stay out of the images; cross-test.sh uploads them.
+build_wasmtime_tests() {
+	log "building the Wasmtime test inputs"
 	(
 		cd "$EXTERNAL_SOURCES/wasmtime"
 		# Separate target-filtered fetches miss host dependencies below a
-		# Motor-only edge; Cargo's offline build still needs those packages.
+		# Motor-only edge; Cargo's offline builds still need those packages.
 		cargo fetch --locked
 		# The compiler policy tests have their own workspace and lockfile;
 		# fetching the root does not cache the versions they select.
 		cargo fetch --locked --manifest-path motor-tests/Cargo.toml
-		CARGO_NET_OFFLINE=true MOTOR_BUILD_DIR="$ASSEMBLY_BUILD_ROOT/wasmtime" \
-			MOTOR_SYSROOT="$SYSROOT" JOBS="$(wasm_build_jobs)" ./motor-build.sh all
 	)
-	local data="$WASMTIME_IMG/user/lib/wasmtime"
-	mkdir -p "$WASMTIME_IMG/user/bin/dev" "$data"
-	install -m 755 "$ASSEMBLY_BUILD_ROOT/wasmtime/full/x86_64-unknown-motor/release/wasmtime" \
-		"$WASMTIME_IMG/user/bin/dev/wasmtime"
-	install -m 755 "$ASSEMBLY_BUILD_ROOT/wasmtime/runtime/x86_64-unknown-motor/release/wasmtime-rt" \
-		"$WASMTIME_IMG/user/bin/dev/wasmtime-rt"
-	printf '%s\n' "$manifest" > "$data/sources.txt"
-	(cd "$WASMTIME_IMG" && sha256sum user/bin/dev/wasmtime user/bin/dev/wasmtime-rt user/lib/wasmtime/sources.txt \
-		> "$data/SHA256SUMS")
-	# Test inputs stay out of the images; cross-test.sh uploads them.
 	rm -rf "$WASMTIME_TESTS"
 	mkdir -p "$WASMTIME_TESTS"
 	build_wasmtime_fixtures

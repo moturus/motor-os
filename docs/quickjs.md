@@ -81,26 +81,31 @@ Linux. The cause is mlibc's handling of allocations above 32 KiB; see
 
 ## Build
 
-`src/build-motor-os.sh` builds QuickJS with the Motor clang and mlibc that
-`rust-toolchain.toml` names. There is no fork. Instead:
+The toolchain build, in
+[motor-os-toolchain](https://github.com/moturus/motor-os-toolchain), builds
+QuickJS with the new Motor clang and mlibc; this repository takes it from the
+native archive. There is no fork. Instead, the toolchain repository names
+upstream tag `v0.18.0` and its commit in `versions.sh` and holds the Motor
+patch, `patches/quickjs-0.18.0-motor.patch`. Its build:
 
-1. `fetch_quickjs` clones upstream tag `v0.18.0` into
-   `external-sources/quickjs-0.18.0`, and checks that it is commit `d7215b0`
-   and clean.
-2. `build_quickjs` copies that source to `build/assembly/build/quickjs/src` and
-   applies `src/build-scripts/quickjs-0.18.0-motor.patch` with
-   `git apply --check` and `git apply`.
-3. It builds and caches a host `qjsc` from the pinned revision, uses it to
-   regenerate `gen/repl.c` from the patched `repl.js`, and compiles the
-   Motor binaries with `-O2` in both profiles.
-4. It stages the overlay at `build/assembly/images/quickjs`, which
-   `make toolchain-archive` includes in the native archive.
+1. clones the tag and checks that it is that commit;
+2. builds a host `qjsc` from the unpatched source, applies the patch with
+   `git apply --check` and `git apply`, and regenerates `gen/repl.c` from the
+   patched `repl.js`;
+3. compiles the Motor binaries with `-O2` and stages the `quickjs` overlay of
+   the native archive.
+
+This repository prepares the same source for the Test262 run below: the full
+gate's `src/build-scripts/external-test-inputs.sh` clones the tag into
+`external-sources/quickjs-0.18.0`, checks its commit and that it is clean,
+and applies the toolchain repository's patch to a copy in
+`build/assembly/build/quickjs/src`.
 
 To change the patch, apply it to a checkout of the tag, edit, and write the
-result back with `git diff > src/build-scripts/quickjs-0.18.0-motor.patch`. To
-move to a new QuickJS release, rebase the patch onto the new tag and update
-`QUICKJS_VER` and `QUICKJS_REV` in `src/build-motor-os.sh`. Then update the
-expected Test262 result below.
+result back with `git diff` into the toolchain repository. To move to a new
+QuickJS release, rebase the patch onto the new tag and update
+`MOTOR_QUICKJS_VERSION` and `MOTOR_QUICKJS_REVISION` in its `versions.sh`.
+Build a toolchain with it, then update the expected Test262 result below.
 
 ## Tests
 

@@ -76,9 +76,10 @@ IMG_DIR="$ROOT/vm_images/$BUILD"
 export MOTO_IMAGE=motor-os.qcow2
 VM_DIR="$OUT/vm"
 KEY="$VM_DIR/test.key"
-CHANNEL="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' "$ROOT/rust-toolchain.toml")"
-[[ "$CHANNEL" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid toolchain channel" >&2; exit 1; }
-PACKAGE="motor-toolchain-$CHANNEL"
+source "$ROOT/src/build-scripts/toolchain-version.sh"
+VERSION="$(motor_toolchain_version "$ROOT")" ||
+  { echo "rust-toolchain.toml does not select an installed Motor toolchain" >&2; exit 1; }
+PACKAGE="motor-toolchain-$VERSION"
 ARCHIVE="${MOTORH:-$ROOT/..}/$PACKAGE.tar.zst"
 TEST_BIN=/none/tmp/motor-tests/tests
 GUEST_PROGRAMS=(systest mio-test tokio-tests crossterm-smoke rnetbench)

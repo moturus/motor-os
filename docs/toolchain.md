@@ -7,35 +7,40 @@ README describes how it is built, packaged, and changed. A toolchain is named
 by the Motor OS target and the Rust version it is based on, for example
 `x86_64-unknown-motor-1.99.1`, and comes as two archives. This document
 describes how this repository uses them. The quick start is
-in [build.md](build.md), the build of the external sources and images in
+in [build.md](build.md), the build of the images in
 [build-motor-os.md](build-motor-os.md).
 
 ## 1. The pieces
 
-`rust-toolchain.toml` pins only the version, not a toolchain source commit or
-content digest. A published release is immutable. A Motor OS-side change under
+`rust-toolchain.toml` names the toolchain by its target alone,
+`x86_64-unknown-motor`: no version, source commit, or content digest. rustup
+resolves that name to the Motor toolchain installed last, and its compiler
+reports the release it was built as; the build takes the native archive of
+that version. A published release is immutable. A Motor OS-side change under
 the same Rust version gets a release number, for example
-`x86_64-unknown-motor-1.99.1-3`; local builds use
-`x86_64-unknown-motor-1.99.1-dev`. A beta baseline may be named
-`x86_64-unknown-motor-1.100.0-beta`.
+`x86_64-unknown-motor-1.99.1-4`; local builds add `-dev`. A beta baseline may
+be named `x86_64-unknown-motor-1.100.0-beta`.
 
 The toolchain builder fetches the heads of the Rust, mlibc, motor-os-tar, and
-Motor OS branches in its `versions.sh`; Rust's gitlinks select LLVM and Cargo.
-Every toolchain build starts from an empty build tree and produces both archives
-and their `.sha256` files next to its checkout. Published versions are
-distributed as GitHub releases tagged with the version. The Motor OS checkout
-builds the development programs with the new compilers for the native archive.
-`build-toolchain.sh --motor-os PATH` uses an existing checkout instead of cloning
-Motor OS into the toolchain build directory. Its incremental build trees stay
-in that checkout.
+Motor OS branches in its `versions.sh`, and the sources of the development
+programs that have repositories of their own; Rust's gitlinks select LLVM and
+Cargo. Every toolchain build starts from an empty build tree and produces both
+archives and their `.sha256` files next to its checkout. Published versions are
+distributed as GitHub releases tagged with the version. The builder holds the
+build recipes of the development programs in the native archive and builds
+them with the new compilers. This repository supplies only sources to it:
+Lorry, mdbg, the imager, the documentation site, and the configuration
+defaults. `build-toolchain.sh --motor-os PATH` copies the working tree of an
+existing checkout instead of cloning Motor OS. The builder runs no script of
+this repository and writes nothing into the checkout.
 
 | Piece | Where | Tracked? |
 |---|---|---|
-| The toolchain version | `rust-toolchain.toml` | yes |
+| The toolchain's name in rustup | `rust-toolchain.toml` | yes |
 | The Linux-host toolchain: rustc, Cargo, Clang, LLD, the host and Motor OS standard libraries, the C/C++ cross sysroot | installed from `motor-toolchain-<version>-x86_64-linux.tar.zst`, by default in `~/.local/share/motor/toolchains/<version>`, and linked into rustup | no |
-| The native toolchain archive | `$MOTORH/motor-toolchain-<version>.tar.zst` | no |
-| The assembly: the image overlays of the native toolchain and of the external sources, and the external sources' build trees | `build/assembly/` | no |
-| External sources (releases for Lua and wasi-sdk, branch heads or pinned revisions for the others) | `external-sources/{ripgrep,helix,rlc,sed,motor-os-tar,javy,wasmtime,lua-<version>,wasi-sdk-<version>-x86_64-linux}` | no |
+| The native toolchain archive, with the development programs and the standard image's ripgrep, tar, and zstd | `$MOTORH/motor-toolchain-<version>.tar.zst` | no |
+| The assembly: the unpacked native toolchain; the full gate adds its test inputs and their build trees | `build/assembly/` | no |
+| External sources of the tests, fetched only by `src/tests/full-test.sh` and removed by `make clean`: gix, tar, Wasmtime at the native toolchain's revision, the QuickJS-NG tag, the wasi-sdk release, and Helix with `--full` | `external-sources/{gix,motor-os-tar,wasmtime,quickjs-<version>,wasi-sdk-<version>-x86_64-linux,helix}` | no |
 | Motor OS build outputs | `build/obj/<profile>/…` | no |
 | Images | `vm_images/<profile>/` | no |
 
@@ -62,16 +67,16 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
 . "$HOME/.cargo/env"
 ```
 
-Download the two archives of the version `rust-toolchain.toml` names from the
-toolchain repository's release of that version into `$MOTORH`, or build them
+Download the two archives of a release from the toolchain repository into
+`$MOTORH`, or build them
 with its `build-toolchain.sh`, which writes them next to its checkout: in
 `$MOTORH` when the checkout is there. Then install the host toolchain:
 
 ```sh
 cd "$MOTORH"
-tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux.tar.zst &&
-  motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux/install.sh &&
-  rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux
+tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst &&
+  motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux/install.sh &&
+  rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux
 ```
 
 GNU tar needs the `zstd` program for `-a` with a `.zst` archive.
@@ -81,22 +86,28 @@ Each archive extracts into one directory named after the archive, containing
 keep the native archive available for image builds.
 `install.sh` copies the toolchain to its installation directory (`--prefix
 DIR` selects another one) and runs `rustup toolchain link`, so the unpacked
-archive is not needed afterwards. The native archive stays where it is:
-`src/build-motor-os.sh` unpacks its overlays into the assembly on every run.
+archive is not needed afterwards. It links the directory under the version and
+again as `x86_64-unknown-motor`, which always selects the toolchain installed
+last. This repository's `rust-toolchain.toml` names that. Releases before
+1.99.1-4 link only the version; give one the name with
+`rustup toolchain link x86_64-unknown-motor <directory>`. The native archive
+stays where it is: `src/build-motor-os.sh` unpacks its overlays into the
+assembly on every run.
 
 ## 3. How everyday commands find the toolchain
 
 1. `rust-toolchain.toml` names the toolchain. rustup resolves `cargo`,
    `rustc`, `rustfmt`, and `rust-analyzer` to its installation. No
-   `+channel` selectors are used anywhere.
+   `+channel` selectors are used anywhere. Scripts that need the version,
+   for the native archive's name, ask the compiler
+   (`src/build-scripts/toolchain-version.sh`).
 2. Everything else follows from the sysroot: the cross sysroot is
    `$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-motor/sysroot`, with
    `bin/motor-clang` and `bin/motor-clang++` and the C/C++ headers and
    libraries under `user/lib/llvm`, and the host LLVM tools (`llvm-ar`,
    `llvm-strip`, `llvm-readelf`, ...) are in
    `$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin`.
-   `lorry`, `gix`, `curl`, Helix, Lua, and the tests that link C or C++ use
-   them.
+   `lorry`, `curl`, and the tests that link C or C++ use them.
 3. Image targets hand `build/assembly/images` to the imager as
    `MOTOR_ASSEMBLY_IMAGE_ROOT`. The image YAML lists what it takes from there
    (`assembly_dirs`, `assembly_required_executables`); the base image takes
@@ -126,15 +137,18 @@ original paths. `motor-clang` and `motor-clang++` compile and link C/C++;
 `src/build-motor-os.sh` fills `build/assembly/`, which `make clean` removes
 with the rest of `build/`:
 
-- the external sources, built with the toolchain on every run: Lua,
-  ripgrep, Helix, rlc, uutils sed, tar and zstd, Javy with Wasmi, and Wasmtime,
-  with their Cargo target directories, and dependencies for native builds;
-- the native toolchain's overlays `llvm`, `rustc`, `rust-analyzer`, and
-  `libc`, unpacked from the native archive with motor-os-tar's `tar` built
-  for Linux on every run, so a replaced archive takes effect.
+- the native toolchain's overlays, unpacked from the native archive with GNU
+  tar on every run, so a replaced archive takes effect: the compilers (`llvm`,
+  `rustc`, `rust-analyzer`), what the standard image takes (`libc`, `rg`,
+  `tar`), and the development programs (`motor`, `helix`, `rlc`, `sed`,
+  `lua`, `quickjs`, `javy`, `wasmtime`).
+
+The full gate adds the inputs of the Javy, Wasmtime, and QuickJS tests there.
 
 The standard image takes the `libc` overlay's runtime configuration
-under `/system/cfg/libc`. The toolchain archive packages all four overlays:
+under `/system/cfg/libc`, ripgrep from `rg`, and tar and zstd from `tar`; the
+toolchain's installer on Motor OS skips those three overlays. The toolchain
+archive's compiler overlays hold:
 
 | Path on Motor OS | Contents |
 |---|---|
@@ -155,14 +169,19 @@ C/C++ target flags for Cargo and Lorry.
 After installation, run `rlc .` to count code, comment, and blank lines by
 language in the current directory. The executable is `/user/bin/dev/rlc`.
 
-`make toolchain-archive BUILD=release` rebuilds this checkout's development
-programs and repackages the selected native archive with those programs and
-the staged external development overlays. It calls the packaging helper in
-`../motor-os-toolchain` (`MOTOR_TOOLCHAIN_SOURCE` selects another checkout).
-Outputs and scratch files stay under `build/toolchain/release`; the original
-archive in `$MOTORH` is unchanged. Run `src/build-motor-os.sh` to rebuild the
-external overlays when their sources change. Ordinary suite runs always
-repackage with the current payloads and installer, including the Linux imager.
+This repository builds only what it holds the sources of: Lorry, mdbg, the
+Linux imager, the documentation site, and the configuration defaults. The
+toolchain build builds the other development programs from repositories of
+their own, and they reach Motor OS only through the native archive.
+`make toolchain-archive BUILD=release` rebuilds this checkout's payloads and
+repackages the installed toolchain's native archive: they replace the
+release's in its `motor` overlay, and everything else is kept, gix in that
+overlay included. A release that lacks a development program is refused. It
+calls the packaging helper in `../motor-os-toolchain`
+(`MOTOR_TOOLCHAIN_SOURCE` selects another checkout). Outputs and scratch
+files stay under `build/toolchain/release`; the original archive in `$MOTORH`
+is unchanged. Ordinary suite runs always repackage with the current payloads
+and installer, including the Linux imager.
 The full gate repackages, installs, reinstalls, and reboots with the current
 archive before running native compiler tests:
 
@@ -184,8 +203,8 @@ Copy the native archive into `/user/` on the VM first, then extract into an
 empty directory:
 
 ```sh
-tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.99.1-3.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-3/install.sh
+tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-4/install.sh
 ```
 
 `install.sh` replaces the owned library trees, installs commands through
@@ -269,15 +288,19 @@ editor cases in the native installed-tool harness.
 
 1. Get the new version's two archives: a release, or a local build of the
    toolchain repository, which `--dev` names `<version>-dev`.
-2. With both archives in `$MOTORH`, install the host archive.
-3. Put the version into `rust-toolchain.toml`.
-4. Run `make clean`, which removes all build artifacts, then
-   `src/build-motor-os.sh`, which builds the external sources and the images
-   again with the new toolchain.
-5. Because the standard library of every OS binary changes, run the core
+2. With both archives in `$MOTORH`, install the host archive. Its installer
+   moves the name `x86_64-unknown-motor` to the new toolchain, so no file in
+   this repository changes.
+3. Run `make clean`, which removes all build artifacts, then
+   `src/build-motor-os.sh`, which unpacks the new native toolchain and builds
+   the images again.
+4. Because the standard library of every OS binary changes, run the core
    gate from AGENTS.md: three debug and three release runs of
    `src/tests/full-test.sh`, which includes native compiler and tool tests.
-6. Commit `rust-toolchain.toml` with any changes the new version needed.
+5. Commit any changes the new version needed.
+
+To return to an installed toolchain, link the name to it again:
+`rustup toolchain link x86_64-unknown-motor ~/.local/share/motor/toolchains/<version>`.
 
 An archive rebuilt under the same name, as a local `-dev` build is, is a
 toolchain change too: install the host archive again, run `make clean`, and
@@ -288,9 +311,12 @@ run `src/build-motor-os.sh`, then the same validation gates.
 - `rustc is not on PATH` (Makefile): the build script installed rustup, and
   the shell it was started from still has the old `PATH`. Open a new shell or
   run `. "$HOME/.cargo/env"`.
-- If rustup cannot find the compiler named in `rust-toolchain.toml`, extract
-  the matching Linux-host archive and run its `install.sh`. The installer
+- If rustup has no toolchain named `x86_64-unknown-motor`, extract a
+  release's Linux-host archive and run its `install.sh`. The installer
   prints `installed <version> in <directory>` after it registers the compiler.
+  A release before 1.99.1-4 needs the name linked by hand, as section 2 says.
+- `the native toolchain lacks a program this checkout takes from it`: the
+  installed release predates a development program. Install a current one.
 - `the native toolchain archive is missing`: put
   `motor-toolchain-<version>.tar.zst` in `$MOTORH`.
 - `static image directory ".../build/assembly/images/..." is absent` (imager):
@@ -302,9 +328,11 @@ run `src/build-motor-os.sh`, then the same validation gates.
 
 | File | Role |
 |---|---|
-| `rust-toolchain.toml` | the toolchain version |
-| `src/build-motor-os.sh`, `src/build-scripts/build-base.sh` | the external sources, the native toolchain's overlays, and the images; host provisioning |
-| `src/build-scripts/external-sources.sh`, `src/build-scripts/build-javy.sh`, `src/build-scripts/build-wasmtime.sh` | the external sources' checkouts, and Javy and Wasmtime |
+| `rust-toolchain.toml` | the toolchain's name in rustup |
+| `src/build-scripts/toolchain-version.sh` | the installed toolchain's version, from its compiler |
+| `src/build-motor-os.sh`, `src/build-scripts/build-base.sh` | the native toolchain's overlays and the images; host provisioning |
+| `src/build-scripts/external-test-inputs.sh`, with `external-sources.sh`, `javy-test-inputs.sh`, and `wasmtime-test-inputs.sh` | the full gate's external sources and the Javy, Wasmtime, and QuickJS test inputs |
+| `src/build-scripts/toolchain-overlays.sh`, `src/build-scripts/toolchain-archive.sh` | this checkout's payloads in the native archive, and its repackaging |
 | `src/build-scripts/validate-native-elf.sh` | the loader's requirements, checked on cross-linked Motor OS programs |
 | `src/tests/full-test.sh` | offline build/archive contracts and toolchain installation on a disposable standard VM |
 | `src/tests/full-native-test.sh`, `src/sys/tests/toolchain` | native compiler and installed-tool checks |

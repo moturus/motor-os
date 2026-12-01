@@ -2,12 +2,14 @@
 
 Four runners in `src/tests/` cover the repository:
 
-- `full-test.sh` is the main gate. It builds the images, runs host checks and
+- `full-test.sh` is the main gate. It builds the images, fetches the sources
+  that tests of the native toolchain's programs need into `external-sources/`
+  and builds their inputs, runs host checks and
   native tests on Linux, installs the toolchain into a disposable copy of the
   standard image, runs the host/guest cross checks, then runs the native tests
   inside Motor OS as Interactive (`0x3ec`) and None (`0x3a4`).
 - `core-test.sh` is a fast gate for core OS changes. It runs the `src/sys`
-  part of `full-test.sh` and times each step.
+  part of `full-test.sh` and times each step. It uses no external sources.
 - `full-native-test.sh` runs the native tests on the machine it runs on:
   `cargo test` and `lorry test` on Linux, `lorry test` on Motor OS. On
   Motor OS, `systest`, `mio-test` and `tokio-tests` run with `lorry run`
@@ -51,8 +53,9 @@ Before building, the gate checks the installed rustc, Clang, and LLD build
 identities against those recorded in the native release's Lorry executable.
 It also compares the Motor target's Rust libraries and C startup object byte
 for byte. The reference archive comes from `$MOTORH` (the checkout's parent
-directory by default) and the channel in `rust-toolchain.toml`. On a mismatch,
-select the Linux-host toolchain from the same release build.
+directory by default) and is the one named after the version that the
+selected compiler reports. On a mismatch,
+install the Linux-host toolchain from the same release build.
 
 ### `--all-debug`
 

@@ -398,7 +398,7 @@ a.card h3 { color: var(--accent); }
 <div class="eyebrow">Getting started</div>
 <h1>Building Motor OS</h1>
 <p class="lead">Motor OS is cross-compiled on Linux with the Motor OS toolchain. One script
-builds the system, its external sources, and the VM images from a clean checkout; after that,
+builds the system and the VM images from a clean checkout; after that,
 <code>make</code> rebuilds the system in minutes. The script is tested on Ubuntu 24.04 and
 26.04.</p>
 
@@ -408,11 +408,13 @@ builds the system, its external sources, and the VM images from a clean checkout
   Ubuntu 24.04 or 26.04 is what the build script provisions; on another distribution,
   install the packages listed below yourself and the script carries on.</li>
   <li><code>sudo</code>, for installing packages and for the host side of VM networking,
-  and network access, for the external sources and their dependencies.</li>
-  <li>The Motor OS toolchain that <code>rust-toolchain.toml</code> names,
-  <code>x86_64-unknown-motor-1.99.1-3</code>: its two archives, from the release of
+  and network access, for the crates the system depends on.</li>
+  <li>A Motor OS toolchain, such as <code>x86_64-unknown-motor-1.99.1-4</code>: its two
+  archives, from the release of
   <a href="https://github.com/moturus/motor-os-toolchain">motor-os-toolchain</a> or a build
-  of that repository.</li>
+  of that repository, and a checkout of that repository beside this one.
+  <code>rust-toolchain.toml</code> names no version: it selects the Motor toolchain that
+  was installed last.</li>
 </ul>
 <p>The packages the script installs are <code>git</code>, <code>build-essential</code>,
 <code>nasm</code>, <code>clang</code>, <code>cmake</code>, <code>ninja-build</code>, <code>meson</code>,
@@ -437,20 +439,20 @@ cd ..</code></pre>
 and installs rustup. The build fetches the sources selected by the toolchain
 repository's <code>versions.sh</code> and builds both the Linux-host cross
 toolchain and the native Motor OS toolchain. Pass <code>--motor-os PATH</code>
-to use a local Motor OS checkout, including its uncommitted changes, instead of
-cloning it. It writes these files into its
+to copy the working tree of a local Motor OS checkout, including its uncommitted
+changes, instead of cloning it; the checkout is only read. It writes these files into its
 parent directory, <code>motor-dev</code>, where the commands above leave you:</p>
-<pre><code>motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux.tar.zst.sha256
-motor-toolchain-x86_64-unknown-motor-1.99.1-3.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-3.tar.zst.sha256</code></pre>
+<pre><code>motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst.sha256
+motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst.sha256</code></pre>
 <p>Each toolchain build starts from scratch, replaces archives of the same name,
 and removes its <code>build/</code> directory after success. Allow about 30 GB of
 disk space during the build; the toolchain README estimates about 50 minutes on
 24 cores. See its
 <a href="https://github.com/moturus/motor-os-toolchain#building">build instructions</a>
-for details. The resulting toolchain name must match <code>rust-toolchain.toml</code>
-in the Motor OS checkout.</p>
+for details. Installing the result makes it the toolchain that the Motor OS checkout
+builds with.</p>
 <p>Alternatively, download both archives and their checksum files from a matching
 toolchain release into <code>motor-dev</code>, then enter that directory. GNU tar
 needs <code>zstd</code> on the host to extract the <code>.tar.zst</code> archive.</p>
@@ -464,57 +466,58 @@ needs <code>zstd</code> on the host to extract the <code>.tar.zst</code> archive
 shell with <code>. "$HOME/.cargo/env"</code>; otherwise ensure it is on
 <code>PATH</code>. From <code>motor-dev</code>, verify both archives, install the
 host toolchain, and build Motor OS:</p>
-<pre><code>sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux.tar.zst.sha256
-sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-3.tar.zst.sha256
+<pre><code>sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst.sha256
+sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst.sha256
 git clone https://github.com/moturus/motor-os.git
-tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux/install.sh
-rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-3-x86_64-linux
+tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux/install.sh
+rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux
 cd motor-os
 src/build-motor-os.sh</code></pre>
 <p>The archive's <code>install.sh</code> installs the Linux-host toolchain and links it into
-rustup; the native archive, <code>motor-toolchain-x86_64-unknown-motor-1.99.1-3.tar.zst</code>,
+rustup; the native archive, <code>motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst</code>,
 stays next to the checkout. <code>src/build-motor-os.sh</code> is the single supported entry
 point. In order, it:</p>
 <ol>
-  <li>checks that the selected native archive is in place, then installs the missing
-  host packages and rustup, creates the <code>moto-tap</code>
+  <li>installs the missing host packages and rustup, creates the <code>moto-tap</code>
   interface with the forwarding and masquerade rules that let VMs reach the Internet, and
   makes <code>/dev/kvm</code> accessible. Each step is skipped when it has already been
   done; <code>MOTOR_SKIP_HOST_NETWORK_SETUP=1</code> skips the network part if you have
   configured it yourself;</li>
   <li>exports the name from <code>rust-toolchain.toml</code> as
-  <code>RUSTUP_TOOLCHAIN</code>, so external sources with their own selectors also use
-  the installed Motor OS toolchain;</li>
-  <li>prepares the external sources and checks their lockfiles. Failures are collected
-  in <code>build/external-lockfiles.log</code>; a stale lockfile must be updated in its
-  owning repository, and the build does not repair it;</li>
-  <li>unpacks the native toolchain's files from its archive;</li>
-  <li>builds Lua, ripgrep, Helix, rlc, sed, tar and zstd, Javy and Wasmi, and Wasmtime
-  with that toolchain. Lua is a release. The other sources follow a branch or revision.
-  Each run rebuilds them incrementally.</li>
+  <code>RUSTUP_TOOLCHAIN</code>, asks the installed Motor OS toolchain's compiler for
+  its version, and checks that the native archive of that version is in place;</li>
+  <li>unpacks the native toolchain's files from its archive with GNU tar. Everything
+  that is built outside this repository comes from there and is not built here:
+  ripgrep, tar, and zstd for the standard image, and the development programs gix,
+  Helix, rlc, sed, Lua, QuickJS, Javy and Wasmi, and Wasmtime;</li>
   <li>builds the base and standard images into <code>vm_images/release/</code>,
-  and repackages the native toolchain archive.</li>
+  and repackages the native toolchain archive with this checkout's Lorry, mdbg, imager,
+  and documentation.</li>
 </ol>
+<p>The build fetches no sources. The full test gate, <code>src/tests/full-test.sh</code>,
+fetches the sources that tests of those programs need into
+<code>external-sources/</code> and checks their lockfiles; failures are collected in
+<code>build/external-lockfiles.log</code>.</p>
 <p>Image builds do not boot VMs or stage test workspaces. The full test runner prepares
 locked sources on the host and uploads them into a disposable standard-image copy.</p>
 <p>Next to the checkout, in the directory <code>MOTORH</code> names
 (the parent of the checkout by default), it only reads the native archive. Everything it
-fetches or builds stays in the checkout, in directories Git ignores:</p>
+builds stays in the checkout, in directories Git ignores:</p>
 <div class="table-wrap">
 <table class="plain">
   <tr><th>Directory</th><th>Contents</th></tr>
-  <tr><td><code>external-sources/</code></td><td>The external sources: <code>ripgrep/</code>,
-    <code>helix/</code>, <code>rlc/</code>, <code>sed/</code>, <code>motor-os-tar/</code>, <code>javy/</code>,
-    <code>wasmtime/</code>, <code>lua-&lt;version&gt;/</code>, and the wasi-sdk that the Javy
-    test plugins need.</td></tr>
   <tr><td><code>build/assembly/</code></td><td>The assembly:
-    <code>images/</code> (the libc, LLVM, rustc, and rust-analyzer files of the native
-    toolchain and the external sources, which the imager places into the images) and
-    <code>build/</code> (the external sources' build trees), plus <code>tests/</code>
-    (Javy and Wasmtime test inputs).</td></tr>
+    <code>images/</code> (the native toolchain's files, some of which the imager places
+    into the images). The full test gate adds <code>build/</code> and
+    <code>tests/</code> (its test inputs).</td></tr>
   <tr><td><code>build/obj/&lt;profile&gt;/</code></td><td>Motor OS component build trees.</td></tr>
   <tr><td><code>vm_images/&lt;profile&gt;/</code></td><td>VM images and host-side tools.</td></tr>
+  <tr><td><code>external-sources/</code></td><td>Only after
+    <code>src/tests/full-test.sh</code>: sources that tests of the toolchain's programs
+    need (<code>gix/</code>, <code>motor-os-tar/</code>, <code>wasmtime/</code>,
+    <code>quickjs-&lt;version&gt;/</code>, the wasi-sdk, and <code>helix/</code> with
+    <code>--full</code>).</td></tr>
 </table>
 </div>
 <p>If the native archive lives elsewhere, set its directory explicitly:</p>
@@ -522,13 +525,13 @@ fetches or builds stays in the checkout, in directories Git ignores:</p>
 src/build-motor-os.sh</code></pre>
 <p>The build is incremental and safe to rerun: after a failure, run the same command
 again. After installing a different or rebuilt toolchain, run <code>make clean</code>
-first: it removes all build artifacts, including the assembly and images, while keeping
+first: it removes all build artifacts, including the assembly, the images, and
 <code>external-sources/</code>. Follow the
 <a href="toolchain.html#changing-the-toolchain">toolchain update procedure</a> for a
 new version or a replacement <code>-dev</code> build.</p>
 
 <h2>The toolchain the repository uses</h2>
-<p>The checkout's <code>rust-toolchain.toml</code> names the toolchain, so ordinary commands
+<p>The checkout's <code>rust-toolchain.toml</code> selects the toolchain, so ordinary commands
 run from the checkout use it without a <code>+nightly</code>, <code>+stable</code>, or
 <code>+dev-*</code> selector; do not add one. To see which one it is:</p>
 <pre><code>rustc -vV
@@ -602,15 +605,14 @@ the System console and OOM abort checks. It prints the time of each step at the 
 <a href="https://github.com/moturus/motor-os-toolchain">motor-os-toolchain</a>, whose
 <code>build-toolchain.sh</code> builds the heads of the branches its <code>versions.sh</code>
 names, local ones included, and packages them as the two archives. A local build is named
-<code>&lt;version&gt;-dev</code>; install it and name it in <code>rust-toolchain.toml</code>
-to build Motor OS with it.</p>
+<code>&lt;version&gt;-dev</code>; install it to build Motor OS with it.</p>
 
 <h2>Further reading</h2>
 <p>The repository describes the build in more depth:
 <a href="https://github.com/moturus/motor-os/blob/main/docs/build.md"><code>docs/build.md</code></a>
 (the quick start),
 <a href="https://github.com/moturus/motor-os/blob/main/docs/build-motor-os.md"><code>docs/build-motor-os.md</code></a>
-(the external sources, build order, and outputs),
+(the build order, outputs, and the tests' external sources),
 <a href="https://github.com/moturus/motor-os/blob/main/docs/build-llvm.md"><code>docs/build-llvm.md</code></a>
 and
 <a href="https://github.com/moturus/motor-os/blob/main/docs/build-rustc.md"><code>docs/build-rustc.md</code></a>

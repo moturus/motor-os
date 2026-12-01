@@ -202,15 +202,15 @@ and hardlinks.
 
 ## Build and regression coverage
 
-Helix is an external source, not a part of the toolchain.
-[`src/build-motor-os.sh`](../src/build-motor-os.sh) declares the Helix fork
-and the branch to follow; no commit is declared. Dependency patches and
-grammar revisions live in that fork. The [build](build-motor-os.md) updates
-the checkout in `external-sources/helix`, explicitly fetches locked Cargo
-dependencies, then builds with the Motor OS compiler using `--locked` and
-`--offline`. Every run of the build builds it again; Cargo rebuilds only what
-changed. The image contains only the binary, queries, themes, and
-tutor; raw and stripped binaries undergo ELF checks.
+Helix comes with the native toolchain archive. The toolchain repository's
+`versions.sh` names the Helix fork and the branch to follow; no commit is
+declared. Dependency patches and grammar revisions live in that fork. The
+toolchain build fetches the branch head, explicitly fetches locked Cargo
+dependencies, then builds with the new Motor OS compiler using `--locked` and
+`--offline`. The archive contains only the binary, queries, themes, and
+tutor; raw and stripped binaries undergo ELF checks. This repository does not
+build Helix; `src/tests/full-test.sh --full` fetches its source into
+`external-sources/helix` for the native build test.
 
 The Motor OS `parking_lot` fork parks idle Tokio workers with `moto_rt::Futex`.
 Its generic fallback used to spin, causing editor and file-picker latency.

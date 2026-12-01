@@ -573,11 +573,14 @@ can use 512 MiB of buffers in all, and the files of one commit can add up to
 
 ## Source and tests
 
-The program and its Cargo tests are in [src/bin/gix](../src/bin/gix).
-`src/tests/full-native-test.sh` runs the supported native harnesses on Linux
-and Motor. `src/tests/cross-test.sh` checks guest HTTPS/SSH transports with
-local host servers and compares Git index and pack formats. Both are included
-in `src/tests/full-test.sh`; generated repositories stay in temporary directories.
+The program and its Cargo tests are in their own repository,
+[moturus/gix](https://github.com/moturus/gix). The toolchain build builds gix
+from it, and it reaches Motor OS with the native toolchain archive.
+`src/tests/full-test.sh` fetches the repository into `external-sources/gix`
+for the tests: `src/tests/full-native-test.sh` runs the supported native
+harnesses on Linux and Motor, and `src/tests/cross-test.sh` checks guest
+HTTPS/SSH transports with local host servers and compares Git index and pack
+formats. Generated repositories stay in temporary directories.
 
 ### Testing changes to the Gitoxide fork
 

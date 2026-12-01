@@ -420,8 +420,8 @@ compatible precompiled artifacts without linking a compiler.</p>
   <tr><td><code>/user/lib/www/wasm.html</code></td><td>This guide.</td></tr>
 </table>
 </div>
-<p><code>make toolchain-archive BUILD=release</code> packages the four tools for
-installation on a standard image. The test inputs (the TypeScript workload, the Linux identity
+<p>The toolchain build builds the four tools, and the native toolchain archive carries
+them for installation on a standard image. The test inputs (the TypeScript workload, the Linux identity
 digests, two custom Javy plugins and the precompiled Wasmtime fixtures) are not
 installed; <code>src/tests/cross-test.sh</code> uploads them to
 <code>/none/dev/wasm-tests</code> on every VM boot during tests. The low-RAM
@@ -481,9 +481,10 @@ disables its imports.</p>
 <p>The tools are built from Motor OS branches of their upstream repositories:
 <code>moturus/wasmtime</code> branch <code>motor-50.0.0</code>,
 <code>moturus/javy</code> branch <code>motor-9.1.0</code> and
-<code>moturus/wasmi</code> branch <code>motor-1.1.0</code>. The main tree pins the
-Javy and Wasmtime revisions in <code>src/build-scripts/external-sources.sh</code>;
-each fork's <code>MOTOR.md</code> describes its port. The ports keep upstream
+<code>moturus/wasmi</code> branch <code>motor-1.1.0</code>. The toolchain build follows
+those branches and records the built revisions in the two <code>sources.txt</code>
+files; the main tree builds the Wasmtime test fixtures from the recorded revision.
+Each fork's <code>MOTOR.md</code> describes its port. The ports keep upstream
 behavior and defaults wherever Motor's APIs allow: store limits, p3 enablement,
 HTTP concurrency and deadlines, the TCP write budget and artifact versioning
 are all upstream's. What differs is forced by the platform:</p>

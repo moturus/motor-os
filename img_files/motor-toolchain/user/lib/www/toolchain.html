@@ -414,9 +414,9 @@ mlibc, packaged by
   <tr><td>LLVM</td><td><a href="https://github.com/moturus/llvm-project">moturus/llvm-project</a>, LLVM 23</td><td>A Motor OS target in Clang: the driver knows the link line, the defaults (emulated TLS, static PIE, lld, compiler-rt, libc++), and the sysroot layout. Built twice: for the Linux host, and natively for Motor OS.</td></tr>
   <tr><td>mlibc</td><td><a href="https://github.com/moturus/mlibc">moturus/mlibc</a></td><td>The Motor OS sysdeps and a build configuration that reads its runtime files from <code>/system/cfg/libc</code>. The fork also owns <code>sysdeps/motor/moto-rt-cabi</code>, a C ABI over the published Motor OS runtime crates (see <a href="c-cpp.html">C/C++ on Motor OS</a>).</td></tr>
   <tr><td>Small crate forks</td><td><code>moturus/libc</code>, <code>moturus/stacker</code>, <code>moturus/rust_libloading</code>, <code>moturus/rust-ctrlc</code></td><td>Patched into the Rust fork's own dependency graph; Cargo fetches them, nothing is cloned by hand.</td></tr>
-  <tr><td>Lua, ripgrep, Helix, sed</td><td>Lua 5.4.8 from lua.org, unmodified; <code>moturus/ripgrep</code>; <code>moturus/helix</code>; <code>moturus/sed</code> (uutils sed)</td><td>External sources, not parts of the toolchain: built with the finished toolchain on every run of the build. Lua was the first real C program and ripgrep the first large Rust program; they ship as <code>/user/bin/dev/lua</code>, <code>/user/bin/rg</code>, <code>/user/lib/helix/hx</code>, and <code>/user/bin/dev/sed</code>.</td></tr>
+  <tr><td>Lua, ripgrep, Helix, sed</td><td>Lua 5.4.8 from lua.org, unmodified; <code>moturus/ripgrep</code>; <code>moturus/helix</code>; <code>moturus/sed</code> (uutils sed)</td><td>Built by the toolchain build with the finished compilers, and shipped in the native archive. Lua was the first real C program and ripgrep the first large Rust program; they ship as <code>/user/bin/dev/lua</code>, <code>/user/bin/rg</code>, <code>/user/lib/helix/hx</code>, and <code>/user/bin/dev/sed</code>.</td></tr>
   <tr><td>rlc</td><td><a href="https://github.com/moturus/rlc">moturus/rlc</a>, <code>master</code> branch</td><td>The native archive installs <code>/user/bin/dev/rlc</code>. Run <code>rlc .</code> to count code, comment, and blank lines by language in the current directory.</td></tr>
-  <tr><td>tar, zstd, Javy/Wasmi, Wasmtime</td><td><code>moturus/motor-os-tar</code>, <code>moturus/javy</code>, <code>moturus/wasmtime</code></td><td>External sources too. The archive tools ship in <code>/user/bin</code>; the toolchain archive installs the WebAssembly tools in <code>/user/bin/dev</code>. Both builders use motor-os-tar's Linux <code>tar</code> for packaging or extraction.</td></tr>
+  <tr><td>tar, zstd, Javy/Wasmi, Wasmtime</td><td><code>moturus/motor-os-tar</code>, <code>moturus/javy</code>, <code>moturus/wasmtime</code></td><td>Built by the toolchain build too. The archive tools ship in <code>/user/bin</code>; the toolchain archive installs the WebAssembly tools in <code>/user/bin/dev</code>. On Linux, both builders package and unpack with GNU tar, which writes the format Motor OS's <code>tar</code> writes.</td></tr>
 </table>
 </div>
 
@@ -441,15 +441,16 @@ for initialization and ELF layout requirements.</p>
 
 <h3>Rust</h3>
 <p>The Motor OS toolchain installs as one rustup toolchain named after the Motor OS target and
-the Rust version it is based on, <code>x86_64-unknown-motor-1.99.1-3</code> today. It
-contains
+the Rust version it is based on, such as <code>x86_64-unknown-motor-1.99.1-4</code>, and
+also under the target's name alone, <code>x86_64-unknown-motor</code>, which always
+selects the toolchain installed last. It contains
 <code>rustc</code> and <code>rustdoc</code>, its own Cargo, Clippy, rustfmt, rust-analyzer
 with a matching host proc-macro server, the
 standard library for the Linux host, the standard library for
 <code>x86_64-unknown-motor</code> under <code>lib/rustlib/x86_64-unknown-motor</code>, and
 the library sources; nothing is borrowed from another rustup channel. The repository's
-<code>rust-toolchain.toml</code> names that toolchain, so everything in the repository is
-built with</p>
+<code>rust-toolchain.toml</code> names <code>x86_64-unknown-motor</code>, so everything in
+the repository is built with</p>
 <pre><code>cargo build --target x86_64-unknown-motor [--release]</code></pre>
 <p>and nothing more: the standard library is prebuilt, so ordinary programs do not use
 <code>-Zbuild-std</code>. Only the bare-metal pieces, the kernel and the boot stages, use
@@ -573,13 +574,13 @@ client Lorry fetches with), and <code>/user/bin/dev/mdbg</code>; see
 <a href="devtools.html">Development tools</a>.</p>
 
 <h3>Installing a native toolchain update</h3>
-<p>Copy <code>motor-toolchain-x86_64-unknown-motor-1.99.1-3.tar.zst</code> into
+<p>Copy <code>motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst</code> into
 <code>/user/</code> on the VM, then extract it into an empty directory and run its
 installer from an ordinary Interactive session:</p>
 <pre><code>mkdir /user/toolchain
 cd /user/toolchain
-tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.99.1-3.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-3/install.sh</code></pre>
+tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-4/install.sh</code></pre>
 <p>The installer replaces the development tools in <code>/user/bin/dev</code> and
 <code>/user/lib</code>, and installs examples in <code>/none/dev/hello-world</code>.
 It preserves existing configuration, including the shared Cargo defaults in
@@ -600,9 +601,10 @@ recompiles them.</p>
 of the branches its <code>versions.sh</code> names, in about an hour. The order matters
 because each layer is built with the one before it:</p>
 <ol>
-  <li>The Rust, mlibc, motor-os-tar, and Motor OS branches are fetched; LLVM and Cargo
-  come in as the Rust checkout's submodules, so one LLVM tree serves every LLVM build.
-  <code>--motor-os PATH</code> selects an existing Motor OS checkout instead.</li>
+  <li>The Rust, mlibc, motor-os-tar, and Motor OS branches and the sources of the other
+  development programs are fetched; LLVM and Cargo come in as the Rust checkout's
+  submodules, so one LLVM tree serves every LLVM build. <code>--motor-os PATH</code>
+  copies the working tree of an existing Motor OS checkout instead of cloning.</li>
   <li>The host Clang and lld are built from that LLVM tree.</li>
   <li>One <code>x.py</code> run from the Rust fork builds and installs the cross toolchain:
   rustc, rustdoc, Cargo, Clippy, rustfmt, both standard libraries, and the library
@@ -613,22 +615,25 @@ because each layer is built with the one before it:</p>
   <li>The native LLVM multicall binary is built for Motor OS against that sysroot.</li>
   <li>Rust bootstrap produces native rustc, rustfmt, and clippy-driver from the same
   Rust revision, and rust-analyzer is built for Motor OS with matching library sources.</li>
-  <li>The Motor OS checkout builds the development programs and their overlays with
-  the new host compiler. This step needs no installed Motor toolchain or VM.</li>
-  <li>Everything is packaged into two archives, written by motor-os-tar's
-  <code>tar</code>: the Linux-host toolchain, and the native toolchain's files for the
-  images, each with an <code>install.sh</code>.</li>
+  <li>The builder builds the development programs and their overlays with the new host
+  compiler: Lorry, mdbg, and the imager from the Motor OS sources, the others from
+  repositories and releases of their own. It runs no script of the Motor OS repository
+  and writes nothing into a Motor OS checkout. This step needs no installed Motor
+  toolchain or VM.</li>
+  <li>Everything is packaged into two archives, written by GNU tar in the format that
+  Motor OS's <code>tar</code> writes: the Linux-host toolchain, and the native
+  toolchain's files for the images, each with an <code>install.sh</code>.</li>
 </ol>
-<p>This repository's <code>src/build-motor-os.sh</code> then builds the external sources
-with the installed toolchain (Lua is cross-compiled against the sysroot as a check that a
-real C program links and runs; ripgrep, Helix, sed, tar, and zstd come from their forks)
-and the images, which take the native toolchain's files from its archive. The procedure,
-the directory layout, and the test suites are on the
+<p>This repository's <code>src/build-motor-os.sh</code> then builds the images, which
+take the native toolchain's files from its archive: the standard image's libc
+configuration, ripgrep, tar, and zstd among them. It builds none of the programs that
+have repositories of their own, and fetches no sources; the full test gate fetches the
+ones its tests need. The procedure, the directory layout, and the test suites are on the
 <a href="build.html">Building Motor OS</a> page.</p>
 <p>Each toolchain build starts from an empty build tree, writes both archives and their
 <code>.sha256</code> files next to its checkout, and removes the build tree on success.
-The cloned Motor OS checkout lives in that build tree; an explicitly selected
-checkout keeps its incremental build outputs. The
+Its copy of the Motor OS sources lives in that build tree; an explicitly selected
+checkout is only read. The
 <a href="https://github.com/moturus/motor-os-toolchain#the-motor-runtime-crates">runtime-crate guide</a>
 describes the published runtime dependencies and local overrides for unpublished work.</p>
 <p>Each archive extracts into one directory with an <code>install.sh</code> and its
@@ -638,27 +643,30 @@ native archive. Native overlays carry <code>libc</code>, <code>llvm</code>,
 gix, mdbg, Helix, rlc, sed, Lua, QuickJS, Javy/Wasmi, Wasmtime, the doc site, and the
 Linux host imager. The standard image takes the libc configuration;
 the native installer adds the tools to a standard image.</p>
-<p><code>make toolchain-archive BUILD=release</code> repackages the native archive
-with current main-repository payloads and staged external overlays under
-<code>build/toolchain/release</code>. It leaves the original release archive
+<p><code>make toolchain-archive BUILD=release</code> repackages the installed
+toolchain's native archive under <code>build/toolchain/release</code>: this
+repository's Lorry, mdbg, imager, doc site, and configuration defaults replace the
+release's, and every other program is kept. It leaves the original release archive
 unchanged. Tests always repackage with the current payloads and installer,
 including the Linux imager.</p>
 
 <h2 id="versioning">Versioning</h2>
 <p>A toolchain is named like Rust's own, by the Motor OS target and the Rust version it is
 based on: <code>x86_64-unknown-motor-1.99.1</code>. The release carrying the current
-image layout is <code>x86_64-unknown-motor-1.99.1-3</code>, and a
-local build is <code>x86_64-unknown-motor-1.99.1-dev</code>. The toolchain repository's
+image layout and all development programs is <code>x86_64-unknown-motor-1.99.1-4</code>,
+and a local build adds <code>-dev</code>. The toolchain repository's
 <code>versions.sh</code> is the recipe of a release: the Motor OS Rust, mlibc,
-motor-os-tar, and Motor OS branches. <code>rust-toolchain.toml</code> pins only the version, not a source
-commit or digest. The standard library links the <code>moto-rt</code> release that the
+motor-os-tar, and Motor OS branches, and the sources of the other development programs.
+<code>rust-toolchain.toml</code> names no version, source commit, or digest: it selects
+the toolchain installed last, and the build asks its compiler for the version.
+The standard library links the <code>moto-rt</code> release that the
 Rust fork selects; nothing compares it with the <code>moto-rt</code> in this repository,
 and <code>rt.vdso</code> checks compatibility at run time.</p>
 <ul>
   <li><strong>One toolchain, one name.</strong> rustc, rustdoc, Cargo, Clippy, rustfmt, the
   library sources, both standard libraries, Clang, and the C/C++ sysroot live in one rustup
   toolchain, built from one Rust revision, with no host nightly involved. The repository's
-  <code>rust-toolchain.toml</code> names it.</li>
+  <code>rust-toolchain.toml</code> selects it by the target's name.</li>
   <li><strong>The same C wrappers.</strong> <code>motor-clang</code>, <code>motor-clang++</code>,
   and <code>motor-rust-cc</code> sit in the toolchain's sysroot and find everything they
   use relative to themselves, so an installed toolchain works wherever it is.</li>
@@ -669,14 +677,15 @@ and <code>rt.vdso</code> checks compatibility at run time.</p>
 <h2 id="changing-the-toolchain">Changing the repository's toolchain</h2>
 <ol>
   <li>Obtain both archives of the new version, or build local <code>-dev</code> archives.</li>
-  <li>Put the native archive in <code>MOTORH</code> and install the host archive.</li>
-  <li>Set the version in <code>rust-toolchain.toml</code>.</li>
-  <li>Run <code>make clean</code>, then <code>src/build-motor-os.sh</code> to rebuild the
-  external sources and images.</li>
+  <li>Put the native archive in <code>MOTORH</code> and install the host archive. Its
+  installer moves the name <code>x86_64-unknown-motor</code> to the new toolchain, so no
+  file in the repository changes.</li>
+  <li>Run <code>make clean</code>, then <code>src/build-motor-os.sh</code> to unpack the
+  new native toolchain and rebuild the images.</li>
   <li>Run <code>src/tests/full-test.sh</code> three times in debug and three times with
   <code>--release</code>, as required
   by the repository's core change gate.</li>
-  <li>Commit the selector with any changes the new toolchain required.</li>
+  <li>Commit any changes the new toolchain required.</li>
 </ol>
 <p>Replacing an archive under the same name also changes the toolchain: reinstall the
 host archive, clean, rebuild, and run the same validation gates.</p>
