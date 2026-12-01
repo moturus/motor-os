@@ -17,6 +17,7 @@ if echo yes | "$installer" malformed.pkg >log 2>&1; then exit 1; fi
 "$installer" host.pkg <empty
 [ "$(cat script-hook)" = interactive ]
 [ "$(cat git/nested/data)" = tagged ]
+[ "$(cat commit-file)" = tip ]
 [ "$(cat /none/tmp/pkg-test/local/nested/data)" = local ]
 MOTOR_OS_CAPS=0x204 /user/bin/rush -c 'echo shared > /none/tmp/pkg-test/local/nested/data'
 

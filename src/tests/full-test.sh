@@ -244,6 +244,10 @@ full_package_inputs() (
   git -C repo add nested/data
   git -C repo -c commit.gpgsign=false commit -qm initial
   git -C repo -c tag.gpgsign=false tag -am pinned v1
+  printf 'tip\n' > repo/nested/data
+  git -C repo -c commit.gpgsign=false commit -qam tip
+  printf "\n[[files]]\nsource = {git = 'repo', commit = '%s', path = 'nested/data'}\ndestination = '/user/tmp/pkg-test/commit-file'\nmode = 'rwxrw-r--'\n" \
+    "$(git -C repo rev-parse HEAD)" >> package.toml
   printf 'working copy\n' > repo/nested/data
   "$packager" package.toml --signing-key wrong.key --output wrong.pkg
   "$packager" sign wrong.pkg --signing-key test.key --output host.pkg
