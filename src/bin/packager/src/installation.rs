@@ -71,7 +71,7 @@ pub fn install(path: &Path) -> io::Result<()> {
         .block_on(FsClient::connect_with_backoff())
         .map_err(error)?;
     let mut program = None;
-    archive::read_payload(&mut payload, |item, bytes| {
+    let manifest = archive::read_payload(&mut payload, |item, bytes| {
         if let Some(item) = item {
             if role == Role::Interactive
                 && permissions(&item.mode)?.system != AccessPermissions::Rwx
@@ -91,6 +91,10 @@ pub fn install(path: &Path) -> io::Result<()> {
         }
         Ok(())
     })?;
+    if let Some(program) = &program {
+        rt.block_on(hook::preflight(&fs, program, role, &manifest, &mut payload))?;
+    }
+    drop(manifest);
     payload.rewind()?;
     let mut published = Vec::new();
     let result = archive::read_payload(&mut payload, |item, bytes| {
@@ -111,7 +115,7 @@ pub fn install(path: &Path) -> io::Result<()> {
         return Err(e);
     }
     if let Some(program) = program {
-        rt.block_on(hook::launch(&fs, &stage, program))?;
+        rt.block_on(hook::launch(&fs, &stage, program, role))?;
     }
     Ok(())
 }

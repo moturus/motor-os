@@ -13,6 +13,10 @@ if [ -f /none/tmp/pkg-test/local/nested/data ] || [ -f script-hook ]; then exit 
 if echo yes | "$installer" malformed.pkg >log 2>&1; then exit 1; fi
 /user/bin/rg 'missing declared payload member' log
 [ ! -f /none/tmp/pkg-test/early ]
+echo unsafe > /none/tmp/pkg-test/interpreter
+if "$installer" unsafe.pkg >log 2>&1; then exit 1; fi
+/user/bin/rg 'None can modify' log
+[ ! -f /none/tmp/pkg-test/local/nested/data ]
 
 "$installer" host.pkg <empty
 [ "$(cat script-hook)" = interactive ]

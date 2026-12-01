@@ -252,6 +252,9 @@ full_package_inputs() (
   git -C repo gc --quiet
   "$packager" package.toml --signing-key wrong.key --output wrong.pkg
   "$packager" sign wrong.pkg --signing-key test.key --output host.pkg
+  printf '#!/none/tmp/pkg-test/interpreter\n' > unsafe.sh
+  sed 's/"install.sh"/"unsafe.sh"/' package.toml > unsafe.toml
+  "$packager" unsafe.toml --signing-key test.key --output unsafe.pkg
   rustc --edition=2024 --target x86_64-unknown-motor -C strip=symbols \
     "$crate/tests/fixtures/hook.rs" -o system-hook
   cat > system.toml <<'EOF'
@@ -274,7 +277,7 @@ EOF
 full_package_guest() {
   local work="$RUN_DIR/packages" guest=/user/tmp/pkg-test
   vm_ssh "mkdir $guest && MOTOR_OS_CAPS=0x204 mkdir /none/tmp/pkg-test"
-  tar -C "$work" -cf - repo tree package.toml install.sh guest.sh test.key host.pkg wrong.pkg system.pkg malformed.pkg |
+  tar -C "$work" -cf - repo tree package.toml install.sh guest.sh test.key host.pkg wrong.pkg system.pkg malformed.pkg unsafe.pkg |
     vm_ssh "tar -xf - -C $guest"
   vm_ssh "/user/bin/rush $guest/guest.sh"
   guest_mode /none/tmp/pkg-test/local/nested/data '-rwxrw-rw-'
