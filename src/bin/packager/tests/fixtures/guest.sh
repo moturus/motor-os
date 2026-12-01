@@ -3,6 +3,7 @@ set -eu
 cd /user/tmp/pkg-test
 installer=/user/bin/installer
 packager=/user/bin/dev/packager
+: > empty
 
 if MOTOR_OS_CAPS=0x204 "$installer" host.pkg; then exit 1; fi
 if "$installer" wrong.pkg >log 2>&1; then exit 1; fi
@@ -13,7 +14,7 @@ if echo yes | "$installer" malformed.pkg >log 2>&1; then exit 1; fi
 /user/bin/rg 'missing declared payload member' log
 [ ! -f /none/tmp/pkg-test/early ]
 
-"$installer" host.pkg </dev/null
+"$installer" host.pkg <empty
 [ "$(cat script-hook)" = interactive ]
 [ "$(cat git/nested/data)" = tagged ]
 [ "$(cat /none/tmp/pkg-test/local/nested/data)" = local ]
@@ -21,11 +22,11 @@ MOTOR_OS_CAPS=0x204 /user/bin/rush -c 'echo shared > /none/tmp/pkg-test/local/ne
 
 "$packager" package.toml --output native.pkg
 "$packager" sign native.pkg --signing-key test.key --output native.pkg
-"$installer" native.pkg </dev/null
+"$installer" native.pkg <empty
 [ "$(cat /none/tmp/pkg-test/local/nested/data)" = local ]
 "$packager" unsign native.pkg --output native.pkg
 rm script-hook
-if "$installer" native.pkg </dev/null >log 2>&1; then exit 1; fi
+if "$installer" native.pkg <empty >log 2>&1; then exit 1; fi
 if echo n | "$installer" native.pkg >log 2>&1; then exit 1; fi
 [ ! -f script-hook ]
 echo yes | "$installer" native.pkg >log 2>&1
