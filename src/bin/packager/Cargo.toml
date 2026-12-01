@@ -1,0 +1,15 @@
+[package]
+name = "packager"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Build and install Motor OS packages"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+moto-sdk = { path = "../../sys/lib/moto-sdk" }
+
+[patch.crates-io]
+moto-rt = { path = "../../sys/lib/moto-rt" }
+moto-sys = { path = "../../sys/lib/moto-sys" }
