@@ -6,6 +6,7 @@ license = "MIT OR Apache-2.0"
 description = "Build and install Motor OS packages"
 
 [dependencies]
+motor-os-tar = { git = "https://github.com/moturus/motor-os-tar.git", rev = "6978ab826d323fe368cfdebae538e3520f9a47e0" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 moto-sdk = { path = "../../sys/lib/moto-sdk" }

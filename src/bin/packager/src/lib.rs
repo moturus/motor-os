@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod format;
 
 use std::io::{self, ErrorKind};

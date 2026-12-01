@@ -168,10 +168,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "motor-os-tar"
+version = "0.1.0"
+source = "git+https://github.com/moturus/motor-os-tar.git?rev=6978ab826d323fe368cfdebae538e3520f9a47e0#6978ab826d323fe368cfdebae538e3520f9a47e0"
+dependencies = [
+ "moto-rt",
+ "structured-zstd",
+]
+
+[[package]]
 name = "packager"
 version = "0.1.0"
 dependencies = [
  "moto-sdk",
+ "motor-os-tar",
  "serde",
  "toml",
 ]
@@ -240,6 +250,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "structured-zstd"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "096c39fadb89b2a367a97308d59bcfabb268f9263e9d84a049b5ce14f1457ba6"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "syn"
 version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -298,6 +317,12 @@ name = "toml_writer"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "unicode-ident"
