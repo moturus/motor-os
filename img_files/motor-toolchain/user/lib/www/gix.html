@@ -749,16 +749,16 @@ resolve conflicts is not a job for <code>recover</code>; commit it or abort it.<
   <tr><td>Text diff</td><td>262,144 lines on each side</td></tr>
   <tr><td>A patch file for <code>apply</code>, or its standard input</td><td>128 MiB</td></tr>
   <tr><td>A loose reference file</td><td>8 MiB</td></tr>
-  <tr><td>One HTTPS response, all the data of one SSH session, or one outgoing push pack</td><td>128 MiB each</td></tr>
+  <tr><td>An HTTPS service advertisement, a push response over HTTPS or SSH, or an outgoing push pack</td><td>128 MiB each</td></tr>
   <tr><td>SSH session</td><td>8 MiB for the list of references, 64 KiB of error output, 30 seconds to connect, 300 seconds in total</td></tr>
   <tr><td>One push</td><td>65,536 objects, 65,536 commits, 131,072 parent links, and 65,536 changes between any two trees</td></tr>
 </table>
 </div>
-<p>As in Git, there is no limit on the size of a single file or object. Gix holds each one
-in memory in full while it receives, checks out, stages, diffs or pushes it. What limits
-the size of a repository are the totals: a pack file can be at most 128 MiB and hold 65,536
-objects, indexing a received pack can use 512 MiB of buffers in all, and the files of one
-commit can add up to 128 MiB.</p>
+<p>Clones and fetches accept the object count encoded in the Git pack header.
+Available memory and disk space determine how large an incoming pack the
+VM can index. Gix holds each file or object in memory in full while it
+receives, checks out, stages, diffs or pushes it. The files in one checkout
+can add up to 128 MiB.</p>
 <p>The program's source is in its own repository,
 <a href="https://github.com/moturus/gix">moturus/gix</a>; the toolchain build builds it.</p>
 <nav class="pager">

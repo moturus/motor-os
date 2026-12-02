@@ -558,18 +558,17 @@ A few more things to know:
 | Text diff | 262,144 lines on each side |
 | A patch file for `apply`, or its standard input | 128 MiB |
 | A loose reference file | 8 MiB |
-| One HTTPS response, all the data of one SSH session, or one outgoing push pack | 128 MiB each |
+| An HTTPS service advertisement, a push response over HTTPS or SSH, or an outgoing push pack | 128 MiB each |
 | SSH session | 8 MiB for the list of references, 64 KiB of error output, 30 seconds to connect, 300 seconds in total |
 | HTTPS request | 30 seconds to connect, 300 seconds in total, 30 seconds without data; the last includes the time a server spends checking a pushed pack |
 | HTTPS login | 256 bytes of user name, 4 KiB of password or token |
 | One push | 65,536 objects, 65,536 commits, 131,072 parent links, and 65,536 changes between any two trees |
 
-As in Git, there is no limit on the size of a single file or object. Gix
-holds each one in memory in full while it receives, checks out, stages, diffs
-or pushes it. What limits the size of a repository are the totals: a pack
-file can be at most 128 MiB and hold 65,536 objects, indexing a received pack
-can use 512 MiB of buffers in all, and the files of one commit can add up to
-128 MiB.
+Clones and fetches accept the object count encoded in the Git pack header.
+Available memory and disk space determine how large an incoming pack the
+VM can index. Gix holds each file or object in memory in full while it
+receives, checks out, stages, diffs or pushes it. The files in one checkout
+can add up to 128 MiB.
 
 ## Source and tests
 
