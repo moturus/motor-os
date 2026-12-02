@@ -27,6 +27,7 @@ fn rotate_and_strip_signatures_without_changing_contents() -> io::Result<()> {
     let dir = scratch.path();
     let (first, old_pub) = keys(dir, 1);
     let (second, new_pub) = keys(dir, 2);
+    let missing_pub = dir.join("unconfigured.pub");
     let spec = dir.join("spec.toml");
     let bundle = dir.join("bundle");
     fs::create_dir_all(dir.join("src/nested"))?;
@@ -60,6 +61,7 @@ fn rotate_and_strip_signatures_without_changing_contents() -> io::Result<()> {
         assert_eq!(result.is_ok(), succeeds, "{result:?}");
         assert_eq!(!prompt.is_empty(), prompted);
     };
+    check(&missing_pub, b"yes\n", true, true);
     for (secret, trusted, wrong) in [(&first, &old_pub, &new_pub), (&second, &new_pub, &old_pub)] {
         package::change_signature(&bundle, Some(secret), &bundle)?;
         let mut bytes = Vec::new();
@@ -68,6 +70,7 @@ fn rotate_and_strip_signatures_without_changing_contents() -> io::Result<()> {
         check(trusted, b"", true, false);
         check(wrong, b"yes\n", false, false);
     }
+    check(&missing_pub, b"yes\n", false, false);
     let mut signature = archive::unpack_outer(File::open(&bundle)?, &mut Vec::new())?.unwrap();
     package::change_signature(&bundle, None, &bundle)?;
     let mut stripped = Vec::new();
