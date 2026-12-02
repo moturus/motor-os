@@ -206,6 +206,12 @@ The shell is somewhat barebones now (contributions are welcome!).
 
 ![ps -H](ps.png)
 
+## Motor OS packages
+
+The standard image includes `installer`. The native toolchain adds `packager`
+for building packages from local files, directories, and Git repositories.
+Signing is optional. [Building and installing Motor OS packages](packaging.md)
+
 ## Git on Motor OS
 
 The toolchain archive installs `/user/bin/dev/gix` for Git repositories:
