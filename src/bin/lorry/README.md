@@ -613,10 +613,13 @@ Rust compiler wrappers are unsupported.
 Normal package authors do not need a project `lorry.toml`. Installation
 configuration supplies repository locations, compiler policy, network tools,
 test extraction roots, the global cache location.
-Linux reads the user Lorry configuration below `$HOME/.config/lorry`. On Motor
-OS each role has its own state: Interactive Lorry reads `/user/cfg/lorry.toml`
-and uses `/user/dev/lorry` for source acquisition; None uses
-`/none/cfg/lorry.toml` and `/none/dev/lorry`. Lorry refuses to run as
+Lorry creates the current user's configuration file and any missing parent
+directories the first time it needs configuration. On Linux the file is
+`$HOME/.config/lorry/lorry.toml` and the default dependency repository is
+`$HOME/.local/share/lorry/vendor`. On Motor OS, Interactive uses
+`/user/cfg/lorry.toml` and `/user/dev/lorry/vendor`. None uses
+`/none/cfg/lorry.toml` and `/none/dev/lorry/vendor`. Lorry creates the
+writable repository on its first write. Lorry refuses to run as
 System. Builds always run in a None child and write the None cache. Both
 roles read both repositories and caches. `run` and `test` execute the built
 programs in the parent with the caller's capabilities. Workspaces must be

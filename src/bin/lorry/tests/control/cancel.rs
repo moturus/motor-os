@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[path = "modes.rs"]
-mod fixture_modes;
+use crate::fixture_modes;
 
 pub fn run(args: Vec<std::ffi::OsString>) -> Result<(), String> {
     if let Some(root) = env::var_os("LORRY_HOLD_CHILD_ROOT") {

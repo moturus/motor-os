@@ -9,6 +9,7 @@ use crate::identity::{
     CargoProfileLto, CargoSource, CargoStrip, CargoTargetKind, CargoUnitIdentityInput,
     CargoUnitLto, Identity, cargo_unit_identity,
 };
+use crate::manifest::profiles::DependencyProfile;
 use crate::manifest::{Lto as ManifestLto, Manifest, Profile, Target, TargetKind};
 use crate::resolver::{
     CompileKind, FeatureContext, PackageKey, PackageSourceKey, Resolution, ResolvedEdge,
@@ -2126,13 +2127,21 @@ fn unit_settings(
     options: &PlanOptions<'_>,
 ) -> UnitSettings {
     let local = matches!(key.package.source, PackageSourceKey::Path(_));
-    let mut profile = base_profile(
+    let member_defaults = DependencyProfile::default();
+    let overrides = if local && manifest.workspace_root == options.workspace_root {
+        &member_defaults
+    } else {
+        &options.profile.dependencies
+    };
+    let target_profile = base_profile(
         options.release,
         options.profile,
+        overrides,
         options.panic_abort,
         local,
         key.profile == ProfileContext::Test,
     );
+    let mut profile = target_profile.clone();
     let test_graph = graph
         .units
         .keys()
@@ -2182,8 +2191,8 @@ fn unit_settings(
         profile.panic = CargoPanicStrategy::Unwind;
     }
     if for_host {
-        profile.opt_level = "0";
-        profile.codegen_units = None;
+        profile.opt_level = overrides.opt_level.unwrap_or("0");
+        profile.codegen_units = overrides.codegen_units;
         profile.panic = CargoPanicStrategy::Unwind;
         let sharing_key = if key.kind == UnitKind::BuildScriptRun {
             UnitKey {
@@ -2194,8 +2203,9 @@ fn unit_settings(
             key.clone()
         };
         if profile.debuginfo != CargoDebugInfo::None
+            && overrides.debug.is_none()
             && options.logical_target.is_none()
-            && !shared_native_library(graph, &sharing_key, options, &profile)
+            && !shared_native_library(graph, &sharing_key, options, &profile, &target_profile)
         {
             profile.debuginfo = CargoDebugInfo::None;
         }
@@ -2275,29 +2285,32 @@ fn library_lto(
 fn base_profile(
     release: bool,
     profile: &Profile,
+    overrides: &DependencyProfile,
     panic_abort: bool,
     local: bool,
     test_profile: bool,
 ) -> UnitProfile {
-    let debuginfo = profile.debug.unwrap_or(if release {
+    let debuginfo = overrides.debug.or(profile.debug).unwrap_or(if release {
         CargoDebugInfo::None
     } else {
         CargoDebugInfo::Full
     });
     UnitProfile {
-        opt_level: profile.opt_level,
+        opt_level: overrides.opt_level.unwrap_or(profile.opt_level),
         lto: profile_lto(profile.lto),
-        codegen_units: profile.codegen_units,
+        codegen_units: overrides.codegen_units.or(profile.codegen_units),
         debuginfo,
-        debug_assertions: profile.debug_assertions,
-        overflow_checks: profile.overflow_checks,
-        incremental: local && profile.incremental,
+        debug_assertions: overrides
+            .debug_assertions
+            .unwrap_or(profile.debug_assertions),
+        overflow_checks: overrides.overflow_checks.unwrap_or(profile.overflow_checks),
+        incremental: local && overrides.incremental.unwrap_or(profile.incremental),
         panic: if panic_abort && !test_profile {
             CargoPanicStrategy::Abort
         } else {
             CargoPanicStrategy::Unwind
         },
-        strip: crate::identity::manifest_strip(profile.strip, debuginfo),
+        strip: crate::identity::manifest_strip(overrides.strip.unwrap_or(profile.strip), debuginfo),
     }
 }
 
@@ -2324,6 +2337,7 @@ fn shared_native_library(
     key: &UnitKey,
     options: &PlanOptions<'_>,
     host_profile: &UnitProfile,
+    target_profile: &UnitProfile,
 ) -> bool {
     let target = UnitKey {
         compile_kind: CompileKind::Target,
@@ -2333,14 +2347,7 @@ fn shared_native_library(
         && key.compile_kind == CompileKind::Host
         && options.logical_target.is_none()
         && graph.units.contains_key(&target)
-        && *host_profile
-            == base_profile(
-                options.release,
-                options.profile,
-                options.panic_abort,
-                matches!(key.package.source, PackageSourceKey::Path(_)),
-                key.profile == ProfileContext::Test,
-            )
+        && host_profile == target_profile
         && unit_lto(key, true, options.release, options.profile.lto)
             == unit_lto(&target, true, options.release, options.profile.lto)
 }

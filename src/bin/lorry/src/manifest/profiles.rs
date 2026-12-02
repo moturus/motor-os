@@ -1,11 +1,11 @@
-use super::{Manifest, Profile, SourceWorkspace, parse_profile, require_table};
+use super::{Manifest, Profile, SourceWorkspace, Strip, parse_profile, require_table};
 use crate::diagnostic::{Error, Result};
 use crate::identity::CargoDebugInfo;
 use crate::toml::Document;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::Path;
-use toml_edit::Table;
+use toml_edit::{Item, Table};
 mod environment;
 
 pub(crate) const KEYS: &[&str] = &[
@@ -19,6 +19,71 @@ pub(crate) const KEYS: &[&str] = &[
     "overflow-checks",
     "incremental",
 ];
+
+/// Only explicitly overridden settings take precedence over host build defaults.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DependencyProfile {
+    pub opt_level: Option<&'static str>,
+    pub codegen_units: Option<u32>,
+    pub debug: Option<CargoDebugInfo>,
+    pub strip: Option<Strip>,
+    pub debug_assertions: Option<bool>,
+    pub overflow_checks: Option<bool>,
+    pub incremental: Option<bool>,
+}
+
+impl DependencyProfile {
+    fn merge_table(
+        path: &Path,
+        document: &Document,
+        profile: &str,
+        item: &Item,
+        merged: &mut Table,
+    ) -> Result<()> {
+        let name = format!("profile.{profile}.package");
+        for (selector, item) in require_table(path, document, item, &name)?.iter() {
+            if selector != "*" {
+                return Err(Error::at(
+                    path,
+                    document.line_of_item(item),
+                    format!("unsupported profile package selector `{selector}`"),
+                    "use `*` to configure non-workspace dependencies",
+                ));
+            }
+            for (key, item) in require_table(path, document, item, &format!("{name}.*"))?.iter() {
+                if !KEYS.contains(&key) || matches!(key, "panic" | "lto") {
+                    return Err(super::unsupported_key(
+                        path,
+                        document,
+                        item,
+                        &format!("{name}.*.{key}"),
+                    ));
+                }
+                merged.insert(key, item.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn parse(path: &Path, document: &Document, table: &Table, name: &str) -> Result<Self> {
+        let profile = parse_profile(path, document, table, name, "0")?;
+        Ok(Self {
+            opt_level: table.contains_key("opt-level").then_some(profile.opt_level),
+            codegen_units: profile.codegen_units,
+            debug: profile.debug,
+            strip: table.contains_key("strip").then_some(profile.strip),
+            debug_assertions: table
+                .contains_key("debug-assertions")
+                .then_some(profile.debug_assertions),
+            overflow_checks: table
+                .contains_key("overflow-checks")
+                .then_some(profile.overflow_checks),
+            incremental: table
+                .contains_key("incremental")
+                .then_some(profile.incremental),
+        })
+    }
+}
 
 pub(crate) struct SelectedProfile {
     name: String,
@@ -115,10 +180,23 @@ impl SelectedProfile {
             };
         };
         let mut merged = Table::new();
+        let mut dependencies = Table::new();
         let mut warnings = Vec::new();
         for (profile, table) in chain.into_iter().rev() {
             for (key, item) in table.iter() {
                 if key == "inherits" {
+                    continue;
+                }
+                if key == "package" {
+                    if building {
+                        DependencyProfile::merge_table(
+                            path,
+                            document,
+                            &profile,
+                            item,
+                            &mut dependencies,
+                        )?;
+                    }
                     continue;
                 }
                 if key == "panic" && matches!(profile.as_str(), "test" | "bench") {
@@ -153,6 +231,12 @@ impl SelectedProfile {
             &merged,
             &format!("profile.{name}"),
             if release { "3" } else { "0" },
+        )?;
+        settings.dependencies = DependencyProfile::parse(
+            path,
+            document,
+            &dependencies,
+            &format!("profile.{name}.package.*"),
         )?;
         // Resolve the inherited root default here; an inherited release
         // profile may publish in debug.
@@ -263,6 +347,20 @@ mod tests {
             true,
             &BTreeMap::new(),
         )
+    }
+
+    #[test]
+    fn wildcard_overrides_inherit_per_setting() {
+        let text = "[profile.dev.package.'*']\ncodegen-units = 1\ndebug = 'line-tables-only'\nopt-level = 3\n[profile.test.package.'*']\nopt-level = 2\n";
+        let settings = parse(text, "test").unwrap().settings;
+        assert_eq!(settings.opt_level, "0");
+        assert_eq!(settings.dependencies.opt_level, Some("2"));
+        assert_eq!(settings.dependencies.codegen_units, Some(1));
+        assert_eq!(
+            settings.dependencies.debug,
+            Some(CargoDebugInfo::LineTablesOnly)
+        );
+        assert!(parse("[profile.dev.package.'*']\nlto = true", "dev").is_err());
     }
 
     #[test]

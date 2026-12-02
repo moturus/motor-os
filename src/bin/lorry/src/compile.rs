@@ -209,7 +209,7 @@ pub fn dependency_rustc_invocation_with_build_output(
         key.target.clone()
     }
     .map(|name| name.replace('-', "_"));
-    let (crate_name, source, crate_type, mut emit, output_dir) = match key.kind {
+    let (crate_name, source, edition, crate_type, mut emit, output_dir) = match key.kind {
         UnitKind::Library | UnitKind::ProcMacro => {
             let library = manifest.library.as_ref().ok_or_else(|| {
                 Error::failure(format!(
@@ -220,6 +220,7 @@ pub fn dependency_rustc_invocation_with_build_output(
             (
                 library.name.as_str(),
                 library.path.as_path(),
+                library.edition,
                 if key.kind == UnitKind::ProcMacro {
                     "proc-macro"
                 } else {
@@ -241,6 +242,7 @@ pub fn dependency_rustc_invocation_with_build_output(
             (
                 library.name.as_str(),
                 library.path.as_path(),
+                library.edition,
                 "bin",
                 "dep-info,link",
                 output_dir,
@@ -260,6 +262,7 @@ pub fn dependency_rustc_invocation_with_build_output(
             (
                 binary_crate_name.as_deref().unwrap(),
                 target.path.as_path(),
+                target.edition,
                 "bin",
                 if key.is_harness()
                     || target.crate_types == ["bin"]
@@ -282,7 +285,14 @@ pub fn dependency_rustc_invocation_with_build_output(
                     key.package.name, key.package.version
                 )));
             };
-            (name, source, "bin", "dep-info,link", output_dir)
+            (
+                name,
+                source,
+                manifest.edition,
+                "bin",
+                "dep-info,link",
+                output_dir,
+            )
         }
         UnitKind::BuildScriptRun => unreachable!(),
     };
@@ -326,13 +336,7 @@ pub fn dependency_rustc_invocation_with_build_output(
     push(&mut arguments, crate_name);
     push(
         &mut arguments,
-        &format!(
-            "--edition={}",
-            edition_name(
-                key.manifest_target(manifest)
-                    .map_or(manifest.edition, |target| target.edition)
-            )
-        ),
+        &format!("--edition={}", edition_name(edition)),
     );
     let source_argument = if matches!(key.package.source, PackageSourceKey::Path(_))
         && planned.source_remap.is_none()

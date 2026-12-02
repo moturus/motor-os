@@ -3,8 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-#[path = "modes.rs"]
-mod fixture_modes;
+use crate::fixture_modes;
 
 pub fn run(args: Vec<std::ffi::OsString>) {
     if let Some(root) = env::var_os("LORRY_RECOVERY_PROBE_ROOT") {

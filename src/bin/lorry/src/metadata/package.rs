@@ -159,7 +159,7 @@ pub(crate) fn map_targets(manifest: &Manifest, root: &Path) -> Result<Vec<wire::
             crate_types: library.crate_types.clone(),
             required_features: None,
             src_path: rebase_path(manifest, root, &library.path, "library source")?,
-            edition: edition(manifest.edition).to_owned(),
+            edition: edition(library.edition).to_owned(),
             doctest: library.doctest,
             test: library.test,
             doc: library.doc,

@@ -134,8 +134,10 @@ impl BuildCache {
         let payload_limits = TreeLimits {
             max_entries: options.source_limits.max_entries.saturating_add(16),
             max_path_bytes: options.source_limits.max_path_bytes,
-            max_file_bytes: options.source_limits.max_file_bytes.saturating_mul(4),
-            max_tree_bytes: options.source_limits.max_tree_bytes.saturating_mul(4),
+            // Compiler artifacts can dwarf the source archive, especially with
+            // debuginfo. Both publication and verification hash them as streams.
+            max_file_bytes: u64::MAX,
+            max_tree_bytes: u64::MAX,
         };
         let mut digest = KeyDigest::new();
         digest.bytes("format", KEY_TAG);

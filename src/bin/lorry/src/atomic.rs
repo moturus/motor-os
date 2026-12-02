@@ -204,6 +204,13 @@ impl AtomicFile {
         Ok(())
     }
 
+    /// Leave an existing destination in place if another writer published it first.
+    pub fn commit_no_replace(mut self) -> Result<()> {
+        self.persist()?;
+        self.committed = move_no_replace(&self.path, &self.destination)?;
+        Ok(())
+    }
+
     pub fn commit(mut self) -> Result<()> {
         self.persist()?;
 

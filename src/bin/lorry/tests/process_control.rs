@@ -1,6 +1,8 @@
 #[cfg(target_os = "motor")]
 #[path = "control/cancel.rs"]
 mod cancel;
+#[path = "control/modes.rs"]
+mod fixture_modes;
 #[path = "control/recovery.rs"]
 mod recovery;
 #[path = "control/scheduling.rs"]

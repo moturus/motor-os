@@ -77,6 +77,26 @@ pub(crate) fn create_dir_all(path: &Path) -> Result<()> {
     Ok(fs::create_dir_all(path)?)
 }
 
+/// New Linux directories holding user configuration or repositories are owner-only.
+pub(crate) fn create_user_dir_all(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .map_err(|error| {
+                Error::failure(format!(
+                    "failed to create directory `{}`: {error}",
+                    path.display()
+                ))
+            })
+    }
+    #[cfg(not(unix))]
+    create_dir_all(path)
+}
+
 /// Requires `path` to still name the real regular file that `file` opened.
 pub(crate) fn verify_open_file(file: &File, path: &Path, context: &str) -> Result<()> {
     require_real_file(path, context)?;

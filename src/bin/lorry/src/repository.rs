@@ -691,6 +691,7 @@ fn initialize_repository(root: &Path) -> Result<()> {
             root.display()
         ))
     })?;
+    crate::fs_check::create_user_dir_all(parent)?;
     require_real_directory(parent, "writable repository parent")?;
     let label = root
         .file_name()
@@ -1652,7 +1653,7 @@ mod tests {
     #[test]
     fn initializes_the_preferred_writable_repository_and_cleans_staging() {
         let root = TempDir::new("writer");
-        let local = root.0.join("local");
+        let local = root.0.join("new/parent/local");
         let user = root.0.join("user");
         let repositories = Repositories {
             local: Some(local.clone()),

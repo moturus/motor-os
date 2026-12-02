@@ -1174,6 +1174,13 @@ commits the visible graph.
 Every present `lorry.toml` declares `config-version = 1`; unknown keys are
 errors. Paths are absolute and are canonicalized before use.
 
+If the caller's configuration file is missing, Lorry creates it and its
+parent directories on first use. The new file records the default repository
+paths. On Linux, `repositories.user` defaults to
+`$HOME/.local/share/lorry/vendor`. On Motor the defaults are
+`/user/dev/lorry/vendor` and `/none/dev/lorry/vendor`. Lorry creates the
+selected writable repository and any missing parent directories on first write.
+
 Motor has one configuration directory per process role: `/user/cfg` for
 Interactive and `/none/cfg` for None, written `<role cfg>` below. Each role also
 has its own state directory, `/user/dev/lorry` or `/none/dev/lorry`,

@@ -267,14 +267,15 @@ fn parse_table(
     }
     target.required_features =
         optional_string_array(path, document, table, section, "required-features")?;
-    if let Some(item) = table.get("edition") {
-        warnings.push(format!(
-            "{}: `edition` is set on {section} `{}` which is deprecated",
-            path.display(),
-            target.name
-        ));
-        target.edition = parse_edition(path, document, Some(item), line, None)?;
-    }
+    target.edition = target_edition(
+        path,
+        document,
+        table,
+        section,
+        &target.name,
+        package.edition,
+        warnings,
+    )?;
     let flags = [
         ("test", &mut target.test),
         ("bench", &mut target.bench),
@@ -287,6 +288,31 @@ fn parse_table(
         }
     }
     Ok(target)
+}
+
+pub(super) fn target_edition(
+    path: &Path,
+    document: &Document,
+    table: &Table,
+    section: &str,
+    name: &str,
+    package_edition: Edition,
+    warnings: &mut Vec<String>,
+) -> Result<Edition> {
+    let Some(item) = table.get("edition") else {
+        return Ok(package_edition);
+    };
+    warnings.push(format!(
+        "{}: `edition` is set on {section} `{name}` which is deprecated",
+        path.display()
+    ));
+    parse_edition(
+        path,
+        document,
+        Some(item),
+        document.line_of_table(table),
+        None,
+    )
 }
 
 /// Like Cargo, accepts any non-empty name; rustc rejects one that is not a

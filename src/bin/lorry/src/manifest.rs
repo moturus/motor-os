@@ -134,6 +134,7 @@ pub struct Profile {
     pub debug_assertions: bool,
     pub overflow_checks: bool,
     pub incremental: bool,
+    pub dependencies: profiles::DependencyProfile,
 }
 
 impl Default for Profile {
@@ -148,6 +149,7 @@ impl Default for Profile {
             debug_assertions: true,
             overflow_checks: true,
             incremental: true,
+            dependencies: Default::default(),
         }
     }
 }
@@ -169,6 +171,7 @@ impl Profile {
 pub struct LibraryTarget {
     pub name: String,
     pub path: PathBuf,
+    pub edition: Edition,
     pub proc_macro: bool,
     pub crate_types: Vec<String>,
     pub test: bool,
@@ -551,8 +554,8 @@ impl Manifest {
 
         let links = optional_string(path, document, package, "package", "links")?;
         let build_script = parse_build_script(path, document, package, root)?;
-        let library = parse_library(path, document, root, &name)?;
         let mut warnings = Vec::new();
+        let library = parse_library(path, document, root, &name, edition, &mut warnings)?;
         let package_targets = targets::Package {
             root,
             path,
@@ -705,7 +708,9 @@ fn canonical_manifest(manifest_path: &Path) -> Result<PathBuf> {
 fn validate_virtual_workspace(path: &Path, document: &Document) -> Result<()> {
     if !document.root().contains_key("package") {
         for (key, item) in document.root().iter() {
-            if !matches!(key, "workspace" | "profile" | "patch") {
+            if key == "cargo-features" {
+                validate_cargo_features(path, document, item)?;
+            } else if !matches!(key, "workspace" | "profile" | "patch") {
                 return Err(Error::at(
                     path,
                     document.line_of_item(item),
@@ -851,6 +856,10 @@ fn validate_manifest_tables(
     member: bool,
 ) -> Result<()> {
     for (key, item) in document.root().iter() {
+        if key == "cargo-features" {
+            validate_cargo_features(path, document, item)?;
+            continue;
+        }
         let supported = (member && key == "replace")
             || matches!(
                 (mode, key),
@@ -905,6 +914,18 @@ fn validate_manifest_tables(
         }
     }
     Ok(())
+}
+
+fn validate_cargo_features(path: &Path, document: &Document, item: &Item) -> Result<()> {
+    if string_array(path, document, item, "cargo-features")?.is_empty() {
+        return Ok(());
+    }
+    Err(Error::at(
+        path,
+        document.line_of_item(item),
+        "unsupported unstable Cargo features in `cargo-features`",
+        "Lorry supports stable manifest features",
+    ))
 }
 
 fn validate_package_keys(
@@ -1118,6 +1139,8 @@ fn parse_library(
     document: &Document,
     root: &Path,
     package_name: &str,
+    package_edition: Edition,
+    warnings: &mut Vec<String>,
 ) -> Result<Option<LibraryTarget>> {
     let Some(item) = document.root().get("lib") else {
         if document
@@ -1133,6 +1156,7 @@ fn parse_library(
         return Ok(root.join("src/lib.rs").is_file().then(|| LibraryTarget {
             name: package_name.replace('-', "_"),
             path: root.join("src/lib.rs"),
+            edition: package_edition,
             proc_macro: false,
             crate_types: vec!["lib".to_owned()],
             test: true,
@@ -1148,6 +1172,7 @@ fn parse_library(
             key,
             "name"
                 | "path"
+                | "edition"
                 | "test"
                 | "doctest"
                 | "crate-type"
@@ -1227,8 +1252,18 @@ fn parse_library(
     let doctestable = crate_types
         .iter()
         .any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "proc-macro"));
+    let edition = targets::target_edition(
+        path,
+        document,
+        table,
+        "lib",
+        &name,
+        package_edition,
+        warnings,
+    )?;
     Ok(Some(LibraryTarget {
         name,
+        edition,
         path: root.join(relative),
         proc_macro,
         crate_types,
@@ -2019,6 +2054,7 @@ fn parse_profile(
             .unwrap_or(default_opt == "0"),
         incremental: optional_bool(path, document, table, profile, "incremental")?
             .unwrap_or(default_opt == "0"),
+        dependencies: Default::default(),
     })
 }
 
@@ -2806,6 +2842,26 @@ codegen-units = 1
             Path::new("/tmp/pkg/Cargo.toml"),
             source,
         )
+    }
+
+    #[test]
+    fn empty_cargo_features_and_library_edition() {
+        let path = Path::new("Cargo.toml");
+        for (features, valid) in [("[]", true), ("['unknown']", false), ("false", false)] {
+            let header = format!("cargo-features = {features}\n");
+            let virtual_root =
+                Document::parse(path, "workspace", format!("{header}[workspace]")).unwrap();
+            assert_eq!(
+                validate_virtual_workspace(path, &virtual_root).is_ok(),
+                valid
+            );
+            let package = parsed(&format!("{header}{RED}\n[lib]\nedition = '2021'"));
+            assert_eq!(package.is_ok(), valid);
+            if let Ok(package) = package {
+                assert_eq!(package.edition, Edition::E2024);
+                assert_eq!(package.library.unwrap().edition, Edition::E2021);
+            }
+        }
     }
 
     #[test]

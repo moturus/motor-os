@@ -450,10 +450,7 @@ impl Config {
 
     fn load_global_with_environment(environment: &BTreeMap<String, String>) -> Result<Self> {
         let mut config = Config::default();
-        load_global_lorry_layers(environment, &mut config)?;
-        if motor_role().is_some() {
-            add_motor_repository(&mut config);
-        }
+        load_user_config(environment, None, &mut config)?;
         load_shared_source_preference(&mut config)?;
         validate_storage_layout(&config, environment)?;
         Ok(config)
@@ -569,18 +566,17 @@ fn motor_role() -> Option<Role> {
 }
 
 fn default_cache_directory(environment: &BTreeMap<String, String>) -> Result<PathBuf> {
-    let home = environment.get("HOME").ok_or_else(|| {
-        Error::failure("HOME is required to locate Lorry's global build cache")
-            .with_help("set HOME to the absolute path of the current user's home directory")
-    })?;
-    let home = Path::new(home);
-    if !home.is_absolute() {
-        return Err(
-            Error::failure("HOME must be absolute to locate Lorry's global build cache")
-                .with_help("set HOME to the absolute path of the current user's home directory"),
-        );
-    }
-    Ok(home.join(".cache/lorry"))
+    Ok(user_home(environment)?.join(".cache/lorry"))
+}
+
+fn user_home(environment: &BTreeMap<String, String>) -> Result<&Path> {
+    environment
+        .get("HOME")
+        .map(Path::new)
+        .filter(|home| home.is_absolute())
+        .ok_or_else(|| {
+            Error::failure("set HOME to the absolute path of the current user's home directory")
+        })
 }
 
 fn reject_environment(environment: &BTreeMap<String, String>) -> Result<()> {
@@ -619,34 +615,17 @@ fn load_lorry_layers(
 ) -> Result<()> {
     let workspace =
         fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    let layers = global_lorry_layers(environment);
-    load_lorry_files(&layers, Some(&workspace), config)?;
-    if motor_role().is_some() {
-        add_motor_repository(config);
-    }
+    let user_file = load_user_config(environment, Some(&workspace), config)?;
     if let Some(store) = crate::workspace_trust::Store::for_workspace(&workspace, environment) {
         store.load()?.apply(&mut config.policy, store.path())?;
     }
     config.policy.workspace = Some(workspace);
     // Only the workspace root's own file is project configuration.
     let local = workspace_root.join("lorry.toml");
-    if local.is_file() && !layers.iter().any(|(path, _)| path == &local) {
+    if local != user_file && local.is_file() {
         merge_lorry_file(&local, LayerKind::Local, None, config)?;
     }
     Ok(())
-}
-
-/// Both roles search both repositories; their write destination is chosen by
-/// the running role, independently of source lookup preference.
-fn add_motor_repository(config: &mut Config) {
-    config
-        .repositories
-        .user
-        .get_or_insert_with(|| Role::Interactive.state_directory().join("vendor"));
-    config
-        .repositories
-        .none
-        .get_or_insert_with(|| Role::None.state_directory().join("vendor"));
 }
 
 fn load_shared_source_preference(_config: &mut Config) -> Result<()> {
@@ -678,13 +657,6 @@ fn load_shared_source_preference(_config: &mut Config) -> Result<()> {
     Ok(())
 }
 
-fn load_global_lorry_layers(
-    environment: &BTreeMap<String, String>,
-    config: &mut Config,
-) -> Result<()> {
-    load_lorry_files(&global_lorry_layers(environment), None, config)
-}
-
 /// The user's Lorry configuration file, as help text names it.
 pub(crate) fn user_config_hint() -> String {
     match motor_role() {
@@ -700,30 +672,64 @@ pub(crate) fn workspace_table_key(root: &Path) -> String {
     key
 }
 
-fn global_lorry_layers(environment: &BTreeMap<String, String>) -> Vec<(PathBuf, LayerKind)> {
-    let mut layers = Vec::new();
-    if let Some(role) = motor_role() {
-        layers.push((role.config_file(), LayerKind::MotorUser));
-    } else if let Some(home) = environment.get("HOME") {
-        layers.push((
-            Path::new(home).join(".config/lorry/lorry.toml"),
-            LayerKind::LinuxBase,
-        ));
-    }
-    layers
-}
-
-fn load_lorry_files(
-    layers: &[(PathBuf, LayerKind)],
+fn load_user_config(
+    environment: &BTreeMap<String, String>,
     workspace: Option<&Path>,
     config: &mut Config,
-) -> Result<()> {
-    for (path, kind) in layers {
-        if path.is_file() {
-            merge_lorry_file(path, *kind, workspace, config)?;
+) -> Result<PathBuf> {
+    let (path, kind) = if let Some(role) = motor_role() {
+        // Both roles search both repositories. Only the caller's config is initialized.
+        config.repositories.user = Some(Role::Interactive.state_directory().join("vendor"));
+        config.repositories.none = Some(Role::None.state_directory().join("vendor"));
+        (role.config_file(), LayerKind::MotorUser)
+    } else {
+        let home = user_home(environment)?;
+        let path = home.join(".config/lorry/lorry.toml");
+        let vendor = home.join(".local/share/lorry/vendor");
+        config.repositories.user = Some(canonical_config_path(
+            &path,
+            1,
+            "repositories.user",
+            &vendor.to_string_lossy(),
+        )?);
+        (path, LayerKind::LinuxBase)
+    };
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(Error::failure(format!(
+                "user configuration `{}` is not a regular file",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            create_default_config(&path, &config.repositories)?;
+        }
+        Err(error) => {
+            return Err(Error::failure(format!(
+                "failed to inspect user configuration `{}`: {error}",
+                path.display()
+            )));
         }
     }
-    Ok(())
+    merge_lorry_file(&path, kind, workspace, config)?;
+    Ok(path)
+}
+
+fn create_default_config(path: &Path, repositories: &Repositories) -> Result<()> {
+    crate::fs_check::create_user_dir_all(path.parent().unwrap())?;
+    let mut defaults = String::from("config-version = 1\n\n[repositories]\n");
+    for (key, root) in [("user", &repositories.user), ("none", &repositories.none)] {
+        if let Some(root) = root {
+            defaults.push_str(key);
+            defaults.push_str(" = ");
+            crate::lockfile::write_toml_string(&mut defaults, &root.to_string_lossy());
+            defaults.push('\n');
+        }
+    }
+    let mut staged = crate::atomic::AtomicFile::new(path)?;
+    staged.write_all(defaults.as_bytes())?;
+    staged.commit_no_replace()
 }
 
 fn merge_lorry_file(
@@ -2606,6 +2612,31 @@ mod tests {
             Path::new("/home/test/.cache/lorry")
         );
         assert!(default_cache_directory(&BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn first_use_creates_the_user_config_and_preserves_existing_settings() {
+        let temp = TempDir::new();
+        let home = temp.0.join("home with \"quotes\"");
+        let environment = BTreeMap::from([("HOME".to_owned(), home.display().to_string())]);
+        let path = home.join(".config/lorry/lorry.toml");
+        let vendor = home.join(".local/share/lorry/vendor");
+        let config = Config::load_with_environment(&temp.0, &environment).unwrap();
+        assert_eq!(config.repositories.user.as_ref(), Some(&vendor));
+        let document = Document::load(&path, "user configuration").unwrap();
+        assert_eq!(
+            document.root()["repositories"]["user"].as_str(),
+            vendor.to_str()
+        );
+        assert!(!temp.0.join("lorry.toml").exists());
+
+        let existing = "config-version = 1\nuse-cargo-registry = false\n";
+        fs::write(&path, existing).unwrap();
+        let config = Config::load_global_with_environment(&environment).unwrap();
+        assert_eq!(config.repositories.user, Some(vendor));
+        assert_eq!(config.use_cargo_registry, Some(false));
+        assert_eq!(fs::read_to_string(&path).unwrap(), existing);
     }
 
     #[test]
