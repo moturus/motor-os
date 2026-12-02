@@ -288,14 +288,22 @@ full_package_guest() {
   fi
 }
 
-full_native_guest() {
+full_package_checks() {
   local console=()
   [ "$VMM" != chv ] || console=(--system-tty)
-  copy_test_image "$FULL_IMAGE" native
+  copy_test_image "$FULL_IMAGE" package-install
   full_package_inputs
-  boot_test_image native "${console[@]}"
+  boot_test_image package-install "${console[@]}"
   wait_vm_ssh
   full_package_guest
+  shutdown_test_image
+}
+
+full_native_guest() {
+  # The native tests check the standard image's Interactive console role.
+  copy_test_image "$FULL_IMAGE" native
+  boot_test_image native
+  wait_vm_ssh
   check_guest_image_layout
   toolchain_test_jj /user/bin/dev/jj "$RUN_DIR/gix/host-artifacts.json" \
     "$ROOT_DIR/external-sources/gix/tests/https-test-ca.pem"
@@ -358,6 +366,7 @@ full_main() {
   if [ "$VMM" = fc ]; then
     echo 'SKIP Firecracker: native Motor crate and installed-tool tests'
   else
+    full_package_checks
     full_native_guest
   fi
   echo "full-test: PASS ($BUILD image, $TEST_BUILD tests, $VMM)"
