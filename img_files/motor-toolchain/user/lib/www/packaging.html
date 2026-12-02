@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Build and install Motor OS packages from local files and Git repositories, generate optional signing keys, and configure trusted images.">
+<meta name="theme-color" content="#0a0a0a">
+<title>Packages &amp; signing | Motor OS</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ffaf00'/%3E%3Cpath d='M7 25V7h4l5 9 5-9h4v18h-4V14.5l-5 8.5-5-8.5V25z' fill='%23121212'/%3E%3C/svg%3E">
+<style>
+@font-face {
+  font-family: 'RobotoMono';
+  src: url('fonts/roboto-mono-latin-400-normal.woff2') format('woff2'),
+       url('fonts/roboto-mono-latin-400-normal.woff') format('woff');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'RobotoMono';
+  src: url('fonts/roboto-mono-latin-500-normal.woff2') format('woff2'),
+       url('fonts/roboto-mono-latin-500-normal.woff') format('woff');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --bg: #0a0a0a;
+  --bg-2: #141414;
+  --bg-3: #1e1e1e;
+  --line: #2b2b2b;
+  --fg: #ededed;
+  --fg-2: #a9a9a9;
+  --accent: #ffaf00;
+  --accent-2: #ffd787;
+  --ink: #121212;
+  --mono: "RobotoMono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --wrap: 1120px;
+  --measure: 46rem;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 16px;
+  line-height: 1.65;
+}
+img { max-width: 100%; height: auto; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { color: var(--accent-2); text-decoration: underline; }
+.skip {
+  position: absolute; left: -999px; top: 0;
+  background: var(--accent); color: var(--ink); padding: .5rem 1rem;
+}
+.skip:focus { left: .5rem; top: .5rem; z-index: 10; }
+
+.wrap {
+  max-width: var(--wrap);
+  margin: 0 auto;
+  padding: 0 1.25rem;
+}
+
+/* Header */
+.top {
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+.top .wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .5rem 1.5rem;
+  min-height: 3.75rem;
+  padding-top: .5rem;
+  padding-bottom: .5rem;
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: .6rem;
+  color: var(--fg);
+  font-family: var(--mono);
+  font-weight: 500;
+  font-size: 1.05rem;
+  letter-spacing: .01em;
+}
+.brand:hover { color: var(--fg); text-decoration: none; }
+.mark {
+  display: inline-grid;
+  place-items: center;
+  width: 1.7rem; height: 1.7rem;
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--ink);
+  font-weight: 500;
+  font-size: 1rem;
+}
+.top-nav { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; font-family: var(--mono); font-size: .9rem; }
+.top-nav a { color: var(--fg-2); padding: .25rem 0; border-bottom: 2px solid transparent; }
+.top-nav a:hover { color: var(--fg); text-decoration: none; }
+.top-nav a.current { color: var(--accent); border-bottom-color: var(--accent); }
+
+/* Layout */
+main.wrap { padding-top: 2rem; padding-bottom: 3rem; }
+.with-sidebar { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 3rem; }
+.sidebar { font-size: .92rem; }
+.sidebar nav { position: sticky; top: 1rem; max-height: calc(100vh - 2rem); overflow-y: auto; padding-right: .5rem; }
+.nav-group { margin-bottom: 1.25rem; }
+.nav-title {
+  font-family: var(--mono);
+  font-size: .72rem;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: var(--fg-2);
+  margin-bottom: .35rem;
+}
+.sidebar ul { list-style: none; margin: 0; padding: 0; border-left: 1px solid var(--line); }
+.sidebar li a {
+  display: block;
+  color: var(--fg-2);
+  padding: .22rem .75rem;
+  margin-left: -1px;
+  border-left: 1px solid transparent;
+}
+.sidebar li a:hover { color: var(--fg); text-decoration: none; border-left-color: var(--fg-2); }
+.sidebar li a.current { color: var(--accent); border-left-color: var(--accent); }
+
+.content { min-width: 0; max-width: var(--measure); }
+.home .content, .plain .content { max-width: none; }
+
+/* Type */
+h1, h2, h3, h4 { line-height: 1.25; font-weight: 600; color: var(--accent); }
+h1 { font-size: 2.1rem; margin: 0 0 1rem; letter-spacing: -.01em; }
+h2 { font-size: 1.45rem; margin: 2.6rem 0 .8rem; padding-top: 1.2rem; border-top: 1px solid var(--line); }
+h3 { font-size: 1.12rem; margin: 1.8rem 0 .5rem; }
+h4 { font-size: 1rem; margin: 1.4rem 0 .4rem; }
+h2 a, h3 a { color: inherit; }
+p, ul, ol, table, pre, blockquote { margin: 0 0 1rem; }
+ul, ol { padding-left: 1.4rem; }
+li { margin: .25rem 0; }
+li > ul, li > ol { margin-bottom: .25rem; }
+hr { border: 0; border-top: 1px solid var(--line); margin: 2rem 0; }
+strong { color: #fff; }
+.lead { font-size: 1.15rem; color: var(--fg); }
+.muted { color: var(--fg-2); }
+.eyebrow {
+  font-family: var(--mono);
+  font-size: .75rem;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin-bottom: .6rem;
+}
+blockquote {
+  border-left: 3px solid var(--line);
+  margin-left: 0;
+  padding: .1rem 1rem;
+  color: var(--fg-2);
+}
+
+/* Code */
+code, kbd, pre { font-family: var(--mono); }
+code {
+  background: var(--bg-3);
+  padding: .08em .35em;
+  border-radius: 4px;
+  font-size: .88em;
+  color: var(--accent-2);
+}
+pre {
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: .9rem 1.1rem;
+  overflow-x: auto;
+  font-size: .86rem;
+  line-height: 1.55;
+}
+pre code { background: none; padding: 0; font-size: inherit; color: var(--fg); }
+kbd {
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  padding: 0 .35em;
+  font-size: .85em;
+}
+
+/* Tables */
+.table-wrap { overflow-x: auto; margin-bottom: 1rem; }
+table { border-collapse: collapse; width: 100%; font-size: .93rem; }
+th, td { text-align: left; vertical-align: top; padding: .5rem .7rem; border-bottom: 1px solid var(--line); }
+th {
+  font-family: var(--mono);
+  font-weight: 500;
+  font-size: .78rem;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+td code { white-space: nowrap; }
+table.plain td code { white-space: normal; }
+
+/* Callouts */
+.note, .tbd, .warn {
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  padding: .8rem 1rem;
+  margin: 0 0 1.2rem;
+}
+.note p:last-child, .tbd p:last-child, .warn p:last-child { margin-bottom: 0; }
+.tbd { border-left-style: dashed; }
+.warn { border-left-color: var(--accent-2); }
+.callout-title {
+  font-family: var(--mono);
+  font-size: .75rem;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin-bottom: .3rem;
+}
+
+/* Cards and pills */
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 1rem;
+  margin: 1.2rem 0 1.5rem;
+}
+.card {
+  display: block;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 1.1rem 1.2rem;
+  color: var(--fg);
+}
+a.card:hover { border-color: var(--accent); color: var(--fg); text-decoration: none; }
+.card h3 { margin: 0 0 .4rem; font-size: 1.02rem; }
+a.card h3 { color: var(--accent); }
+.card p { margin: 0; color: var(--fg-2); font-size: .94rem; }
+.card .tag { font-family: var(--mono); font-size: .72rem; color: var(--fg-2); letter-spacing: .1em; text-transform: uppercase; }
+.pill {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: .74rem;
+  letter-spacing: .06em;
+  padding: .1rem .55rem;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  vertical-align: middle;
+}
+.pill.dim { border-color: var(--line); color: var(--fg-2); }
+
+/* Buttons */
+.btn {
+  display: inline-block;
+  font-family: var(--mono);
+  font-weight: 500;
+  font-size: .95rem;
+  padding: .6rem 1.15rem;
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--ink);
+  border: 1px solid var(--accent);
+}
+.btn:hover { background: var(--accent-2); border-color: var(--accent-2); color: var(--ink); text-decoration: none; }
+.btn.ghost { background: transparent; color: var(--accent); }
+.btn.ghost:hover { background: rgba(255, 175, 0, .1); color: var(--accent-2); }
+.actions { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1.5rem 0; }
+
+/* Home page */
+.hero { padding: 1.5rem 0 2.5rem; }
+.hero h1 { font-size: 3rem; margin-bottom: .75rem; }
+.hero .lead { max-width: 40rem; font-size: 1.2rem; }
+.hero-tag {
+  font-family: var(--mono);
+  color: var(--accent);
+  font-size: .85rem;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  margin-bottom: 1rem;
+}
+.home h2 { border-top: 0; padding-top: 0; margin-top: 2.5rem; }
+.facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 1rem;
+  margin: 1rem 0 2rem;
+}
+.fact { border-top: 2px solid var(--accent); padding-top: .6rem; }
+.fact b { display: block; font-family: var(--mono); font-size: 1.35rem; color: #fff; font-weight: 500; }
+.fact span { color: var(--fg-2); font-size: .9rem; }
+.two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 1.5rem 3rem; }
+.two-col h3 { margin-top: .5rem; }
+.terminal {
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  margin: 1.2rem 0 1.5rem;
+}
+.terminal .bar {
+  background: var(--accent);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: .8rem;
+  padding: .3rem .8rem;
+}
+.terminal pre { border: 0; border-radius: 0; margin: 0; }
+
+/* Pager and footer */
+.pager {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 3rem;
+  padding-top: 1.2rem;
+  border-top: 1px solid var(--line);
+  font-size: .95rem;
+}
+.pager a { display: block; }
+.pager a span { display: block; font-family: var(--mono); font-size: .72rem; letter-spacing: .12em; text-transform: uppercase; color: var(--fg-2); }
+.pager-next { text-align: right; }
+.foot {
+  border-top: 1px solid var(--line);
+  color: var(--fg-2);
+  font-size: .85rem;
+  padding: 1.5rem 0 2.5rem;
+}
+.foot p { margin: 0 0 .5rem; }
+
+/* Small screens */
+@media (max-width: 860px) {
+  main.wrap { padding-top: 1.25rem; }
+  .with-sidebar { display: block; }
+  .sidebar { margin-bottom: 1.5rem; }
+  .sidebar nav {
+    position: static;
+    max-height: none;
+    display: flex;
+    gap: .5rem;
+    overflow-x: auto;
+    padding: 0 0 .6rem;
+    border-bottom: 1px solid var(--line);
+    scrollbar-width: thin;
+  }
+  .nav-group { margin: 0; flex: 0 0 auto; }
+  .nav-title { display: none; }
+  .sidebar ul { border: 0; display: flex; gap: .4rem; }
+  .sidebar li { margin: 0; }
+  .sidebar li a {
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: .25rem .75rem;
+    margin: 0;
+    white-space: nowrap;
+    font-size: .85rem;
+  }
+  .sidebar li a.current { border-color: var(--accent); }
+  .hero { padding-bottom: 1.5rem; }
+  .hero h1 { font-size: 2.3rem; }
+  h1 { font-size: 1.75rem; }
+  h2 { font-size: 1.3rem; }
+  pre { font-size: .82rem; }
+}
+</style>
+<script src="sidebar.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="index.html"><span class="mark">M</span><span>Motor OS</span></a>
+    <nav class="top-nav" aria-label="Site">
+      <a href="what.html">What</a>
+      <a href="why.html">Why</a>
+      <a href="docs.html" class="current">Docs</a>
+      <a href="https://github.com/moturus/motor-os" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </div>
+</header>
+<div id="content"></div>
+<main class="wrap with-sidebar">
+<aside class="sidebar">
+<nav aria-label="Documentation"><a href="docs.html">Documentation</a></nav>
+</aside>
+<article class="content">
+<h1>Building and installing Motor OS packages</h1>
+<p class="lead">The standard Motor OS image includes <code>/user/bin/installer</code>. The native
+toolchain adds <code>/user/bin/dev/packager</code>. Both the image and the toolchain
+build without a release signing key. The test suites use disposable keys.</p>
+<h2>Build an unsigned package</h2>
+<p>On Motor OS, use <code>packager</code> from the native toolchain. To build the same
+command on Linux, run these commands from the Motor OS repository root.</p>
+<pre><code class="language-sh">cargo build --locked --manifest-path src/bin/packager/Cargo.toml --bin packager
+export PATH=&quot;$PWD/src/bin/packager/target/debug:$PATH&quot;
+</code></pre>
+<p>A package spec maps source files or directories to absolute Motor OS paths.
+For example, save this as <code>spec.toml</code> next to a directory named <code>assets</code>.</p>
+<pre><code class="language-toml">version = &quot;1&quot;
+
+[[files]]
+source = { local = &quot;assets&quot; }
+destination = &quot;/user/share/example&quot;
+mode = &quot;rwxrw-r--&quot;
+</code></pre>
+<p>Run <code>packager</code> from the directory containing the spec. A file named
+<code>assets/help/index.txt</code> will be installed as <code>/user/share/example/help/index.txt</code>.</p>
+<pre><code class="language-sh">packager spec.toml --output example.tar.zst
+</code></pre>
+<p>Copy the archive to the target VM and run the installer as Interactive or System.</p>
+<pre><code class="language-sh">installer example.tar.zst
+</code></pre>
+<p>For an unsigned package, the installer asks <code>example.tar.zst is unsigned. Install it? [y/N]</code>. Type <code>y</code> or <code>yes</code> and press Enter to proceed. Pressing
+Enter alone, declining, or closing the input ends the installation before any
+destination changes. This works with or without a configured public key.</p>
+<h2>Local and Git sources</h2>
+<p>Each <code>[[files]]</code> entry selects one file or an entire tree. For a file,
+<code>destination</code> is the final filename. For a tree, each regular file keeps its
+relative path beneath <code>destination</code> and receives the entry's mode. Relative
+local paths resolve from the spec's directory. Empty directories are omitted.
+Symlinks, Git submodules, conflicting destinations, and local inputs that
+include the signing key or output archive are rejected.</p>
+<p>To include a whole committed Git tree, add an entry like this one to the spec.</p>
+<pre><code class="language-toml">[[files]]
+source = { git = &quot;../manual&quot;, tag = &quot;v1.0&quot; }
+destination = &quot;/user/share/manual&quot;
+mode = &quot;rwxrw-r--&quot;
+</code></pre>
+<p><code>git</code> accepts a local repository path, an HTTPS URL, or an SSH URL. Use
+<code>commit</code> with a full commit ID or <code>tag</code> with a tag name to pin the revision.
+Otherwise the packager uses the tip of <code>branch</code>, or the repository's <code>HEAD</code>
+if the branch is omitted. It resolves each revision once per repository per
+build. Add <code>path = &quot;docs/guide&quot;</code> to the source to select a file or subtree
+within that commit. Working-tree edits are excluded.</p>
+<p>Modes have nine characters in System, Interactive, None order. Each triplet
+is one of <code>rwx</code>, <code>rw-</code>, <code>r-x</code>, <code>r--</code>, or <code>---</code>. None may receive at most
+Interactive's permissions, and Interactive at most System's. When running as
+Interactive, the installer requires <code>rwx</code> for System on every file. A package
+may install into directories writable by None and may grant None write access
+to installed files. <a href="filesystem.html#permissions">Motor FS permissions</a></p>
+<h2>Optional signing keys</h2>
+<p>To start signing packages, generate one ML-DSA-65 keypair on the signing
+host with OpenSSL 3.5 or later. These Linux shell commands create a private
+directory and stop if it already exists. Keep the private key on the signer.
+The packager reads seed-only PKCS#8 DER, and the installer reads the public
+key as SubjectPublicKeyInfo DER. <a href="https://docs.openssl.org/3.5/man7/EVP_PKEY-ML-DSA/">OpenSSL ML-DSA key formats</a></p>
+<pre><code class="language-sh">keydir=&quot;$HOME/.local/share/motor/packaging&quot;
+(
+  set -eu
+  umask 077
+  mkdir -p &quot;$(dirname &quot;$keydir&quot;)&quot;
+  mkdir -m 700 &quot;$keydir&quot;
+  openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only \
+    -outform DER -out &quot;$keydir/packaging.pk8&quot;
+  openssl pkey -inform DER -in &quot;$keydir/packaging.pk8&quot; \
+    -pubout -outform DER -out &quot;$keydir/packaging.pub&quot;
+)
+</code></pre>
+<p>To trust this signer in future images, copy the public key into the image
+inputs and rebuild from the repository root.</p>
+<pre><code class="language-sh">install -m 0644 &quot;$keydir/packaging.pub&quot; img_files/motor-os-base/system/cfg/packaging.pub
+make -j&quot;$(nproc)&quot; BUILD=release images
+</code></pre>
+<p>To provision an existing image, stop its VM and use the host imager.</p>
+<pre><code class="language-sh">vm_images/release/tools/imager put --mode rw-r--r-- vm_images/release/motor-os.qcow2 \
+  &quot;$keydir/packaging.pub&quot; /system/cfg/packaging.pub
+</code></pre>
+<p>Sign during the build, sign an existing archive, or remove its signature.</p>
+<pre><code class="language-sh">packager spec.toml --signing-key &quot;$keydir/packaging.pk8&quot; --output signed.tar.zst
+packager sign example.tar.zst --signing-key &quot;$keydir/packaging.pk8&quot; --output signed.tar.zst
+packager unsign signed.tar.zst --output unsigned.tar.zst
+</code></pre>
+<p><code>sign</code> also replaces an existing signature. Both <code>sign</code> and <code>unsign</code> accept
+the input path as the output and preserve the exact compressed payload bytes.
+The installer accepts a signed package only if its signature verifies with
+<code>/system/cfg/packaging.pub</code>. A missing or wrong public key, a malformed
+signature, or an altered signed payload ends installation without a prompt.</p>
+<h2>Installation and hooks</h2>
+<p>The installer validates the entire archive before publishing files. Its
+private staging directory is under <code>/system/tmp</code> for System and <code>/user/tmp</code>
+for Interactive. Missing destination directories inherit their parent's mode.
+Each file is published by rename on its destination filesystem after its mode
+has been set. If a copy fails, the installer reports the paths already
+installed and skips the hook.</p>
+<p>To run a hook after all files are installed, add <code>install = { local = &quot;hooks/install&quot; }</code>
+at the top of the spec, before any <code>[[files]]</code> entry. It may also select one
+regular file from Git. The hook runs with the installer's role in the private
+staging directory. It can adjust individual file modes. Use a Motor ELF
+executable or a script with an absolute ELF interpreter such as
+<code>#!/user/bin/rush</code>. Use interpreter and command paths that None cannot
+modify. A launch error or nonzero exit fails the installation and leaves
+published files in place.</p>
+<h2>Package format v1</h2>
+<p>The outer zstd-compressed tar has one regular member, <code>payload.tar.zst</code>,
+and an optional <code>payload.sig</code>. The signature is the raw 3,309-byte pure
+ML-DSA-65 signature over the exact compressed payload, with an empty
+context. <a href="https://csrc.nist.gov/pubs/fips/204/final">FIPS 204</a></p>
+<p>The first member inside <code>payload.tar.zst</code> is <code>package.toml</code>. It records
+<code>version = &quot;1&quot;</code>, one <code>[[files]]</code> entry with the final <code>destination</code> and
+<code>mode</code> per regular file, and <code>install = true</code> when a hook is present.
+Sources appear only in the spec. Each file's tar name is its absolute
+destination with the leading slash removed. The names <code>package.toml</code> and
+<code>install</code> are reserved at the archive root.</p>
+<nav class="pager">
+<a class="pager-prev" href="lorry.html"><span>Previous</span>Lorry: the package manager</a>
+<a class="pager-next" href="gix.html"><span>Next</span>gix: the Git client</a>
+</nav>
+</article>
+</main>
+<footer class="foot">
+  <div class="wrap">
+    <p><a href="https://github.com/moturus/motor-os/blob/main/CHANGELOG.md">Changelog</a></p>
+    <p>Motor OS is free software, dual-licensed under the MIT and Apache 2.0 licenses.
+    <br>This site is served by <a href="https://github.com/moturus/motor-os/tree/main/src/bin/httpd-axum">httpd-axum</a> running inside a Motor OS VM.</p>
+  </div>
+</footer>
+</body>
+</html>
