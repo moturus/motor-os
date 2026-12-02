@@ -426,6 +426,11 @@ preserves an unchanged lock byte-for-byte. Repair retains its existing format;
 a fresh lock follows Cargo's member Rust-version thresholds. Resolver 3 prefers
 versions compatible with members' declared Rust versions.
 
+On Motor OS, `lorry vendor` downloads crate sources for `x86_64-unknown-motor`
+by default. On Linux it covers the host, `x86_64-unknown-linux-musl`, and
+`x86_64-unknown-motor`. The `[vendor]` settings `targets` and `include-host`
+control this selection.
+
 `vendor --locked` verifies an existing complete lock without changing its bytes
 or moving Git references. `vendor --locked --offline` additionally requires
 all resolution inputs and scoped sources to be present. Missing or stale inputs

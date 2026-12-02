@@ -767,9 +767,9 @@ ask.
   Forced choices do not retain unnecessary backtracking frames.
   Vendor acquisition includes its normalized review scope's feature closure
   selected by the union of `[vendor].targets` and, by default, the current host.
-- Default vendor targets are `x86_64-unknown-linux-musl` and
-  `x86_64-unknown-motor`; the rustc host is included unless explicitly
-  disabled.
+- On Motor OS the default vendor target is `x86_64-unknown-motor`. On Linux
+  the defaults are `x86_64-unknown-linux-musl` and `x86_64-unknown-motor`.
+  Both platforms include the rustc host by default.
 - Crates.io's sparse HTTPS index is the only supported registry. Its SHA-256 is
   authoritative, and Lorry preserves Cargo's canonical crates.io lock source.
 - Like Cargo, Lorry finds a package's index file by its lowercase name, but

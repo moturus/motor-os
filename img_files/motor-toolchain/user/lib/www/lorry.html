@@ -596,9 +596,11 @@ an editor; building needs a review.</p>
   without following redirects, and with proxy and credential settings stripped from the
   environment. A redirect is followed only for a site you have allowed in the redirect
   list.</li>
-  <li>Dependencies are vendored for every configured target, by default
-  <code>x86_64-unknown-motor</code> and <code>x86_64-unknown-linux-musl</code> plus the host,
-  so that one review covers cross-compiling on Linux and building natively.</li>
+  <li>On Motor OS, <code>lorry vendor</code> downloads crate sources for
+  <code>x86_64-unknown-motor</code> by default. On Linux it covers the host,
+  <code>x86_64-unknown-linux-musl</code>, and <code>x86_64-unknown-motor</code>.
+  The <code>[vendor]</code> settings <code>targets</code> and <code>include-host</code>
+  control this selection.</li>
   <li>The result is recorded in <code>.lorry/dependencies-v2.toml</code> with a checksum
   of the canonical review and one entry per reviewed host-and-target pair. A later
   build requires its own pair to be present and re-verifies every recorded pair, which

@@ -117,6 +117,7 @@ impl Default for VendorConfig {
     fn default() -> Self {
         Self {
             targets: vec![
+                #[cfg(not(target_os = "motor"))]
                 "x86_64-unknown-linux-musl".to_owned(),
                 "x86_64-unknown-motor".to_owned(),
             ],
@@ -2518,6 +2519,19 @@ mod tests {
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
     struct TempDir(PathBuf);
+
+    #[test]
+    fn default_vendor_targets_follow_the_host_platform() {
+        let vendor = Config::default().vendor;
+        #[cfg(target_os = "motor")]
+        assert_eq!(vendor.targets, ["x86_64-unknown-motor"]);
+        #[cfg(not(target_os = "motor"))]
+        assert_eq!(
+            vendor.targets,
+            ["x86_64-unknown-linux-musl", "x86_64-unknown-motor"]
+        );
+        assert!(vendor.include_host);
+    }
 
     #[test]
     fn default_test_extraction_root_follows_the_execution_target() {
