@@ -4,7 +4,7 @@
 toolchain_test_jj() (
     set -euo pipefail
     local bin="$1" gix_artifacts="$2" test_ca="$3" guest_root=/none/tmp/jj-toolchain
-    local temporary="$RUN_DIR/jj" ca="$guest_root/test-ca.pem" guest_created=0
+    local temporary="$RUN_DIR/jj" ca="$guest_root/test-ca.pem" guest_created=0 jj_version
     local pty_pid= pty_in pty_out terminal_output terminal_status
     local https_pid= https_fd ready server origin ssh_base
     fail() { cross_fail "jj: $*"; }
@@ -23,7 +23,8 @@ toolchain_test_jj() (
     mkdir -p "$temporary/home" "$temporary/template"
     vm_ssh "mkdir $guest_root"
     guest_created=1
-    vm_ssh "$bin --version"
+    jj_version="$(vm_ssh "$bin --version")"
+    echo "$jj_version"
     start_guest_terminal() {
         coproc JJ_PTY { exec ssh "${SSH_OPTIONS[@]}" -e none -tt motor@192.168.4.2 "$1" 2>&1; }
         pty_pid="$JJ_PTY_PID"
@@ -54,14 +55,17 @@ toolchain_test_jj() (
             GIT_TEMPLATE_DIR="$temporary/template" git -c core.hooksPath=/dev/null "$@"
     }
     clean_git init -q -b main "$temporary/seed"
+    printf 'seed\n' > "$temporary/seed/tracked"
+    clean_git -C "$temporary/seed" add tracked
     clean_git -C "$temporary/seed" -c user.name=Motor -c user.email=motor@example.invalid \
-        commit -qm seed --allow-empty
+        commit -qm seed
     clean_git clone -q --bare "$temporary/seed" "$temporary/repo.git"
     clean_git init -q --bare "$temporary/push.git"
     server="$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "https-server") | .executable' \
         "$gix_artifacts")"
     [ -x "$server" ] || fail 'missing gix HTTPS fixture'
     printf 'put "%s" "%s"\n' "$test_ca" "$ca" | vm_sftp
+    vm_ssh "chmod rwxrw-r-- $ca"
     coproc JJ_HTTPS {
         exec "$server" "$temporary/repo.git" "$temporary/push.git" "$temporary/https" \
             192.168.4.1 </dev/null 2>"$temporary/https.err"
@@ -71,6 +75,7 @@ toolchain_test_jj() (
     IFS= read -r -t 20 ready <&"$https_fd" && [[ "$ready" =~ ^HTTPS_READY=([0-9]+)$ ]] ||
         fail "HTTPS fixture did not start: $(cat "$temporary/https.err")"
     origin="https://192.168.4.1:${BASH_REMATCH[1]}"
+    motor_jj_none_clone "$bin" "$guest_root" "$origin/repo.git" "$ca" "$jj_version"
     motor_jj_remote_workflow "$bin" "$guest_root" https "$origin/repo.git" "$origin/push.git" "$temporary/push.git" "$ca"
     motor_jj_lost_report "$bin" "$guest_root/jj-https" "$origin/lost-report/push.git" "$temporary/push.git" "$ca"
     kill "$https_pid"
@@ -89,6 +94,24 @@ toolchain_test_jj() (
     remove_ssh_client_host_identity || fail 'could not remove the SSH fixture identity'
     echo 'jj installed archive, pager, local, HTTPS and SSH workflows: PASS'
 )
+
+motor_jj_none_clone() {
+    local jj="GIT_SSL_CAINFO=$4 run-as-none $1" root="$2/none" url="$3" version="$5" config
+    config="$(vm_ssh "$jj config path --user")"
+    # Only the binary shipped in 1.99.1-5 needs the documented override.
+    if [ "$version" = 'jj 0.47.1-4eecdf7520bacdf85ae8736fd754059bd7b2175a' ] &&
+        [ "$config" = /user/.config/jj/config.toml ]; then
+        echo "jj: published 1.99.1-5 selects $config as None. Testing its XDG_CONFIG_HOME override."
+        jj="XDG_CONFIG_HOME=/none/cfg $jj"
+    elif [ "$config" != /none/cfg/jj/config.toml ]; then
+        fail "None user config is at $config"
+    fi
+    vm_ssh "mkdir $root && chmod rwxrwxrwx $root"
+    vm_ssh "cd $root && $jj git clone '$url'"
+    config="$(vm_ssh "cd $root/repo && $jj config path --repo")"
+    [[ "$config" == /none/cfg/jj/repos/*/config.toml ]] || fail "None repo config is at $config"
+    [ "$(vm_ssh "cd $root/repo && run-as-none cat tracked")" = seed ] || fail 'None clone did not check out HEAD'
+}
 
 motor_jj_help_pager() {
     start_guest_terminal "JJ_LOG=jj_cli::ui=info COLUMNS=80 LINES=24 $1 -h"

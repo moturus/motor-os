@@ -409,7 +409,7 @@ builds the system and the VM images from a clean checkout; after that,
   install the packages listed below yourself and the script carries on.</li>
   <li><code>sudo</code>, for installing packages and for the host side of VM networking,
   and network access, for the crates the system depends on.</li>
-  <li>A Motor OS toolchain, such as <code>x86_64-unknown-motor-1.99.1-4</code>: its two
+  <li>A Motor OS toolchain, such as <code>x86_64-unknown-motor-1.99.1-5</code>: its two
   archives, from the release of
   <a href="https://github.com/moturus/motor-os-toolchain">motor-os-toolchain</a> or a build
   of that repository, and a checkout of that repository beside this one.
@@ -445,10 +445,10 @@ toolchain and the native Motor OS toolchain. Pass <code>--motor-os PATH</code>
 to copy the working tree of a local Motor OS checkout, including its uncommitted
 changes, instead of cloning it; the checkout is only read. It writes these files into its
 parent directory, <code>motor-dev</code>, where the commands above leave you:</p>
-<pre><code>motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst.sha256
-motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst.sha256</code></pre>
+<pre><code>motor-toolchain-x86_64-unknown-motor-1.99.1-5-x86_64-linux.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-5-x86_64-linux.tar.zst.sha256
+motor-toolchain-x86_64-unknown-motor-1.99.1-5.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-5.tar.zst.sha256</code></pre>
 <p>Each toolchain build starts from scratch, replaces archives of the same name,
 and removes its <code>build/</code> directory after success. Allow about 30 GB of
 disk space during the build; the toolchain README estimates about 50 minutes on
@@ -475,16 +475,16 @@ yet:</p>
 shell with <code>. "$HOME/.cargo/env"</code>; otherwise ensure it is on
 <code>PATH</code>. From <code>motor-dev</code>, verify both archives, install the
 host toolchain, and build Motor OS:</p>
-<pre><code>sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst.sha256
-sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst.sha256
+<pre><code>sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-5-x86_64-linux.tar.zst.sha256
+sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-5.tar.zst.sha256
 git clone https://github.com/moturus/motor-os.git
-tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux/install.sh
-rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux
+tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-5-x86_64-linux.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-5-x86_64-linux/install.sh
+rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-5-x86_64-linux
 cd motor-os
 src/build-motor-os.sh</code></pre>
 <p>The archive's <code>install.sh</code> installs the Linux-host toolchain and links it into
-rustup; the native archive, <code>motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst</code>,
+rustup; the native archive, <code>motor-toolchain-x86_64-unknown-motor-1.99.1-5.tar.zst</code>,
 stays next to the checkout. <code>src/build-motor-os.sh</code> is the single supported entry
 point. In order, it:</p>
 <ol>
@@ -499,7 +499,7 @@ point. In order, it:</p>
   <li>unpacks the native toolchain's files from its archive with GNU tar. Everything
   that is built outside this repository comes from there and is not built here:
   ripgrep, tar, and zstd for the standard image, and the development programs gix,
-  Helix, rlc, sed, Lua, QuickJS, Javy and Wasmi, and Wasmtime;</li>
+  Jujutsu (<code>jj</code>), Helix, rlc, sed, Lua, QuickJS, Javy and Wasmi, and Wasmtime;</li>
   <li>builds the base and standard images into <code>vm_images/release/</code>,
   and repackages the native toolchain archive with this checkout's Lorry, mdbg, imager,
   and documentation.</li>

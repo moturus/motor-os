@@ -8,7 +8,7 @@ release images with the Motor OS toolchain that `rust-toolchain.toml` selects. T
 it. `rust-toolchain.toml` names the toolchain by its target alone,
 `x86_64-unknown-motor`, which rustup resolves to the Motor toolchain installed
 last. A release is named by its version, such as
-`x86_64-unknown-motor-1.99.1-4`: upstream Rust 1.99.1 with the Motor OS
+`x86_64-unknown-motor-1.99.1-5`: upstream Rust 1.99.1 with the Motor OS
 patches. Its compilers use Rust's `dev` channel, so rustc and Cargo report
 `1.99.1-dev`, followed by the release name.
 
@@ -31,9 +31,9 @@ without `--install`:
 mkdir motor-dev
 cd motor-dev
 git clone https://github.com/moturus/motor-os.git
-tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst &&
-  motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux/install.sh &&
-  rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux &&
+tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-5-x86_64-linux.tar.zst &&
+  motor-toolchain-x86_64-unknown-motor-1.99.1-5-x86_64-linux/install.sh &&
+  rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-5-x86_64-linux &&
   cd motor-os &&
   src/build-motor-os.sh
 ```
@@ -42,7 +42,7 @@ A toolchain built with `build-toolchain.sh --install` is installed already:
 only the `git clone` and `src/build-motor-os.sh` lines remain.
 
 The native archive of the same version,
-`motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst`, stays in the
+`motor-toolchain-x86_64-unknown-motor-1.99.1-5.tar.zst`, stays in the
 development root, `MOTORH`, which defaults to the parent of the Motor OS
 checkout. The script asks the installed compiler for its version and takes
 the archive of that name. A checkout of the toolchain repository,
@@ -73,8 +73,8 @@ images and the toolchain archive carry comes from the native toolchain
 archive, which the toolchain build builds from repositories of their own:
 
 - for the standard image: mlibc's configuration, ripgrep, and tar with zstd;
-- the development programs: gix, Helix, rlc, uutils sed, Lua, QuickJS-NG,
-  Javy/Wasmi, and Wasmtime.
+- the development programs: gix, Jujutsu (`jj`), Helix, rlc, uutils sed, Lua,
+  QuickJS-NG, Javy/Wasmi, and Wasmtime.
 
 The build unpacks the archive into the assembly with GNU tar and takes them
 from there unchanged. A release that lacks one of them is refused. GNU tar on

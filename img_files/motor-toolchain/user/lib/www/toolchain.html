@@ -441,7 +441,7 @@ for initialization and ELF layout requirements.</p>
 
 <h3>Rust</h3>
 <p>The Motor OS toolchain installs as one rustup toolchain named after the Motor OS target and
-the Rust version it is based on, such as <code>x86_64-unknown-motor-1.99.1-4</code>, and
+the Rust version it is based on, such as <code>x86_64-unknown-motor-1.99.1-5</code>, and
 also under the target's name alone, <code>x86_64-unknown-motor</code>, which always
 selects the toolchain installed last. It contains
 <code>rustc</code> and <code>rustdoc</code>, its own Cargo, Clippy, rustfmt, rust-analyzer
@@ -574,13 +574,13 @@ client Lorry fetches with), and <code>/user/bin/dev/mdbg</code>; see
 <a href="devtools.html">Development tools</a>.</p>
 
 <h3>Installing a native toolchain update</h3>
-<p>Copy <code>motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst</code> into
+<p>Copy <code>motor-toolchain-x86_64-unknown-motor-1.99.1-5.tar.zst</code> into
 <code>/user/</code> on the VM, then extract it into an empty directory and run its
 installer from an ordinary Interactive session:</p>
 <pre><code>mkdir /user/toolchain
 cd /user/toolchain
-tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-4/install.sh</code></pre>
+tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.99.1-5.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-5/install.sh</code></pre>
 <p>The installer replaces the development tools in <code>/user/bin/dev</code> and
 <code>/user/lib</code>, and installs examples in <code>/none/dev/hello-world</code>.
 It preserves existing configuration, including the shared Cargo defaults in
@@ -593,6 +593,14 @@ mlibc's configuration in <code>/system/cfg/libc</code>.
 Lorry binds compiled dependencies to the
 installed toolchain files' sizes and modification times, so the next native build
 recompiles them.</p>
+<p>The <code>jj</code> binary shipped in 1.99.1-5 needs an explicit configuration
+directory when running as None. From a None shell, use the same directory for
+subsequent <code>jj</code> commands so they can read the clone's per-repository
+settings.</p>
+<pre><code>cd /none
+XDG_CONFIG_HOME=/none/cfg jj git clone https://github.com/moturus/motor-os.git
+cd motor-os
+XDG_CONFIG_HOME=/none/cfg jj status</code></pre>
 
 <h2>How the pieces are produced</h2>
 <p>The toolchain is built outside this repository, by
@@ -642,8 +650,8 @@ describes the published runtime dependencies and local overrides for unpublished
 payload: <code>toolchain/</code> in the Linux-host archive and <code>images/</code> in the
 native archive. Native overlays carry <code>libc</code>, <code>llvm</code>,
 <code>rustc</code>, <code>rust-analyzer</code>, and the development tools: Lorry,
-gix, mdbg, Helix, rlc, sed, Lua, QuickJS, Javy/Wasmi, Wasmtime, the doc site, and the
-Linux host imager. The standard image takes the libc configuration;
+gix, Jujutsu (<code>jj</code>), mdbg, Helix, rlc, sed, Lua, QuickJS, Javy/Wasmi,
+Wasmtime, the doc site, and the Linux host imager. The standard image takes the libc configuration;
 the native installer adds the tools to a standard image.</p>
 <p><code>make toolchain-archive BUILD=release</code> repackages the installed
 toolchain's native archive under <code>build/toolchain/release</code>: this
@@ -655,7 +663,7 @@ including the Linux imager.</p>
 <h2 id="versioning">Versioning</h2>
 <p>A toolchain is named like Rust's own, by the Motor OS target and the Rust version it is
 based on: <code>x86_64-unknown-motor-1.99.1</code>. The release carrying the current
-image layout and all development programs is <code>x86_64-unknown-motor-1.99.1-4</code>,
+image layout and all development programs is <code>x86_64-unknown-motor-1.99.1-5</code>,
 and a local build adds <code>-dev</code>. The toolchain repository's
 <code>versions.sh</code> is the recipe of a release: the Motor OS Rust, mlibc,
 motor-os-tar, and Motor OS branches, and the sources of the other development programs.

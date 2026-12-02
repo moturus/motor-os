@@ -3,10 +3,9 @@
 Motor OS is built with a Motor OS toolchain that is built and released outside
 this repository, by
 [motor-os-toolchain](https://github.com/moturus/motor-os-toolchain), whose
-README describes how it is built, packaged, and changed. A toolchain is named
-by the Motor OS target and the Rust version it is based on, for example
-`x86_64-unknown-motor-1.99.1`, and comes as two archives. This document
-describes how this repository uses them. The quick start is
+README describes how it is built, packaged, and changed. The current release,
+`x86_64-unknown-motor-1.99.1-5`, is based on Rust 1.99.1 and comes as two
+archives. This document describes how this repository uses them. The quick start is
 in [build.md](build.md), the build of the images in
 [build-motor-os.md](build-motor-os.md).
 
@@ -18,7 +17,7 @@ resolves that name to the Motor toolchain installed last, and its compiler
 reports the release it was built as; the build takes the native archive of
 that version. A published release is immutable. A Motor OS-side change under
 the same Rust version gets a release number, for example
-`x86_64-unknown-motor-1.99.1-4`; local builds add `-dev`. A beta baseline may
+`x86_64-unknown-motor-1.99.1-5`; local builds add `-dev`. A beta baseline may
 be named `x86_64-unknown-motor-1.100.0-beta`.
 
 The toolchain builder fetches the heads of the Rust, mlibc, motor-os-tar, and
@@ -76,9 +75,9 @@ install it by hand:
 
 ```sh
 cd "$MOTORH"
-tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux.tar.zst &&
-  motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux/install.sh &&
-  rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-4-x86_64-linux
+tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-5-x86_64-linux.tar.zst &&
+  motor-toolchain-x86_64-unknown-motor-1.99.1-5-x86_64-linux/install.sh &&
+  rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-5-x86_64-linux
 ```
 
 GNU tar needs the `zstd` program for `-a` with a `.zst` archive.
@@ -142,7 +141,7 @@ with the rest of `build/`:
 - the native toolchain's overlays, unpacked from the native archive with GNU
   tar on every run, so a replaced archive takes effect: the compilers (`llvm`,
   `rustc`, `rust-analyzer`), what the standard image takes (`libc`, `rg`,
-  `tar`), and the development programs (`motor`, `helix`, `rlc`, `sed`,
+  `tar`), and the development programs (`motor`, `jj`, `helix`, `rlc`, `sed`,
   `lua`, `quickjs`, `javy`, `wasmtime`).
 
 The full gate adds the inputs of the Javy, Wasmtime, and QuickJS tests there.
@@ -162,9 +161,10 @@ archive's compiler overlays hold:
 | `/user/bin/dev/` | Rush launchers: cc, c++, ar, rustc, rustfmt, clippy-driver, rust-analyzer |
 | `/none/dev/hello-world/` | C, C++, and Rust examples |
 
-The native archive also contains Lorry, gix, mdbg, Helix, rlc, sed, Lua, QuickJS,
-Javy/Wasmi, Wasmtime, the documentation site, the host imager, and configuration
-defaults. Compiler launchers and mlibc use `/user/bin/rush` and `/user/bin/sh`.
+The native archive also contains Lorry, gix, Jujutsu (`jj`), mdbg, Helix, rlc,
+sed, Lua, QuickJS, Javy/Wasmi, Wasmtime, the documentation site, the host
+imager, and configuration defaults. Compiler launchers and mlibc use
+`/user/bin/rush` and `/user/bin/sh`.
 The shared Cargo home is `/user/cfg/cargo`; its `config.toml` supplies Motor's
 C/C++ target flags for Cargo and Lorry.
 
@@ -205,8 +205,8 @@ Copy the native archive into `/user/` on the VM first, then extract into an
 empty directory:
 
 ```sh
-tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.99.1-4.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-4/install.sh
+tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.99.1-5.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-5/install.sh
 ```
 
 `install.sh` replaces the owned library trees, installs commands through
@@ -218,6 +218,17 @@ The installer appends `/user/bin/dev` once to the `PATH` in `/user/cfg/profile`.
 Login shells read that file: the console's shell and each SSH session's. So new
 sessions find the tools at once, without a reboot. In the shell that ran the
 installer, run `. /user/cfg/profile`.
+
+The `jj` binary shipped in 1.99.1-5 needs an explicit configuration directory
+when running as None. From a None shell, use the same directory for subsequent
+`jj` commands so they can read the clone's per-repository settings.
+
+```sh
+cd /none
+XDG_CONFIG_HOME=/none/cfg jj git clone https://github.com/moturus/motor-os.git
+cd motor-os
+XDG_CONFIG_HOME=/none/cfg jj status
+```
 
 `src/tests/full-test.sh` installs twice on a copy of the
 standard image, checks replacement of a shipped command, reboots, and builds

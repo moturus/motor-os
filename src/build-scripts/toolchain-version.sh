@@ -2,7 +2,7 @@
 # The Motor toolchain a checkout builds with. rust-toolchain.toml selects it by
 # its target alone, x86_64-unknown-motor, which rustup resolves to the Motor
 # toolchain installed last; the compiler reports the release it was built as,
-# such as x86_64-unknown-motor-1.99.1-4. The native archive of the same
+# such as x86_64-unknown-motor-1.99.1-5. The native archive of the same
 # version is motor-toolchain-<version>.tar.zst.
 
 # The name in rust-toolchain.toml.
