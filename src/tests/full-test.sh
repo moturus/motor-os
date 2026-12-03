@@ -753,8 +753,10 @@ for selection in first-probe second-probe; do
 	) < /dev/null > /dev/null 2>&1 || fail "the Javy or Wasmtime test inputs failed with selection $selection"
 done
 expected=""
+javy_manifest="$MOTOR/src/sys/tests/javy-smoke/Cargo.toml"
 for selection in first-probe second-probe; do
-	expected+="cargo $selection ${PWD##*/} run --locked --offline --manifest-path $MOTOR/src/sys/tests/javy-smoke/Cargo.toml --bin prepare-inputs -- $javy_root/build/javy-inputs/source"$'\n'
+	expected+="cargo $selection ${PWD##*/} fetch --locked --manifest-path $javy_manifest"$'\n'
+	expected+="cargo $selection ${PWD##*/} run --locked --offline --manifest-path $javy_manifest --bin prepare-inputs -- $javy_root/build/javy-inputs/source"$'\n'
 	expected+="cargo $selection wasmtime fetch --locked"$'\n'
 	expected+="cargo $selection wasmtime fetch --locked --manifest-path motor-tests/Cargo.toml"$'\n'
 	expected+="fixtures $selection"$'\n'

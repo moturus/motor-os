@@ -72,9 +72,12 @@ build_javy_test_plugins() {
 # Test inputs stay out of the images; the gates upload them.
 build_javy_tests() {
 	local inputs="$ASSEMBLY_BUILD_ROOT/javy-inputs"
+	local manifest="$MOTOR/src/sys/tests/javy-smoke/Cargo.toml"
 	log "building the Javy test inputs"
 	mkdir -p "$inputs"
-	cargo run --locked --offline --manifest-path "$MOTOR/src/sys/tests/javy-smoke/Cargo.toml" \
+	# Lockfile validation can pass with only the registry index cached.
+	cargo fetch --locked --manifest-path "$manifest"
+	cargo run --locked --offline --manifest-path "$manifest" \
 		--bin prepare-inputs -- "$inputs/source"
 	javy_download https://github.com/bytecodealliance/javy/releases/download/v9.1.0/plugin.wasm.gz \
 		dc237a6fb9c7e58423456a12fc3c4e7a97d9d1eeb91b89ca73db76b78ae95e83 "$inputs/plugin.wasm.gz"
