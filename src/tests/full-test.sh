@@ -763,8 +763,28 @@ for selection in first-probe second-probe; do
 done
 [ "$(cat "$javy_log")"$'\n' = "$expected" ] ||
 	fail "the Javy and Wasmtime test inputs did not fetch and build with the selected toolchain"
-# The normal host CLI compiler uses the selected toolchain; guest programs use the
-# pinned upstream one with wasm32 targets, which the Motor toolchain lacks.
+# The WASI targets and the rustup default follow the Rust version of each Motor release.
+(
+	rustup() { printf '%s\n' "$*"; }
+	for release in 1.99.1-5 1.100.0 1.100.0-2-dev; do
+		TOOLCHAIN_VERSION="$TARGET-$release"
+		upstream="${release%%-*}"
+		ensure_wasm_guest_toolchain > "$temporary/guest-rustup"
+		[ "$WASM_GUEST_TOOLCHAIN" = "$upstream" ] || fail "wrong wasm guest compiler for $release"
+		diff -u - "$temporary/guest-rustup" <<EOF || fail "wrong rustup setup for $release"
+toolchain install $upstream --profile minimal --no-self-update --target wasm32-wasip1 --target wasm32-wasip2
+default $upstream
+EOF
+	done
+	rustup() {
+		[ "$1" = toolchain ] || fail "set the default after a failed install"
+		return 1
+	}
+	if ensure_wasm_guest_toolchain; then
+		fail "accepted a failed wasm toolchain installation"
+	fi
+)
+# The Motor toolchain builds the host CLI. The matching upstream compiler builds the guests.
 case "$(declare -f build_wasmtime_fixtures)" in
 	*'--bin wasmtime --no-default-features'*'--features compile,cranelift,'*'RUSTUP_TOOLCHAIN="$WASM_GUEST_TOOLCHAIN"'*\
 *'--target wasm32-wasip2 -p test-programs --features motor'*) ;;

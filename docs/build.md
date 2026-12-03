@@ -183,11 +183,12 @@ revisions and the toolchain in
 inputs are built here, staged outside the images, in the assembly's
 `tests/javy` and `tests/wasmtime`, and uploaded by the tests. The Wasmtime
 fixtures are compiled from the fork revision that the installed Wasmtime
-records; they and two
-custom Javy plugins are built with a pinned upstream Rust that has the
-`wasm32-wasip1`/`wasm32-wasip2` targets, the plugins' QuickJS code with the
-pinned wasi-sdk. Build-time downloads are
-digest-checked; the installed-tool tests require no Internet access:
+records. On each run, the full gate reads the Rust version from the selected
+Motor toolchain. It installs that upstream release with the `wasm32-wasip1`
+and `wasm32-wasip2` targets for the Wasmtime guest programs and two custom
+Javy plugins, and sets it as the host user's rustup default. The plugins'
+QuickJS code uses the pinned wasi-sdk. The gate verifies build-time downloads
+by digest and runs the installed-tool tests offline.
 
 ```sh
 src/tests/full-test.sh --release

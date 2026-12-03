@@ -508,6 +508,10 @@ point. In order, it:</p>
 fetches the sources that tests of those programs need into
 <code>external-sources/</code> and checks their lockfiles; failures are collected in
 <code>build/external-lockfiles.log</code>.</p>
+<p>On each run, the full gate reads the Rust version from the selected Motor
+toolchain. It installs that upstream release with the <code>wasm32-wasip1</code>
+and <code>wasm32-wasip2</code> targets for the Wasmtime guest programs and Javy
+test plugins, and sets it as the host user's rustup default.</p>
 <p>Image builds do not boot VMs or stage test workspaces. The full test runner prepares
 locked sources on the host and uploads them into a disposable standard-image copy.</p>
 <p>Next to the checkout, in the directory <code>MOTORH</code> names

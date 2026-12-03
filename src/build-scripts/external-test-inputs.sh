@@ -30,7 +30,8 @@ usage() {
 		'' \
 		'Fetch the test sources into external-sources/ and build the Javy, Wasmtime,' \
 		'and QuickJS test inputs into build/assembly/. --full also fetches Helix, for' \
-		'the optional native build test. src/tests/full-test.sh runs this script.'
+		'the optional native build test. src/tests/full-test.sh runs this script.' \
+		'This sets the host rustup default to the upstream Rust version of the selected Motor toolchain.'
 }
 
 # --- paths ------------------------------------------------------------------------
@@ -65,9 +66,6 @@ QUICKJS_REV="$(toolchain_recipe MOTOR_QUICKJS_REVISION)"
 QUICKJS_URL="$(toolchain_recipe MOTOR_QUICKJS_REPOSITORY)"
 QUICKJS_PATCH="$TOOLCHAIN_SOURCE/patches/quickjs-$QUICKJS_VER-motor.patch"
 
-# Guest WebAssembly test inputs of Javy and Wasmtime are built with this pinned
-# upstream Rust; the Motor toolchain itself carries no wasm32 targets.
-WASM_GUEST_TOOLCHAIN=1.99.0
 # The QuickJS C code of javy-smoke's test plugins needs wasi-sdk: the release
 # rquickjs-sys would otherwise download unchecked.
 WASI_SDK_VERSION=24.0
@@ -122,9 +120,14 @@ prepare_quickjs_test_source() {
 }
 
 ensure_wasm_guest_toolchain() {
-	log "providing Rust $WASM_GUEST_TOOLCHAIN with wasm32-wasip1 and wasm32-wasip2 for wasm test inputs"
+	# The Motor release name embeds the upstream Rust version before any build suffixes.
+	[[ "$TOOLCHAIN_VERSION" =~ ^"$TARGET"-([0-9]+\.[0-9]+\.[0-9]+)(-|$) ]] ||
+		die "cannot determine the upstream Rust version from $TOOLCHAIN_VERSION"
+	WASM_GUEST_TOOLCHAIN="${BASH_REMATCH[1]}"
+	log "setting up Rust $WASM_GUEST_TOOLCHAIN as the rustup default with wasm32-wasip1 and wasm32-wasip2"
 	rustup toolchain install "$WASM_GUEST_TOOLCHAIN" --profile minimal --no-self-update \
-		--target wasm32-wasip1 --target wasm32-wasip2
+		--target wasm32-wasip1 --target wasm32-wasip2 || return
+	rustup default "$WASM_GUEST_TOOLCHAIN"
 }
 
 ensure_wasi_sdk() {
