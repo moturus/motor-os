@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+# 2026-12
+
+* jujutsu
+
 # 2026-11
 
 * quickjs
