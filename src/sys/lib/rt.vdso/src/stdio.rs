@@ -445,6 +445,7 @@ impl PosixFile for SelfStdio {
 struct InheritedRelayTask {
     from: StdioKind,
     to: moto_sdk::ipc::stdio_pipe::RawPipeData,
+    terminal: bool,
     ctrl_c_process: Option<moto_sys::syscalls::RaiiHandle>,
 }
 
@@ -465,35 +466,60 @@ fn prepare_inherited_relay(
 
     let to: RawPipeData =
         unsafe { (to as usize as *const RawPipeData).as_ref().unwrap() }.unsafe_copy();
-    let ctrl_c_process =
-        if from.is_reader() && posix::get_file(from.fd()).is_some_and(|file| file.is_terminal()) {
-            Some(moto_sys::syscalls::RaiiHandle::from(moto_sys::SysObj::dup(
-                remote_process,
-            )?))
-        } else {
-            None
-        };
+    let terminal = posix::get_file(from.fd()).is_some_and(|file| file.is_terminal());
+    let ctrl_c_process = if from.is_reader() && terminal {
+        Some(moto_sys::syscalls::RaiiHandle::from(moto_sys::SysObj::dup(
+            remote_process,
+        )?))
+    } else {
+        None
+    };
 
     Ok(InheritedRelayTask {
         from,
         to,
+        terminal,
         ctrl_c_process,
     })
 }
 
 impl InheritedRelayTask {
-    fn spawn(self, group: Arc<crate::stdio_relay::CompletionGroup>) {
+    fn spawn(self, stderr: Option<Self>, group: Arc<crate::stdio_relay::CompletionGroup>) {
         let stdio = self
             .from
             .get()
             .expect("prepared stdio relay source is absent");
+        let stderr = stderr.map(|task| {
+            let stdio = task
+                .from
+                .get()
+                .expect("prepared stdio relay source is absent");
+            (stdio, task.to)
+        });
         crate::stdio_relay::spawn(move || async move {
             if self.from.is_reader() {
                 relay_in(stdio, self.to, self.ctrl_c_process).await;
             } else {
                 // Safety: the pair was made for this process; see make_pair().
                 let dest = unsafe { StdioPipe::new_reader(self.to) };
-                relay_out(stdio, dest).await;
+                if let Some((stderr, stderr_to)) = stderr {
+                    let stderr_pipe = unsafe { StdioPipe::new_reader(stderr_to) };
+                    let order = TerminalStderr {
+                        pipe: &stderr_pipe,
+                        forwarded: Default::default(),
+                        waiter: Default::default(),
+                    };
+                    futures::future::join(
+                        relay_out(stdio, &dest, Some(&order)),
+                        relay_out(stderr, &stderr_pipe, Some(&order)),
+                    )
+                    .await;
+                    // The group counts the stderr task too; the shared
+                    // completion below covers stdout's.
+                    group.complete_one();
+                } else {
+                    relay_out(stdio, &dest, None).await;
+                }
             }
             group.complete_one();
         });
@@ -727,10 +753,41 @@ async fn relay_in(
     stdio.event_source.check_interests_all();
 }
 
+/// A terminal samples stdout first, then displays any already-published stderr
+/// before it. Apply the same rule at each inherited hop. Count forwarded bytes
+/// because stderr may already be out of the child's pipe and awaiting room.
+struct TerminalStderr<'a> {
+    pipe: &'a StdioPipe,
+    forwarded: core::cell::Cell<usize>,
+    waiter: core::cell::Cell<Option<core::task::Waker>>,
+}
+
+impl TerminalStderr<'_> {
+    async fn before_stdout(&self) {
+        let end = self.pipe.peer_bytes_written();
+        core::future::poll_fn(|cx| {
+            if self.forwarded.get() >= end {
+                core::task::Poll::Ready(())
+            } else {
+                self.waiter.set(Some(cx.waker().clone()));
+                core::task::Poll::Pending
+            }
+        })
+        .await
+    }
+
+    fn advance(&self, end: usize) {
+        self.forwarded.set(end);
+        if let Some(waiter) = self.waiter.take() {
+            waiter.wake();
+        }
+    }
+}
+
 /// Relays an inherited-stdio child's stdout/stderr into this process's
 /// own, as a task on the relay runtime. Exits when either pipe dies,
 /// draining what the child wrote first.
-async fn relay_out(stdio: Arc<SelfStdio>, dest: StdioPipe) {
+async fn relay_out(stdio: Arc<SelfStdio>, dest: &StdioPipe, order: Option<&TerminalStderr<'_>>) {
     use moto_sdk::async_runtime::AsFuture;
 
     let mut buf = [0_u8; INHERITED_RELAY_BUFFER_SIZE];
@@ -744,22 +801,40 @@ async fn relay_out(stdio: Arc<SelfStdio>, dest: StdioPipe) {
     // is about to wait for in a blocking write: wakes are per process.
     let mut dest_signal = dest.handle().as_future();
     let mut room = moto_sdk::async_runtime::SysHandleFuture::new_disarmed(stdio.pipe.handle());
+    let before_stdout = order.filter(|_| stdio.kind == StdioKind::Stdout);
+    let stderr = order.filter(|_| stdio.kind == StdioKind::Stderr);
     loop {
         match dest.nonblocking_read(&mut buf) {
+            Ok(0) => break,
             Ok(sz) => {
-                if sz > 0 && !relay_write(&stdio, &mut room, &buf[..sz]).await {
-                    return;
+                if let Some(order) = before_stdout {
+                    order.before_stdout().await;
+                }
+                if !relay_write(&stdio, &mut room, &buf[..sz]).await {
+                    // A paired relay can outlive this stream. Tell its writer
+                    // immediately that this reader will take no more bytes.
+                    if order.is_some() {
+                        let _ = dest.close_reader();
+                    }
+                    break;
+                }
+                if let Some(order) = stderr {
+                    order.advance(order.forwarded.get() + sz);
                 }
             }
             Err(moto_rt::E_NOT_READY) => {
                 if dest_dead {
-                    return;
+                    break;
                 }
                 dest_signal.rearm();
                 dest_dead = (&mut dest_signal).await.is_err();
             }
-            Err(_) => return,
+            Err(_) => break,
         }
+    }
+    if let Some(order) = stderr {
+        // A closed stderr destination must release stdout too.
+        order.advance(usize::MAX);
     }
 }
 
@@ -1466,8 +1541,14 @@ pub fn create_child_stdio(
         for task in file_tasks {
             task.spawn(group.clone());
         }
-        for task in inherited_tasks {
-            task.spawn(group.clone());
+        let mut tasks = inherited_tasks.into_iter().peekable();
+        while let Some(task) = tasks.next() {
+            let stderr = if task.terminal && task.from == StdioKind::Stdout {
+                tasks.next_if(|next| next.terminal && next.from == StdioKind::Stderr)
+            } else {
+                None
+            };
+            task.spawn(stderr, group.clone());
         }
     }
 
@@ -1529,11 +1610,11 @@ fn create_stdio_pipes(
             //       Should we set up a protocol to do it explicitly?
             //       But why? On remote errors/panics we need to handle bad IPCs
             //       anyway.
-            inherited_tasks.push(prepare_inherited_relay(*source, pdata, remote_process)?);
-
             // An inherited stream is a terminal iff this process's matching
             // stream is one: the relay extends the same endpoint to the child.
-            let terminal = posix::get_file(*source).is_some_and(|file| file.is_terminal());
+            let task = prepare_inherited_relay(*source, pdata, remote_process)?;
+            let terminal = task.terminal;
+            inherited_tasks.push(task);
 
             Ok((
                 moto_rt::process::STDIO_NULL,

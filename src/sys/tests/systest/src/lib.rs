@@ -1902,6 +1902,7 @@ pub fn run() {
     }
     if args.get(1).map(String::as_str) == Some("test-inherited-relay-order") {
         stdio::test_wait_drains_inherited_output();
+        stdio::test_nested_terminal_output();
         return;
     }
     if stdio_file_direct::is_child(&args) {

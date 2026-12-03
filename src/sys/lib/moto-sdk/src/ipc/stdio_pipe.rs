@@ -886,6 +886,14 @@ impl StdioPipe {
         }
     }
 
+    /// Snapshot the number of bytes published by this reader's peer.
+    pub fn peer_bytes_written(&self) -> usize {
+        debug_assert!(self.is_reader);
+        self.counters.map_or(0, |counters| {
+            PipeBuffer::writer_counter_at(counters.buf_addr).load(Ordering::Acquire)
+        })
+    }
+
     /// Return how many bytes the peer has consumed from this writer.
     pub fn peer_bytes_read(&self) -> Result<usize, ErrorCode> {
         if self.is_reader {

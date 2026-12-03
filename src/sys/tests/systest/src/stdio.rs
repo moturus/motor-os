@@ -94,6 +94,54 @@ pub fn test_wait_drains_inherited_output() {
     println!("test_wait_drains_inherited_output PASS");
 }
 
+pub fn test_nested_terminal_output() {
+    use std::io::{ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+    use std::process::{Command, Stdio};
+
+    // Two pipefuls. Hold the terminal's stderr full while the inner shell
+    // writes its stdout marker and signals us through a separate file.
+    let diagnostic = "x".repeat(moto_sys::sys_mem::PAGE_SIZE_SMALL as usize - 1);
+    let ready = crate::temp_path(&format!("terminal-output-{}", std::process::id()));
+    let mut shell = Command::new("/user/bin/rush")
+        .args([
+            "-c",
+            r#"/user/bin/rush -c 'echo "$diagnostic" >&2; echo prompt; : > "$ready"'"#,
+        ])
+        .env("diagnostic", &diagnostic)
+        .env("ready", &ready)
+        .env(moto_rt::process::STDIO_IS_TERMINAL_ENV_KEY, "true")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_path(&ready);
+    let stdout = shell.stdout.as_mut().unwrap();
+    moto_rt::net::set_nonblocking(stdout.as_raw_fd(), true).unwrap();
+    assert_eq!(
+        stdout
+            .read(&mut [0])
+            .expect_err("stdout overtook stderr")
+            .kind(),
+        ErrorKind::WouldBlock
+    );
+    moto_rt::net::set_nonblocking(stdout.as_raw_fd(), false).unwrap();
+    let mut stderr = String::new();
+    shell
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(stderr, diagnostic + "\n");
+    let output = shell.wait_with_output().unwrap();
+    std::fs::remove_file(ready).unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"prompt\n");
+    println!("test_nested_terminal_output PASS");
+}
+
 fn test_stdio_pipe_basic() {
     use moto_sys::syscalls::*;
 
@@ -2009,4 +2057,5 @@ pub fn run_all_tests() {
     test_inherited_input_disconnect();
     test_input_claim_waiter_wakes();
     test_wait_drains_inherited_output();
+    test_nested_terminal_output();
 }
