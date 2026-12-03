@@ -573,7 +573,7 @@ lorry run</code></pre>
 client Lorry fetches with), and <code>/user/bin/dev/mdbg</code>; see
 <a href="devtools.html">Development tools</a>.</p>
 
-<h3>Installing a native toolchain update</h3>
+<h3 id="install-native">Installing a native toolchain update</h3>
 <p>Copy <code>motor-toolchain-x86_64-unknown-motor-1.99.1-5.tar.zst</code> into
 <code>/user/</code> on the VM, then extract it into an empty directory and run its
 installer from an ordinary Interactive session:</p>
@@ -650,7 +650,7 @@ describes the published runtime dependencies and local overrides for unpublished
 payload: <code>toolchain/</code> in the Linux-host archive and <code>images/</code> in the
 native archive. Native overlays carry <code>libc</code>, <code>llvm</code>,
 <code>rustc</code>, <code>rust-analyzer</code>, and the development tools: Lorry,
-gix, Jujutsu (<code>jj</code>), mdbg, Helix, rlc, sed, Lua, QuickJS, Javy/Wasmi,
+gix, <a href="jujutsu.html">Jujutsu</a> (<code>jj</code>), mdbg, Helix, rlc, sed, Lua, QuickJS, Javy/Wasmi,
 Wasmtime, the doc site, and the Linux host imager. The standard image takes the libc configuration;
 the native installer adds the tools to a standard image.</p>
 <p><code>make toolchain-archive BUILD=release</code> repackages the installed

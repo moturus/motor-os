@@ -286,6 +286,9 @@ attributing it to TCP ring growth.
 - **Large Git objects.** Decide whether gix should stream large blobs and
   how to bound memory during delta resolution. Streaming a delta base can
   require temporary storage in `gix-pack`.
+- **`gix rebase REV`.** Start a local rebase.
+- **`gix push`.** Add default remote and branch selection, multiple refspecs,
+  ref deletion, and `--set-upstream`.
 - **Network channel memory ordering.** Audit the SeqCst fences in
   `dispatch_incoming` and `tx_send_batch` individually against the
   publication and wake protocol. The wait-bit handshakes in `io_channel`

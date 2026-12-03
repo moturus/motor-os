@@ -161,7 +161,7 @@ archive's compiler overlays hold:
 | `/user/bin/dev/` | Rush launchers: cc, c++, ar, rustc, rustfmt, clippy-driver, rust-analyzer |
 | `/none/dev/hello-world/` | C, C++, and Rust examples |
 
-The native archive also contains Lorry, gix, Jujutsu (`jj`), mdbg, Helix, rlc,
+The native archive also contains Lorry, gix, [Jujutsu](jujutsu.md) (`jj`), mdbg, Helix, rlc,
 sed, Lua, QuickJS, Javy/Wasmi, Wasmtime, the documentation site, the host
 imager, and configuration defaults. Compiler launchers and mlibc use
 `/user/bin/rush` and `/user/bin/sh`.
