@@ -653,12 +653,11 @@ native archive. Native overlays carry <code>libc</code>, <code>llvm</code>,
 gix, <a href="jujutsu.html">Jujutsu</a> (<code>jj</code>), mdbg, Helix, rlc, sed, Lua, QuickJS, Javy/Wasmi,
 Wasmtime, the doc site, and the Linux host imager. The standard image takes the libc configuration;
 the native installer adds the tools to a standard image.</p>
-<p><code>make toolchain-archive BUILD=release</code> repackages the installed
-toolchain's native archive under <code>build/toolchain/release</code>: this
-repository's Lorry, mdbg, imager, doc site, and configuration defaults replace the
-release's, and every other program is kept. It leaves the original release archive
-unchanged. Tests always repackage with the current payloads and installer,
-including the Linux imager.</p>
+<p><code>make toolchain-archive BUILD=release</code> compares this checkout's
+binaries, documentation and defaults with the native archive's <code>motor</code>
+overlay. It reuses a matching release or local archive. An update requires the
+packaging helper in <code>../motor-os-toolchain</code>. The result is available
+under <code>build/toolchain/release</code>.</p>
 
 <h2 id="versioning">Versioning</h2>
 <p>A toolchain is named like Rust's own, by the Motor OS target and the Rust version it is

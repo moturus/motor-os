@@ -175,16 +175,13 @@ This repository builds only what it holds the sources of: Lorry, mdbg, the
 Linux imager, the documentation site, and the configuration defaults. The
 toolchain build builds the other development programs from repositories of
 their own, and they reach Motor OS only through the native archive.
-`make toolchain-archive BUILD=release` rebuilds this checkout's payloads and
-repackages the installed toolchain's native archive: they replace the
-release's in its `motor` overlay, and everything else is kept, gix in that
-overlay included. A release that lacks a development program is refused. It
-calls the packaging helper in `../motor-os-toolchain`
-(`MOTOR_TOOLCHAIN_SOURCE` selects another checkout). Outputs and scratch
-files stay under `build/toolchain/release`; the original archive in `$MOTORH`
-is unchanged. Ordinary suite runs always repackage with the current payloads
-and installer, including the Linux imager.
-The full gate repackages, installs, reinstalls, and reboots with the current
+`make toolchain-archive BUILD=release` builds this checkout's files and compares
+them with the native archive's `motor` overlay. Matching files reuse the release
+archive byte for byte. An up-to-date local archive can also be reused. When an
+update is needed, the helper in `../motor-os-toolchain` packages the new overlay
+with the release's other files, including gix. `MOTOR_TOOLCHAIN_SOURCE` selects
+another checkout. The result is available under `build/toolchain/release`.
+The full gate installs, reinstalls, and reboots with the current
 archive before running native compiler tests:
 
 ```sh

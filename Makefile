@@ -14,6 +14,7 @@ endif
 OBJ_ROOT := $(ROOT_DIR)/build/obj
 # The cross sysroot: motor-clang, motor-clang++, and the C/C++ headers and libraries.
 MOTOR_SYSROOT := $(TOOLCHAIN_SYSROOT)/lib/rustlib/x86_64-unknown-motor/sysroot
+MOTOR_PROGRAM_STRIP = "$(TOOLCHAIN_SYSROOT)/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-strip" --keep-section=.comment
 
 ifeq ($(BUILD), release)
 	CARGO_RELEASE := --release
@@ -137,7 +138,7 @@ sysbox:
 mdbg:
 	mkdir -p $(BIN_DIR)
 	cd src/sys/tools/mdbg && CARGO_TARGET_DIR="$(OBJ_DIR)/mdbg" $(DO_BUILD)
-	strip -o "$(BIN_DIR)/mdbg" "$(OBJ_DIR)/mdbg/$(SUB_DIR)/mdbg"
+	$(MOTOR_PROGRAM_STRIP) -o "$(BIN_DIR)/mdbg" "$(OBJ_DIR)/mdbg/$(SUB_DIR)/mdbg"
 
 systest:
 	mkdir -p $(BIN_DIR)
@@ -233,15 +234,17 @@ lorry:
 	cd src/bin/lorry && \
 		CARGO_TARGET_X86_64_UNKNOWN_MOTOR_LINKER="$(MOTOR_SYSROOT)/bin/motor-clang" \
 		CARGO_TARGET_DIR="$(OBJ_DIR)/lorry" $(DO_BUILD)
-	strip -o "$(BIN_DIR)/lorry" "$(OBJ_DIR)/lorry/$(SUB_DIR)/lorry"
+	$(MOTOR_PROGRAM_STRIP) -o "$(BIN_DIR)/lorry" "$(OBJ_DIR)/lorry/$(SUB_DIR)/lorry"
 
 installer: PACKAGER_FLAGS = --no-default-features
+installer: PACKAGE_STRIP = strip
+packager: PACKAGE_STRIP = $(MOTOR_PROGRAM_STRIP)
 packager installer:
 	mkdir -p $(BIN_DIR)
 	cd src/bin/packager && \
 		CARGO_TARGET_X86_64_UNKNOWN_MOTOR_LINKER="$(MOTOR_SYSROOT)/bin/motor-clang" \
 		CARGO_TARGET_DIR="$(OBJ_DIR)/packager" $(DO_BUILD) --locked $(PACKAGER_FLAGS) --bin $@
-	strip -o "$(BIN_DIR)/$@" "$(OBJ_DIR)/packager/$(SUB_DIR)/$@"
+	$(PACKAGE_STRIP) -o "$(BIN_DIR)/$@" "$(OBJ_DIR)/packager/$(SUB_DIR)/$@"
 
 # ring's Git checkout generates packaged assembly on the Linux host. Curl is
 # therefore cross-built by Cargo and is not part of the native Lorry surface.
@@ -274,6 +277,8 @@ toolchain-payloads: lorry mdbg packager
 	mkdir -p "$(BIN_DIR)"
 	cd src/imager && ( flock 9 && $(BUILD_IMAGER) && \
 		install -m 755 $(IMAGER_INSTALL_STRIP) "$(IMAGER_BIN)" "$(BIN_DIR)/imager" ) 9>"$(IMAGER_LOCK)"
+	bash "$(ROOT_DIR)/src/build-scripts/toolchain-motor-inputs.sh" "$(ROOT_DIR)" "$(OBJ_DIR)" "$(IMG_CMD)" \
+		"$(BIN_DIR)/motor-inputs-v1" $(addprefix "$(BIN_DIR)"/,lorry packager mdbg imager)
 
 toolchain-archive: toolchain-payloads
 	bash "$(ROOT_DIR)/src/build-scripts/toolchain-archive.sh" "$(IMG_CMD)"

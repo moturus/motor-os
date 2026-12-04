@@ -45,9 +45,10 @@ The native archive of the same version,
 `motor-toolchain-x86_64-unknown-motor-1.99.1-5.tar.zst`, stays in the
 development root, `MOTORH`, which defaults to the parent of the Motor OS
 checkout. The script asks the installed compiler for its version and takes
-the archive of that name. A checkout of the toolchain repository,
-`motor-os-toolchain`, must be there too (`MOTOR_TOOLCHAIN_SOURCE` names
-another location). Set `MOTORH` before running the script only when the
+the archive of that name. If the files Motor OS supplies have changed and the
+native archive needs repackaging, the build requires the `motor-os-toolchain`
+checkout beside Motor OS. `MOTOR_TOOLCHAIN_SOURCE` can name another checkout.
+Set `MOTORH` before running the script only when the
 archives live elsewhere:
 
 ```sh
@@ -77,7 +78,8 @@ archive, which the toolchain build builds from repositories of their own:
   QuickJS-NG, Javy/Wasmi, and Wasmtime.
 
 The build unpacks the archive into the assembly with GNU tar and takes them
-from there unchanged. A release that lacks one of them is refused. GNU tar on
+from there unchanged. When the toolchain checkout is present, the build checks
+that the archive carries each program before replacing the assembly. GNU tar on
 Linux and `tar` on Motor OS read each other's archives, and the toolchain
 build and the repackaging here write them with GNU tar in the form Motor OS's
 `tar` writes.
@@ -159,10 +161,10 @@ The workflow performs these stages:
    native archive of that version is in `$MOTORH`.
 3. Unpack the native toolchain's overlays into the assembly with GNU tar. The
    archive must carry every program this repository takes from it.
-4. Build the base and standard images with `make images BUILD=release`,
-   and repackage the native toolchain with `make toolchain-archive BUILD=release`:
-   this checkout's Lorry, mdbg, imager, documentation site, and configuration
-   defaults replace the release's, and everything else is kept.
+4. Build the base and standard images and run `make toolchain-archive BUILD=release`.
+   This target compares the files Motor OS supplies, including Lorry, packager,
+   mdbg, the Linux imager, documentation and defaults. It reuses a matching
+   archive or calls the toolchain checkout's packager to update those files.
 
 The toolchain release builder does not run this script. It holds the build
 recipes for the development programs and takes only sources from this

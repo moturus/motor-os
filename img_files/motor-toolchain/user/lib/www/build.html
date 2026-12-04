@@ -496,13 +496,16 @@ point. In order, it:</p>
   <li>exports the name from <code>rust-toolchain.toml</code> as
   <code>RUSTUP_TOOLCHAIN</code>, asks the installed Motor OS toolchain's compiler for
   its version, and checks that the native archive of that version is in place;</li>
-  <li>unpacks the native toolchain's files from its archive with GNU tar. Everything
-  that is built outside this repository comes from there and is not built here:
-  ripgrep, tar, and zstd for the standard image, and the development programs gix,
-  Jujutsu (<code>jj</code>), Helix, rlc, sed, Lua, QuickJS, Javy and Wasmi, and Wasmtime;</li>
-  <li>builds the base and standard images into <code>vm_images/release/</code>,
-  and repackages the native toolchain archive with this checkout's Lorry, mdbg, imager,
-  and documentation.</li>
+  <li>unpacks the native toolchain's files from its archive with GNU tar. The
+  archive supplies ripgrep, tar, and zstd for the standard image, and the development
+  programs gix, Jujutsu (<code>jj</code>), Helix, rlc, sed, Lua, QuickJS, Javy and
+  Wasmi, and Wasmtime. When the <code>motor-os-toolchain</code> checkout is present,
+  the build checks that the archive carries each program before replacing the assembly;</li>
+  <li>builds the base and standard images into <code>vm_images/release/</code>
+  and compares this checkout's binaries, documentation and defaults with the native
+  archive. It reuses a matching archive. An update requires the
+  <code>motor-os-toolchain</code> checkout beside Motor OS or at
+  <code>MOTOR_TOOLCHAIN_SOURCE</code>.</li>
 </ol>
 <p>The build fetches no sources. The full test gate, <code>src/tests/full-test.sh</code>,
 fetches the sources that tests of those programs need into

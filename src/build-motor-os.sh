@@ -46,8 +46,9 @@ Environment:
   MOTORH  The directory with the native toolchain archive. Defaults to the
           parent of the Motor OS checkout.
   MOTOR_TOOLCHAIN_SOURCE
-          The motor-os-toolchain checkout. Defaults to the one beside the
-          Motor OS checkout.
+          The motor-os-toolchain checkout, by default beside Motor OS.
+          When present, its helper checks the unpacked native toolchain.
+          Updating changed files in the native archive requires this checkout.
   MOTOR_SKIP_HOST_NETWORK_SETUP=1
           Skip build-base.sh's privileged tap/NAT setup after independently
           verifying that host VM networking is already configured.
@@ -80,7 +81,7 @@ MOTORH="$(readlink -f "${MOTORH:-$MOTOR/..}")"
 export MOTORH
 export MOTOR_OS_DIR="$MOTOR"
 # The toolchain repository lists what a native archive must carry.
-TOOLCHAIN_SOURCE="$(readlink -f "${MOTOR_TOOLCHAIN_SOURCE:-$MOTOR/../motor-os-toolchain}")"
+TOOLCHAIN_SOURCE="$(readlink -m "${MOTOR_TOOLCHAIN_SOURCE:-$MOTOR/../motor-os-toolchain}")"
 TOOLCHAIN="$(motor_toolchain_name "$MOTOR")"
 ASSEMBLY_ROOT="$MOTOR/build/assembly"
 ASSEMBLY_IMAGE_ROOT="$ASSEMBLY_ROOT/images"
@@ -88,7 +89,8 @@ ASSEMBLY_IMAGE_ROOT="$ASSEMBLY_ROOT/images"
 # --- rebuild the OS and images ----------------------------------------------
 build_images() {
 	log "rebuilding Motor OS and all images (make images BUILD=release)"
-	( cd "$MOTOR" && make images toolchain-archive BUILD=release -j"$(nproc)" )
+	( cd "$MOTOR" && MOTOR_TOOLCHAIN_SOURCE="$TOOLCHAIN_SOURCE" \
+		make images toolchain-archive BUILD=release -j"$(nproc)" )
 }
 
 # --- the native toolchain ------------------------------------------------------
@@ -98,21 +100,24 @@ build_images() {
 # The files get the time of the unpacking, as Motor OS's tar gives them.
 unpack_native_toolchain() {
 	local top="motor-toolchain-$TOOLCHAIN_VERSION" unpacked="$ASSEMBLY_ROOT/native-toolchain"
+	local images="$unpacked/$top/images" helper="$TOOLCHAIN_SOURCE/lib/toolchain-package.sh"
 	log "unpacking the native toolchain from $NATIVE_ARCHIVE"
-	[ -f "$TOOLCHAIN_SOURCE/lib/toolchain-package.sh" ] ||
-		die "the toolchain repository is missing: $TOOLCHAIN_SOURCE (MOTOR_TOOLCHAIN_SOURCE names another checkout)"
 	command -v zstd > /dev/null ||
 		die "GNU tar needs the zstd program to unpack the native toolchain"
 	rm -rf "$unpacked"
 	mkdir -p "$unpacked"
 	tar -x --touch -f "$NATIVE_ARCHIVE" -C "$unpacked"
-	# This checkout builds none of these programs, so the release must carry
-	# every one the toolchain repository lists.
-	( . "$TOOLCHAIN_SOURCE/lib/toolchain-package.sh" &&
-		toolchain_validate_images "$unpacked/$top/images" ) ||
-		die "the native toolchain lacks a program this checkout takes from it: $NATIVE_ARCHIVE"
+	[ -d "$images" ] && [ ! -L "$unpacked/$top" ] && [ ! -L "$images" ] ||
+		die "expected a directory at $top/images in $NATIVE_ARCHIVE"
+	if [ -d "$TOOLCHAIN_SOURCE" ]; then
+		[ -f "$helper" ] || die "missing toolchain validation helper: $helper"
+		( . "$helper" && toolchain_validate_images "$images" ) ||
+			die "the native toolchain lacks a program this checkout takes from it: $NATIVE_ARCHIVE"
+	else
+		log "skipping the native toolchain program check (no checkout at $TOOLCHAIN_SOURCE)"
+	fi
 	rm -rf "$ASSEMBLY_IMAGE_ROOT"
-	mv "$unpacked/$top/images" "$ASSEMBLY_IMAGE_ROOT"
+	mv "$images" "$ASSEMBLY_IMAGE_ROOT"
 	rm -rf "$unpacked"
 }
 
@@ -159,7 +164,7 @@ main() {
 	for output in "${required_outputs[@]}"; do
 		[ -f "$output" ] || die "final build output is missing: $output"
 	done
-	log "base and standard release images and native toolchain archive built successfully"
+	log "base and standard release images and native toolchain archive ready"
 	[ "$caller_has_rustup" = true ] ||
 		warn "this shell's PATH lacks rustup: open a new shell or run '. \"\$HOME/.cargo/env\"' before make or the tests"
 	return 0

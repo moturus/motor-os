@@ -326,6 +326,7 @@ full_host_checks() {
   host_make_driver
   host_kloader_image "${PROFILE_ARGS[@]}"
   host_external_sources
+  host_toolchain_unpack
   host_toolchain_archive
   host_full_toolchain
   host_toolchain_bootstrap
@@ -811,6 +812,39 @@ echo "test-external-sources PASS"
 
 )
 
+host_toolchain_unpack() (
+  local work package
+  work="$(mktemp -d)"
+  trap 'rm -rf "$work"' EXIT
+  MOTORH="$work"
+  MOTOR_TOOLCHAIN_SOURCE="$work/checkouts/motor-os-toolchain"
+  source "$ROOT_DIR/src/build-motor-os.sh"
+  TOOLCHAIN_VERSION=fixture
+  package="motor-toolchain-$TOOLCHAIN_VERSION"
+  NATIVE_ARCHIVE="$work/$package.tar.zst"
+  ASSEMBLY_ROOT="$work/assembly"
+  ASSEMBLY_IMAGE_ROOT="$ASSEMBLY_ROOT/images"
+  mkdir -p "$work/$package/images"
+  printf 'fixture\n' > "$work/$package/images/program"
+  tar -caf "$NATIVE_ARCHIVE" -C "$work" "$package"
+
+  unpack_native_toolchain
+  cmp "$work/$package/images/program" "$ASSEMBLY_IMAGE_ROOT/program"
+
+  mkdir -p "$MOTOR_TOOLCHAIN_SOURCE/lib"
+  echo 'toolchain_validate_images() { [ -x "$1/program" ]; }' > "$MOTOR_TOOLCHAIN_SOURCE/lib/toolchain-package.sh"
+  if (unpack_native_toolchain) > "$work/log" 2>&1; then
+    echo 'accepted a native archive rejected by the toolchain checkout' >&2
+    exit 1
+  fi
+  grep -Fq 'the native toolchain lacks a program' "$work/log"
+  chmod +x "$work/$package/images/program"
+  tar -caf "$NATIVE_ARCHIVE" -C "$work" "$package"
+  unpack_native_toolchain
+  [ -x "$ASSEMBLY_IMAGE_ROOT/program" ]
+  echo 'test-toolchain-unpack PASS'
+)
+
 host_toolchain_archive() (
 # Offline contracts for collecting this checkout's payloads and repackaging a release with them.
 set -euo pipefail
@@ -980,24 +1014,151 @@ if bash "$package_script" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1;
 fi
 grep -q 'obsolete image layout' "$WORK/error" || fail 'wrong legacy-layout diagnostic'
 
-# Always repackage, including unchanged payloads, without modifying the release.
-# The selected compiler names the release; rust-toolchain.toml names no version.
-repo="$WORK/repo"
+check_toolchain_repackaging "$WORK" "$name" "$toolchain_source"
+check_toolchain_program_inputs "$WORK" "$toolchain_source"
+echo 'test-toolchain-archive PASS'
+)
+
+check_toolchain_program_inputs() (
+    local work=$1 builder=$2 producer="$1/release sources" repo="$1/local-sources"
+    local release="$work/recorded" absent="$work/no-checkout" profile=release
+    local crate program shared=src/sys/lib/shared asset=src/sys/lib/shared/src/value.txt
+    export RUSTUP_TOOLCHAIN CARGO_NET_OFFLINE=true
+    RUSTUP_TOOLCHAIN=$(motor_toolchain_name "$ROOT_DIR")
+    local name pkg
+    name=$(motor_toolchain_version "$ROOT_DIR")
+    pkg=motor-toolchain-$name
+    mkdir -p "$producer/$shared/src" "$producer/src/build-scripts"
+    cp "$ROOT_DIR"/{Makefile,rust-toolchain.toml} "$producer/"
+    cp "$ROOT_DIR/src/build-scripts/"{make-driver,toolchain-archive,toolchain-motor-inputs,toolchain-overlays,toolchain-version}.sh "$producer/src/build-scripts/"
+    cp -a "$work/repo/img_files" "$producer/"
+    printf '[workspace]\nmembers=["tools/mdbg","lib/shared"]\nresolver="2"\n' > "$producer/src/sys/Cargo.toml"
+    printf '[package]\nname="shared"\nversion="0.1.0"\nedition="2021"\n' > "$producer/$shared/Cargo.toml"
+    echo 'pub const VALUE: &str = include_str!("value.txt");' > "$producer/$shared/src/lib.rs"
+    echo original > "$producer/$asset"
+    # Small, offline Cargo builds exercise the real writers and dep-info format.
+    # Embedding the workspace path guarantees different bytes in the two trees.
+    for crate in src/bin/lorry src/bin/packager src/sys/tools/mdbg src/imager; do
+        program=${crate##*/}
+        mkdir -p "$producer/$crate/src"
+        printf '[package]\nname="%s"\nversion="0.1.0"\nedition="2021"\n' "$program" > "$producer/$crate/Cargo.toml"
+        if [[ $program == packager || $program == imager ]]; then
+            printf '[dependencies]\nshared={path="%s"}\n' "$(realpath --relative-to="$producer/$crate" "$producer/$shared")" >> "$producer/$crate/Cargo.toml"
+            echo 'fn main() { println!("{} {}", env!("CARGO_MANIFEST_DIR"), shared::VALUE); }' > "$producer/$crate/src/main.rs"
+        else
+            echo 'fn main() { println!("{}", env!("CARGO_MANIFEST_DIR")); }' > "$producer/$crate/src/main.rs"
+        fi
+    done
+    for crate in src/bin/lorry src/bin/packager src/sys src/imager; do
+        cargo generate-lockfile -q --offline --manifest-path "$producer/$crate/Cargo.toml"
+    done
+    cp -a "$producer" "$repo"
+    (
+        source "$builder/build-toolchain.sh"
+        WORK="$work/record-builder"
+        MOTOR_SOURCE=$producer PROGRAM_BUILD="$WORK/objects" TOOLCHAIN_IMAGES="$WORK/images"
+        TOOLCHAIN_PREFIX=$(rustc --print sysroot)
+        HOST_LLVM_TOOLS="$TOOLCHAIN_PREFIX/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+        SYSROOT="$TOOLCHAIN_PREFIX/lib/rustlib/$TARGET/sysroot"
+        mkdir -p "$WORK"
+        cp -a "$work/expected-images" "$TOOLCHAIN_IMAGES"
+        toolchain_build_motor_programs
+        toolchain_package "$release" "$name" "$TOOLCHAIN_IMAGES" "" "$WORK/motor-inputs-v1"
+    )
+    local log="$work/record-test.log" out="$repo/build/toolchain/release/$pkg.tar.zst"
+    build_recorded() {
+        MOTORH="$release" MOTOR_TOOLCHAIN_SOURCE="${1:-$absent}" \
+            make -s --no-print-directory -C "$repo" BUILD="$profile" toolchain-archive > "$log" 2>&1 ||
+            { cat "$log" >&2; return 1; }
+    }
+    needs_checkout() {
+        if build_recorded 2>/dev/null; then fail "accepted changed $1 without the checkout"; fi
+        grep -Fq 'Repackaging requires' "$log" && grep -Fq "released-motor/$1" "$log" ||
+            { cat "$log" >&2; fail "wrong diagnostic for $1"; }
+    }
+    build_recorded
+    cmp "$release/$pkg.tar.zst" "$out"
+    touch -d @7 "$out"
+    build_recorded
+    [ "$(stat -c %Y "$out")" = 7 ] || fail 'rewrote the unchanged archive'
+    echo changed > "$repo/$asset"
+    needs_checkout user/bin/dev/packager
+    grep -Fq 'released-motor/user/lib/imager/imager' "$log" || fail 'missed a shared imager input'
+    cp "$producer/$asset" "$repo/$asset"
+    echo changed >> "$repo/img_files/motor-toolchain/user/lib/www/index.html"
+    needs_checkout user/lib/www/index.html
+    cp "$producer/img_files/motor-toolchain/user/lib/www/index.html" "$repo/img_files/motor-toolchain/user/lib/www/"
+    build_recorded
+    [ "$(stat -c %Y "$out")" = 7 ] || fail 'restoring inputs replaced the archive'
+    profile=debug
+    needs_checkout user/lib/imager/imager
+    profile=release
+
+    # Replacing a binary under the same release name invalidates its input proof.
+    mkdir "$work/stale-record"
+    tar -xf "$out" -C "$work/stale-record"
+    printf 'different bytes' >> "$work/stale-record/$pkg/images/motor/user/lib/imager/imager"
+    tar -caf "$work/stale-record/$pkg.tar.zst" -C "$work/stale-record" "$pkg"
+    (release="$work/stale-record"; needs_checkout user/lib/imager/imager)
+    echo 'fn main() { println!("updated Lorry {}", env!("CARGO_MANIFEST_DIR")); }' > "$repo/src/bin/lorry/src/main.rs"
+    needs_checkout user/bin/dev/lorry
+    build_recorded "$builder"
+    tar -xOf "$out" "$pkg/motor-inputs-v1" > "$work/repacked-record"
+    grep '^lorry ' "$repo/build/bin/release/motor-inputs-v1" | grep -Fxqf - "$work/repacked-record" ||
+        fail 'updated archive lost the new Lorry record'
+    tar -xOf "$out" "$pkg/images/motor/user/bin/dev/lorry" > "$work/updated-lorry"
+    cmp "$work/updated-lorry" "$repo/build/bin/release/lorry"
+    # Keep the previous archive and rebuild from scratch at a different path.
+    touch -d @8 "$out"
+    mv "$repo/build/obj" "$work/old-objects"
+    mv "$repo" "$work/moved-sources"
+    repo="$work/moved-sources"
+    out="$repo/build/toolchain/release/$pkg.tar.zst"
+    build_recorded
+    if cmp -s "$work/updated-lorry" "$repo/build/bin/release/lorry"; then
+        fail 'the relocated fixture did not exercise path-dependent binaries'
+    fi
+    [ "$(stat -c %Y "$out")" = 8 ] || fail 'rewrote the updated archive after relocation'
+    # A freshly repackaged archive must also work as the only input.
+    mv "${out%/*}" "$work/repacked-release"
+    release="$work/repacked-release"
+    build_recorded
+    cmp "$release/$pkg.tar.zst" "$out"
+)
+
+check_toolchain_repackaging() (
+# The selected compiler names the release. Matching files can be reused even
+# when the packager checkout is absent.
+local WORK="$1" name="$2" toolchain_source="$3"
+local package="motor-toolchain-$name" repo="$WORK/repo"
+local defaults="$repo/img_files/motor-toolchain" original="$WORK/output/$package.tar.zst"
+local before
+before="$(sha256sum "$original")"
+fail() { echo "test-toolchain-repackaging: $*" >&2; exit 1; }
 mkdir -p "$repo/src/build-scripts" "$repo/build/bin" "$WORK/compiler"
-cp "$ROOT/src/build-scripts/"toolchain-{archive,overlays,version}.sh "$repo/src/build-scripts/"
+cp "$ROOT_DIR/src/build-scripts/"toolchain-{archive,overlays,version}.sh "$repo/src/build-scripts/"
 cp -a "$WORK/bin" "$repo/build/bin/release"
 printf '#!/bin/sh\necho "rustc 1.0 (abc123 2026-01-01) (%s)"\n' "$name" > "$WORK/compiler/rustc"
 chmod 755 "$WORK/compiler/rustc"
 repackage() {
     PATH="$WORK/compiler:$PATH" MOTORH="${1:-$WORK/output}" \
-        MOTOR_TOOLCHAIN_SOURCE="$toolchain_source" \
+        MOTOR_TOOLCHAIN_SOURCE="${2:-$toolchain_source}" \
         bash "$repo/src/build-scripts/toolchain-archive.sh" release
 }
-original="$WORK/output/$package.tar.zst"
-[ "$(repackage)" = "$repo/build/toolchain/release/$package.tar.zst" ] ||
-    fail 'unchanged payloads did not produce a local archive'
+absent="$WORK/no toolchain checkout"
+repacked="$(repackage "$WORK/output" "$absent")"
+[ "$repacked" = "$repo/build/toolchain/release/$package.tar.zst" ] || fail 'missing local archive'
+cmp "$original" "$repacked" || fail 'unchanged payloads did not reuse the release'
+touch -d @1 "$repacked"
+repackage > /dev/null
+[ "$(stat -c %Y "$repacked")" = 1 ] || fail 'rewrote the unchanged release'
 printf 'new host imager\n' >> "$repo/build/bin/release/imager"
 printf 'new Lorry\n' >> "$repo/build/bin/release/lorry"
+if repackage "$WORK/output" "$absent" > "$WORK/error" 2>&1; then
+    fail 'updated changed payloads without the toolchain checkout'
+fi
+grep -Fq 'Repackaging requires' "$WORK/error" || fail 'missing checkout diagnostic'
+cmp "$original" "$repacked" || fail 'a failed update replaced the last archive'
 repacked="$(repackage)"
 [ "$repacked" = "$repo/build/toolchain/release/$package.tar.zst" ] || fail 'repackaged archive is outside build/'
 tar -xOf "$repacked" "$package/images/motor/user/bin/dev/lorry" > "$WORK/lorry"
@@ -1013,6 +1174,10 @@ tar -xOf "$repacked" "$package/images/rlc/user/bin/dev/rlc" |
     cmp - "$WORK/extracted/$package/images/rlc/user/bin/dev/rlc" ||
     fail 'repackaging changed a program of the release'
 [ "$(sha256sum "$original")" = "$before" ] || fail 'repackaging changed the original release'
+touch -d @2 "$repacked"
+repackage "$WORK/output" "$absent" > /dev/null
+[ "$(stat -c %Y "$repacked")" = 2 ] || fail 'rewrote the current local archive'
+(cd "${repacked%/*}" && sha256sum -c "$package.tar.zst.sha256")
 
 # This checkout builds none of the other programs: a release without one is refused.
 mkdir "$WORK/older"
@@ -1021,8 +1186,26 @@ if repackage "$WORK/older" > "$WORK/error" 2>&1; then
     fail 'repackaged a release that lacks rlc'
 fi
 grep -Fq 'missing overlay: rlc' "$WORK/error" || fail 'wrong incomplete-release diagnostic'
-echo 'test-toolchain-archive PASS'
-
+if repackage "$WORK/older" "$absent" > "$WORK/error" 2>&1; then
+    fail 'reused a local archive from a different release with the same name'
+fi
+grep -Fq 'Repackaging requires' "$WORK/error" || fail 'missed changed release files'
+cp "$WORK/bin/"{imager,lorry} "$repo/build/bin/release/"
+repackage "$WORK/output" "$absent" > /dev/null
+cmp "$original" "$repacked" || fail 'reverting local payloads did not restore the release'
+chmod +x "$defaults/user/lib/www/index.html"
+if repackage "$WORK/output" "$absent" > "$WORK/error" 2>&1; then
+    fail 'missed a change to an archived executable bit'
+fi
+grep -Fq 'Repackaging requires' "$WORK/error" || fail 'missed changed executable bits'
+grep -Fq 'index.html' "$WORK/error" || fail 'failed to identify the changed file'
+chmod -x "$defaults/user/lib/www/index.html"
+# Older local archives can have the same files with different compression.
+zstd -dc < "$original" | zstd -q -1 --no-check -c > "$WORK/previous.tar.zst"
+mv "$WORK/previous.tar.zst" "$repacked"
+touch -d @3 "$repacked"
+repackage "$WORK/output" "$absent" > /dev/null
+[ "$(stat -c %Y "$repacked")" = 3 ] || fail 'rewrote an equivalent local archive'
 )
 
 host_toolchain_bootstrap() (
@@ -1122,10 +1305,6 @@ fi
     for recipe in update_external_source select_external_sources build_ripgrep build_tar build_test_inputs; do
         ! declare -F "$recipe" > /dev/null || fail "the build script still has $recipe"
     done
-    case "$(declare -f unpack_native_toolchain)" in
-        *'tar -x'*'toolchain_validate_images'*) ;;
-        *) fail 'the native toolchain is not unpacked with tar and checked for every program' ;;
-    esac
 )
 # Builds and the core gate never use external-sources/; only the full gate
 # fetches into it, and make clean removes it.

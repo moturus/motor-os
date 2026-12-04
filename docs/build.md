@@ -56,8 +56,9 @@ src/build-motor-os.sh
 Alternatively, download both archives and their checksum files from a matching
 toolchain release into `motor-dev`, then enter that directory. GNU tar needs
 `zstd` on the host to extract the `.tar.zst` archive.
-Keep a `motor-os-toolchain` checkout beside Motor OS for archive repackaging
-and its offline tests; `MOTOR_TOOLCHAIN_SOURCE` can name another location.
+The archives suffice when the files Motor OS supplies match. Repackaging
+changed files and running the full test suite require a `motor-os-toolchain`
+checkout beside Motor OS. `MOTOR_TOOLCHAIN_SOURCE` can name another location.
 
 Downloaded archives, and those of a build without `--install`, are installed
 by hand. Install rustup before the host toolchain. If it is not installed yet:
