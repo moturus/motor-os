@@ -351,6 +351,12 @@ full_main() {
   version="$(motor_toolchain_version "$ROOT_DIR")" ||
     cross_fail 'rust-toolchain.toml does not select an installed Motor toolchain'
   full_check_toolchain "$version" || return 1
+  # Static Linux-host tools start with 1.99.1-6. The installed prefix is
+  # enough for this gate even if the user discarded the Linux archive.
+  if printf '%s\n' x86_64-unknown-motor-1.99.1-6 "${version%-dev}" | LC_ALL=C sort -VC; then
+    "${MOTOR_TOOLCHAIN_SOURCE:-$ROOT_DIR/../motor-os-toolchain}/test-linux-portability.sh" \
+      "$(rustc --print sysroot)" || return 1
+  fi
   full_prepare
   full_host_checks
   "$ROOT_DIR/src/tests/full-native-test.sh" "${NATIVE_ARGS[@]}"
