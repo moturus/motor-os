@@ -222,9 +222,11 @@ processing, and tree traversal. A small injected blocking transport sends
 anonymous smart-HTTP requests through Lorry's bounded configured-curl client,
 so transport follows the same redirect, status, environment, and response-size
 rules as registry acquisition. No Git executable, credential helper, proxy,
-hook, filter, or ambient Git configuration is used. Checkout accepts only
-portable trees, materializes only safe internal links as regular files, and
-rejects escaping or unresolved links and submodules before atomic publication.
+hook, filter, or ambient Git configuration is used. Checkout copies internal file and directory links and rejects escaping links
+and cycles. The Git tree pins each direct submodule's commit and URL mapping.
+Locked package selection and Cargo source patterns bound its materialization.
+Submodules share the parent fetch and extraction budgets. The cache key for
+these snapshots includes the locked package names and versions.
 
 ## Generated dependency admission
 

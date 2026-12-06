@@ -1,19 +1,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use crate::config::PolicyLimits;
 use crate::diagnostic::{Error, Result};
 use crate::fs_check::set_file_mode;
 use crate::source_tree::Limits;
 
+// The root repository and its pinned submodules share one extraction budget.
+#[derive(Default)]
+pub(super) struct Budget {
+    entries: usize,
+    bytes: u64,
+}
+
 pub(super) fn extract_tree(
     repository: &gix::Repository,
     tree: &gix::Tree<'_>,
     root: &Path,
     limits: Limits,
-) -> Result<()> {
+    budget: &mut Budget,
+    include: impl Fn(&Path) -> bool,
+) -> Result<Vec<(String, gix::ObjectId)>> {
     let entries = tree.traverse().breadthfirst.files().map_err(gix_error)?;
     if entries.len() > limits.max_entries {
         return Err(Error::failure(format!(
@@ -31,6 +40,8 @@ pub(super) fn extract_tree(
                 oid: entry.oid,
                 executable: entry.mode.is_executable(),
             }
+        } else if entry.mode.kind() == gix::objs::tree::EntryKind::Commit {
+            ExtractKind::Submodule(entry.oid)
         } else if entry.mode.is_link() {
             let object = repository.find_object(entry.oid).map_err(gix_error)?;
             if object.kind != gix::objs::Kind::Blob {
@@ -56,28 +67,91 @@ pub(super) fn extract_tree(
                 entry.mode
             )));
         };
-        indexed.insert(relative, kind);
-    }
-
-    for (relative, kind) in &indexed {
-        if matches!(kind, ExtractKind::Directory) {
-            let path = root.join(relative);
-            fs::create_dir(&path).map_err(|error| {
-                Error::failure(format!(
-                    "failed to create Git source directory `{relative}`: {error}"
-                ))
-            })?;
-            #[cfg(target_os = "motor")]
-            crate::motor_fs::directory_mode(&path)?;
+        if indexed.insert(relative.clone(), kind).is_some() {
+            return Err(Error::failure(format!(
+                "duplicate Git source entry `{relative}`"
+            )));
         }
     }
 
-    let mut total = 0_u64;
-    for (relative, kind) in &indexed {
-        if matches!(kind, ExtractKind::Directory) {
+    // Index children by their physical Git paths. A directory link visits the
+    // same children at a new output path, without creating filesystem links.
+    let mut children = BTreeMap::<&str, Vec<&str>>::new();
+    for path in indexed.keys() {
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        children.entry(parent).or_default().push(path);
+    }
+    enum Visit<'a> {
+        Children(&'a str, String),
+        Entry(&'a str, String),
+        Leave(&'a str),
+    }
+    let mut pending = vec![Visit::Children("", String::new())];
+    let mut directories = BTreeSet::new();
+    let mut modules = Vec::new();
+    while let Some(visit) = pending.pop() {
+        let (source, relative) = match visit {
+            Visit::Children(source, output) => {
+                if !directories.insert(source) {
+                    return Err(Error::failure(format!(
+                        "Git directory link cycle at `{output}`"
+                    )));
+                }
+                pending.push(Visit::Leave(source));
+                for &child in children.get(source).into_iter().flatten().rev() {
+                    let name = child.rsplit('/').next().unwrap();
+                    let path = if output.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{output}/{name}")
+                    };
+                    portable_git_path(path.as_bytes(), limits)?;
+                    pending.push(Visit::Entry(child, path));
+                }
+                continue;
+            }
+            Visit::Leave(source) => {
+                directories.remove(source);
+                continue;
+            }
+            Visit::Entry(source, relative) => (source, relative),
+        };
+        let (target, kind) = resolve_entry(source, &indexed, limits)?;
+        if matches!(kind, ExtractKind::File { .. }) && !include(Path::new(&relative)) {
             continue;
         }
-        let (oid, executable) = resolve_materialized_file(relative, &indexed, limits)?;
+        if budget.entries >= limits.max_entries {
+            return Err(Error::failure(format!(
+                "Git source exceeds the entry-count limit of {}",
+                limits.max_entries
+            )));
+        }
+        budget.entries += 1;
+        let (oid, executable) = match kind {
+            ExtractKind::Directory | ExtractKind::Submodule(_) => {
+                let path = root.join(&relative);
+                fs::create_dir(&path).map_err(|error| {
+                    Error::failure(format!(
+                        "failed to create Git source directory `{relative}`: {error}"
+                    ))
+                })?;
+                #[cfg(target_os = "motor")]
+                crate::motor_fs::directory_mode(&path)?;
+                if let ExtractKind::Submodule(oid) = kind {
+                    if relative != target {
+                        return Err(Error::failure(format!(
+                            "Git link `{relative}` crosses a submodule boundary"
+                        )));
+                    }
+                    modules.push((relative, *oid));
+                } else {
+                    pending.push(Visit::Children(target, relative));
+                }
+                continue;
+            }
+            ExtractKind::File { oid, executable } => (oid, *executable),
+            ExtractKind::Link(_) => unreachable!("resolve_entry follows links"),
+        };
         let header = repository.find_header(*oid).map_err(gix_error)?;
         if header.size() > limits.max_file_bytes {
             return Err(Error::failure(format!(
@@ -85,7 +159,8 @@ pub(super) fn extract_tree(
                 limits.max_file_bytes
             )));
         }
-        total = total
+        budget.bytes = budget
+            .bytes
             .checked_add(header.size())
             .filter(|total| *total <= limits.max_tree_bytes)
             .ok_or_else(|| {
@@ -100,7 +175,7 @@ pub(super) fn extract_tree(
                 "Git source entry `{relative}` is not a valid blob"
             )));
         }
-        let path = root.join(relative);
+        let path = root.join(&relative);
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -122,12 +197,13 @@ pub(super) fn extract_tree(
         })?;
         set_file_mode(&file, &path, executable)?;
     }
-    Ok(())
+    Ok(modules)
 }
 
 #[derive(Clone, Debug)]
 enum ExtractKind {
     Directory,
+    Submodule(gix::ObjectId),
     File {
         oid: gix::ObjectId,
         executable: bool,
@@ -135,36 +211,28 @@ enum ExtractKind {
     Link(String),
 }
 
-fn resolve_materialized_file<'a>(
+fn resolve_entry<'a>(
     path: &str,
     entries: &'a BTreeMap<String, ExtractKind>,
     limits: Limits,
-) -> Result<(&'a gix::ObjectId, bool)> {
-    let mut current = path.to_owned();
+) -> Result<(&'a str, &'a ExtractKind)> {
+    let mut current = entries.get_key_value(path);
     let mut visited = BTreeSet::new();
-    loop {
-        if !visited.insert(current.clone()) {
+    while let Some((source, kind)) = current {
+        let ExtractKind::Link(target) = kind else {
+            return Ok((source, kind));
+        };
+        if !visited.insert(source) {
             return Err(Error::failure(format!(
-                "Git symbolic link `{path}` contains a cycle at `{current}`"
+                "Git symbolic link `{path}` contains a cycle at `{source}`"
             )));
         }
-        match entries.get(&current) {
-            Some(ExtractKind::File { oid, executable }) => return Ok((oid, *executable)),
-            Some(ExtractKind::Link(target)) => {
-                current = normalize_link_target(&current, target, limits)?;
-            }
-            Some(ExtractKind::Directory) => {
-                return Err(Error::failure(format!(
-                    "Git symbolic link `{path}` resolves to directory `{current}`"
-                )));
-            }
-            None => {
-                return Err(Error::failure(format!(
-                    "Git symbolic link `{path}` resolves to missing entry `{current}`"
-                )));
-            }
-        }
+        let target = normalize_link_target(source, target, limits)?;
+        current = entries.get_key_value(&target);
     }
+    Err(Error::failure(format!(
+        "Git symbolic link `{path}` resolves to a missing entry"
+    )))
 }
 
 fn normalize_link_target(link: &str, target: &str, limits: Limits) -> Result<String> {
@@ -219,9 +287,9 @@ fn portable_git_path(bytes: &[u8], limits: Limits) -> Result<&str> {
         || path
             .bytes()
             .any(|byte| byte == 0 || byte < 0x20 || byte == 0x7f)
-        || Path::new(path)
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
+        || path
+            .split('/')
+            .any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
     {
         return Err(Error::failure(format!(
             "non-portable Git source path `{path}`"
@@ -265,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_only_internal_regular_file_links() {
+    fn resolves_internal_file_links() {
         let mut entries = BTreeMap::new();
         entries.insert("LICENSE-MIT".to_owned(), file());
         entries.insert(
@@ -281,10 +349,8 @@ mod tests {
             ExtractKind::Link("COPYING".to_owned()),
         );
 
-        assert!(resolve_materialized_file("crate/LICENSE-MIT", &entries, DEFAULT_LIMITS).is_ok());
-        assert!(
-            resolve_materialized_file("crate/LICENSE-APACHE", &entries, DEFAULT_LIMITS).is_ok()
-        );
+        assert!(resolve_entry("crate/LICENSE-MIT", &entries, DEFAULT_LIMITS).is_ok());
+        assert!(resolve_entry("crate/LICENSE-APACHE", &entries, DEFAULT_LIMITS).is_ok());
         assert_eq!(
             normalize_link_target("crate/LICENSE-MIT", "../LICENSE-MIT", DEFAULT_LIMITS).unwrap(),
             "LICENSE-MIT"
@@ -312,9 +378,12 @@ mod tests {
             ExtractKind::Link("missing".to_owned()),
         );
 
-        assert!(resolve_materialized_file("cycle-a", &entries, DEFAULT_LIMITS).is_err());
-        assert!(resolve_materialized_file("directory-link", &entries, DEFAULT_LIMITS).is_err());
-        assert!(resolve_materialized_file("missing-link", &entries, DEFAULT_LIMITS).is_err());
+        assert!(resolve_entry("cycle-a", &entries, DEFAULT_LIMITS).is_err());
+        assert!(matches!(
+            resolve_entry("directory-link", &entries, DEFAULT_LIMITS),
+            Ok(("directory", ExtractKind::Directory))
+        ));
+        assert!(resolve_entry("missing-link", &entries, DEFAULT_LIMITS).is_err());
         for target in ["/absolute", "../../escape", "bad\\path", "bad\npath", ""] {
             assert!(normalize_link_target("crate/link", target, DEFAULT_LIMITS).is_err());
         }

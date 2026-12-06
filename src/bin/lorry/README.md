@@ -682,8 +682,12 @@ verified snapshot below:
 .lorry/vendor/git/<cargo-source-sha256>/source
 ```
 
-Submodules and symbolic links are rejected. Offline graph commands verify the
-materialized source and provenance before use.
+Internal file and directory links are copied into the snapshot. Lorry fetches
+direct HTTPS submodules at the commit recorded in the parent tree. A
+package-owned submodule follows its locked package's include or exclude rules.
+Repositories with submodules add a digest of the locked package selection to
+the snapshot directory name. Offline commands verify the snapshot and its
+provenance before use.
 
 Every networked `lorry vendor` checks mutable Git-patch selectors: default
 HEAD, branches, tags, and named `rev` references. Full or abbreviated

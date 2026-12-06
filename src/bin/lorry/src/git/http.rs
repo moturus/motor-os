@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use gix_features::io::pipe;
@@ -29,7 +30,7 @@ impl Remote {
         client: Client,
         trust: Arc<Mutex<TrustPolicy>>,
         staging: PathBuf,
-        max_response_bytes: u64,
+        remaining: Arc<AtomicU64>,
         verbose: bool,
     ) -> io::Result<Self> {
         fs::create_dir(&staging)?;
@@ -44,7 +45,7 @@ impl Remote {
                 client,
                 trust,
                 staging,
-                max_response_bytes,
+                remaining,
                 verbose,
                 worker_redirect,
             );
@@ -179,7 +180,7 @@ fn worker(
     client: Client,
     trust: Arc<Mutex<TrustPolicy>>,
     staging: PathBuf,
-    max_response_bytes: u64,
+    remaining: Arc<AtomicU64>,
     verbose: bool,
     redirected_base_url: Arc<Mutex<Option<String>>>,
 ) {
@@ -214,7 +215,7 @@ fn worker(
                 &client,
                 &trust,
                 &response_path,
-                max_response_bytes,
+                &remaining,
                 verbose,
                 request,
                 body,
@@ -244,7 +245,7 @@ fn perform(
     client: &Client,
     trust: &Arc<Mutex<TrustPolicy>>,
     response_path: &PathBuf,
-    max_response_bytes: u64,
+    remaining: &AtomicU64,
     verbose: bool,
     request: Request,
     body: Option<Vec<u8>>,
@@ -264,11 +265,16 @@ fn perform(
             &current.request_url,
             client.ca_bundle.as_deref(),
             destination,
-            max_response_bytes,
+            remaining.load(Ordering::Relaxed),
             &request.headers,
             body.clone(),
         )
         .map_err(as_io)?;
+        remaining
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
+                bytes.checked_sub(metadata.size)
+            })
+            .map_err(|_| io::Error::other("Git response exceeds the transaction byte limit"))?;
         if verbose && !diagnostic.is_empty() {
             eprint!("{}", String::from_utf8_lossy(&diagnostic));
         }

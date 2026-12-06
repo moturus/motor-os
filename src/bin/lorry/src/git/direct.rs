@@ -11,20 +11,21 @@ use crate::atomic::AtomicDirectory;
 use crate::config::{NetworkConfig, PolicyLimits};
 use crate::curl::Client;
 use crate::diagnostic::{Error, Result};
-use crate::hash::{Sha256, decode_hex, hex};
+use crate::hash::{FieldDigest, Sha256, decode_hex, hex};
 use crate::lockfile::write_toml_string;
 use crate::manifest::{
     DependencySource, GitDependency, GitSelector, LockedPackage, Manifest, PatchSource,
 };
 use crate::policy::{PackageEvidence, check_evidence_identity};
 use crate::progress::Progress;
-use crate::redirect::TrustPolicy;
+use crate::redirect::{HttpsUrl, TrustPolicy};
 use crate::resolver::{Catalog, PackageKey, PackageSourceKey, ResolvedPackage, ResolvedSource};
 use crate::source_tree::{EntryKind, Exclusions, Tree};
 
 use super::LockedSource;
 use super::http::Remote;
-use super::materialize::{extract_tree, gix_error, tree_limits};
+use super::materialize::{Budget, extract_tree, gix_error, tree_limits};
+use super::submodule::{package_files, submodule_urls};
 use crate::validation::ValidationMode;
 
 #[derive(Clone)]
@@ -128,18 +129,16 @@ fn materialize_locked_catalog(
     let mut objects = BTreeMap::new();
     let mut materialized = BTreeSet::new();
     for locked in locked_sources(manifest)? {
-        let destination = object_root(&manifest.workspace_root, &locked.cargo_source);
-        let object = if destination.exists() {
-            load_object(
-                &manifest.workspace_root,
-                &locked,
-                policy,
-                ValidationMode::Strict,
-            )?
+        let selected = selected_packages(manifest, &locked);
+        let root = object_root(&manifest.workspace_root, &locked.cargo_source);
+        let scoped = submodule_root(&root, &selected);
+        let cached = if scoped.try_exists()? { &scoped } else { &root };
+        let object = if cached.try_exists()? {
+            load_object(cached, &locked, policy, ValidationMode::Strict)?
         } else {
             progress.report(format_args!("Fetching Git source `{}`", locked.url))?;
             materialized.insert(locked.cargo_source.clone());
-            materialize_one(&manifest.workspace_root, &locked, network, policy, verbose)?
+            materialize_one(&root, &locked, &selected, network, policy, verbose)?
         };
         objects.insert(locked.cargo_source.clone(), object);
     }
@@ -178,9 +177,12 @@ pub(crate) fn load_locked_sources(
             continue;
         };
         if !objects.contains_key(source) {
+            let root = object_root(&manifest.workspace_root, source);
+            let scoped = submodule_root(&root, &selected_packages(manifest, &locked));
+            let cached = if scoped.try_exists()? { &scoped } else { &root };
             objects.insert(
                 source.to_owned(),
-                load_object(&manifest.workspace_root, &locked, policy, validation)?,
+                load_object(cached, &locked, policy, validation)?,
             );
         }
     }
@@ -324,19 +326,39 @@ fn locked_sources(manifest: &Manifest) -> Result<Vec<LockedSource>> {
         .collect()
 }
 
+fn selected_packages(manifest: &Manifest, locked: &LockedSource) -> BTreeSet<(String, String)> {
+    manifest
+        .lock
+        .iter()
+        .flat_map(|lock| &lock.packages)
+        .filter(|pkg| pkg.source.as_deref() == Some(&locked.cargo_source))
+        .map(|pkg| (pkg.name.clone(), pkg.version.original.clone()))
+        .collect()
+}
+
+// Only repositories with submodules depend on the selected packages. Keep the
+// existing immutable object path for all ordinary Git sources.
+fn submodule_root(root: &Path, selected: &BTreeSet<(String, String)>) -> PathBuf {
+    let mut digest = FieldDigest::tagged(b"lorry-git-submodule-packages-v1");
+    for (name, version) in selected {
+        digest.field(name.as_bytes());
+        digest.field(version.as_bytes());
+    }
+    root.with_extension(hex(&digest.finish()))
+}
+
 fn materialize_one(
-    workspace: &Path,
+    root: &Path,
     locked: &LockedSource,
+    selected: &BTreeSet<(String, String)>,
     network: &NetworkConfig,
     policy: &PolicyLimits,
     verbose: bool,
 ) -> Result<Object> {
-    let destination = object_root(workspace, &locked.cargo_source);
-    let parent = destination
+    let parent = root
         .parent()
         .ok_or_else(|| Error::failure("Git object destination has no parent"))?;
     let staging = AtomicDirectory::new(parent, "git-source")?;
-    let repository_path = staging.path().join("repository.git");
     let source = staging.path().join("source");
     fs::create_dir(&source)
         .map_err(|error| Error::failure(format!("failed to create Git source staging: {error}")))?;
@@ -344,73 +366,73 @@ fn materialize_one(
     crate::motor_fs::directory_mode(&source)?;
 
     let limits = tree_limits(policy)?;
-    let client = Client::discover(network)?;
-    let trust = Arc::new(Mutex::new(TrustPolicy::load_default()?));
-    let counter = Arc::new(AtomicU64::new(0));
-    let http_root = staging.path().join("http");
-    let worker_root = http_root.clone();
-    fs::create_dir(&http_root)
-        .map_err(|error| Error::failure(format!("failed to create Git HTTP staging: {error}")))?;
-    let open = gix::open::Options::isolated().config_overrides([format!(
-        "gitoxide.objects.allocLimit={}",
-        limits.max_file_bytes
-    )]);
-    let mut prepare = gix::clone::PrepareFetch::new(
-        locked.url.as_str(),
-        &repository_path,
-        gix::create::Kind::Bare,
-        gix::create::Options::default(),
-        open,
-    )
-    .map_err(gix_error)?
-    .with_revision(Some(locked.commit.clone()))
-    .map_err(gix_error)?
-    .with_shallow(gix::remote::fetch::Shallow::DepthAtRemote(NonZeroU32::MIN));
-    let max_response_bytes = policy.max_transaction_bytes;
-    prepare = prepare.with_transport_factory(move |url, protocol| {
-        let id = counter.fetch_add(1, Ordering::Relaxed);
-        let remote = Remote::new(
-            client.clone(),
-            trust.clone(),
-            worker_root.join(id.to_string()),
-            max_response_bytes,
-            verbose,
-        )?;
-        Ok(Box::new(
-            gix_transport::client::blocking_io::http::Transport::new_http(
-                remote, url, protocol, false,
-            ),
-        ))
-    });
-    let (repository, _) = prepare
-        .fetch_only(gix::progress::Discard, &AtomicBool::default())
-        .map_err(gix_error)?;
-    fs::remove_dir(&http_root)
-        .map_err(|error| Error::failure(format!("failed to remove Git HTTP staging: {error}")))?;
-    let commit = repository.head_commit().map_err(gix_error)?;
-    let commit_id = commit.id.to_string();
-    if commit_id != locked.commit {
-        return Err(Error::failure(format!(
-            "Git source resolved to {commit_id}, not locked commit {}",
-            locked.commit
-        )));
+    let fetch = Fetch {
+        staging: parent,
+        policy,
+        client: Client::discover(network)?,
+        trust: Arc::new(Mutex::new(TrustPolicy::load_default()?)),
+        remaining: Arc::new(AtomicU64::new(policy.max_transaction_bytes)),
+        verbose,
+    };
+    let mut budget = Budget::default();
+    let (_scratch, repository) = fetch.commit(&locked.url, &locked.commit)?;
+    let tree = repository.head_tree().map_err(gix_error)?;
+    let git_tree = tree.id.to_string();
+    let modules = extract_tree(&repository, &tree, &source, limits, &mut budget, |_| true)?;
+    let mut destination = root.to_owned();
+    if !modules.is_empty() {
+        destination = submodule_root(root, selected);
+        let parent_url = HttpsUrl::parse(&locked.url)?;
+        let urls = submodule_urls(&tree)?;
+        for (path, commit) in modules {
+            let Some(include) = package_files(&source, Path::new(&path), selected)? else {
+                continue;
+            };
+            let url = urls.get(&path).ok_or_else(|| {
+                Error::failure(format!(
+                    "Git submodule `{path}` has no URL in the committed .gitmodules"
+                ))
+            })?;
+            let child_url = HttpsUrl::parse(url)?;
+            if parent_url.site != child_url.site {
+                fetch
+                    .trust
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .authorize(&parent_url, &child_url)?;
+            }
+            let (_scratch, submodule) = fetch
+                .commit(url, &commit.to_string())
+                .map_err(|error| error.with_context(&format!("Git submodule `{path}`")))?;
+            let subtree = submodule.head_tree().map_err(gix_error)?;
+            let nested = extract_tree(
+                &submodule,
+                &subtree,
+                &source.join(&path),
+                limits,
+                &mut budget,
+                include,
+            )?;
+            if !nested.is_empty() {
+                return Err(Error::failure(format!(
+                    "nested Git submodules in `{path}` are unsupported"
+                )));
+            }
+        }
     }
-    let git_tree = commit.tree_id().map_err(gix_error)?.to_string();
-    let tree = commit.tree().map_err(gix_error)?;
-    extract_tree(&repository, &tree, &source, limits)?;
-    drop(tree);
-    drop(commit);
-    drop(repository);
-    fs::remove_dir_all(&repository_path).map_err(|error| {
-        Error::failure(format!(
-            "failed to remove private Git object staging: {error}"
-        ))
-    })?;
     let source_tree = Tree::scan(&source, limits, Exclusions::None)?;
     let mut record = crate::atomic::AtomicFile::new(&staging.path().join("git.toml"))?;
     record.write_all(provenance(locked, &git_tree, &source_tree).as_bytes())?;
     record.commit()?;
-    staging.commit(&destination)?;
+    if !staging.commit_no_replace(&destination)? {
+        let existing = load_object(&destination, locked, policy, ValidationMode::Strict)?;
+        if existing.git_tree != git_tree || existing.source_tree.sha256 != source_tree.sha256 {
+            return Err(Error::failure(
+                "concurrently published Git source differs from the fetched tree",
+            ));
+        }
+        return Ok(existing);
+    }
     let source = destination.join("source");
     let package_roots = index_package_roots(&source, &source_tree);
     Ok(Object {
@@ -422,14 +444,75 @@ fn materialize_one(
     })
 }
 
+struct Fetch<'a> {
+    staging: &'a Path,
+    policy: &'a PolicyLimits,
+    client: Client,
+    trust: Arc<Mutex<TrustPolicy>>,
+    remaining: Arc<AtomicU64>,
+    verbose: bool,
+}
+
+impl Fetch<'_> {
+    fn commit(&self, url: &str, revision: &str) -> Result<(AtomicDirectory, gix::Repository)> {
+        let scratch = AtomicDirectory::new(self.staging, "git-fetch")?;
+        let repository_path = scratch.path().join("repository.git");
+        let open = gix::open::Options::isolated().config_overrides([format!(
+            "gitoxide.objects.allocLimit={}",
+            self.policy.max_extracted_package_bytes
+        )]);
+        let mut prepare = gix::clone::PrepareFetch::new(
+            url,
+            &repository_path,
+            gix::create::Kind::Bare,
+            gix::create::Options::default(),
+            open,
+        )
+        .map_err(gix_error)?
+        .with_revision(Some(revision.to_owned()))
+        .map_err(gix_error)?
+        .with_shallow(gix::remote::fetch::Shallow::DepthAtRemote(NonZeroU32::MIN));
+        let client = self.client.clone();
+        let trust = self.trust.clone();
+        let remaining = self.remaining.clone();
+        let verbose = self.verbose;
+        let worker_root = scratch.path().to_owned();
+        let counter = AtomicU64::new(0);
+        prepare = prepare.with_transport_factory(move |url, protocol| {
+            let id = counter.fetch_add(1, Ordering::Relaxed);
+            let remote = Remote::new(
+                client.clone(),
+                trust.clone(),
+                worker_root.join(id.to_string()),
+                remaining.clone(),
+                verbose,
+            )?;
+            Ok(Box::new(
+                gix_transport::client::blocking_io::http::Transport::new_http(
+                    remote, url, protocol, false,
+                ),
+            ))
+        });
+        let (repository, _) = prepare
+            .fetch_only(gix::progress::Discard, &AtomicBool::default())
+            .map_err(gix_error)?;
+        let actual = repository.head_commit().map_err(gix_error)?.id;
+        if actual.to_string() != revision {
+            return Err(Error::failure(format!(
+                "Git source resolved to {actual}, not locked commit {revision}"
+            )));
+        }
+        Ok((scratch, repository))
+    }
+}
+
 fn load_object(
-    workspace: &Path,
+    root: &Path,
     locked: &LockedSource,
     policy: &PolicyLimits,
     validation: ValidationMode,
 ) -> Result<Object> {
-    let root = object_root(workspace, &locked.cargo_source);
-    let metadata = fs::symlink_metadata(&root).map_err(|error| {
+    let metadata = fs::symlink_metadata(root).map_err(|error| {
         Error::failure(format!(
             "Git source is not materialized\n  source: `{}`\n  reason: {error}",
             locked.cargo_source
@@ -687,6 +770,108 @@ mod tests {
         root
     }
 
+    #[test]
+    fn imports_only_locked_package_submodules_and_expands_internal_directories() {
+        use gix::objs::tree::EntryKind::{Blob, BlobExecutable, Commit, Link};
+
+        let temp = root("submodule");
+        let repo = gix::init_bare(temp.join("repo.git")).unwrap();
+        let manifest =
+            "[package]\nname='sys'\nversion='1.0.0'\ninclude=['/c/**/*.c', '!/c/tests/**']\n";
+        let mut edit = repo.empty_tree().edit().unwrap();
+        for (path, kind, data) in [
+            (
+                ".gitmodules",
+                Blob,
+                "[submodule \"library\"]\npath=sys/c\nurl=https://example.com/c.git\nbranch=main\n",
+            ),
+            ("sys/Cargo.toml", Blob, manifest),
+            ("sys/src/lib.rs", Blob, ""),
+            ("sys/builder", Link, "../builder"),
+            ("builder/tool", BlobExecutable, "tool"),
+        ] {
+            edit.upsert(path, kind, repo.write_blob(data).unwrap())
+                .unwrap();
+        }
+        let pin = gix::ObjectId::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap();
+        edit.upsert("sys/c", Commit, pin).unwrap();
+        let tree = repo.find_tree(edit.write().unwrap()).unwrap();
+        let source = temp.join("source");
+        fs::create_dir(&source).unwrap();
+        let limits = tree_limits(&PolicyLimits::default()).unwrap();
+        let mut budget = Budget::default();
+        let modules = extract_tree(&repo, &tree, &source, limits, &mut budget, |_| true).unwrap();
+        assert_eq!(modules, [("sys/c".into(), pin)]);
+        assert_eq!(
+            submodule_urls(&tree).unwrap()["sys/c"],
+            "https://example.com/c.git"
+        );
+        assert_eq!(fs::read(source.join("sys/builder/tool")).unwrap(), b"tool");
+        assert!(
+            fs::symlink_metadata(source.join("sys/builder"))
+                .unwrap()
+                .is_dir()
+        );
+
+        let module = Path::new("sys/c");
+        let selected = BTreeSet::from([("sys".into(), "1.0.0".into())]);
+        let omitted = BTreeSet::new();
+        assert_ne!(
+            submodule_root(&source, &selected),
+            submodule_root(&source, &omitted)
+        );
+        assert!(package_files(&source, module, &omitted).unwrap().is_none());
+        let includes = package_files(&source, module, &selected).unwrap().unwrap();
+        assert!(includes(Path::new("crypto/a.c")));
+        assert!(includes(Path::new("LICENSE")));
+        assert!(!includes(Path::new("tests/a.c")));
+        assert!(!includes(Path::new("crypto/data.bin")));
+
+        let mut library = repo.empty_tree().edit().unwrap();
+        library
+            .upsert("crypto/a.c", Blob, repo.write_blob("abc").unwrap())
+            .unwrap();
+        library
+            .upsert("data.bin", Blob, repo.write_blob("excluded").unwrap())
+            .unwrap();
+        let subtree = repo.find_tree(library.write().unwrap()).unwrap();
+        let tight = crate::source_tree::Limits {
+            max_tree_bytes: Tree::scan(&source, limits, Exclusions::None)
+                .unwrap()
+                .total_bytes
+                + 2,
+            ..limits
+        };
+        let error = extract_tree(
+            &repo,
+            &subtree,
+            &source.join(module),
+            tight,
+            &mut budget,
+            includes,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("byte limit"));
+        assert!(!source.join(module).join("data.bin").exists());
+
+        edit.upsert("builder/back", Link, repo.write_blob("../builder").unwrap())
+            .unwrap();
+        let cyclic = repo.find_tree(edit.write().unwrap()).unwrap();
+        let output = temp.join("cycle");
+        fs::create_dir(&output).unwrap();
+        let error = extract_tree(
+            &repo,
+            &cyclic,
+            &output,
+            limits,
+            &mut Budget::default(),
+            |_| true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("directory link cycle"));
+        fs::remove_dir_all(temp).unwrap();
+    }
+
     fn locked() -> LockedSource {
         LockedSource {
             cargo_source: "git+https://example.com/repository.git?branch=main#0123456789abcdef0123456789abcdef01234567"
@@ -810,13 +995,13 @@ mod tests {
         .expect("provenance is written");
 
         for validation in [ValidationMode::Strict, ValidationMode::Trusted] {
-            let object = load_object(&workspace, &locked, &limits, validation).unwrap();
+            let object = load_object(&root, &locked, &limits, validation).unwrap();
             assert_eq!(object.source_tree.sha256, tree.sha256);
             assert_eq!(object.git_tree, "a".repeat(40));
         }
         // Ordinary loads reuse the recorded tree until the files change.
         assert!(root.join("source-record").is_file());
-        let object = load_object(&workspace, &locked, &limits, ValidationMode::Trusted).unwrap();
+        let object = load_object(&root, &locked, &limits, ValidationMode::Trusted).unwrap();
         assert_eq!(object.source_tree, tree);
 
         fs::write(
@@ -825,7 +1010,7 @@ mod tests {
         )
         .expect("manifest is changed");
         for validation in [ValidationMode::Trusted, ValidationMode::Strict] {
-            let error = load_object(&workspace, &locked, &limits, validation)
+            let error = load_object(&root, &locked, &limits, validation)
                 .err()
                 .expect("tampered object must fail");
             assert!(error.to_string().contains("changed after approval"));
@@ -864,7 +1049,7 @@ mod tests {
         let locked = locked();
 
         let error = load_object(
-            &workspace,
+            &object_root(&workspace, &locked.cargo_source),
             &locked,
             &PolicyLimits::default(),
             ValidationMode::Strict,

@@ -1350,9 +1350,17 @@ retain precedence.
 Both dependency forms use a shallow depth-one fetch and record the canonical
 URL, request, exact commit, Git tree, canonical source SHA-256, file count,
 and bytes. Extraction accepts bounded portable UTF-8 paths and regular blobs
-and directories only. Symbolic links, submodules, special modes, and traversal
-are rejected. Build, run, and test remain offline and verify the published
-source tree and provenance before resolving or compiling it. Ordinary
+and directories. Internal links are materialized as files or directories.
+Cycles, escaping links and unsupported modes fail extraction. Lorry fetches
+direct submodules by gitlink commit from the tracked `.gitmodules` file.
+URLs must use anonymous HTTPS. A different site requires the same trust
+decision as a redirect. Nested submodules are unsupported.
+Package-owned submodules are fetched for packages selected in Cargo.lock.
+Their package include or exclude patterns select the files, retaining root
+license notices. Transfer, extraction and entry limits cover the whole
+snapshot. Its directory name includes a digest of the package selection.
+Build, run, and test remain offline and verify the published source tree
+and provenance before resolving or compiling it. Ordinary
 validation rehashes the tree only when its file metadata differs from the
 `source-record` its last hash left beside it; strict validation, vendor,
 fetch, and review always rehash it.
@@ -2047,19 +2055,11 @@ Every dependency and graph change must record purpose, source identity,
 license, selected features, and transitive justification in generated
 admission evidence; first-party use grants no policy bypass.
 
-Motor curl uses Rustls with patched `ring` 0.17.14, `std`, and TLS 1.2,
-plus `rustls-pemfile` and `getrandom` 0.2.17's custom Motor entropy callback.
-The `ring` source is the pinned Motor Git fork, selected through a root Git
-patch. Curl is cross-built by Linux-hosted Cargo because ring performs source
-generation from Git checkouts; curl is outside Lorry's Motor-native build
-surface.
-
-The pinned `ring` inputs are:
-
-- `https://github.com/moturus/ring.git` commit
-  `e4de8c22c3279b76ffa5bdb1c46c780000aa1190`, tree
-  `53797fdef88e1bfed6e4884b768b2d7be20a1f98`;
-- Cargo.lock pins that commit for the reproducible host cross-build.
+Motor curl uses rustls with the non-FIPS AWS-LC provider, TLS 1.2 and TLS 1.3.
+Curl's Cargo.lock pins the `motor-os-port` branch of `moturus/aws-lc-rs`.
+The C library comes from that commit's `moturus/aws-lc` gitlink. The image
+build cross-compiles curl with Cargo. Lorry builds and tests the same sources
+natively with the Motor C toolchain and libc.
 
 New Lorry and Motor curl code uses `MIT OR Apache-2.0`.
 

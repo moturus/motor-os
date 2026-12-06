@@ -454,7 +454,11 @@ model</a>. Anything outside it is rejected with a clear error, not approximated.
   <code>--no-use-cargo-registry</code>, or <code>use-cargo-registry = false</code> in
   your <code>lorry.toml</code>, turns this mode off.</li>
 </ul>
-<p>Git dependencies always come from Lorry's own verified snapshots.</p>
+<p>Git dependencies come from Lorry's verified snapshots. Lorry copies internal
+file and directory links and fetches direct HTTPS submodules at the commits
+pinned by the parent repository. A package-owned submodule is fetched when
+the lockfile selects that package. Its Cargo source patterns select the files
+kept for offline builds.</p>
 
 <h2>Why a smaller, stricter Cargo replacement</h2>
 <p>In many corporate environments a build tool that goes out to the Internet on its own

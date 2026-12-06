@@ -192,7 +192,7 @@ impl FileFilter<'_> {
     }
 }
 
-fn matches_patterns(patterns: &Search, path: &Path, mut directory: bool) -> bool {
+pub(crate) fn matches_patterns(patterns: &Search, path: &Path, mut directory: bool) -> bool {
     // A directory rule also covers its children; a nearer negation wins.
     for relative in path
         .ancestors()
