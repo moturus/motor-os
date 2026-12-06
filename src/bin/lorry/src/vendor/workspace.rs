@@ -227,7 +227,7 @@ pub(crate) fn vendor_workspace(cli: &Cli, options: &VendorOptions) -> Result<i32
     )?;
     let resolver_options = dependency::resolver_options(&manifest, &config, &toolchain)?;
     progress.report("Resolving dependency graph")?;
-    let (complete, mut catalog, staged_lock) = if options.locked {
+    let (complete, mut catalog, lock_bytes) = if options.locked {
         let (complete, catalog) = resolve_locked(
             &workspace,
             &config,
@@ -283,8 +283,7 @@ pub(crate) fn vendor_workspace(cli: &Cli, options: &VendorOptions) -> Result<i32
         for member in &mut workspace.packages {
             member.lock = candidate.lock.clone();
         }
-        let staged_lock = stage_lockfile(&workspace.root.join("Cargo.lock"), &lock)?;
-        (complete, catalog, staged_lock)
+        (complete, catalog, Some(lock))
     };
     if !options.offline {
         acquisition.stage_resolution_inputs(&complete)?;
@@ -450,6 +449,12 @@ pub(crate) fn vendor_workspace(cli: &Cli, options: &VendorOptions) -> Result<i32
             )?;
         }
     }
+    // A Git-backed member scan includes the untracked staging file, so create
+    // it only after source verification and review are complete.
+    let staged_lock = match lock_bytes {
+        Some(bytes) => stage_lockfile(&workspace.root.join("Cargo.lock"), &bytes)?,
+        None => None,
+    };
     acquisition.publish()?;
     if let Some(lock) = staged_lock {
         lock.commit()?;
