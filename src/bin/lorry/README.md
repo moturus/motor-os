@@ -27,12 +27,13 @@ local Cargo cache instead (see [Cargo's cache](#cargos-cache)).
 None of these operations invokes Cargo. Tests use Cargo only as a
 compatibility oracle.
 
-Motor development images install Lorry, curl, the native toolchain, supported
-first-party source snapshots, and configurations for Interactive and None.
-They preseed dependencies for the staged system-library workspace. For other projects, run
+The standard Motor OS image ships `curl` and the system CA bundle; installing
+the native toolchain archive adds Lorry, the native compilers, and default
+configurations for Interactive and None. Published images carry no staged
+source workspaces or preseeded dependencies. For each project, run
 `lorry fetch` for source navigation, or `lorry vendor` (or
-`lorry vendor --accept-all`) with network access once for each project; build,
-run, test, and review then consume the verified local state offline.
+`lorry vendor --accept-all`) with network access once; build, run, test, and
+review then consume the verified local state offline.
 
 ## Package requirements
 

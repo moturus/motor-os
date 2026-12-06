@@ -1092,8 +1092,12 @@ check_toolchain_program_inputs() (
     grep -Fq 'released-motor/user/lib/imager/imager' "$log" || fail 'missed a shared imager input'
     cp "$producer/$asset" "$repo/$asset"
     echo changed >> "$repo/img_files/motor-toolchain/user/lib/www/index.html"
-    needs_checkout user/lib/www/index.html
+    build_recorded
+    [ "$(stat -c %Y "$out")" = 7 ] || fail 'changing HTML docs replaced the archive'
     cp "$producer/img_files/motor-toolchain/user/lib/www/index.html" "$repo/img_files/motor-toolchain/user/lib/www/"
+    echo changed >> "$repo/img_files/motor-toolchain/user/cfg/cargo/config.toml"
+    needs_checkout user/cfg/cargo/config.toml
+    cp "$producer/img_files/motor-toolchain/user/cfg/cargo/config.toml" "$repo/img_files/motor-toolchain/user/cfg/cargo/"
     build_recorded
     [ "$(stat -c %Y "$out")" = 7 ] || fail 'restoring inputs replaced the archive'
     profile=debug
@@ -1199,13 +1203,16 @@ grep -Fq 'Repackaging requires' "$WORK/error" || fail 'missed changed release fi
 cp "$WORK/bin/"{imager,lorry} "$repo/build/bin/release/"
 repackage "$WORK/output" "$absent" > /dev/null
 cmp "$original" "$repacked" || fail 'reverting local payloads did not restore the release'
-chmod +x "$defaults/user/lib/www/index.html"
+printf 'updated docs\n' >> "$defaults/user/lib/www/index.html"
+repackage "$WORK/output" "$absent" > /dev/null
+cmp "$original" "$repacked" || fail 'changing HTML docs did not reuse the release'
+chmod +x "$defaults/user/cfg/cargo/config.toml"
 if repackage "$WORK/output" "$absent" > "$WORK/error" 2>&1; then
     fail 'missed a change to an archived executable bit'
 fi
 grep -Fq 'Repackaging requires' "$WORK/error" || fail 'missed changed executable bits'
-grep -Fq 'index.html' "$WORK/error" || fail 'failed to identify the changed file'
-chmod -x "$defaults/user/lib/www/index.html"
+grep -Fq 'config.toml' "$WORK/error" || fail 'failed to identify the changed file'
+chmod -x "$defaults/user/cfg/cargo/config.toml"
 # Older local archives can have the same files with different compression.
 zstd -dc < "$original" | zstd -q -1 --no-check -c > "$WORK/previous.tar.zst"
 mv "$WORK/previous.tar.zst" "$repacked"

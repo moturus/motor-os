@@ -2032,15 +2032,14 @@ caller's temporary directory, even though a None worker builds the bundle.
 
 ## Image, dependency, and licensing boundary
 
-Lorry's executable does not bootstrap an OS image. Motor's development image
+Lorry's executable does not bootstrap an OS image. The native toolchain archive
 installs both roles' configurations with the default policy and limits, and
-exact executable-code grants for Lorry's own dependencies in the Interactive
-one. It installs a writable repository per role under
-`/<role>/dev/lorry/vendor`. The image carries Interactive repository objects
-and None compiled cache entries for the Motor OS library sources staged
-in `/none/dev/motor-os/sys/lib`; the image build vendors and compiles that
-workspace with the image's own Lorry. Any other fresh project must run
-networked `vendor` before its offline build. Imager inputs, debug/release image
+exact executable-code grants for common dependencies in Interactive's
+configuration; Lorry creates each role's writable repository under
+`/<role>/dev/lorry/vendor` on first write. Published images carry no staged
+source workspace or preseeded repository objects (the full test gate uploads
+locked inputs only to disposable test VMs). Any project must run networked
+`vendor` before its offline build. Imager inputs, debug/release image
 selection, VM launch, and layout validation remain outside this product
 boundary.
 

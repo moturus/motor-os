@@ -463,16 +463,16 @@ Lorry crate otherwise uses standard Rust and `src/sys/lib` Motor APIs. It does
 not know about imager YAML, VM profiles, image staging roots, SSH transport, or
 guest-layout assertions.
 
-The Motor development image supplies an installed curl, CA bundle, native
-tools, a writable user-repository location, and explicit executable-code
-grants. Its only dependency objects and cache entries belong to the library
-sources it stages in `/none/dev/motor-os/sys/lib`, which the image build
-vendors and compiles natively. For any other project, a first `vendor`
-operation populates the writable repository and project-local Git trees over
-the network; all compilation commands remain offline. Cargo comparisons and
-the release-VM lifecycle are validation code under `tests/`, not product
-inputs. Curl remains an installed transport but is cross-built by Linux-hosted
-Cargo and is intentionally outside the Motor-native source snapshot set.
+The standard Motor OS image supplies an installed `curl` and CA bundle, and the
+native toolchain archive installs Lorry, the native tools, and role
+configurations (with default executable-code grants in Interactive's config).
+Published images carry no staged source workspaces or preseeded dependencies;
+the full test gate uploads locked sources and the working tree only to
+disposable test images. For any project, a first `vendor` operation creates and
+populates the writable repository and project-local Git trees over the network;
+all compilation commands remain offline. Cargo comparisons and the release-VM
+lifecycle are validation code under `tests/`, not product inputs. Curl remains
+an installed transport cross-built by Linux-hosted Cargo.
 
 ## Where to change behavior
 

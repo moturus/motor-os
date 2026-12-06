@@ -36,6 +36,13 @@ if [ -d "$toolchain_root" ]; then
 fi
 toolchain_collect_overlays "$ROOT" "$ROOT/build/bin/$profile" \
     "$original/images" "$ROOT/build/bin/$profile/imager" "$work/current"
+# HTML documentation edits do not require repackaging or rebuilding the
+# toolchain archive; keep the release's docs when present.
+if [ -d "$original/images/motor/user/lib/www" ] &&
+    [ ! -L "$original/images/motor/user/lib/www" ]; then
+    rm -rf "$work/current/motor/user/lib/www"
+    cp -a "$original/images/motor/user/lib/www" "$work/current/motor/user/lib/"
+fi
 
 digest() { sha256sum | cut -d ' ' -f 1; }
 

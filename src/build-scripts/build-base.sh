@@ -9,7 +9,7 @@
 #   MOTOR_SKIP_HOST_NETWORK_SETUP=1 skips the privileged tap/NAT setup when
 #   the caller has independently verified the host network configuration.
 #
-# WHAT IT DOES, mirroring docs/build.md:
+# WHAT IT DOES, mirroring docs/build-motor-os.md:
 #   1. install host build packages via apt          [skipped if already present]
 #   2. create the moto-tap interface + /dev/kvm access [skipped if already done]
 #   3. install rustup without selecting a default    [skipped if already present]
@@ -20,7 +20,7 @@
 #
 # RE-RUNNING is safe: completed setup steps are detected and skipped.
 #
-# See docs/build.md for the prose walkthrough behind each step.
+# See docs/build-motor-os.md for the prose walkthrough behind each step.
 
 set -euo pipefail
 
@@ -39,17 +39,17 @@ MOTOR="${MOTOR_OS_DIR:-$(readlink -f "$SCRIPT_DIR/../..")}"
 MOTORH="$(readlink -f "${MOTORH:-$MOTOR/..}")"
 export MOTORH
 
-# Build deps from docs/build.md, plus qemu-system so the host is ready to run
-# the VM and qemu-utils so the complete build can create qcow2 images (this
-# script still stops short of actually running a VM).
+# Build deps from docs/build-motor-os.md, plus qemu-system so the host is ready
+# to run the VM and qemu-utils so the complete build can create qcow2 images
+# (this script still stops short of actually running a VM).
 #
-# zlib1g-dev, not the libz-dev that docs/build.md names: libz-dev is a pure
-# virtual package (zlib1g-dev "Provides: libz-dev"), and dpkg-query never
-# reports a virtual package as installed. Listing it here made the "missing"
-# probe below always fire, so every single run — including a fully provisioned
-# re-run — did `apt-get update` plus a full `apt-get -y upgrade`, needing sudo
-# and defeating this script's own "skipped if already present" promise (and any
-# unattended re-run). Naming the real package makes the probe work.
+# zlib1g-dev, not the virtual package libz-dev: libz-dev is a pure virtual
+# package (zlib1g-dev "Provides: libz-dev"), and dpkg-query never reports a
+# virtual package as installed. Listing it here made the "missing" probe below
+# always fire, so every single run — including a fully provisioned re-run — did
+# `apt-get update` plus a full `apt-get -y upgrade`, needing sudo and defeating
+# this script's own "skipped if already present" promise (and any unattended
+# re-run). Naming the real package makes the probe work.
 #
 # Everything the complete build installs with sudo is listed here: provisioning
 # runs first, so an unattended build never stops later at a password prompt.
