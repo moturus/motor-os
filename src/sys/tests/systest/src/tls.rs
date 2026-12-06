@@ -149,6 +149,124 @@ pub fn test_tls_exit_dtors() {
     println!("test_tls_exit_dtors PASS");
 }
 
+// Destructors that set their own key again, to the value they were called
+// with or to another, each get one call a round: neither waits for the other
+// to finish.
+static FAIR_EVENTS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static FAIR_OLD_KEY: AtomicUsize = AtomicUsize::new(0);
+static FAIR_YOUNG_KEY: AtomicUsize = AtomicUsize::new(0);
+static FAIR_OLD_CALLS: AtomicU32 = AtomicU32::new(0);
+static FAIR_YOUNG_CALLS: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" fn fair_old_dtor(value: *mut u8) {
+    FAIR_EVENTS.lock().unwrap().push('o');
+    // Done one round after the younger key is.
+    if FAIR_OLD_CALLS.fetch_add(1, Ordering::Relaxed) < 3 {
+        unsafe { moto_rt::tls::set(FAIR_OLD_KEY.load(Ordering::Relaxed), value) };
+    }
+}
+
+unsafe extern "C" fn fair_young_dtor(value: *mut u8) {
+    FAIR_EVENTS.lock().unwrap().push('y');
+    if FAIR_YOUNG_CALLS.fetch_add(1, Ordering::Relaxed) < 2 {
+        unsafe { moto_rt::tls::set(FAIR_YOUNG_KEY.load(Ordering::Relaxed), value) };
+    }
+}
+
+pub fn test_tls_exit_fair_rounds() {
+    let old = moto_rt::tls::create(Some(fair_old_dtor));
+    let young = moto_rt::tls::create(Some(fair_young_dtor));
+    FAIR_OLD_KEY.store(old, Ordering::Relaxed);
+    FAIR_YOUNG_KEY.store(young, Ordering::Relaxed);
+    FAIR_OLD_CALLS.store(0, Ordering::Relaxed);
+    FAIR_YOUNG_CALLS.store(0, Ordering::Relaxed);
+    FAIR_EVENTS.lock().unwrap().clear();
+
+    std::thread::spawn(move || unsafe {
+        moto_rt::tls::set(old, std::ptr::without_provenance_mut(1));
+        moto_rt::tls::set(young, std::ptr::without_provenance_mut(1));
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(FAIR_EVENTS.lock().unwrap().as_str(), "oyoyoyo");
+    unsafe {
+        moto_rt::tls::destroy(old);
+        moto_rt::tls::destroy(young);
+    }
+    println!("test_tls_exit_fair_rounds PASS");
+}
+
+// libc names one of a thread's keys in key 0, which is never created. That
+// key's destructor is left out of the rounds: its turn comes when they have
+// nothing left to do, and again after the rounds that follow whatever it
+// leaves behind.
+static LAST_EVENTS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static LAST_KEY: AtomicUsize = AtomicUsize::new(0);
+static LAST_ROUND_KEY: AtomicUsize = AtomicUsize::new(0);
+static LAST_CALLS: AtomicU32 = AtomicU32::new(0);
+static LAST_ROUND_CALLS: AtomicU32 = AtomicU32::new(0);
+
+fn last_event(event: char) {
+    // The destructor-less key stays readable through all of it.
+    let plain = unsafe { moto_rt::tls::get(PLAIN_KEY.load(Ordering::Relaxed)) };
+    let event = if std::ptr::eq(plain, &MARKER) {
+        event
+    } else {
+        '!'
+    };
+    LAST_EVENTS.lock().unwrap().push(event);
+}
+
+unsafe extern "C" fn last_dtor(value: *mut u8) {
+    last_event('l');
+    if LAST_CALLS.fetch_add(1, Ordering::Relaxed) == 0 {
+        // Leaves work for the rounds, and asks for another turn after them.
+        unsafe {
+            moto_rt::tls::set(LAST_ROUND_KEY.load(Ordering::Relaxed), value);
+            moto_rt::tls::set(LAST_KEY.load(Ordering::Relaxed), value);
+        }
+    }
+}
+
+unsafe extern "C" fn last_round_dtor(value: *mut u8) {
+    last_event('r');
+    // Three rounds before the last key's first turn, one before its second.
+    if LAST_ROUND_CALLS.fetch_add(1, Ordering::Relaxed) < 2 {
+        unsafe { moto_rt::tls::set(LAST_ROUND_KEY.load(Ordering::Relaxed), value) };
+    }
+}
+
+pub fn test_tls_exit_last_key() {
+    let plain = moto_rt::tls::create(None);
+    // Older than the key that takes rounds: its place is not a matter of age.
+    let last = moto_rt::tls::create(Some(last_dtor));
+    let round = moto_rt::tls::create(Some(last_round_dtor));
+    PLAIN_KEY.store(plain, Ordering::Relaxed);
+    LAST_KEY.store(last, Ordering::Relaxed);
+    LAST_ROUND_KEY.store(round, Ordering::Relaxed);
+    LAST_CALLS.store(0, Ordering::Relaxed);
+    LAST_ROUND_CALLS.store(0, Ordering::Relaxed);
+    LAST_EVENTS.lock().unwrap().clear();
+
+    std::thread::spawn(move || unsafe {
+        moto_rt::tls::set(plain, (&raw const MARKER).cast_mut());
+        moto_rt::tls::set(0, std::ptr::without_provenance_mut(last));
+        moto_rt::tls::set(last, std::ptr::without_provenance_mut(1));
+        moto_rt::tls::set(round, std::ptr::without_provenance_mut(1));
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(LAST_EVENTS.lock().unwrap().as_str(), "rrrlrl");
+    unsafe {
+        moto_rt::tls::destroy(plain);
+        moto_rt::tls::destroy(last);
+        moto_rt::tls::destroy(round);
+    }
+    println!("test_tls_exit_last_key PASS");
+}
+
 static SET_DTOR_CALLS: AtomicU32 = AtomicU32::new(0);
 static SET_DTOR_VALUE: AtomicUsize = AtomicUsize::new(0);
 
