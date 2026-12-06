@@ -397,11 +397,9 @@ a.card h3 { color: var(--accent); }
 <article class="content">
 <div class="eyebrow">Developing</div>
 <h1>QuickJS on Motor OS</h1>
-<p class="lead">The development environment includes QuickJS-NG 0.18.0, a small JavaScript
-engine, built natively for Motor OS. It runs scripts, has a REPL, and compiles
-scripts into native programs. The engine is upstream code. The Motor patch covers the
-platform layer in <code>quickjs-libc.c</code>, a helper in <code>cutils.h</code>, and
-EOF handling in the REPL. <code>os.platform</code> reports <code>motor</code>.</p>
+<p class="lead">The native toolchain archive includes QuickJS-NG 0.18.0, a small JavaScript engine
+built natively for Motor OS. It runs scripts, has a REPL, and compiles scripts into native
+programs. <code>os.platform</code> reports <code>motor</code>.</p>
 <p>QuickJS also runs inside WebAssembly: <a href="wasm.html">Javy</a> compiles
 JavaScript into a WebAssembly module that contains it. This page is about the
 native engine.</p>
@@ -415,6 +413,7 @@ native engine.</p>
   <tr><td><code>/user/lib/quickjs/include/</code></td><td><code>quickjs.h</code> and <code>quickjs-libc.h</code>.</td></tr>
   <tr><td><code>/user/lib/quickjs/lib/libqjs.a</code></td><td>The engine with the <code>qjs:std</code>, <code>qjs:os</code> and <code>qjs:bjson</code> modules.</td></tr>
   <tr><td><code>/user/lib/quickjs/LICENSE</code></td><td>QuickJS-NG's license.</td></tr>
+  <tr><td><code>/user/lib/www/quickjs.html</code></td><td>This guide (toolchain HTML documentation).</td></tr>
 </table>
 </div>
 
@@ -423,7 +422,7 @@ native engine.</p>
 qjs -e 'console.log(1 + 2)'
 qjs</code></pre>
 <p>Without arguments, <code>qjs</code> starts the REPL. For more than a few lines of
-input, use a script file or <code>qjs -e</code>; see the limits below.</p>
+input, use a script file or <code>qjs -e</code>; see <a href="#not-available">Not available</a> below.</p>
 
 <h2>Native programs</h2>
 <p><code>qjsc -e</code> turns a script into a C program. The normal C compiler builds it
@@ -457,9 +456,9 @@ toolchain supplies mlibc and the rest, as described under
   to another process return <code>-ENOSYS</code>. There are no process groups.</li>
   <li><code>std.popen</code> runs <code>/user/bin/rush -c</code> and returns a normal
   stream.</li>
-  <li><code>std.urlGet</code> runs <code>/user/bin/curl</code>. HTTP is tested. HTTPS
-  uses curl's normal certificate checks, but has not been tested end to end.</li>
-  <li>Workers use threads. They wait through the runtime's poll and wake calls instead
+  <li><code>std.urlGet</code> runs <code>/user/bin/curl</code> with long options. HTTP is tested
+  over loopback. HTTPS uses curl's normal certificate checks, but has not been tested end to end.</li>
+  <li>Workers use pthreads. They wait through the runtime's poll and wake calls instead
   of pipes.</li>
   <li><code>os.exePath()</code> returns an absolute path, also after a
   <code>chdir</code>.</li>
@@ -468,7 +467,7 @@ toolchain supplies mlibc and the rest, as described under
   including across an EOF read and a seek.</li>
 </ul>
 
-<h3>Not available</h3>
+<h3 id="not-available">Not available</h3>
 <ul>
   <li><code>os.pipe</code> returns <code>null</code>. <code>os.dup</code> and
   <code>os.dup2</code> return <code>-ENOSYS</code>.</li>
@@ -491,23 +490,25 @@ Test262 run below take about 3.5 minutes on 4 vCPUs, against 35 seconds on a Lin
 host.</p>
 
 <h2>How it is built and tested</h2>
-<p>There is no QuickJS fork. The toolchain build fetches the upstream
-<code>v0.18.0</code> tag, applies a small patch from the toolchain repository, and
-compiles it with the new Motor OS Clang and mlibc. It builds a host <code>qjsc</code>
-from the pinned revision to regenerate the patched REPL bytecode. The Motor OS
+<p>There is no QuickJS fork: the JavaScript engine is upstream code. The toolchain build fetches
+the upstream <code>v0.18.0</code> tag, applies a small Motor patch from the toolchain repository
+(covering the platform layer in <code>quickjs-libc.c</code>, a helper in <code>cutils.h</code>, and
+EOF handling in the REPL), and compiles it with the Motor OS Clang and mlibc. It builds a host
+<code>qjsc</code> from the pinned revision to regenerate the patched REPL bytecode. The Motor OS
 repository's full test gate prepares the same patched source for the Test262 run.</p>
 <ul>
-  <li>The native Cargo harness in <code>src/sys/tests/toolchain</code> runs through
-  <code>full-native-test.sh</code>. It covers the language and modules, <code>qjsc</code> and standalone builds,
-  processes, Workers, <code>popen</code>, HTTP over loopback, and the C library calls the
-  port relies on.</li>
-  <li>The release harness builds QuickJS's Test262 runner natively in a disposable VM
-  and runs the full upstream configuration. The result,
-  <code>40/82220 errors, 4802 excluded, 5736 skipped</code>, is the same as on
-  Linux.</li>
+  <li>The native Cargo harness in <code>src/sys/tests/toolchain</code> covers the language and
+  modules, <code>qjsc</code> and standalone builds, processes, Workers, <code>popen</code>, HTTP
+  over loopback, and the C library calls the port relies on.</li>
+  <li>The release harness builds QuickJS's Test262 runner natively on a disposable standard image
+  with the toolchain installed and runs the full upstream configuration offline (fetching the
+  pinned <code>test262</code> submodule before VM boot). The result,
+  <code>40/82220 errors, 4802 excluded, 5736 skipped</code>, is the same as on Linux.</li>
 </ul>
-<p>Build details, the patch workflow, and the related C library changes are in
-<code>docs/quickjs.md</code> in the repository.</p>
+<p>Both cases run through <code>src/tests/full-native-test.sh</code> and the full gate in each
+Motor role (Interactive and None); all sources and inputs are uploaded at test time. Build details,
+the patch workflow, and the related C library changes are in
+<a href="https://github.com/moturus/motor-os/blob/main/docs/quickjs.md"><code>docs/quickjs.md</code></a>.</p>
 <nav class="pager">
 <a class="pager-prev" href="c-cpp.html"><span>Previous</span>C/C++ on Motor OS</a>
 <a class="pager-next" href="wasm.html"><span>Next</span>WebAssembly</a>

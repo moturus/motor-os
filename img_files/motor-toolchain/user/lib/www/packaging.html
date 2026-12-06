@@ -395,36 +395,33 @@ a.card h3 { color: var(--accent); }
 <nav aria-label="Documentation"><a href="docs.html">Documentation</a></nav>
 </aside>
 <article class="content">
+<div class="eyebrow">Developing</div>
 <h1>Building and installing Motor OS packages</h1>
 <p class="lead">The standard Motor OS image includes <code>/user/bin/installer</code>. The native
 toolchain adds <code>/user/bin/dev/packager</code>. Both the image and the toolchain
 build without a release signing key. The test suites use disposable keys.</p>
-<h2>Build an unsigned package</h2>
+<h2 id="build-an-unsigned-package">Build an unsigned package</h2>
 <p>On Motor OS, use <code>packager</code> from the native toolchain. To build the same
 command on Linux, run these commands from the Motor OS repository root.</p>
-<pre><code class="language-sh">cargo build --locked --manifest-path src/bin/packager/Cargo.toml --bin packager
-export PATH=&quot;$PWD/src/bin/packager/target/debug:$PATH&quot;
-</code></pre>
+<pre><code>cargo build --locked --manifest-path src/bin/packager/Cargo.toml --bin packager
+export PATH="$PWD/src/bin/packager/target/debug:$PATH"</code></pre>
 <p>A package spec maps source files or directories to absolute Motor OS paths.
 For example, save this as <code>spec.toml</code> next to a directory named <code>assets</code>.</p>
-<pre><code class="language-toml">version = &quot;1&quot;
+<pre><code>version = "1"
 
 [[files]]
-source = { local = &quot;assets&quot; }
-destination = &quot;/user/share/example&quot;
-mode = &quot;rwxrw-r--&quot;
-</code></pre>
+source = { local = "assets" }
+destination = "/user/share/example"
+mode = "rwxrw-r--"</code></pre>
 <p>Run <code>packager</code> from the directory containing the spec. A file named
 <code>assets/help/index.txt</code> will be installed as <code>/user/share/example/help/index.txt</code>.</p>
-<pre><code class="language-sh">packager spec.toml --output example.tar.zst
-</code></pre>
+<pre><code>packager spec.toml --output example.tar.zst</code></pre>
 <p>Copy the archive to the target VM and run the installer as Interactive or System.</p>
-<pre><code class="language-sh">installer example.tar.zst
-</code></pre>
+<pre><code>installer example.tar.zst</code></pre>
 <p>For an unsigned package, the installer asks <code>example.tar.zst is unsigned. Install it? [y/N]</code>. Type <code>y</code> or <code>yes</code> and press Enter to proceed. Pressing
 Enter alone, declining, or closing the input ends the installation before any
 destination changes. This works with or without a configured public key.</p>
-<h2>Local and Git sources</h2>
+<h2 id="local-and-git-sources">Local and Git sources</h2>
 <p>Each <code>[[files]]</code> entry selects one file or an entire tree. For a file,
 <code>destination</code> is the final filename. For a tree, each regular file keeps its
 relative path beneath <code>destination</code> and receives the entry's mode. Relative
@@ -432,68 +429,65 @@ local paths resolve from the spec's directory. Empty directories are omitted.
 Symlinks, Git submodules, conflicting destinations, and local inputs that
 include the signing key or output archive are rejected.</p>
 <p>To include a whole committed Git tree, add an entry like this one to the spec.</p>
-<pre><code class="language-toml">[[files]]
-source = { git = &quot;../manual&quot;, tag = &quot;v1.0&quot; }
-destination = &quot;/user/share/manual&quot;
-mode = &quot;rwxrw-r--&quot;
-</code></pre>
-<p><code>git</code> accepts a local repository path, an HTTPS URL, or an SSH URL. Use
+<pre><code>[[files]]
+source = { git = "../manual", tag = "v1.0" }
+destination = "/user/share/manual"
+mode = "rwxrw-r--"</code></pre>
+<p><code>git</code> accepts a local repository path, an <code>https://</code> URL, or an
+<code>ssh://</code> URL (not SCP-style <code>user@host:path</code>). Use
 <code>commit</code> with a full commit ID or <code>tag</code> with a tag name to pin the revision.
 Otherwise the packager uses the tip of <code>branch</code>, or the repository's <code>HEAD</code>
 if the branch is omitted. It resolves each revision once per repository per
-build. Add <code>path = &quot;docs/guide&quot;</code> to the source to select a file or subtree
+build. Add <code>path = "docs/guide"</code> to the source to select a file or subtree
 within that commit. Working-tree edits are excluded.</p>
 <p>Modes have nine characters in System, Interactive, None order. Each triplet
 is one of <code>rwx</code>, <code>rw-</code>, <code>r-x</code>, <code>r--</code>, or <code>---</code>. None may receive at most
 Interactive's permissions, and Interactive at most System's. When running as
 Interactive, the installer requires <code>rwx</code> for System on every file. A package
 may install into directories writable by None and may grant None write access
-to installed files. <a href="filesystem.html#permissions">Motor FS permissions</a></p>
-<h2>Optional signing keys</h2>
+to installed files (see <a href="filesystem.html#permissions">Motor FS permissions</a>).</p>
+<h2 id="optional-signing-keys">Optional signing keys</h2>
 <p>To start signing packages, generate one ML-DSA-65 keypair on the signing
 host with OpenSSL 3.5 or later. These Linux shell commands create a private
 directory and stop if it already exists. Keep the private key on the signer.
 The packager reads seed-only PKCS#8 DER, and the installer reads the public
-key as SubjectPublicKeyInfo DER. <a href="https://docs.openssl.org/3.5/man7/EVP_PKEY-ML-DSA/">OpenSSL ML-DSA key formats</a></p>
-<pre><code class="language-sh">keydir=&quot;$HOME/.local/share/motor/packaging&quot;
+key as SubjectPublicKeyInfo DER (see
+<a href="https://docs.openssl.org/3.5/man7/EVP_PKEY-ML-DSA/">OpenSSL ML-DSA key formats</a>).</p>
+<pre><code>keydir="$HOME/.local/share/motor/packaging"
 (
   set -eu
   umask 077
-  mkdir -p &quot;$(dirname &quot;$keydir&quot;)&quot;
-  mkdir -m 700 &quot;$keydir&quot;
+  mkdir -p "$(dirname "$keydir")"
+  mkdir -m 700 "$keydir"
   openssl genpkey -algorithm ML-DSA-65 -provparam ml-dsa.output_formats=seed-only \
-    -outform DER -out &quot;$keydir/packaging.pk8&quot;
-  openssl pkey -inform DER -in &quot;$keydir/packaging.pk8&quot; \
-    -pubout -outform DER -out &quot;$keydir/packaging.pub&quot;
-)
-</code></pre>
+    -outform DER -out "$keydir/packaging.pk8"
+  openssl pkey -inform DER -in "$keydir/packaging.pk8" \
+    -pubout -outform DER -out "$keydir/packaging.pub"
+)</code></pre>
 <p>To trust this signer in future images, copy the public key into the image
 inputs and rebuild from the repository root.</p>
-<pre><code class="language-sh">install -m 0644 &quot;$keydir/packaging.pub&quot; img_files/motor-os-base/system/cfg/packaging.pub
-make -j&quot;$(nproc)&quot; BUILD=release images
-</code></pre>
+<pre><code>install -m 0644 "$keydir/packaging.pub" img_files/motor-os-base/system/cfg/packaging.pub
+make -j"$(nproc)" BUILD=release images</code></pre>
 <p>To provision an existing image, stop its VM and use the host imager.</p>
-<pre><code class="language-sh">vm_images/release/tools/imager put --mode rw-r--r-- vm_images/release/motor-os.qcow2 \
-  &quot;$keydir/packaging.pub&quot; /system/cfg/packaging.pub
-</code></pre>
+<pre><code>vm_images/release/tools/imager put --mode rw-r--r-- vm_images/release/motor-os.qcow2 \
+  "$keydir/packaging.pub" /system/cfg/packaging.pub</code></pre>
 <p>Sign during the build, sign an existing archive, or remove its signature.</p>
-<pre><code class="language-sh">packager spec.toml --signing-key &quot;$keydir/packaging.pk8&quot; --output signed.tar.zst
-packager sign example.tar.zst --signing-key &quot;$keydir/packaging.pk8&quot; --output signed.tar.zst
-packager unsign signed.tar.zst --output unsigned.tar.zst
-</code></pre>
+<pre><code>packager spec.toml --signing-key "$keydir/packaging.pk8" --output signed.tar.zst
+packager sign example.tar.zst --signing-key "$keydir/packaging.pk8" --output signed.tar.zst
+packager unsign signed.tar.zst --output unsigned.tar.zst</code></pre>
 <p><code>sign</code> also replaces an existing signature. Both <code>sign</code> and <code>unsign</code> accept
 the input path as the output and preserve the exact compressed payload bytes.
 The installer accepts a signed package only if its signature verifies with
 <code>/system/cfg/packaging.pub</code>. A missing or wrong public key, a malformed
 signature, or an altered signed payload ends installation without a prompt.</p>
-<h2>Installation and hooks</h2>
+<h2 id="installation-and-hooks">Installation and hooks</h2>
 <p>The installer validates the entire archive before publishing files. Its
 private staging directory is under <code>/system/tmp</code> for System and <code>/user/tmp</code>
 for Interactive. Missing destination directories inherit their parent's mode.
 Each file is published by rename on its destination filesystem after its mode
 has been set. If a copy fails, the installer reports the paths already
 installed and skips the hook.</p>
-<p>To run a hook after all files are installed, add <code>install = { local = &quot;hooks/install&quot; }</code>
+<p>To run a hook after all files are installed, add <code>install = { local = "hooks/install" }</code>
 at the top of the spec, before any <code>[[files]]</code> entry. It may also select one
 regular file from Git. The hook runs with the installer's role in the private
 staging directory. It can adjust individual file modes. Use a Motor ELF
@@ -501,13 +495,13 @@ executable or a script with an absolute ELF interpreter such as
 <code>#!/user/bin/rush</code>. Use interpreter and command paths that None cannot
 modify. A launch error or nonzero exit fails the installation and leaves
 published files in place.</p>
-<h2>Package format v1</h2>
+<h2 id="package-format-v1">Package format v1</h2>
 <p>The outer zstd-compressed tar has one regular member, <code>payload.tar.zst</code>,
 and an optional <code>payload.sig</code>. The signature is the raw 3,309-byte pure
 ML-DSA-65 signature over the exact compressed payload, with an empty
-context. <a href="https://csrc.nist.gov/pubs/fips/204/final">FIPS 204</a></p>
+context (see <a href="https://csrc.nist.gov/pubs/fips/204/final">FIPS 204</a>).</p>
 <p>The first member inside <code>payload.tar.zst</code> is <code>package.toml</code>. It records
-<code>version = &quot;1&quot;</code>, one <code>[[files]]</code> entry with the final <code>destination</code> and
+<code>version = "1"</code>, one <code>[[files]]</code> entry with the final <code>destination</code> and
 <code>mode</code> per regular file, and <code>install = true</code> when a hook is present.
 Sources appear only in the spec. Each file's tar name is its absolute
 destination with the leading slash removed. The names <code>package.toml</code> and

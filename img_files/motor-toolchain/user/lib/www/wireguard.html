@@ -397,10 +397,10 @@ a.card h3 { color: var(--accent); }
 <article class="content">
 <div class="eyebrow">System</div>
 <h1>WireGuard</h1>
-<p class="lead">Motor OS ships <code>wg-tool</code> for creating and managing WireGuard
-VPN tunnels, and <code>wg</code>, the daemon that encrypts their traffic. Each daemon
-provides one IPv4/IPv6 tunnel. Start it explicitly from an Interactive session;
-the image contains no keys or configurations.</p>
+<p class="lead">The standard Motor OS image ships <code>/user/bin/wg-tool</code> for
+creating and managing WireGuard VPN tunnels, and <code>/user/bin/wg</code>, the daemon
+that encrypts their traffic. Each daemon provides one IPv4/IPv6 tunnel. Start it
+explicitly from an Interactive session; the image contains no keys or configurations.</p>
 
 <h2 id="quick-start">Quick start</h2>
 <pre><code>wg-tool new
@@ -476,10 +476,11 @@ The tool creates files with <code>rwxrw----</code> and its private directory wit
 that access; None has none. Both programs reject None-readable configs and
 None-writable directory ancestry. See <a href="filesystem.html">Filesystem</a>.</p>
 <p><code>new</code> and <code>add-peer</code> require <code>CAP_FS_WRITE</code> and
-filesystem access. <code>new</code> also needs <code>CAP_NET</code> for discovery.
-Writes use private staging files and preserve permissions. A custom parent directory
-must already exist; the default private directory can be created after confirmation.
-Run only one tool instance at a time and avoid concurrent manual edits.</p>
+filesystem access. <code>new</code> also needs <code>CAP_NET</code> for discovery and the
+transport-address suggestion; <code>status</code> and <code>down</code> require
+<code>CAP_NET</code>. Writes use private staging files and preserve permissions. A custom
+parent directory must already exist; the default private directory can be created after
+confirmation. Run only one tool instance at a time and avoid concurrent manual edits.</p>
 
 <h2 id="management">Start, inspect and stop</h2>
 <p><code>wg-tool up FILE</code> starts a detached Interactive daemon and waits for
@@ -536,7 +537,7 @@ Removing the device removes its routes; there is no persistent kill switch.</p>
   <li>sys-io allows four active or retiring packet devices. Names, addresses,
   identical route prefixes and physical listen ports must not conflict.</li>
   <li>Inter-interface forwarding, bridging, automatic transport failover, live
-  configuration reload and tunnel PMTU propagation are outside v1.</li>
+  configuration reload, and tunnel PMTU propagation are not currently supported.</li>
 </ul>
 
 <h2 id="troubleshooting">Troubleshooting</h2>
@@ -571,16 +572,20 @@ sys-io: physical network</code></pre>
 unregistering or exiting removes its routes and addresses and releases queued work.</p>
 
 <h2 id="testing">Testing and source</h2>
-<p>From a repository checkout with VM test networking configured, the focused guest
-gate builds its image and tests against a hermetic local host peer:</p>
+<p>From a repository checkout with VM test networking configured,
+<code>src/tests/full-test.sh</code> builds the images and native test binaries and runs
+the cross-system WireGuard suite against a hermetic local host peer:</p>
 <pre><code>src/tests/full-test.sh
 src/tests/full-test.sh --release</code></pre>
-<p>It covers config creation and edits, permissions and capabilities, discovery,
+<p>This covers config creation and edits, permissions and capabilities, discovery,
 malformed IPC, startup/stop failures, detached lifetime, and IPv4/IPv6 interoperability.
-The host tests run with
+The System-console phase (run by both <code>cross-test.sh</code> and
+<code>core-test.sh</code>) also checks System-role rejection, including a System caller
+that holds <code>CAP_INTERACTIVE</code>. Host tests run with
 <code>cargo test --manifest-path src/sys/tools/wg/Cargo.toml --locked</code> (add
-<code>--release</code> for release). These checks are included in
-<code>src/tests/full-test.sh</code> and do not require Internet access.</p>
+<code>--release</code> for release). WireGuard tests run locally and do not require
+Internet access. To benchmark tunnel throughput, run
+<code>src/tests/cross-test.sh --benchmark wireguard</code>.</p>
 <p>The repository's
 <a href="https://github.com/moturus/motor-os/blob/main/docs/wireguard.md">WireGuard design and usage document</a>
 has the full configuration, ownership, bounded I/O and control-protocol details.

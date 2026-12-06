@@ -395,20 +395,70 @@ a.card h3 { color: var(--accent); }
 <nav aria-label="Documentation"><a href="docs.html">Documentation</a></nav>
 </aside>
 <article class="content">
+<div class="eyebrow">Developing</div>
 <h1>Jujutsu on Motor OS</h1>
-<p class="lead">The native Motor OS toolchain installs Jujutsu at <code>/user/bin/dev/jj</code> and puts
-<code>jj</code> on <code>PATH</code> for new login shells. <a href="toolchain.html#install-native">Toolchain installation</a></p>
+<p class="lead">The native Motor OS toolchain installs Jujutsu at <code>/user/bin/dev/jj</code> and
+puts <code>jj</code> on <code>PATH</code> for new login shells. See
+<a href="toolchain.html#install-native">Toolchain installation</a>.</p>
 
+<h2>Getting started</h2>
 <p>From a writable directory, create a Git-backed repository and inspect a change
-to the working copy.</p>
+to the working copy:</p>
 <pre><code>jj git init hello
 cd hello
 echo hello &gt; hello.txt
 jj status
 jj diff</code></pre>
+<p>Use <code>jj git clone</code>, <code>jj git fetch</code>, and <code>jj git push</code> to work
+with remote Git repositories over HTTPS or SSH.</p>
 
-<p>Use <code>jj git clone</code>, <code>jj git fetch</code>, and <code>jj git push</code> to work with remote
-Git repositories over HTTPS or SSH.</p>
+<h2>Configuration and roles</h2>
+<ul>
+  <li>Run <code>jj config path --user</code> and <code>jj config path --repo</code> to see which
+  configuration files <code>jj</code> uses.</li>
+  <li>As None, toolchain <code>x86_64-unknown-motor-1.99.1-6</code> automatically puts user
+  configuration at <code>/none/cfg/jj/config.toml</code> and per-repository settings under
+  <code>/none/cfg/jj/repos/*/config.toml</code>. (Only the <code>1.99.1-5</code> binary needed
+  <code>XDG_CONFIG_HOME=/none/cfg</code> when running as None.)</li>
+  <li>Set your author identity in configuration, or pass <code>JJ_USER</code> and
+  <code>JJ_EMAIL</code> in the environment.</li>
+  <li>Create and clone repositories in a writable directory (for example under <code>/none</code>
+  when running as None).</li>
+</ul>
+
+<h2>Local workflows and terminal output</h2>
+<ul>
+  <li>Both colocated (<code>--colocate</code>) and non-colocated (<code>--no-colocate</code>)
+  Git-backed repositories are supported, along with linked workspaces
+  (<code>jj workspace add</code> and <code>jj workspace forget</code>), <code>jj run</code>,
+  <code>jj undo</code>, <code>jj util gc</code>, and local shallow clones
+  (<code>jj git clone --depth 1</code>).</li>
+  <li>Overlapping <code>jj</code> commands wait on the workspace and Git import/export locks.</li>
+  <li>In a colocated repository shared with <code>gix</code>, <code>jj</code> refuses to mutate
+  the workspace while <code>.git/gix-operation</code> is present; finish or recover the
+  <code>gix</code> operation first (see <a href="gix.html#recover">gix recovery</a>).</li>
+  <li>On a terminal, <code>jj</code> prints short colored graphs directly and pages long output
+  (such as <code>jj -h</code> or long <code>jj log</code>) through <code>less -FR</code> with ANSI
+  colors preserved. Redirected output and <code>--color=never</code> emit plain text.</li>
+</ul>
+
+<h2>Remotes</h2>
+<ul>
+  <li>For HTTPS servers that use a private certificate authority, set
+  <code>GIT_SSL_CAINFO=/path/to/ca.pem</code>.</li>
+  <li>For SSH remotes, place your key in <code>/user/cfg/ssh/id_ed25519</code> and trust the server
+  key in <code>/user/cfg/ssh/known_hosts</code> with the SSH tools.</li>
+  <li><code>jj git push</code> checks expected remote targets per bookmark: a stale lease fails for
+  that bookmark while independent bookmarks in the same push can still succeed. If the server drops
+  its receive-pack report, <code>jj</code> reports an unknown push outcome without recording
+  unconfirmed tracking refs.</li>
+</ul>
+
+<h2>Tests</h2>
+<p><code>src/tests/jj-workflow.sh</code> (invoked by <code>src/tests/full-test.sh</code>) tests the
+installed <code>/user/bin/dev/jj</code> binary across help and log paging/color, colocated and
+non-colocated local workflows, overlapping locks, unfinished <code>gix</code> operation refusal,
+None-role configuration and cloning, and local HTTPS and SSH remote pushes.</p>
 <nav class="pager">
 <a class="pager-prev" href="gix.html"><span>Previous</span>gix: the Git client</a>
 <a class="pager-next" href="hello.html"><span>Next</span>Hello, world</a>

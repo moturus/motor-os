@@ -400,14 +400,13 @@ a.card h3 { color: var(--accent); }
 <p class="lead">In this example we compile the final project of the
 <a href="https://doc.rust-lang.org/book/title-page.html">Rust Book</a>,
 <a href="https://doc.rust-lang.org/book/ch21-00-final-project-a-web-server.html">a
-multithreaded web server</a>, for Motor OS, with one small change, copy it into a running
-Motor OS VM, and open it from the host.</p>
+multithreaded web server</a>, for Motor OS, copy it into a running Motor OS VM, and open it
+from the host.</p>
 
-<p>You need a Motor OS build with its toolchain and a VM started with
-<code>run-qemu.sh</code>; see <a href="build.html">Building Motor OS</a> and
-<a href="running.html">Running Motor OS</a>.</p>
+<p>You need a Motor OS build with its toolchain and a running standard VM; see
+<a href="build.html">Building Motor OS</a> and <a href="running.html">Running Motor OS</a>.</p>
 
-<p>To build the program inside a VM instead, on the development environment, see
+<p>To build the program inside a VM with the native toolchain installed instead, see
 <a href="hello-native.html">Hello Motor OS, natively</a>.</p>
 
 <h2>The program</h2>
@@ -469,11 +468,11 @@ fn handle_connection(mut stream: TcpStream) {
     stream.write_all(response.as_bytes()).unwrap();
     stream.flush().unwrap();
 }</code></pre>
-<p>This is the Rust Book's code with a single change: instead of
-<code>TcpListener::bind("127.0.0.1:7878")</code> we call
-<code>TcpListener::bind("0.0.0.0:5542")</code>, so that the listener is reachable on the
-VM's network address, not only on loopback.</p>
-<p>Then create <code>src/lib.rs</code>, exactly as in the Rust Book:</p>
+<p>This code is adapted from the Rust Book, listening on <code>0.0.0.0:5542</code> instead of
+<code>127.0.0.1:7878</code> so that the listener is reachable on the VM's network (TAP) address
+rather than only on guest loopback. (Current editions of Chapter 21 use <code>BufReader</code> to
+parse requests; this fixed-buffer version compiles and behaves identically for the example.)</p>
+<p>Then create <code>src/lib.rs</code>, as in the Rust Book:</p>
 <pre><code>use std::{
     sync::{mpsc, Arc, Mutex},
     thread,
@@ -594,20 +593,22 @@ impl Worker {
 
 <h2>Build it for Motor OS</h2>
 <pre><code>cargo build --release --target x86_64-unknown-motor</code></pre>
-<p>No toolchain selector is needed: the checkout's <code>rust-toolchain.toml</code> names
-the exact Motor OS toolchain installed before building the images. For a project outside
-the checkout, copy that file next to its <code>Cargo.toml</code>. See
-<a href="toolchain.html">Toolchains</a>.
-The result is <code>target/x86_64-unknown-motor/release/hello</code>.</p>
+<p>No toolchain selector flag is needed: the checkout's <code>rust-toolchain.toml</code> selects
+the installed Motor OS toolchain (<code>x86_64-unknown-motor</code>). For a project outside the
+checkout, copy that file next to its <code>Cargo.toml</code>; see
+<a href="toolchain.html">Toolchains</a>. The result is
+<code>target/x86_64-unknown-motor/release/hello</code>.</p>
 
 <h2>Copy it into the VM</h2>
-<p>In another host terminal, start from the Motor OS checkout. With the VM running, use
-SFTP through the SSH server. <code>/user/bin</code> is where an interactive session may
-install programs, and <code>/user/tmp</code> is scratch space;
-the server reads its two pages from the current directory, so give it a directory of its
-own:</p>
+<p>In a second host terminal, start from the Motor OS checkout and boot the standard image:</p>
+<pre><code>cd vm_images/release
+./run-qemu.sh</code></pre>
+<p>In another host terminal, again from the Motor OS checkout, upload the binary and its HTML
+files over SFTP through the SSH server. <code>/user/bin</code> is where an interactive session may
+install programs, and <code>/user/tmp</code> is scratch space; the server reads its two pages from
+the current directory, so give it a directory of its own:</p>
 <pre><code>KEY=vm_images/release/test.key
-ssh -p 2222 -o IdentitiesOnly=yes -i "$KEY" motor@192.168.4.2 /user/bin/mkdir /user/tmp/hello
+ssh -p 2222 -o IdentitiesOnly=yes -i "$KEY" motor@192.168.4.2 /user/bin/mkdir -p /user/tmp/hello
 scp -P 2222 -o IdentitiesOnly=yes -i "$KEY" \
     build/examples/hello/target/x86_64-unknown-motor/release/hello \
     build/examples/hello/hello.html build/examples/hello/404.html \

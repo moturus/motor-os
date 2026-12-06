@@ -399,25 +399,30 @@ a.card h3 { color: var(--accent); }
 <h1>Networking</h1>
 <p class="lead">Networking lives in sys-io, on moto-netstack, the Motor OS networking
 stack. It is configured from one file, <code>/system/cfg/sys-net.toml</code>, read when
-sys-io starts. As of August 2026 it is considered ready for production use within its
-supported feature set: static IPv4 and IPv6, DHCPv4, TCP and UDP, native DNS, and
-fail-stop diagnostics.</p>
+sys-io starts. It supports static IPv4 and IPv6, DHCPv4, TCP and UDP, native DNS,
+WireGuard, native virtio-vsock, and fail-stop diagnostics.</p>
 
 <h2>Configuration</h2>
 <p>A malformed file prevents sys-io from starting. A valid file that matches no network
-device deliberately leaves only loopback and logs the unmatched devices. The file is an
-image input, so use DHCP for one reusable cloud image, or provision a distinct file into
-each static-address image.</p>
+device logs the unmatched devices and leaves only loopback when <code>loopback = true</code>.
+If neither an IP device (NIC or loopback) nor a virtio-vsock device is available, the NET
+service stays disabled; with an attached virtio-vsock device, the NET service still starts
+for vsock without starting IP or DNS tasks. <code>sys-net.toml</code> is an image input, so
+use DHCP for one reusable cloud image, or provision a distinct file into each static-address
+image.</p>
 
 <h3>Interfaces</h3>
-<p><code>loopback</code> enables the built-in <code>127.0.0.1/8</code> and
-<code>::1/128</code> interface. <code>auto_icmp_echo_reply</code> controls automatic echo
-replies; it does not bypass the rules that suppress multicast, broadcast, and
-foreign-destination replies.</p>
+<p>Top-level <code>loopback</code> and <code>auto_icmp_echo_reply</code> are required
+booleans, alongside the <code>[devices]</code> table. <code>loopback</code> enables the
+built-in <code>127.0.0.1/8</code> and <code>::1/128</code> interface.
+<code>auto_icmp_echo_reply</code> controls automatic echo replies; it does not bypass the
+rules that suppress multicast, broadcast, and foreign-destination replies.</p>
 <p>Each <code>[devices.NAME]</code> table consumes one virtio-net device. With
 <code>mac</code>, the entry selects that exact hardware address; without it, entries
-consume the remaining devices in table-name order. Unmatched entries and unconfigured
-devices are logged. A static device looks like this:</p>
+consume the remaining devices in deterministic table-name order. Unmatched entries and
+unconfigured devices are logged. A static device excerpt looks like this (top-level
+<code>loopback</code> and <code>auto_icmp_echo_reply</code> are still required in the
+file):</p>
 <pre><code>[devices.net0]
 cidrs = ["192.0.2.10/24", "2001:db8::10/64"]
 dns_servers = ["192.0.2.53", "2001:db8::53"]
@@ -437,28 +442,44 @@ route.</p>
 <pre><code>[devices.net0]
 dhcp = true</code></pre>
 <p>DHCP owns the device's IPv4 address, default route, and advertised DNS servers. Static
-IPv4 CIDRs, routes, or DNS servers on the same device are rejected, while static IPv6
-configuration may coexist. On renewal, replacement, or lease loss, sys-io updates the
-address and route and atomically publishes lease details in
-<code>/system/tmp/sys-io/dhcp.toml</code> (System writable, Interactive readable).
-The DNS service reads this snapshot with <code>sys-net.toml</code>, ignoring expired leases;
-it serves native IPC and loopback port 53. Wildcard TCP listeners begin accepting on an
-address when a lease installs it and stop accepting new connections when the address
-disappears; established connections are not aborted only because a lease was lost, and
-applications must still handle the ordinary I/O failure that follows when the old address
-is no longer usable.</p>
+IPv4 CIDRs, IPv4 routes, or any static <code>dns_servers</code> (IPv4 or IPv6) on the same
+device are rejected; only static IPv6 <code>cidrs</code> and <code>routes</code> may coexist
+with DHCPv4. On renewal, replacement, or lease loss, sys-io updates the address and route
+and atomically replaces <code>/system/tmp/sys-io/dhcp.toml</code> (System writable,
+Interactive readable, mode <code>rw-r-----</code>). For example:</p>
+<pre><code>active_devices = ["loopback", "net0"]
+[devices.net0.lease]
+address = "192.0.2.10/24"
+router = "192.0.2.1" # omitted when no router was advertised
+dns_servers = ["192.0.2.53"]
+server_address = "192.0.2.1"
+server_identifier = "192.0.2.1"
+acquired_at_unix_ms = 1794000000000
+renew_at_unix_ms = 1794001800000
+rebind_at_unix_ms = 1794003150000
+expires_at_unix_ms = 1794003600000</code></pre>
+<p>Before acquisition and after loss, <code>[devices.net0]</code> has no <code>lease</code>
+table. Renewal republishes deadlines even when the address and DNS list are unchanged. The
+<a href="dns.html">DNS service</a> reads this snapshot with <code>sys-net.toml</code>,
+excludes expired leases, and deduplicates servers in device-name order; it serves native
+IPC and loopback port 53, and sys-io does not create <code>resolv.conf</code>. Wildcard
+TCP listeners begin accepting on an address when a lease installs it and stop accepting new
+connections when the address disappears; established and already-progressing connections are
+not aborted solely because a lease was lost, and applications must still handle the ordinary
+I/O failure that follows when the old address is no longer usable.</p>
 
 <h3>Admission limits</h3>
 <p><code>max_half_open_global</code> and <code>max_half_open_per_listener</code> (defaults
 128 and 32) bound sockets in SYN-RECEIVED. <code>max_backlog_global</code> and
-<code>max_backlog_per_listener</code> (defaults 128 and 32) bound the pools of listening
-sockets behind listeners. Below 256 MiB of RAM each default is a quarter of that, and so
-is the limit on connections waiting to be accepted (128, and 32 per listener). A pool
+<code>max_backlog_per_listener</code> (defaults 128 and 32) bound the demand-grown pools of
+listening sockets behind listeners. Below 256 MiB of RAM each default is a quarter of that,
+and so is the limit on connections waiting to be accepted (128, and 32 per listener). A pool
 starts at the size the program asked for, 4 by default, and doubles whenever a burst of
-simultaneous connections empties it, because a connection that finds no listening
-socket is refused rather than queued. All four must be nonzero. Each socket reserves
-receive and transmit rings, so large values have a direct memory cost; lower them on a
-small VM, raise them for a server that meets large connection bursts or many slow,
+simultaneous connections empties it. While a listener's pool is drained, incoming SYNs are
+dropped so the peer retransmits once the pool has been replenished and deepened; only a
+closed port with no listener replies with RST. All four values must be nonzero. Each socket
+reserves receive and transmit rings, so large values have a direct memory cost; lower them
+on a small VM, or raise them for a server facing large connection bursts or many slow,
 distant clients.</p>
 
 <h3>Response rate limits</h3>
@@ -481,7 +502,8 @@ rejected; omit a key to keep its default.</p>
   <tr><td>UDP</td><td>Unicast, connected and unconnected, IPv4 and IPv6, with bounded receive queues.</td><td>Multicast and broadcast.</td></tr>
   <tr><td>ICMP</td><td>Echo request and reply (<code>ping</code>), with automatic replies configurable; incoming errors are validated before they affect a flow.</td><td>Raw sockets.</td></tr>
   <tr><td>Names</td><td>The <a href="dns.html">DNS resolver service</a>, a hosts file, static settings in <code>sys-net.toml</code>, and live DHCP state from sys-io.</td><td></td></tr>
-  <tr><td>VPN</td><td><a href="wireguard.html">WireGuard</a> tunnels with IPv4/IPv6, peer configuration, detached daemons, status and diagnostics.</td><td>Inter-interface forwarding, live reload and a persistent kill switch.</td></tr>
+  <tr><td>VPN</td><td><a href="wireguard.html">WireGuard</a> tunnels with IPv4/IPv6, peer configuration, detached daemons, status and diagnostics. Each <code>wg</code> process registers one IP device with sys-io; applications use normal TCP, UDP, and ICMP APIs.</td><td>Inter-interface forwarding, live reload and a persistent kill switch.</td></tr>
+  <tr><td>Vsock</td><td>Native virtio-vsock stream sockets to host CID 2 through <code>moto_sdk::io::net::vsock</code> (modern PCI, lazy activation, works with IP disabled).</td><td>Datagram, seqpacket, guest-to-guest routing, loopback, hot-plug, and <code>std::net</code>/libc sockets.</td></tr>
 </table>
 </div>
 <p>Socket options exposed to programs: <code>TCP_NODELAY</code>, TTL, <code>SO_LINGER</code>,
@@ -491,17 +513,30 @@ TCP buffers default to 128 KiB per direction (64 KiB below 256 MiB of RAM, 32 Ki
 graceful close of a connection that never sent a byte is reset rather than FIN-closed;
 this is an accepted non-POSIX exception.</p>
 
+<h2 id="vsock">Native virtio-vsock</h2>
+<p>Virtio-vsock is exposed through the native Rust API
+<code>moto_sdk::io::net::vsock</code> (<code>VsockListener</code>, <code>VsockStream</code>)
+rather than libc, <code>std::net</code>, mio, or Tokio. A process needs both
+<code>CAP_VSOCK</code> and <code>CAP_NET</code>. sys-io supports one modern PCI
+virtio-vsock device talking to host CID 2, with fixed global bounds of 64 streams, 32
+listeners, 8 unaccepted children and 8 pending accepts per listener, and 128 KiB of
+buffered receive data per stream. The device activates lazily on first use and works even
+when IP networking is disabled. See the repository's
+<a href="https://github.com/moturus/motor-os/blob/main/docs/vsock.md">native virtio-vsock API guide</a>
+for examples, error semantics, transport details, and tested VMM launch configurations.</p>
+
 <h2>Capacity and performance</h2>
 <ul>
   <li>Host-to-guest TCP throughput is about 10 Gbps under Cloud Hypervisor and somewhat
   less under QEMU. The transmit path uses checksum and TSO offload; receive
   coalescing and jumbo frames are deliberately not used yet.</li>
-  <li>sys-io serves at most 896 network channels, each with four sub-channels, which is
-  roughly 3,500 concurrent sockets per machine, and one 64 KiB-stack client thread per
-  channel. There is no per-process quota yet: one process can hold every channel, and any
-  role can bind any port.</li>
+  <li>sys-io serves at most 896 network channels, each with four sub-channels (roughly
+  3,500 concurrent sockets per machine). In each client process, the runtime drives each
+  pooled channel with one 64 KiB-stack thread. There is no per-process quota yet: one
+  process can hold every channel, and any role with <code>CAP_NET</code> can bind any
+  port.</li>
   <li>Network services retain their socket/channel limits and ordinary backpressure.
-  Low memory no longer refuses network requests or clients (see
+  Low memory does not refuse network requests or clients (see
   <a href="memory.html">Memory</a>).</li>
   <li>The MTU comes from the device (<code>VIRTIO_NET_F_MTU</code>) or is 1500. Link status
   changes are not yet tracked.</li>
@@ -534,12 +569,14 @@ killed, the kernel logs its status and halts the VM instead of attempting an uns
 partial restart.</p>
 <p>Configure the hypervisor to retain the VM's serial console. Kernel, sys-io, sys-init,
 and headless service logs are emitted there, and it remains the only diagnostic channel
-when networking or sys-io itself has failed. For QEMU, <code>run-qemu.sh</code> uses
-<code>-nographic</code>, so redirect its stdout and stderr to a retained log; cloud
-deployments should enable their provider's serial-console capture before first boot.
-<code>ss</code> lists TCP sockets and <code>stats</code> reads the <code>net.*</code>
-counters (packets, drops, half-open and backlog counts, SYN cookie and suppression
-counters, reassembly outcomes); see <a href="diagnostics.html">Logs and diagnostics</a>.</p>
+when networking or sys-io itself has failed. For QEMU,
+<code>src/vm_scripts/run-qemu.sh</code> (copied into
+<code>vm_images/&lt;profile&gt;/run-qemu.sh</code>) uses <code>-nographic</code>, so
+redirect its stdout and stderr to a retained log; cloud deployments should enable their
+provider's serial-console capture before first boot. <code>ss</code> lists TCP sockets
+and <code>stats</code> reads the <code>net.*</code> counters (packets, drops, half-open
+and backlog counts, SYN cookie and suppression counters, reassembly outcomes); see
+<a href="diagnostics.html">Logs and diagnostics</a>.</p>
 
 <h2>What is deliberately accepted</h2>
 <ul>
@@ -550,8 +587,9 @@ counters, reassembly outcomes); see <a href="diagnostics.html">Logs and diagnost
   need a separate review of the per-process quota and platform items on the follow-up
   list.</li>
 </ul>
-<p>The remaining networking work, about fifty robustness, completeness, and test items,
-is tracked in <code>docs/plans/networking-remaining-steps.md</code> in the repository.</p>
+<p>The remaining networking work (31 robustness, completeness, and test items) is tracked
+in <a href="https://github.com/moturus/motor-os/blob/main/docs/plans/networking-remaining-steps.md">docs/plans/networking-remaining-steps.md</a>
+in the repository.</p>
 <nav class="pager">
 <a class="pager-prev" href="filesystem.html"><span>Previous</span>Filesystem</a>
 <a class="pager-next" href="dns.html"><span>Next</span>DNS resolver</a>

@@ -11,16 +11,17 @@ build takes its head, whose gitlinks select Cargo and Motor OS LLVM. `rustc -vV`
 and `cargo -Vv` report the commits they were built from; do not infer them from
 a branch name or copy a historical revision from documentation.
 
-The fork uses Rust's `dev` channel. Its compiler description is the
-toolchain's name, `x86_64-unknown-motor-1.99.1-5`, and its Cargo reports
-`1.99.1-dev` plus the exact Cargo commit. Rust's downloaded Stage 0 compiler is only a bootstrap input selected
-by that Rust revision's `src/stage0`; repository commands never select Stage 0
-or an independent nightly/stable Cargo.
+The fork uses Rust's `dev` channel. Its compiler description is the toolchain's
+name, `x86_64-unknown-motor-1.99.1-6`, and its Cargo reports `1.99.1-dev` plus
+the exact Cargo commit. Rust's downloaded Stage 0 compiler is only a bootstrap
+input selected by that Rust revision's `src/stage0`; repository commands never
+select Stage 0 or an independent nightly/stable Cargo.
 
 ## Linux-host toolchain
 
 The Linux-host toolchain is installed from its archive into a directory that
-rustup knows as `x86_64-unknown-motor-1.99.1-5` (see
+rustup links under both `x86_64-unknown-motor-1.99.1-6` and
+`x86_64-unknown-motor` (the name in `rust-toolchain.toml`; see
 [toolchain.md](toolchain.md)). It contains:
 
 - Linux-host rustc and rustdoc;
@@ -29,7 +30,8 @@ rustup knows as `x86_64-unknown-motor-1.99.1-5` (see
 - Clippy and `cargo-clippy`;
 - Linux-host rust-analyzer and its matching proc-macro server;
 - rustfmt and `cargo-fmt`;
-- `rust-src` for boot-loader `-Zbuild-std` builds.
+- `rust-src` for `-Zbuild-std` builds (boot stages, kernel, and VDSO) and host
+  rust-analyzer standard-library navigation.
 
 It also carries Clang, LLD, the LLVM tools, and the C/C++ cross sysroot. The
 toolchain build validates component paths, full `rustc -vV` and `cargo -Vv`
@@ -143,13 +145,10 @@ An editor that owns a session terminal must additionally pass
 editor retains keyboard and Ctrl+C ownership. This launch instruction is
 consumed by Motor OS before rust-analyzer starts.
 
-Analysis cancellation requires Rust unwinding. The selected toolchain
-supplies the pure Rust unwinder in the standard Motor OS sysroot, and the
-analyzer builds directly against the installed std. Older `.dev.1` images
-rebuilt a private copy of the pinned Rust library for the analyzer; images
-with recipe `motor-native-rust-analyzer-v1` abort on ordinary
-cancellation and must be rebuilt. See
-[the current runtime contract](toolchain.md#rust-runtime-and-native-formatting).
+Analysis cancellation requires Rust unwinding. The selected toolchain supplies
+the pure Rust unwinder in the standard Motor OS sysroot, and the analyzer builds
+directly against the installed std; see
+[the current runtime contract](toolchain.md#6-rust-runtime-and-native-formatting).
 
 For an admitted, trusted Lorry package, use:
 
@@ -158,7 +157,7 @@ For an admitted, trusted Lorry package, use:
   "cargo": {
     "target": "x86_64-unknown-motor",
     "targetDir": true,
-    "sysroot": "discover",
+    "sysroot": "/user/lib/rust",
     "buildScripts": { "enable": true, "useRustcWrapper": false }
   },
   "check": { "targets": ["x86_64-unknown-motor"] },
@@ -167,13 +166,17 @@ For an admitted, trusted Lorry package, use:
 }
 ```
 
-The client must report document saves and relevant filesystem changes.
-Multiple packages use absolute manifest paths in `linkedProjects`; they share
-the Motor OS target context. Native procedural-macro expansion in the analyzer
-is disabled; Lorry's existing compiler-side proc-macro support is separate.
-Build scripts and checks run with the invoking user's existing authority.
-Opening a project is not a sandbox boundary, and `lorry vendor` remains an
-explicit developer action.
+Setting `cargo.sysroot` directly to `"/user/lib/rust"` (as Helix's shipped
+configuration does) avoids an extra `rustc` launch per workspace load;
+`"discover"` also works. Helix additionally sets
+`cargo.buildScripts.overrideCommand` using `lorry check --compile-time-deps`
+(see [helix.md](helix.md#native-rust-integration)). The client must report
+document saves and relevant filesystem changes. Multiple packages use absolute
+manifest paths in `linkedProjects`; they share the Motor OS target context.
+Native procedural-macro expansion in the analyzer is disabled; Lorry's existing
+compiler-side proc-macro support is separate. Build scripts and checks run with
+the invoking user's existing authority. Opening a project is not a sandbox
+boundary, and `lorry vendor` remains an explicit developer action.
 
 Before dependency preparation, the analyzer can use Lorry's read-only
 `metadata --no-deps` fallback for packages and explicit workspaces. This
@@ -231,15 +234,15 @@ and shutdown. String hover exercises MIR evaluation and is sensitive to the
 The resource and size checks retain these limits for the two-project native
 fixture on four vCPUs and 8 GiB of RAM:
 
-| Measurement | Upper limit |
-|---|---:|
-| Complete native case | 90 seconds |
-| Analyzer sampled virtual memory / threads | 2 GiB / 32 |
-| Individual descendant Lorry check sampled virtual memory / threads | 64 MiB / 16 |
-| Whole-VM sampled physical memory | 3 GiB |
-| Stripped analyzer | 32 MiB |
-| rust-src regular-file bytes | 80 MiB |
-| Fresh image growth attributable to the analyzer overlay | 128 MiB |
+| Measurement                                             | Upper limit |
+| ------------------------------------------------------- | ----------: |
+| Complete native case                                    |  90 seconds |
+| Analyzer sampled virtual memory                         |       2 GiB |
+| Descendant Lorry check sampled virtual memory / threads | 64 MiB / 16 |
+| Whole-VM sampled physical memory                        |       3 GiB |
+| Stripped analyzer                                       |      32 MiB |
+| `rust-src` regular-file bytes                           |      80 MiB |
+| Fresh image growth attributable to the analyzer overlay |     128 MiB |
 
 These are fixture regression limits, not production capacity guarantees.
 The sampler targets 100 ms intervals and records observed gaps and missing
@@ -279,10 +282,13 @@ The toolchain archive installs these native Rust files:
 /user/lib/rust/bin/rustc
 /user/lib/rust/bin/rustfmt
 /user/lib/rust/bin/clippy-driver
+/user/lib/rust/bin/rust-analyzer
 /user/lib/rust/lib/rustlib/x86_64-unknown-motor/lib/*.rlib
+/user/lib/rust/lib/rustlib/src/rust/library/
 /user/bin/dev/rustc          PATH launcher
 /user/bin/dev/rustfmt        PATH launcher
 /user/bin/dev/clippy-driver  PATH launcher
+/user/bin/dev/rust-analyzer  PATH launcher
 /user/bin/dev/cc             native linker driver supplied by the C toolchain
 ```
 
@@ -305,7 +311,7 @@ selected rustc, and binds cached member units to the driver's contents.
 Run `lorry clippy` in an admitted package to get human diagnostics, or add
 `--message-format=json` for Cargo-compatible messages.
 
-Inside the development VM:
+Inside a Motor OS VM with the native toolchain installed:
 
 ```sh
 /user/bin/dev/rustc --version
@@ -355,47 +361,31 @@ For a direct native rustc invocation, pass `-C panic=abort` to opt out:
 ```
 
 Motor OS system binaries declare abort profiles explicitly; the kernel, boot
-code, VDSO, and the `moto-rt` C ABI shim remain abort-only.
-
-Rust std registers the executable's unwind metadata finder from Motor OS's
-`std::rt::init` path. Binaries linked through mlibc also register it through an
-early constructor so C++ static constructors can unwind before Rust `main`.
-This covers normal Rust executables and Rust/C++ programs. An abort-only
-static library that supplies neither a Rust entry point nor constructors has
-no standalone unwinding initialization.
-
-The [toolchain runtime contract](toolchain.md#rust-runtime-and-native-formatting)
-describes the single unwind provider for Rust/C++ programs and required ELF
-layout.
+code, VDSO, and the `moto-rt` C ABI shim remain abort-only. Rust std registers
+the unwind metadata finder during `std::rt::init` (and via an early
+`.init_array` constructor in mlibc-linked binaries); see the
+[toolchain runtime contract](toolchain.md#6-rust-runtime-and-native-formatting)
+for the single unwind provider, static-library caveat, and required ELF layout.
 
 ## Compiler dependency identities
 
 The Rust fork keeps Motor OS-only patches in the main compiler workspace while
 allowing independently vendored workspaces to resolve their own crates.io
-packages:
+packages (exact pinned commits live in the fork's lockfiles):
 
-- `stacker` uses `moturus/stacker` at
-  `426b6a5af4a1da12026fcc2e8ecdb76a18850ac0`; this fork supplies Motor OS's
-  allocation-based stack guard.
-- `libloading` uses `moturus/rust_libloading` at
-  `fb65a92af40bb114deee370ecf4164be74c3fb65` and version
-  `0.9.0+motor.1` in the main Rust workspace.
-- `libc` uses `moturus/libc` at
-  `22836a72e660c7000b1b00db2f0a345fff4e52b6` and version
-  `0.2.186+motor.1` in the main Rust workspace.
-- rustfmt needs no patched dependency: the Motor OS fork resolves
-  `/user` and `/user/cfg` behind `cfg(target_os = "motor")` and compiles
-  `dirs` only off Motor OS.
-- rustc LLVM retains its exact `cc = "=1.2.16"` dependency.
-- Rust std uses published crates.io `moto-rt` 0.17.9, never a path into the
-  Motor OS checkout.
+- `stacker` uses `moturus/stacker` for Motor OS's allocation-based stack guard.
+- `libloading` (`moturus/rust_libloading`) and `libc` (`moturus/libc`) use
+  `+motor.1` version suffixes in the main Rust workspace so Cargo's vendored
+  workspace and Rust's library workspace independently keep their crates.io
+  `libloading` and `libc` packages without redirection.
+- `rustfmt` needs no patched dependency: behind `cfg(target_os = "motor")`, the
+  fork resolves `/user` and `/user/cfg` directly and compiles `dirs` only off
+  Motor OS.
+- `rustc` LLVM retains its pinned `cc` dependency (`=1.2.16`).
+- Rust std uses published crates.io `moto-rt` (never a path into the Motor OS
+  checkout).
 
-The `+motor.1` versions give the forked `libloading` and `libc` distinct Cargo
-package identities. Cargo's own vendored workspace can therefore keep its
-crates.io `libloading 0.9.0`, while Rust's library workspace independently
-keeps its crates.io `libc 0.2.189`; neither is redirected to the compiler
-workspace's Motor OS fork. These selections are lockfile inputs and normal builds
-do not refresh them.
+These selections are lockfile inputs and normal builds do not refresh them.
 
 ## Building and validation
 

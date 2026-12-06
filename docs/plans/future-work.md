@@ -309,6 +309,18 @@ attributing it to TCP ring growth.
   Evaluate draining used entries at poll entry, inbox sizing and a
   nonspinning receive separately. Compare sequential throughput, threaded
   tail latency and networking under disk load.
+- **Lorry direct `moto-rt` dependency.** `src/bin/lorry/Cargo.toml` still
+  declares a direct `moto-rt` dependency alongside `moto-sdk = "0.2"`. On the
+  next toolchain rebuild, remove the direct `moto-rt` dependency, switch
+  `lorry`'s `moto_rt::` calls (excluding `bundle.rs`'s generated
+  `rustc_private` launcher) to `moto_sdk::rt::`, and update
+  `loads_lorrys_frozen_stage_two_manifest_and_lock` in `manifest.rs` and
+  `docs/crates.md`.
+- **Imager legacy `/system/bin` guard.** `src/imager/src/permissions.rs` still
+  checks that scripts/ELFs directly under `/system/bin` resolve to `r-xr-xr-x`
+  even though `/system/bin` is no longer shipped. On the next toolchain
+  rebuild, remove that check and its corresponding bullet in
+  `docs/fs-permissions.md`.
   
 ## IPC and thread teardown
 

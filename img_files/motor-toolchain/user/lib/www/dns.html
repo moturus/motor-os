@@ -398,9 +398,11 @@ a.card h3 { color: var(--accent); }
 <div class="eyebrow">System</div>
 <h1>DNS resolver</h1>
 <p class="lead">Name resolution is a standalone service, <code>dns-resolver</code>, reached
-over bounded synchronous IPC. Its backend is native Rust and depends only on Motor OS
-networking and filesystem APIs. It runs with the None role, holding only
-<code>CAP_LOG</code> and <code>CAP_NET</code>.</p>
+over bounded synchronous IPC and optional loopback DNS on <code>127.0.0.1:53</code> (UDP
+and TCP). Its backend is native Rust and depends only on Motor OS networking and filesystem
+APIs. It runs in the Interactive role with capability mask <code>328</code>
+(<code>0x148</code> = <code>CAP_LOG | CAP_INTERACTIVE | CAP_NET</code>), without
+<code>CAP_FS_WRITE</code>.</p>
 
 <h2>Request path</h2>
 <pre><code>Rust application (std::net::ToSocketAddrs, TcpStream::connect("host:port"), ...)
@@ -410,13 +412,17 @@ networking and filesystem APIs. It runs with the None role, holding only
   -&gt; connected UDP, with TCP fallback
   -&gt; sys-io</code></pre>
 <p>Numeric addresses and <code>localhost</code> are answered in the runtime without
-contacting the service. Other names use a fresh client connection per lookup, so a dead
-resolver connection is never cached and a restarted service is found by the next call.
-The service keeps four fixed workers and a versioned, pointer-free request and response
-format defined in the <code>moto-dns</code> crate (names up to 253 bytes, up to 16
-addresses per answer). Because each lookup takes one IPC connection into four workers,
-more than 32 concurrent lookups are refused with <code>NotConnected</code>; raising this
-is on the follow-up list.</p>
+contacting the service. Other names use a fresh <code>moto_dns::Client</code> connection per
+lookup, so a dead resolver connection is never cached and a restarted service is found by
+the next call. The service keeps four fixed IPC workers (up to 32 concurrent connections)
+and a versioned, pointer-free request and response format defined in the
+<code>moto-dns</code> crate (names up to 253 bytes, up to 16 addresses per answer). When
+all listeners are busy, <code>rt.vdso</code> uses
+<code>Client::connect_with_backoff()</code> to retry, sleeping for a total of 10 to 15
+seconds before a final attempt returns <code>NotConnected</code>. <code>ping</code> uses
+this path for its initial hostname lookup; its fallback to the alternate address family
+calls <code>Client::connect()</code> once and reports <code>ServiceUnavailable</code>
+immediately if all listeners are busy.</p>
 <p>The service answers only callers that hold <code>CAP_NET</code>, checked against the
 capabilities the kernel reports for the connection; other callers get
 <code>PermissionDenied</code>. So a process without network access cannot borrow the
@@ -424,30 +430,40 @@ resolver's. Numeric addresses and <code>localhost</code> need no capability. See
 <a href="capabilities.html#network">Capabilities</a>.</p>
 
 <h2>Configuration</h2>
-<p>The service reads <code>/system/cfg/libc/hosts</code> first and
-then reads <code>/system/cfg/sys-net.toml</code> and the atomic runtime snapshot
-<code>/system/tmp/sys-io/dhcp.toml</code>. Static devices supply <code>dns_servers</code>;
-DHCP devices supply servers from their unexpired leases. Absent interfaces and lost or
-expired leases contribute no servers. At most the first two unique nameservers are used,
-in device-name order, preserving each device's server order.</p>
-<p>sys-io replaces the snapshot at boot and on DHCP acquisition, renewal and loss. It
-includes active interface names, addresses, routers, DNS servers, server identifiers and
-lease deadlines. System may write it, Interactive may read it, and None has no access
-(<code>rw-r-----</code>). The resolver runs as Interactive with network and logging
-capabilities, without filesystem-write capability.</p>
-<p>The service also listens on <code>127.0.0.1:53</code> over UDP and TCP, with two fixed
-workers per transport. The listener is optional: startup failures are logged and IPC
-startup continues. Workers already started remain running if a later spawn fails.
-A UDP receive or TCP accept error is logged and stops only the affected worker while
-IPC continues. This is mlibc's default nameserver when <code>resolv.conf</code> is absent.
-Images no longer generate that file or write under
-<code>/system/cfg/libc</code>; read-only roots need writable <code>/system/tmp</code> and
-<code>/system/logs</code> mounts. Remove an older image's resolver file offline to select
-the loopback default.</p>
-<p>The listener answers local A/AAAA queries and forwards other queries, including PTR,
-preserving records and TTLs. Requests are limited to one IN-class question and 4096 bytes.
-UDP replies over 512 bytes set TC for TCP fallback; TCP serves one query per connection
-with a one-second request-read deadline. Zone transfers are unsupported.</p>
+<p>The service checks numeric addresses and <code>/system/cfg/libc/hosts</code> first, then
+reads <code>/system/cfg/sys-net.toml</code> and the atomic runtime snapshot
+<code>/system/tmp/sys-io/dhcp.toml</code> on each lookup. Static devices supply
+<code>dns_servers</code>; DHCP devices supply servers from their unexpired leases. Absent
+interfaces and lost or expired leases contribute no servers. At most the first two unique
+nameservers are used, in device-name order, preserving each device's server order.
+Unspecified addresses (<code>0.0.0.0</code>, <code>::</code>) and <code>127.0.0.1</code>
+(including IPv4-mapped <code>::ffff:127.0.0.1</code>) are excluded so the loopback listener
+cannot forward to itself.</p>
+<p>sys-io atomically replaces the snapshot at boot and on DHCP acquisition, renewal
+(including unchanged addresses), and loss. It includes active interface names, addresses,
+routers, DNS servers, server identifiers, and lease deadlines (see
+<a href="networking.html">Networking</a>). System may write it, Interactive may read it,
+and None has no access (<code>rw-r-----</code>); <code>/system/tmp</code> and
+<code>/system/tmp/sys-io</code> permit Interactive traversal. Because the resolver runs in
+the Interactive role with <code>CAP_LOG</code>, <code>CAP_INTERACTIVE</code>, and
+<code>CAP_NET</code> (mask <code>328</code> / <code>0x148</code>) without
+<code>CAP_FS_WRITE</code>, and does not write under <code>/system/cfg/libc</code>,
+read-only roots work with writable <code>/system/tmp</code> and <code>/system/logs</code>
+mounts.</p>
+<p>The service also binds an optional IPv4-only loopback listener on
+<code>127.0.0.1:53</code> over UDP and TCP, with two fixed workers per transport. Startup
+failures are logged and IPC startup continues. Workers already started remain running if a
+later spawn fails. A UDP receive or TCP accept error is logged and stops only the affected
+worker while IPC continues. Unmodified mlibc uses this listener as its default nameserver
+when <code>/system/cfg/libc/resolv.conf</code> is absent; Motor OS images do not ship
+<code>resolv.conf</code>.</p>
+<p>The loopback listener answers local A/AAAA queries from the same hosts/numeric lookup and
+forwards other queries, including PTR, preserving upstream records and TTLs. Requests are
+limited to one IN-class question and 4096 bytes. UDP replies are at most 512 bytes; larger
+answers return the question with TC set for TCP fallback. TCP serves one query per
+connection with a one-second request-read deadline. Malformed requests receive
+<code>FORMERR</code>, unavailable upstreams receive <code>SERVFAIL</code>, and zone
+transfers are unsupported.</p>
 
 <h2>Transport and validation</h2>
 <p>Each native address lookup's UDP attempt:</p>
@@ -478,15 +494,25 @@ stale answers.</p>
 memory, unsupported family, system failure, resolver failure, invalid request, or busy.
 The runtime maps these to stable Motor OS error codes, which surface through
 <code>std::io::Error</code>. Combined lookups collect IPv4 before IPv6 and then apply the
-destination-ordering policy: usable addresses first, with an unusable global IPv6 range
-ranked last so that a VM without IPv6 connectivity does not wait on it.</p>
+destination-ordering policy: usable addresses first, with global IPv6 ranked last when the
+VM has no global IPv6 source so that a VM without IPv6 connectivity does not stall on
+it.</p>
 
 <h2>Testing</h2>
 <p><code>dns-resolver --self-test</code> covers numeric and hosts-file lookups, malformed
-requests, result ordering, restart behavior, live external resolution, and a deterministic
-loopback DNS fixture that drops the first UDP query, answers the retransmission with a
-truncated response, and completes the lookup over TCP. The regular test suites never go
-out to the Internet; only this explicitly separate live check does.</p>
+requests, result ordering, IPC restart behavior, live external resolution
+(<code>google.com</code>), and a deterministic loopback DNS fixture that drops the first UDP
+query, answers the retransmission with a truncated response, and completes the lookup over
+TCP. <code>dns-resolver --self-test-local</code> runs the hermetic subset, including both
+loopback transports, IPC, and snapshot permissions.</p>
+<p><code>src/tests/cross-test.sh</code> (invoked by <code>src/tests/full-test.sh</code>)
+runs <code>--self-test</code> as an accepted external-network check alongside external
+<code>ping</code>, restarts the service while another process holds port 53 to verify that
+native IPC lookups still work and that <code>/system/logs/dns-resolver.log</code> reports
+the loopback startup failure, runs <code>--self-test-local</code> on a read-only root
+containing <code>/system/cfg/libc</code>, and uses an isolated QEMU DHCP fixture with
+<code>--test-dhcp</code> and <code>--self-test-local</code> to verify real lease
+acquisition, resolver selection, and an unchanged root image.</p>
 <nav class="pager">
 <a class="pager-prev" href="networking.html"><span>Previous</span>Networking</a>
 <a class="pager-next" href="wireguard.html"><span>Next</span>WireGuard</a>

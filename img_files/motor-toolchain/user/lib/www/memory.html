@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="Memory management in Motor OS: pages and huge pages, the allocator, and the published free-page count.">
+<meta name="description" content="Memory management in Motor OS: 4 KiB and 2 MiB pages, guarded heaps, the frusa allocator, published free memory, and OOM handling.">
 <meta name="theme-color" content="#0a0a0a">
 <title>Memory | Motor OS</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ffaf00'/%3E%3Cpath d='M7 25V7h4l5 9 5-9h4v18h-4V14.5l-5 8.5-5-8.5V25z' fill='%23121212'/%3E%3C/svg%3E">
@@ -406,14 +406,16 @@ memory recovers.</p>
 <ul>
   <li>Ordinary userspace memory is mapped in 4 KiB pages. A heap allocation larger than
   1 MiB is served with 2 MiB pages where whole ones are available and with 4 KiB pages
-  otherwise; the size returned is rounded to what was mapped. The I/O manager also has a
-  fixed segment of 2 MiB pages for device memory.</li>
+  otherwise; the size returned is rounded to what was mapped. <code>sys-io</code> maps
+  MMIO and physically contiguous buffers in 4 KiB pages.</li>
   <li>Mappings are eager by default. A process can ask for a lazy heap segment, which is
-  backed on first touch. Stacks are always lazy and guarded, so a stack overflow faults
-  instead of corrupting a neighbor.</li>
+  backed on first touch, or a guarded heap segment (<code>F_GUARDED</code>, eager or lazy)
+  with an unmapped guard page at each end. Stacks are always lazy and guarded, so a stack
+  overflow faults instead of corrupting a neighbor.</li>
   <li>Shared memory between two processes is created by URL and is the basis of the
-  I/O channels; a spawning process also maps pages into a child's address space directly
-  while loading it.</li>
+  I/O channels. During <code>CMD_SPAWN</code>, <code>sys-io</code> maps the executable and
+  <code>rt.vdso</code> into the new address space, and the spawning process maps startup
+  data (arguments, environment, and stdio) into the stopped child.</li>
   <li>Writable and executable is never granted together for one mapping.</li>
   <li>A per-process memory limit exists in the kernel but is not exposed yet and is
   unlimited by default.</li>
@@ -445,30 +447,38 @@ of it. The design is in <a href="https://github.com/moturus/motor-os/blob/main/d
 <h2>Published free memory</h2>
 <p>The kernel keeps the physical allocator's live free-page count in
 <code>KernelStaticPage::free_pages</code>: one atomic add or subtract per allocation and free,
-no sampling and no lock. There is no pressure flag. Below 4 MiB free, sys-io and the kernel
-refuse new process starts, including a delayed first wake of a stopped child.</p>
+no sampling and no lock. There is no reservation-based admission control and no pressure flag.
+Below 4 MiB free, <code>sys-io</code> and the kernel refuse new process starts, including a
+delayed first wake of a stopped child.</p>
 <p>Memfs write, copy, create, and move return <code>StorageFull</code> below the same 4 MiB,
 after releasing unused cached blocks and checking again. Reads, stat, list, sparse
-resize, and deletes remain allowed. Capacity and cache sizing are unchanged.</p>
-<p>Reservation-based admission, its query and metrics, and the memory-based service refusals
-have been removed. Physical allocator metrics remain available; memfs refusals are counted
-by <code>fs.memory_refused</code>.</p>
+resize, and deletes remain allowed. Capacity and cache sizing are unchanged. Physical
+allocator metrics (<code>mem.*</code>) and memfs refusals (<code>fs.memory_refused</code>)
+are exposed through the stats interface.</p>
 
 <h2>Memory pressure and recovery</h2>
-<p>None and Interactive allocations preserve 2 MiB of free physical memory; System
-allocations preserve 512 KiB. The recipient's role applies even when another process maps
-its memory. Kernel-owned allocations have no floor. Allocating syscalls release temporary
+<p>Physical-memory floors follow the recipient address space's allocation class, even when
+another process maps its memory. Protected processes (System-role processes,
+<code>sys-io</code>, and <code>sys-io</code>'s direct children and grandchildren -- in the
+shipped image, <code>sys-io</code>, <code>sys-init</code>, and <code>strobe</code> as
+System, plus <code>sys-tty</code>, <code>russhd</code>, and <code>dns-resolver</code> as
+Interactive) use the System class and preserve 512 KiB (128 pages). All other
+(unprotected) processes and unclaimed address spaces not yet bound to a process use the
+User class and preserve 2 MiB (512 pages), so <code>sys-io</code> sets up new executable
+images under the User floor and later demand-pages into the claimed process under its own
+class. Kernel-owned allocations have no floor. Allocating syscalls release temporary
 resources before waiting, and valid lazy and pager faults can wait for recovery.</p>
 <p>The OOM worker selects the newest eligible None process first, then Interactive
-processes. System processes, sys-io, its direct children and grandchildren, and paused
-debuggees are protected. Reclamation uses normal exit cleanup. At 3 MiB free, the run ends
-and allocation gates reopen. If no victim remains between 2 and 3 MiB, System can allocate
-while None and Interactive remain blocked. Below 2 MiB, with no eligible victim or pending
-reclamation, the kernel reports remaining processes and aborts. Kernel-heap exhaustion
-also remains fatal.</p>
-<p>See <a href="https://github.com/moturus/motor-os/blob/main/docs/oom-handling.md">
-<code>docs/oom-handling.md</code></a> for allocation gates, wait behavior, metrics and
-deferred limitations.</p>
+processes. Protected processes are never chosen as victims. Paused debuggees are not
+protected (they keep the User-class 2 MiB floor, and a kill already in progress still
+completes), but they are skipped during victim selection while paused. Reclamation uses
+normal exit cleanup. At 3 MiB free, the run ends and allocation gates reopen. If no victim
+remains between 2 and 3 MiB, System-class allocations that fit proceed while User-class
+allocations fail. Below 2 MiB, with no eligible victim or pending reclamation, the kernel
+reports remaining processes and aborts. Kernel-heap exhaustion also remains fatal.</p>
+<p>See <a href="https://github.com/moturus/motor-os/blob/main/docs/oom-handling.md"><code>docs/oom-handling.md</code></a>
+for allocation floors and gates, victim selection, wait behavior, log diagnostics, and
+metrics.</p>
 <nav class="pager">
 <a class="pager-prev" href="capabilities.html"><span>Previous</span>Capabilities</a>
 <a class="pager-next" href="filesystem.html"><span>Next</span>Filesystem</a>

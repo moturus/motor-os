@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="Install native Motor OS development tools: gix, Lorry, mdbg, the compilers, Helix, Lua, and WebAssembly runtimes.">
+<meta name="description" content="Install native Motor OS development tools: C/C++/Rust compilers, Lorry, packager, gix, Jujutsu (jj), mdbg, Helix, Lua, QuickJS, and WebAssembly runtimes.">
 <meta name="theme-color" content="#0a0a0a">
 <title>Development tools | Motor OS</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ffaf00'/%3E%3Cpath d='M7 25V7h4l5 9 5-9h4v18h-4V14.5l-5 8.5-5-8.5V25z' fill='%23121212'/%3E%3C/svg%3E">
@@ -397,38 +397,42 @@ a.card h3 { color: var(--accent); }
 <article class="content">
 <div class="eyebrow">Userspace</div>
 <h1>Development tools</h1>
-<p class="lead">Install the native toolchain archive on the standard image to obtain
-C, C++, and Rust compilers, gix, Lorry, Lua, sed, rlc, mdbg, Helix, and this website.
-There is no separate image. Tests and source snapshots are uploaded only
+<p class="lead">Install the <a href="toolchain.html#install-native">native toolchain archive</a>
+on the standard image to obtain C, C++, and Rust compilers, Lorry,
+<a href="packaging.html"><code>packager</code></a>, <a href="gix.html"><code>gix</code></a>,
+<a href="jujutsu.html">Jujutsu</a> (<code>jj</code>), <code>mdbg</code>, Helix, <code>rlc</code>,
+<code>sed</code>, Lua, <a href="quickjs.html">QuickJS</a>,
+<a href="wasm.html">WebAssembly runtimes</a>, and this website.
+There is no separate developer image. Tests and source snapshots are uploaded only
 to disposable VMs by the repository's test gate.</p>
 
 <h2>Layout</h2>
 <div class="table-wrap">
 <table>
   <tr><th>Path</th><th>Contents</th></tr>
-  <tr><td><code>/user/bin/dev</code></td><td>Compiler launchers <code>cc</code>, <code>c++</code>, <code>ar</code>, <code>rustc</code>, <code>rustfmt</code>, <code>clippy-driver</code>, and <code>rust-analyzer</code>; <code>gix</code>, <code>lorry</code>, <code>mdbg</code>, <code>hx</code>, <code>rlc</code>, <code>lua</code>, <a href="quickjs.html"><code>qjs</code> and <code>qjsc</code></a>, <code>sed</code>, <a href="wasm.html"><code>javy</code>, <code>wasmi</code>, <code>wasmtime</code> and <code>wasmtime-rt</code></a>, and <code>www</code>. On <code>PATH</code>.</td></tr>
+  <tr><td><code>/user/bin/dev</code></td><td>Compiler launchers <code>cc</code>, <code>c++</code>, <code>ar</code>, <code>rustc</code>, <code>rustfmt</code>, <code>clippy-driver</code>, and <code>rust-analyzer</code>; <code>lorry</code>, <a href="packaging.html"><code>packager</code></a>, <a href="gix.html"><code>gix</code></a>, <a href="jujutsu.html"><code>jj</code></a>, <code>mdbg</code>, <code>hx</code>, <code>rlc</code>, <code>lua</code>, <a href="quickjs.html"><code>qjs</code> and <code>qjsc</code></a>, <code>sed</code>, <a href="wasm.html"><code>javy</code>, <code>wasmi</code>, <code>wasmtime</code> and <code>wasmtime-rt</code></a>, and <code>www</code>. Added to <code>PATH</code> by the toolchain installer.</td></tr>
   <tr><td><code>/user/lib</code></td><td>Helix's executable and runtime, the documentation site in <code>www/</code>, QuickJS libraries, wasm tool data, and the Linux host imager in <code>imager/</code>. The imager is copied out to a Linux host to run.</td></tr>
   <tr><td><code>/user/lib/llvm</code></td><td>The LLVM multicall binary (clang, lld, and the tools), headers, and static libraries: mlibc, libc++, libc++abi, libunwind, compiler-rt, and the C ABI shim over the runtime.</td></tr>
-  <tr><td><code>/user/lib/rust</code></td><td>Native rustc, rustfmt, clippy-driver, and rust-analyzer with a full <code>x86_64-unknown-motor</code> sysroot and matching <code>rust-src</code>. There is no Cargo on the image; Lorry is the build driver.</td></tr>
+  <tr><td><code>/user/lib/rust</code></td><td>Native rustc, rustfmt, clippy-driver, and rust-analyzer with a full <code>x86_64-unknown-motor</code> sysroot and matching <code>rust-src</code>. There is no Cargo in the native toolchain; Lorry is the build driver.</td></tr>
   <tr><td><code>/none/dev</code></td><td>Writable workspace, including the toolchain's sample sources under <code>hello-world/</code>.</td></tr>
   <tr><td><code>/user/dev/lorry</code>, <code>/none/dev/lorry</code></td><td>Lorry's dependency repositories and compiled-unit caches for Interactive and None. None may read Interactive's installed state.</td></tr>
   <tr><td><code>/user/lib/quickjs</code></td><td>QuickJS-NG's <code>quickjs.h</code> and <code>quickjs-libc.h</code> under <code>include/</code>, and <code>lib/libqjs.a</code> for embedding: <code>cc -I/user/lib/quickjs/include prog.c /user/lib/quickjs/lib/libqjs.a</code>. <code>qjsc -e</code> turns a script into such a C program.</td></tr>
   <tr><td><code>/user/lib/javy</code></td><td>Javy's default plugin under <code>plugins/</code>, build provenance, and staged-file checksums.</td></tr>
   <tr><td><code>/user/lib/wasmtime</code></td><td>Wasmtime's build provenance and staged-file checksums.</td></tr>
-  <tr><td><code>/user/bin/curl</code></td><td>A curl-compatible HTTPS client, the network tool Lorry uses to fetch crates.</td></tr>
+  <tr><td><code>/user/bin/curl</code>, <code>/user/bin/installer</code></td><td>Shipped on the standard image (not the toolchain archive): <code>curl</code> is the HTTPS client Lorry fetches with, and <code>installer</code> installs packages built by <code>packager</code>.</td></tr>
 </table>
 </div>
 <p>Source trees live under <code>/none/dev</code>. Interactive sessions keep
 Lorry's state in <code>/user/dev/lorry</code> and can
-install a newer toolchain with the <code>install.sh</code> of its native archive, which
+install or update the toolchain with the <code>install.sh</code> of its native archive, which
 replaces <code>/user/lib/llvm</code> and <code>/user/lib/rust</code>; see
-<a href="toolchain.html">Toolchains</a>.</p>
+<a href="toolchain.html#install-native">Installing or updating the native toolchain</a>.</p>
 
 <h2>Compiling natively</h2>
 <pre><code>cd /none/dev/hello-world
-cc hello.c -o /user/tmp/hello && /user/tmp/hello
-c++ hello.cpp -o /user/tmp/hello-cpp && /user/tmp/hello-cpp
-rustc hello.rs -o /user/tmp/hello-rs && /user/tmp/hello-rs</code></pre>
+cc hello.c -o /user/tmp/hello &amp;&amp; /user/tmp/hello
+c++ hello.cpp -o /user/tmp/hello-cpp &amp;&amp; /user/tmp/hello-cpp
+rustc hello.rs -o /user/tmp/hello-rs &amp;&amp; /user/tmp/hello-rs</code></pre>
 <p>The compilers target <code>x86_64-unknown-motor</code>, a real Clang target whose
 defaults are emulated TLS and static position-independent executables, so no special
 flags are needed. What the C library and libc++ support is on the
@@ -442,7 +446,7 @@ security-sensitive environments. It is Cargo-compatible, taking a package's
 binaries, but it builds offline, from dependencies that were fetched once, checked, and
 approved explicitly by <code>lorry vendor</code>, and code that runs at build time (build
 scripts, procedural macros) needs a recorded grant. It never invokes Cargo, and it is the
-Rust build driver on the development environment, which has no Cargo.</p>
+Rust build driver on Motor OS, where Cargo is not installed.</p>
 <pre><code>lorry new hello
 cd hello
 lorry vendor --accept-all   # once, with network access
@@ -453,11 +457,11 @@ how procedural macros and build scripts run on Motor OS, is on the
 <a href="lorry.html">Lorry</a> page.</p>
 
 <h2 id="gix">Git with gix</h2>
-<p><code>gix</code> is a small Git client. It clones and fetches over HTTPS or SSH, stages
-and commits changes, lists, creates and switches branches, merges, shows status, diffs and
-history, and pushes one branch or tag over SSH. It reads and writes the same repository
-files as Git does, so a repository can move between Motor OS and a machine that has
-Git.</p>
+<p><code>gix</code> is a small Git client. It clones, fetches, and pulls (including
+<code>pull --rebase</code>) over HTTPS or SSH, stages and commits changes, lists, creates
+and switches branches, merges, shows status, diffs and history, and pushes one branch or tag
+over HTTPS or SSH. It reads and writes the same repository files as Git does, so a repository
+can move between Motor OS and a machine that has Git.</p>
 <pre><code>gix clone https://example.test/project.git
 gix -r project checkout -b topic
 gix -r project status
@@ -467,10 +471,20 @@ gix -r project push git@example.test:project.git HEAD:refs/heads/topic</code></p
 <p>The full description, including every command, configuration, remotes, what to do after
 an interrupted operation, and the limits, is on the <a href="gix.html">gix</a> page.</p>
 
+<h2>Jujutsu</h2>
+<p><code>/user/bin/dev/jj</code> provides Jujutsu with Git-backed repositories over HTTPS and
+SSH, including colocated workspaces, bookmarks, and undo; see
+<a href="jujutsu.html">Jujutsu</a>.</p>
+
+<h2>Packaging</h2>
+<p><code>/user/bin/dev/packager</code> builds and signs (ML-DSA-65) Motor OS package archives
+from local files or Git revisions, which standard-image <code>/user/bin/installer</code>
+validates and installs; see <a href="packaging.html">Motor OS packages</a>.</p>
+
 <h2>Gears</h2>
 <p>Gears is a standalone agent harness for Linux and Motor OS, maintained in a
 separate repository. Build and test it natively from its own source tree; it is
-not bundled in the development environment.</p>
+not bundled in Motor OS images or the native toolchain archive.</p>
 
 <h2>mdbg</h2>
 <p><code>mdbg print-stacks PID</code> pauses a process through the kernel's debug interface
@@ -480,10 +494,13 @@ finding out where a hung process is. See <a href="diagnostics.html">Logs and
 diagnostics</a>.</p>
 
 <h2>Test suites</h2>
+<p>None of the test binaries below ship in published images or in the native toolchain archive.
+They are built in the Motor OS repository and uploaded into disposable standard-image copies
+by the test runners (see <a href="build.html">Building Motor OS</a>).</p>
 <div class="table-wrap">
 <table>
   <tr><th>Binary</th><th>Covers</th></tr>
-  <tr><td><code>systest</code></td><td>The main acceptance suite, about forty modules: filesystem and permissions, locks, TCP, UDP, ICMP, TLS, DNS, I/O channels, threads and channels, poll, stats, logging, Ctrl+C, spawn/wait/kill, stdio and terminal behavior, the sysbox applets, memory mappings and pressure. Ends with <code>systest: ALL PASS</code>.</td></tr>
+  <tr><td><code>systest</code></td><td>The main acceptance suite, 75 modules: filesystem, block mounts, and permissions, locks, TCP, UDP, ICMP, TLS, DNS, vsock, WireGuard, IP devices, I/O channels, threads and channels, poll, stats, logging, Ctrl+C, spawn/wait/kill, process permissions, boot options, stdio and terminal behavior, sysbox applets, executable memory, mappings, and OOM/pressure. Ends with <code>systest: ALL PASS</code>.</td></tr>
   <tr><td><code>mio-test</code></td><td>The mio port: TCP, UDP, poll, and wakers.</td></tr>
   <tr><td><code>tokio-tests</code></td><td>The Tokio runtime and process tests.</td></tr>
   <tr><td><code>crossterm-smoke</code></td><td>The crossterm backend: keys, screen, and panic restore, under rmux and over plain SSH.</td></tr>
@@ -493,7 +510,7 @@ diagnostics</a>.</p>
 </div>
 <p>On the host, <code>src/tests/full-test.sh</code> runs build checks, native Cargo and
 Lorry tests on Linux, cross-system checks, and native Lorry tests in both Motor roles.
-It installs tools and uploads sources into disposable standard-image copies.
+<code>src/tests/core-test.sh</code> is the faster gate for core OS changes.
 <code>stress-soak.sh</code> remains a separate repository script and is never published.</p>
 
 <h2>Serving this website</h2>

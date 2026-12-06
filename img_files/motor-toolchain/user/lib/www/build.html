@@ -421,7 +421,7 @@ builds the system and the VM images from a clean checkout; after that,
 <p>The packages the script installs are <code>git</code>, <code>build-essential</code>,
 <code>nasm</code>, <code>clang</code>, <code>cmake</code>, <code>ninja-build</code>, <code>meson</code>,
 <code>zlib1g-dev</code>, <code>libssl-dev</code>, <code>pkg-config</code>, <code>curl</code>,
-<code>qemu-system</code>, and <code>qemu-utils</code>, plus rustup without a default
+<code>zstd</code>, <code>qemu-system</code>, and <code>qemu-utils</code>, plus rustup without a default
 toolchain. Cloud Hypervisor and Firecracker are not installed; QEMU is enough to build
 and test.</p>
 
@@ -526,15 +526,25 @@ point. In order, it:</p>
   Wasmi, and Wasmtime. When the <code>motor-os-toolchain</code> checkout is present,
   the build checks that the archive carries each program before replacing the assembly;</li>
   <li>builds the base and standard images into <code>vm_images/release/</code>
-  and compares this checkout's binaries, documentation and defaults with the native
-  archive. It reuses a matching archive. An update requires the
+  and compares this checkout's programs, launchers, and configuration defaults
+  (<code>lorry</code>, <code>packager</code>, <code>mdbg</code>, the Linux
+  <code>imager</code>, and defaults) with the native archive. HTML documentation
+  edits under <code>user/lib/www/</code> reuse the release's docs without
+  triggering repackaging (full toolchain builds package the updated site). It
+  reuses a matching archive; updating checked payloads requires the
   <code>motor-os-toolchain</code> checkout beside Motor OS or at
   <code>MOTOR_TOOLCHAIN_SOURCE</code>.</li>
 </ol>
+<p>The <code>moto-tap</code> interface and NAT rules do not survive a host reboot; restore
+them afterwards with <code>vm_images/release/create-tap.sh</code> (it uses <code>sudo</code>)
+or by re-running <code>src/build-motor-os.sh</code>.</p>
 <p>The build fetches no sources. The full test gate, <code>src/tests/full-test.sh</code>,
 fetches the sources that tests of those programs need into
-<code>external-sources/</code> and checks their lockfiles; failures are collected in
-<code>build/external-lockfiles.log</code>.</p>
+<code>external-sources/</code> via <code>src/build-scripts/external-test-inputs.sh</code>
+and checks their lockfiles; failures are collected in
+<code>build/external-lockfiles.log</code>. Run
+<code>src/build-scripts/check-external-sources.sh</code> to validate existing checkouts
+offline without fetching or compiling.</p>
 <p>On each run, the full gate reads the Rust version from the selected Motor
 toolchain. It installs that upstream release with the <code>wasm32-wasip1</code>
 and <code>wasm32-wasip2</code> targets for the Wasmtime guest programs and Javy
@@ -587,17 +597,19 @@ programs, and the images. Debug is the default profile:</p>
 <pre><code>make -j"$(nproc)"                  # base and standard images, debug, into vm_images/debug/
 make -j"$(nproc)" images           # base and standard images
 make -j"$(nproc)" BUILD=release    # the same into vm_images/release/
+make -j"$(nproc)" raw.img BUILD=release  # optional 256 MiB raw standard image
 make -j"$(nproc)" toolchain-archive BUILD=release
 make sys-io rush                   # individual components
 make clippy
-make clean                         # removes build/, the assembly included, and vm_images/</code></pre>
+make clean                         # removes build/, vm_images/, external-sources/, and Cargo/Lorry outputs</code></pre>
 <p>Every component is a target named after its binary: <code>kernel</code>,
 <code>vdso</code>, <code>sys-io</code>, <code>sys-init</code>, <code>sys-tty</code>,
 <code>strobe</code>, <code>dns-resolver</code>, <code>sysbox</code>, <code>rush</code>,
-<code>russhd</code>, <code>red</code>, <code>rmux</code>, <code>kibim</code>,
-<code>httpd</code>, <code>httpd-axum</code>, <code>lorry</code>, <code>curl</code>,
-<code>mdbg</code>, <code>systest</code>, and so on; the image targets
-are <code>base.img</code>, <code>main.img</code>, and <code>raw.img</code>.
+<code>russhd</code>, <code>ssh</code>, <code>red</code>, <code>rmux</code>, <code>kibim</code>,
+<code>httpd</code>, <code>httpd-axum</code>, <code>lorry</code>, <code>packager</code>,
+<code>installer</code>, <code>curl</code>, <code>wg</code>, <code>mdbg</code>,
+<code>systest</code>, and so on; the image targets are <code>base.img</code>,
+<code>main.img</code>, <code>images</code> (both), and <code>raw.img</code>.
 Tests use disposable copies with runtime-generated configuration and uploaded programs.
 Stripped binaries go to <code>build/bin/&lt;profile&gt;/</code>,
 and Cargo's target directories, with the unstripped binaries that <code>addr2line</code>
@@ -608,37 +620,47 @@ takes libc configuration, ripgrep, tar, and zstd from the assembly. The native t
 archive supplies LLVM, Rust, and development tools. Neither image contains tests.
 The base image needs no assembly.</p>
 
+<h2>Image construction and customization</h2>
+<p>The Make image targets invoke the host-side <a href="imager.html">imager</a>.
+Its reference covers image YAML, raw output, permission changes, resizing, and
+SSH/TLS credential replacement. Use those editing commands on a stopped VM's image;
+rebuilding the named image replaces its customizations.</p>
+
 <h2>Running the tests</h2>
-<pre><code>src/tests/full-test.sh              # debug
-src/tests/full-test.sh --release</code></pre>
-<p><code>full-test.sh</code> is the suite every change is expected to pass. It runs the
-host build checks, then Cargo and Lorry tests on Linux. It installs the native archive
-on a disposable standard image, runs <code>cross-test.sh</code>, uploads the current
-working tree and locked dependency sources, and runs <code>full-native-test.sh</code>
-as Interactive and None. Guest builds and tests stay offline. Cloud Hypervisor and
-4 GiB RAM are the defaults; <code>--full</code> adds the native Helix build.
-Boot options run on every available VMM. QEMU skips System-console checks;
-Firecracker skips development tools and native guest builds. Each skip is named.
-The SSH tests drive Motor OS with the host's OpenSSH
-client, and <code>ssh-copy-id -t</code> needs version 9.4 or newer. No test runs the host's
-<code>sshd</code>. <code>cross-test.sh --benchmark physical|plain|wireguard</code> retains
-the networking benchmarks. <code>stress-soak.sh</code> remains a separate repository
-script, outside the full gate.</p>
+<pre><code>src/tests/full-test.sh              # release image, debug native tests (8 GiB RAM)
+src/tests/full-test.sh --release    # release image, release native tests (4 GiB RAM)
+src/tests/core-test.sh              # fast core OS gate, debug
+src/tests/core-test.sh --release    # fast core OS gate, release</code></pre>
+<div class="table-wrap">
+<table class="plain">
+  <tr><th>Runner</th><th>What it runs</th></tr>
+  <tr><td><code>src/tests/full-test.sh</code></td><td>The main gate: host build checks, Cargo and Lorry tests on Linux, native toolchain installation on a disposable standard image, <code>cross-test.sh</code>, and offline <code>full-native-test.sh</code> in Motor OS as Interactive (<code>0x3ec</code>) and None (<code>0x3a4</code>).</td></tr>
+  <tr><td><code>src/tests/core-test.sh</code></td><td>Fast gate for core OS changes (<code>AGENTS.md</code> requires three debug and three release runs): covers <code>src/sys</code>, <code>src/bin/packager --no-default-features --lib</code>, <code>systest</code>, <code>mio-test</code>, <code>tokio-tests</code>, System console checks (including <code>wg-self-test system</code>), and OOM abort checks, printing step timings. Uses no external sources.</td></tr>
+  <tr><td><code>src/tests/full-native-test.sh</code></td><td>Runs Cargo and Lorry harnesses on Linux (Cargo only for WireGuard, <code>src/bin/packager</code>, and <code>--core</code>) or Lorry harnesses on Motor OS (<code>--release</code>, <code>--full</code>, <code>--core</code>, <code>--list</code>).</td></tr>
+  <tr><td><code>src/tests/cross-test.sh</code></td><td>Host/guest checks against an installed standard image (<code>--image IMAGE</code>) or networking benchmarks (<code>--benchmark physical|plain|wireguard</code>).</td></tr>
+</table>
+</div>
+<p><code>full-test.sh</code> defaults to Cloud Hypervisor with <strong>8 GiB RAM</strong>
+for default debug tests and <strong>4 GiB RAM</strong> for <code>--release</code> (override
+with <code>--memory</code> or <code>MOTO_MEMORY_MIB</code>, and vCPUs with
+<code>--cpus</code> or <code>MOTO_SMP</code>, default 4). Both standard modes build and boot
+the release image; <code>--release</code> adds QuickJS Test262, and <code>--full</code>
+adds the optional native Helix build. <code>--all-debug</code> is for manual runs only (not
+automation): it builds and boots the debug image and runs all checks in debug.</p>
+<p>Boot-option checks run on every available VMM. With <code>--vmm qemu</code>, System-console
+checks are skipped; with <code>--vmm fc</code>, toolchain installation, native guest tests,
+and dev-tool cross checks are skipped (each skip is named). Cloud Hypervisor runs require
+QEMU for the DHCP check on a read-only root. The SSH tests drive Motor OS with the host's
+OpenSSH client (<code>ssh-copy-id -t</code> needs OpenSSH 9.4 or newer); no test runs the
+host's <code>sshd</code>. <code>stress-soak.sh</code> remains a separate repository script,
+outside the gate and published images.</p>
 <p>When running <code>full-native-test.sh</code> directly on a debug image, set
 <code>MOTOR_TEST_IMAGE_PROFILE=debug</code> so the exact Wasm stderr checks
-recognize the debug runtime's file-client and process-spawn records.</p>
-<p>A debug sys-io runs isolated tests at boot. On a disposable writable debug image,
-the System console runs <code>systest live-filesystem-tests</code> to check executable
-locks and pager fills on both motor-fs and memfs. This requires
-<code>CAP_SYS</code> and <code>CAP_FS_WRITE</code>.</p>
-<pre><code>src/tests/core-test.sh              # debug
-src/tests/core-test.sh --release</code></pre>
-<p><code>core-test.sh</code> is a fast gate for core OS changes. It runs the
-<code>src/sys</code> part of the full gate: <code>cargo test</code> on Linux, the whole
-<code>systest</code> sequence, <code>mio-test</code> and <code>tokio-tests</code>,
-<code>lorry test</code> inside Motor OS as Interactive, and
-the System console and OOM abort checks. It prints the time of each step at the end.
-<code>full-test.sh</code> still runs everything.</p>
+recognize the debug runtime's file-client and process-spawn records. A debug
+<code>sys-io</code> also runs isolated unit tests at boot, and on a disposable writable
+debug image the System console runs <code>systest live-filesystem-tests</code> (requiring
+<code>CAP_SYS</code> and <code>CAP_FS_WRITE</code>) to check executable locks and pager
+fills on both motor-fs and memfs.</p>
 
 <h2>Working on the compilers</h2>
 <p>The compilers are built by
@@ -648,7 +670,7 @@ names, local ones included, and packages them as the two archives. A local build
 <code>&lt;version&gt;-dev</code>; install it to build Motor OS with it.</p>
 
 <h2>Further reading</h2>
-<p>The repository describes the build in more depth:
+<p>The repository describes the build and tests in more depth:
 <a href="https://github.com/moturus/motor-os/blob/main/docs/build.md"><code>docs/build.md</code></a>
 (short quick start with a prebuilt toolchain),
 <a href="https://github.com/moturus/motor-os/blob/main/docs/build-motor-os.md"><code>docs/build-motor-os.md</code></a>
@@ -657,19 +679,17 @@ tools, running and testing, and the tests' external sources),
 <a href="https://github.com/moturus/motor-os/blob/main/docs/build-llvm.md"><code>docs/build-llvm.md</code></a>
 and
 <a href="https://github.com/moturus/motor-os/blob/main/docs/build-rustc.md"><code>docs/build-rustc.md</code></a>
-(the C/C++ and Rust components and their layout on the development environment), and
+(the C/C++ and Rust components on Linux and on Motor OS),
 <a href="https://github.com/moturus/motor-os/blob/main/docs/toolchain.md"><code>docs/toolchain.md</code></a>
-(how the toolchain is installed, selected, and changed). What the
-toolchains contain and how programs are compiled with them is on the
-<a href="toolchain.html">Toolchains</a> page.</p>
+(how the toolchain is installed, selected, and changed),
+<a href="https://github.com/moturus/motor-os/blob/main/docs/testing.md"><code>docs/testing.md</code></a>
+(test runner options and suites), and
+<a href="https://github.com/moturus/motor-os/blob/main/docs/crates.md"><code>docs/crates.md</code></a>
+(published Motor OS crates). What the toolchains contain and how programs are compiled with
+them is on the <a href="toolchain.html">Toolchains</a> page.</p>
 <p>Once you have images, <a href="running.html">Running Motor OS</a> describes the VM
 scripts, and <a href="hello.html">Hello Motor OS</a> walks through running your own
 program.</p>
-<h2>Image construction and customization</h2>
-<p>The Make image targets invoke the host-side <a href="imager.html">imager</a>.
-Its reference covers image YAML, raw output, permission changes, resizing, and
-SSH/TLS credential replacement. Use those editing commands on a stopped VM's image;
-rebuilding the named image replaces its customizations.</p>
 <nav class="pager">
 <a class="pager-prev" href="why.html"><span>Previous</span>Why Motor OS</a>
 <a class="pager-next" href="running.html"><span>Next</span>Running a VM</a>

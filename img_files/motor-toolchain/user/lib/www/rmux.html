@@ -405,8 +405,8 @@ kills the client and leaves everything else running.</p>
 <p>Why not port tmux? tmux is built on one pty per pane, and Motor OS has no pty, no tty
 layer, no termios, no ioctl, and no signals. It has one console, a polled UART owned by
 sys-tty, and a multiplexer is what makes that one console usable, so it had to be
-written. rmux is plain Rust with few dependencies (crossterm for its own console, and on
-Motor OS the native IPC crates), builds and runs on Linux as well, and is tested there against real tmux: a corpus of key scripts is driven
+written. rmux is plain Rust with minimal dependencies (crossterm for its own console, and on
+Motor OS the <code>moto-sdk</code> crate for native IPC), builds and runs on Linux as well, and is tested there against real tmux: a corpus of key scripts is driven
 through both, and the two must paint the same picture. Its differences from tmux are
 listed and each is itself tested.</p>
 
@@ -426,6 +426,7 @@ rmux kill-session -t name  kill it and everything in it</code></pre>
   <tr><td><kbd>C-</kbd>arrows, <kbd>M-</kbd>arrows</td><td>move the border beside the pane, by one cell or five</td></tr>
   <tr><td><kbd>(</kbd> <kbd>)</kbd> <kbd>$</kbd> <kbd>s</kbd></td><td>previous, next, rename session, and a list to pick from</td></tr>
   <tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>copy mode, and paste the top buffer</td></tr>
+  <tr><td><kbd>PageUp</kbd></td><td>enter copy mode one page above the live screen</td></tr>
   <tr><td><kbd>:</kbd></td><td>type a command, in the same words <code>rmux.toml</code> binds</td></tr>
   <tr><td><kbd>r</kbd></td><td>redraw the console from scratch</td></tr>
   <tr><td><kbd>d</kbd></td><td>detach</td></tr>
@@ -435,14 +436,21 @@ rmux kill-session -t name  kill it and everything in it</code></pre>
 <p>Without the prefix, <kbd>S-Left</kbd> and <kbd>S-Right</kbd> change window and
 <kbd>M-</kbd>arrows change pane. Copy mode is vi by default: <kbd>hjklwb0$</kbd>,
 <kbd>g</kbd>/<kbd>G</kbd>, <kbd>C-u</kbd>/<kbd>C-d</kbd>/<kbd>C-f</kbd>/<kbd>C-b</kbd>,
-<kbd>/</kbd> and <kbd>?</kbd> with <kbd>n</kbd>/<kbd>N</kbd>, <kbd>Space</kbd> to start a
-selection, <kbd>Enter</kbd> to take it, <kbd>q</kbd> to leave. <code>mode-keys = "emacs"</code>
-swaps in tmux's other table.</p>
+<kbd>PageUp</kbd>/<kbd>PageDown</kbd>, <kbd>/</kbd> and <kbd>?</kbd> with
+<kbd>n</kbd>/<kbd>N</kbd>, <kbd>Space</kbd> to start a selection, <kbd>Enter</kbd> to take
+it, <kbd>q</kbd> to leave. <code>mode-keys = "emacs"</code> swaps in tmux's other table.</p>
+<p><kbd>Ctrl+J</kbd> reaches a pane as LF (distinct from <kbd>Enter</kbd>), and
+Shift/Ctrl-modified <kbd>Enter</kbd> reaches it as <code>CSI 13 ; modifiers u</code> when
+the outer terminal sends a distinct key sequence. The client negotiates the Kitty keyboard
+protocol with capable outer terminals and restores the previous keyboard mode on detach or
+exit.</p>
 <p>Overrides go in <code>/user/cfg/rmux.toml</code> on Motor OS and
 <code>$HOME/.config/rmux.toml</code> on Linux: the <code>key = value</code> subset of TOML
-plus three binding tables. A missing file is fine; the compiled-in defaults are those of
-the <code>.tmux.conf</code> at the head of the project, and every option in it works with
-no configuration file present.</p>
+plus three binding tables (<code>[bind]</code>, <code>[bind-root]</code>, and
+<code>[bind-copy]</code>). A missing file is fine; the compiled-in defaults match the
+shipped <code>/user/cfg/rmux.toml.example</code> (and
+<code>src/bin/rmux/tests/defaults.tmux.conf</code> in the repository), and every option
+works with no configuration file present.</p>
 <p>Under QEMU, start the VM with <code>run-qemu-echr.sh</code> so that <kbd>C-a</kbd>
 reaches rmux instead of QEMU's monitor.</p>
 
@@ -471,8 +479,10 @@ reaches rmux instead of QEMU's monitor.</p>
   <li><strong>Rendering</strong> by frame diff: a keystroke echoed in a pane costs one byte,
   and moving between panes repaints no pane content. The console is a polled UART, so
   bytes are not free.</li>
-  <li><strong>Resizing</strong>: the console changing size is noticed within a second and
-  the layout follows.</li>
+  <li><strong>Resizing</strong>: the client receives resize events through crossterm's
+  <code>Event::Resize</code>. Terminals supporting mode 2048 push size changes immediately;
+  terminals without it fall back to crossterm's 10-second polling interval (backing off to
+  30 seconds after three unanswered probes). See <a href="terminals.html">Terminals</a>.</li>
 </ul>
 
 <h2>Non-goals</h2>
@@ -499,17 +509,19 @@ would otherwise provide is provided elsewhere: the pane sets <code>$COLUMNS</cod
 a pty buys that has no equivalent, <code>SIGWINCH</code>, is replaced by a subscription:
 a program that enables mode 2048 gets its size written into its stdin at once and on
 every later resize.</p>
-<p>The client and server are unrelated processes and meet over the SDK's IPC, <code>moto_sdk::ipc</code>.
-The server registers a service name made of its own capability mask, and each end asks
-the kernel for the other's mask. A client looks for the server its own capabilities would
-start, checks that server's mask before it sends a key, and starts one if none runs. The
-server refuses a client that lacks any of its capabilities, so a restricted program gets
-its own, equally restricted rmux server rather than a way into a more privileged one.
-Roles are part of the mask, so a None-role process never reaches an Interactive server
-(see <a href="capabilities.html#rmux">Capabilities in rmux</a>). The server is
-spawned detached, which needs <code>CAP_SPAWN_DETACHED</code>; that is why rmux is on
-rush's detached-spawn list, and why an rmux server survives the SSH session that started
-it. A launcher without that capability cannot start a server, and rmux says so.</p>
+<p>The client and server are unrelated processes and meet over the SDK's IPC,
+<code>moto_sdk::ipc</code>. The server registers a service name made of its own capability
+mask, and each end asks the kernel for the other's mask. A client looks for the server its
+own capabilities would start, checks that server's mask before it sends a key, and starts
+one if none runs. The server refuses a client that lacks any of its capabilities, so a
+restricted program gets its own, equally restricted rmux server rather than a way into a
+more privileged one. Roles are part of the mask, so a None-role process never reaches an
+Interactive server (see <a href="capabilities.html#rmux">Capabilities in rmux</a>).</p>
+<p>The server is spawned detached, which requires <code>CAP_SPAWN_DETACHED</code>; that is
+why <code>rmux</code> is listed in <code>/user/cfg/rush.toml</code>'s
+<code>spawn-detached</code> allowlist, and why an rmux server survives the SSH session that
+started it. A launcher without that capability cannot start a server, and rmux reports the
+error.</p>
 <nav class="pager">
 <a class="pager-prev" href="rush.html"><span>Previous</span>rush: the shell</a>
 <a class="pager-next" href="editors.html"><span>Next</span>Editors</a>

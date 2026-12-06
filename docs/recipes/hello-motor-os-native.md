@@ -1,25 +1,28 @@
 # Hello Motor OS, natively
 
-Build and run the [Hello Motor OS](hello-motor-os.md) web server entirely
-inside Motor OS using Lorry.
+Build and run the [Hello Motor OS](hello-motor-os.md) web server entirely inside a standard
+Motor OS VM with the native toolchain installed, using Lorry.
 
-Install the native toolchain archive on the standard image; see
-[Building Motor OS](../build.md).
+First build Motor OS ([Building Motor OS](../build.md)) and install the native toolchain archive
+on the standard image (see
+[toolchain.md](../toolchain.md#5-installing-the-native-toolchain-on-motor-os)).
 
 ## Start the VM
 
-Stop any other Motor OS VM before starting the standard image; the launch
-scripts share a VM lock and network configuration. On the host, start from
-the Motor OS checkout:
+Stop any other Motor OS VM before starting the standard image; the launch scripts share a VM lock
+and network configuration. On the host, start from the Motor OS checkout:
 
 ```sh
 cd vm_images/release
-./run-chv.sh
+./run-qemu.sh
 ```
 
-The terminal that runs `run-chv.sh` becomes the VM's console, with a `rush`
-prompt. You can type the commands below there. Or open an SSH session from a
-second host terminal, again starting from the Motor OS checkout:
+QEMU is installed by `src/build-motor-os.sh`; if you installed Cloud Hypervisor
+(`cloud-hypervisor-static`) separately, `./run-chv.sh` works the same way.
+
+The terminal that runs `run-qemu.sh` (or `run-chv.sh`) becomes the VM's console, with a `rush`
+prompt. You can type the commands below there. Or open an SSH session from a second host terminal,
+again starting from the Motor OS checkout:
 
 ```sh
 cd vm_images/release
@@ -38,15 +41,15 @@ lorry new hello
 cd hello
 ```
 
-`/none/dev` is writable by Interactive and None. `lorry new`
-writes `Cargo.toml`, `Cargo.lock`, and `src/main.rs`.
+`/none/dev` is writable by both Interactive and None. On Motor OS, Lorry runs builds in a None
+child and requires workspaces to live under `/none` (with sources readable and the workspace
+writable by None). `lorry new` writes `Cargo.toml`, `Cargo.lock`, and `src/main.rs`.
 
 ## The program
 
-Paste each block below into the VM's shell. Each one is a here-document that
-writes one file. The code is the one from Hello Motor OS: the Rust Book's
-server, listening on `0.0.0.0:5542` instead of `127.0.0.1:7878`, so that the
-host can reach it.
+Paste each block below into the VM's shell. Each one is a here-document that writes one file. The
+code is the same as in [Hello Motor OS](hello-motor-os.md)—adapted from the Rust Book's server,
+listening on `0.0.0.0:5542` instead of `127.0.0.1:7878` so that the host can reach it.
 
 `src/main.rs`:
 
@@ -106,7 +109,7 @@ fn handle_connection(mut stream: TcpStream) {
 EOF
 ```
 
-`src/lib.rs`, exactly as in the Rust Book:
+`src/lib.rs`, as in the Rust Book:
 
 ```sh
 cat > src/lib.rs <<'EOF'

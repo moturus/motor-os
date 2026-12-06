@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="Motor OS editors: red, kibim, and Helix with native Rust formatting, completion, navigation, hover, and diagnostics on the development environment.">
+<meta name="description" content="Motor OS editors: red, kibim, and Helix with native Rust formatting, completion, navigation, hover, and diagnostics via the native toolchain archive.">
 <meta name="theme-color" content="#0a0a0a">
 <title>Editors | Motor OS</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ffaf00'/%3E%3Cpath d='M7 25V7h4l5 9 5-9h4v18h-4V14.5l-5 8.5-5-8.5V25z' fill='%23121212'/%3E%3C/svg%3E">
@@ -399,22 +399,37 @@ a.card h3 { color: var(--accent); }
 <h1>Editors</h1>
 <p class="lead">Two editors ship in <code>/user/bin</code>: <strong>red</strong>, which
 behaves like vi and is on every image, and <strong>kibim</strong>, a small kilo-style
-editor on the standard image. The development environment also includes
+editor on the standard image. Installing the native toolchain archive also adds
 <strong>Helix</strong> with native rust-analyzer integration.</p>
 
 <h2>Helix and Rust</h2>
-<p>Run <code>hx</code> from a Rust package directory. Helix starts the native
-rust-analyzer automatically and uses Lorry for project metadata, build scripts,
-and checks on save. Native rustfmt formats Rust buffers. All three programs run
-inside Motor OS.</p>
-<p>After installing the toolchain archive, create a project without downloads:</p>
+<p>The toolchain archive installs Helix 25.07.1, native rust-analyzer, and native rustfmt.
+Run <code>hx</code> from a Rust package directory; Helix starts rust-analyzer automatically
+and uses Lorry for project metadata, build scripts, and checks on save. All three programs
+run inside Motor OS on the console, over SSH, or inside an rmux pane.</p>
+<p>After installing the toolchain archive on the standard image, boot with
+<code>MOTO_MEMORY_MIB=8192 vm_images/release/run-chv.sh</code> (native rust-analyzer needs
+more than the default 1024 MiB of guest RAM) and create a small project without downloads:</p>
 <pre><code>cd /none/dev
 lorry new hello
 cd hello
+cat &gt; src/greeting.rs &lt;&lt;'RS'
+/// A constant to explore with hover, completion, and go-to-definition.
+pub const ANSWER: u32 = 42;
+RS
+cat &gt; src/main.rs &lt;&lt;'RS'
+#![feature(motor_ext)]
+mod greeting;
+fn main() {
+    let answer: u32 = greeting::ANSWER;
+    println!("Hello from Motor OS! The answer is {answer}.");
+    println!("Runtime version: {}", std::os::motor::rt_version());
+}
+RS
 hx src/main.rs</code></pre>
 <p>Wait for initial source loading and indexing to finish (the LSP spinner stops).
 Use hover, completion, and go-to-definition to explore the project and the
-installed standard-library sources.</p>
+installed standard-library sources (such as <code>rt_version</code>).</p>
 <div class="table-wrap">
 <table>
   <tr><th>Helix keys</th><th>Action</th></tr>
@@ -439,29 +454,37 @@ has a parser error, rustfmt leaves the buffer unchanged; repair the source and
 use <code>:format</code> or save again.</p>
 <p>Existing projects need their dependencies prepared for <a href="lorry.html">Lorry</a>.
 <code>lorry fetch</code> is enough for navigation into dependencies. Generated sources
-and checks on save also need a review with <code>lorry vendor</code>. Neither editor nor
-analyzer downloads anything. A virtual workspace root works as well as a package.
-Native analyzer procedural-macro expansion is disabled; compiler checks still use
+and checks on save also need a covering review with <code>lorry vendor --locked</code>.
+Neither editor nor analyzer downloads anything. A virtual workspace root works as well as a
+package. Native analyzer procedural-macro expansion is disabled; compiler checks still use
 Lorry's build-script and procedural-macro policies.</p>
-<p>The default server settings are in
-<code>/user/cfg/helix/languages.toml</code>; the editor log is
-<code>$TMPDIR/.cache/helix/helix.log</code>: under <code>/user/tmp</code> for
-Interactive or <code>/none/tmp</code> for None. Both roles may read the shared
-configuration. Project settings in
-<code>.helix/languages.toml</code> can override them. If you choose another
+<p>The default server settings live in <code>/user/cfg/helix/languages.toml</code>; the
+editor log is <code>$TMPDIR/.cache/helix/helix.log</code> (under <code>/user/tmp</code> for
+Interactive or <code>/none/tmp</code> for None). Both roles may read the shared
+configuration. Project settings in <code>.helix/languages.toml</code> can override them: for
+example, set <code>check.command = "clippy"</code> to use native Clippy diagnostics on save,
+or supply a complete <code>cargo.buildScripts.overrideCommand</code> when changing features,
+target, or target directory (rust-analyzer runs overrides literally). If you choose another
 <code>XDG_CONFIG_HOME</code>, copy the native settings to its
 <code>helix/languages.toml</code>. Use <code>hx --health rust</code> to check server
 and parser discovery, <code>:log-open</code> for editor logs, and
 <code>:lsp-restart</code> after changing server settings or project metadata.</p>
+<p>Eleven tree-sitter grammars are statically linked into <code>hx</code>: Rust, TOML,
+Markdown, Markdown inline, HTML, C, C++, JSON, YAML, Bash, and Lua (dynamic grammar loading
+and Helix's Git backend are excluded on Motor OS). Saving an existing file preserves its
+inode and hardlinks by copying and syncing an exclusive same-directory backup before
+truncation, restoring the original bytes if a write fails.</p>
 
 <h2>red</h2>
-<p>red is a terminal editor written from scratch with only the Rust standard library:
-no crossterm, no libc. It renders each frame into an in-memory grid of cells and diffs it
-against the previous frame, so typing rewrites only the edited line from the first
-changed column and a cursor move rewrites only the digits in the status bar. It runs in
-the alternate screen, restores the terminal on exit and on panic, decodes UTF-8, renders
-tabs at configurable stops, and writes files with POSIX line termination (a file that had
-no final newline gains one; an untouched file saves byte-for-byte identical).</p>
+<p>red is a lightweight terminal editor written in Rust with minimal dependencies: only
+<code>crossterm</code> (patched with a native Motor OS backend) for raw mode, input, and
+resize events, with no <code>libc</code> in the Motor OS or release build. It renders each
+frame into an in-memory grid of cells and diffs it against the previous frame, so typing
+rewrites only the edited line from the first changed column and a cursor move rewrites only
+the digits in the status bar. It runs in the alternate screen, restores the terminal on exit
+and on panic, decodes UTF-8, renders tabs at configurable stops, and writes files with POSIX
+line termination (a file that had no final newline gains one; an untouched file saves
+byte-for-byte identical).</p>
 
 <h3>Modes and keys</h3>
 <p>Five modes, as in vim: NORMAL, INSERT, VISUAL (<kbd>v</kbd>), VISUAL LINE
@@ -470,7 +493,7 @@ no final newline gains one; an untouched file saves byte-for-byte identical).</p
 <table>
   <tr><th>Normal mode</th><th>Action</th></tr>
   <tr><td><kbd>i</kbd> <kbd>a</kbd> <kbd>o</kbd> <kbd>O</kbd></td><td>insert at or after the cursor; open a line below or above</td></tr>
-  <tr><td><kbd>h</kbd> <kbd>j</kbd> <kbd>k</kbd> <kbd>l</kbd>, arrows, <kbd>0</kbd> <kbd>$</kbd> <kbd>g</kbd> <kbd>G</kbd></td><td>move; start and end of line; first and last line</td></tr>
+  <tr><td><kbd>h</kbd> <kbd>j</kbd> <kbd>k</kbd> <kbd>l</kbd>, <kbd>&uarr;</kbd> <kbd>&darr;</kbd>, <kbd>0</kbd> <kbd>$</kbd> <kbd>g</kbd> <kbd>G</kbd></td><td>move; start and end of line; first and last line</td></tr>
   <tr><td><kbd>Ctrl-F</kbd> <kbd>Ctrl-B</kbd>, PageDown, PageUp</td><td>page down and up</td></tr>
   <tr><td><kbd>/</kbd> <kbd>?</kbd> <kbd>n</kbd> <kbd>N</kbd></td><td>search forward and backward, next and previous match</td></tr>
   <tr><td><kbd>x</kbd> <kbd>p</kbd> <kbd>J</kbd></td><td>delete a character, paste, join lines</td></tr>
@@ -487,15 +510,16 @@ no final newline gains one; an untouched file saves byte-for-byte identical).</p
 </table>
 </div>
 <p>In visual modes, <kbd>y</kbd> yanks and <kbd>d</kbd>, <kbd>x</kbd>, or Delete cuts the
-selection; the normal-mode motions extend it. Insert mode has Backspace, Delete, Enter,
-Tab (spaces to the next tab stop unless <code>expandtab</code> is off), and arrows.</p>
+selection; the normal-mode motions (plus all four arrows) extend it. Insert mode has
+Backspace, Delete, Enter, Tab (spaces to the next tab stop unless <code>expandtab</code> is
+off), and all four arrows.</p>
 
 <h3>Configuration and highlighting</h3>
 <p>red reads an optional <code>/user/cfg/red.toml</code> (<code>$HOME/.config/red.toml</code>
-on Linux) with two options named after their vim equivalents: <code>tabstop</code>
-(default 4) and <code>expandtab</code> (default true). Syntax highlighting is incremental
-and cascades block state (a multi-line comment) down only as far as it changes, for Rust,
-Bash, C and C++, and TOML.</p>
+on Linux) with two options named after their vim equivalents (short names also work):
+<code>tabstop</code> / <code>ts</code> (1–32, default 4) and <code>expandtab</code> /
+<code>et</code> (default true). Syntax highlighting is incremental and cascades block state
+(a multi-line comment) down only as far as it changes, for Rust, Bash, C and C++, and TOML.</p>
 <p>On Motor OS red gets its size from the terminal-size protocol described under
 <a href="terminals.html">Terminals</a>, so it lays itself out correctly on the console,
 in an SSH session, and in an rmux pane, and repaints when the size changes.</p>
@@ -503,9 +527,10 @@ in an SSH session, and in an rmux pane, and repaints when the size changes.</p>
 <h2>kibim</h2>
 <p>kibim is Motor OS's build of <a href="https://github.com/ilai-deutel/kibi">kibi</a>, a
 small editor in the tradition of kilo: modeless editing with a status bar, incremental
-search, and syntax highlighting defined by INI files. The highlighting definitions for
-about thirty languages live under <code>/user/cfg/kibim/syntax.d/</code>, and the
-editor's own settings in <code>/user/cfg/kibim/</code>.</p>
+search, and syntax highlighting defined by INI files. Highlighting definitions for 49
+languages live under <code>/user/cfg/kibim/syntax.d/</code>, and a template for the
+editor's own settings ships at <code>/user/cfg/kibim/config.ini.example</code> (copy it to
+<code>/user/cfg/kibim/config.ini</code> to override defaults).</p>
 <nav class="pager">
 <a class="pager-prev" href="rmux.html"><span>Previous</span>rmux: the multiplexer</a>
 <a class="pager-next" href="devtools.html"><span>Next</span>Development tools</a>

@@ -398,19 +398,23 @@ a.card h3 { color: var(--accent); }
 <div class="eyebrow">Developing</div>
 <h1>Hello Motor OS, natively</h1>
 <p class="lead">Build and run the <a href="hello.html">Hello Motor OS</a> web server
-entirely inside a standard Motor OS VM with the toolchain installed, using Lorry.</p>
+entirely inside a standard Motor OS VM with the native toolchain installed, using Lorry.</p>
 
-<p>Install the native toolchain archive on the standard image; see
-<a href="build.html">Building Motor OS</a> and <a href="devtools.html">Development tools</a>.</p>
+<p>First build Motor OS (<a href="build.html">Building Motor OS</a>) and install the native
+toolchain archive on the standard image
+(<a href="toolchain.html#install-native">Installing a native toolchain</a>; see also
+<a href="devtools.html">Development tools</a>).</p>
 
 <h2>Start the VM</h2>
-<p>Stop any other Motor OS VM before starting the development environment; the launch scripts
-share a VM lock and network configuration. On the host, start from the Motor OS checkout:</p>
+<p>Stop any other Motor OS VM before starting the standard image; the launch scripts share a VM
+lock and network configuration. On the host, start from the Motor OS checkout:</p>
 <pre><code>cd vm_images/release
-./run-chv.sh</code></pre>
-<p>The terminal that runs <code>run-chv.sh</code> becomes the VM's console, with a
-<code>rush</code> prompt. You can type the commands below there. Or open an SSH session from
-a second host terminal, again starting from the Motor OS checkout:</p>
+./run-qemu.sh</code></pre>
+<p>QEMU is installed by <code>src/build-motor-os.sh</code>; if you installed Cloud Hypervisor
+(<code>cloud-hypervisor-static</code>) separately, <code>./run-chv.sh</code> works the same way.</p>
+<p>The terminal that runs <code>run-qemu.sh</code> (or <code>run-chv.sh</code>) becomes the VM's
+console, with a <code>rush</code> prompt. You can type the commands below there. Or open an SSH
+session from a second host terminal, again starting from the Motor OS checkout:</p>
 <pre><code>cd vm_images/release
 ./ssh-into-motor-os-vm.sh</code></pre>
 <p>Either shell works for every step, including pasting the files.</p>
@@ -420,15 +424,16 @@ a second host terminal, again starting from the Motor OS checkout:</p>
 <pre><code>cd /none/dev
 lorry new hello
 cd hello</code></pre>
-<p><code>/none/dev</code> is the development environment's writable workspace.
-<code>lorry new</code> writes <code>Cargo.toml</code>, <code>Cargo.lock</code>, and
-<code>src/main.rs</code>.</p>
+<p><code>/none/dev</code> is writable by both Interactive and None. On Motor OS, Lorry runs builds
+in a None child and requires workspaces to live under <code>/none</code> (with sources readable
+and the workspace writable by None). <code>lorry new</code> writes <code>Cargo.toml</code>,
+<code>Cargo.lock</code>, and <code>src/main.rs</code>.</p>
 
 <h2>The program</h2>
-<p>Paste each block below into the VM's shell. Each one is a here-document that writes one
-file. The code is the one from Hello Motor OS: the Rust Book's server, listening on
-<code>0.0.0.0:5542</code> instead of <code>127.0.0.1:7878</code>, so that the host can reach
-it.</p>
+<p>Paste each block below into the VM's shell. Each one is a here-document that writes one file.
+The code is the same as in <a href="hello.html">Hello Motor OS</a>&mdash;adapted from the Rust
+Book's server, listening on <code>0.0.0.0:5542</code> instead of <code>127.0.0.1:7878</code> so
+that the host can reach it.</p>
 <p><code>src/main.rs</code>:</p>
 <pre><code>cat &gt; src/main.rs &lt;&lt;'EOF'
 use hello::ThreadPool;
@@ -483,7 +488,7 @@ fn handle_connection(mut stream: TcpStream) {
     stream.flush().unwrap();
 }
 EOF</code></pre>
-<p><code>src/lib.rs</code>, exactly as in the Rust Book:</p>
+<p><code>src/lib.rs</code>, as in the Rust Book:</p>
 <pre><code>cat &gt; src/lib.rs &lt;&lt;'EOF'
 use std::{
     sync::{mpsc, Arc, Mutex},

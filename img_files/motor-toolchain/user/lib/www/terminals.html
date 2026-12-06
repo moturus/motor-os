@@ -406,7 +406,10 @@ pipes. Nothing in the kernel knows what a terminal is.</p>
 <ul>
   <li><strong>sys-tty</strong>, the serial console. It is a byte pump: the terminal a console
   program talks to is whatever is at the far end of the serial line, and sys-tty has no
-  opinion about its size.</li>
+  opinion about its size. It serializes stdout, stderr, and console-bound kernel records so
+  another stream is not inserted inside an incomplete ANSI sequence; after a 100 ms grace
+  period it may inject <code>CAN</code> and a line break to abort an incomplete sequence
+  before emitting waiting output (see <a href="diagnostics.html">Logs and diagnostics</a>).</li>
   <li><strong>russhd</strong>, for SSH sessions that requested a pty. Its size comes from the
   SSH client. A session without a pty request (<code>ssh host command</code>) is not a
   terminal: its stdout and stderr stay separate SSH streams and pass through untouched.</li>
@@ -421,8 +424,9 @@ end behaves like a terminal, and <code>is_terminal()</code> tells them whether i
 <h2>What <code>is_terminal()</code> means</h2>
 <p>Terminal status is immutable metadata on a descriptor, fixed when the descriptor is
 created. A provider marks the pipes it creates for a child by putting
-<code>MOTURUS_STDIO_IS_TERMINAL=true</code> in the child's spawn environment; the runtime
-consumes the key during spawn and it never becomes process state. Consequently:</p>
+<code>MOTURUS_STDIO_IS_TERMINAL=true</code> (value <code>true</code> or <code>TRUE</code>)
+in the child's spawn environment; the runtime consumes the key during spawn regardless of
+value and it never becomes process state. Consequently:</p>
 <ul>
   <li>stdin, stdout, and stderr are independent: <code>program &gt; file</code> has a
   terminal stdin and stderr but a non-terminal stdout, as on POSIX systems;</li>
@@ -433,10 +437,14 @@ consumes the key during spawn and it never becomes process state. Consequently:<
 <p>Motor OS reserves descriptor 3 as the terminal stream (<code>moto_rt::FD_TERMINAL</code>).
 It is present exactly when a process belongs to a terminal session but its stdin is not
 that terminal, for example the last stage of a pipeline, or <code>program &lt; file</code>.
-Keys and size reports arrive on it; it is read-only. The spawning runtime creates it
-automatically, so a full-screen program at the end of a pipeline still gets its keys.
-Background jobs do not get it, because Motor OS has no way to stop them from stealing
-input, and a spawner can suppress it with <code>MOTURUS_STDIO_NO_TERMINAL</code>.</p>
+Keys and size reports arrive on it; it is read-only, writes fail, and reads return EOF when
+the terminal provider goes away. When it is absent, fd 3 is unallocated and may be reused by
+the first ordinary open, so a program must probe it before opening or closing descriptors.
+The spawning runtime creates it automatically, so a full-screen program at the end of a
+pipeline still gets its keys. Detached children and background jobs do not get it, because
+Motor OS has no way to stop background jobs from stealing input, and a spawner can suppress
+it with <code>MOTURUS_STDIO_NO_TERMINAL=true</code> (value <code>true</code> or
+<code>TRUE</code>, also consumed on spawn).</p>
 
 <h2>Terminal size</h2>
 <p>On Linux the kernel stores a per-tty window size and delivers <code>SIGWINCH</code>
@@ -465,12 +473,13 @@ knows the size in advance: a full-screen program on the console paints its first
 <p>Most host terminals do not implement mode 2048, so a client tries three methods in
 order and falls back only while the better one goes unanswered: the subscription; the
 one-shot <code>CSI 18 t</code> question; and finally the cursor-position probe in the
-bottom-right corner. Polling backs off from 250 ms to ten seconds and then thirty, and a
-confirmed subscription silences polling entirely. russhd answers the sequences itself and
-swallows them, because a sequence passed through would be answered a second time by the
-user's own terminal with a different size. crossterm's Motor OS backend does all of this for
-every TUI program, turning a report into <code>Event::Resize</code>, so red, rush, and the
-rmux client need no Motor OS-specific code.</p>
+bottom-right corner. Escalation between methods runs on a 250 ms clock; once escalated,
+polling runs every ten seconds, backing off to thirty seconds after three unanswered probes
+and resetting on any answer. A confirmed subscription silences polling entirely. russhd
+answers the sequences itself and swallows them, because a sequence passed through would be
+answered a second time by the user's own terminal with a different size. crossterm's Motor OS
+backend does all of this for every TUI program, turning a report into
+<code>Event::Resize</code>, so red, rush, and the rmux client need no Motor OS-specific code.</p>
 
 <h2>Ctrl+C</h2>
 <p>Ctrl+C is terminal control, not terminal data. The provider that writes terminal
@@ -486,7 +495,9 @@ ordinary pipe or file stays an ordinary byte.</p>
   sequence. Applications normally use the <code>ctrlc</code> crate's
   <code>set_handler</code>, or crossterm's <code>enable_ctrl_c_events()</code>, which turns
   events into <kbd>Ctrl</kbd>+<kbd>C</kbd> key events; the two share the one handler, so a
-  program picks one.</li>
+  program picks one. In-tree programs that opt in are <code>rmux</code>, interactive
+  <code>rush</code>, interactive <code>sysbox less</code>, <code>sysbox top</code>, and the
+  <code>ssh</code> client; <code>red</code> uses the Default policy.</li>
   <li>While a shell is waiting for a foreground child, Ctrl+C is forwarded to that child:
   a Default child exits 130, a child with a handler is notified, and the shell itself is
   neither killed nor called back. Chains compose: SSH to rmux to a pane's rush to the
@@ -500,31 +511,33 @@ abandoned. Motor OS has no process groups, so foreground ownership is the relay 
 a group broadcast.</p>
 
 <h2>Stdio redirection</h2>
-<p>A child can be given a pipe, nothing, an inherited descriptor, or a real file. The last
-case has two implementations, and which one a program gets is decided by the shell:</p>
+<p>A child can be given a pipe, nothing, an inherited stream, or a real file. File-backed
+stdio has two VDSO transports (direct transfer and a streaming relay), while rush also keeps
+a userspace pipe-and-buffer pump for redirects shared across several commands:</p>
 <div class="table-wrap">
 <table>
-  <tr><th></th><th>Direct transfer</th><th>Relay</th></tr>
-  <tr><td>what the child gets</td><td>a real file descriptor of its own</td><td>a pipe</td></tr>
-  <tr><td>who owns the offset</td><td>the child, independently</td><td>the parent's live file</td></tr>
-  <tr><td>chosen when</td><td>a fresh redirect to a regular file on a single command</td><td>a file-backed stream is inherited, or shared by several commands</td></tr>
-  <tr><td>file identity visible to the child</td><td>yes</td><td>no</td></tr>
+  <tr><th></th><th>Direct transfer (VDSO)</th><th>Relay (VDSO)</th><th>Shell pump (rush)</th></tr>
+  <tr><td>what the child gets</td><td>a real file descriptor of its own</td><td>a pipe</td><td>a pipe</td></tr>
+  <tr><td>who owns the offset</td><td>the child, independently</td><td>the parent's live file</td><td>the shell, after buffering</td></tr>
+  <tr><td>chosen when</td><td>a positive file descriptor is passed (e.g. <code>cmd &gt; f</code>)</td><td>a file-backed stream is inherited by a descendant</td><td>compound commands, functions, pipelines, and builtins in rush</td></tr>
+  <tr><td>file identity visible</td><td>yes</td><td>no</td><td>no</td></tr>
+  <tr><td>64 MiB throughput / RAM</td><td>376 MiB/s, +2.3 MiB</td><td>524 MiB/s, +2.9 MiB</td><td>130 MiB/s, +203 MiB</td></tr>
 </table>
 </div>
 <p>The direct route exists because a program may need to know what its stdout is:
 ripgrep refuses to search the file it is writing, and with a pipe it cannot tell, so
 <code>rg alpha . &gt;&gt; results.txt</code> would find <code>alpha</code> in its own output.
-The relay exists because a snapshot of an offset is safe exactly once: sequential
+The VDSO relay exists because a snapshot of an offset is safe exactly once: sequential
 grandchildren inheriting a file must share one live offset or they would overwrite each
-other. In rush, <code>cmd &gt; f</code>, <code>cmd &gt; f &amp;</code>, and
-<code>cmd 1&gt; f 2&gt;&amp;1</code> use the direct route; compound commands, functions,
-pipelines, and builtins with a redirect use a pipe.</p>
+other. In rush, fresh redirects on a single external or background command
+(<code>cmd &gt; f</code>, <code>cmd &gt; f &amp;</code>, and
+<code>cmd 1&gt; f 2&gt;&amp;1</code>) use direct transfer; compound commands, functions,
+pipelines, and builtins with a redirect use rush's pipe-and-buffer shell pump.</p>
 <p><code>wait()</code> includes the completion of a child's file relays, so a shell cannot
 start the next command while the previous one's output is still in flight. When a parent
-with live relays exits, bytes a child was told were written are never dropped. Measured
-on a 64 MiB payload, the direct route ran at 376 MiB/s and the relay at 524 MiB/s with a
-few megabytes of memory each, against 130 MiB/s and 203 MiB for the old approach of
-capturing the child's output and writing the file afterwards.</p>
+with live relays exits, bytes a child was told were written are never dropped. Both VDSO
+file routes use payload-independent memory, unlike the shell pump whose peak tracks the
+captured output.</p>
 
 <h2>Security properties</h2>
 <p><code>is_terminal()</code> guarantees descriptor consistency, nothing more. It does not
@@ -534,7 +547,8 @@ ptys. Programs may use it to decide whether prompting, colors, or raw-mode editi
 practical; code that authorizes an operation must use an explicit policy.</p>
 
 <p>The full design, including the tests that check each rule, is
-<code>docs/tui.md</code> in the repository.</p>
+<a href="https://github.com/moturus/motor-os/blob/main/docs/tui.md"><code>docs/tui.md</code></a>
+in the repository.</p>
 <nav class="pager">
 <a class="pager-prev" href="wireguard.html"><span>Previous</span>WireGuard</a>
 <a class="pager-next" href="diagnostics.html"><span>Next</span>Logs and diagnostics</a>

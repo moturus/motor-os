@@ -62,27 +62,28 @@ destination = "/user/share/manual"
 mode = "rwxrw-r--"
 ```
 
-`git` accepts a local repository path, an HTTPS URL, or an SSH URL. Use
-`commit` with a full commit ID or `tag` with a tag name to pin the revision.
-Otherwise the packager uses the tip of `branch`, or the repository's `HEAD`
-if the branch is omitted. It resolves each revision once per repository per
-build. Add `path = "docs/guide"` to the source to select a file or subtree
-within that commit. Working-tree edits are excluded.
+`git` accepts a local repository path, an `https://` URL, or an `ssh://` URL
+(not SCP-style `user@host:path`). Use `commit` with a full commit ID or `tag`
+with a tag name to pin the revision. Otherwise the packager uses the tip of
+`branch`, or the repository's `HEAD` if the branch is omitted. It resolves each
+revision once per repository per build. Add `path = "docs/guide"` to the source
+to select a file or subtree within that commit. Working-tree edits are excluded.
 
-Modes have nine characters in System, Interactive, None order. Each triplet
-is one of `rwx`, `rw-`, `r-x`, `r--`, or `---`. None may receive at most
+Modes have nine characters in System, Interactive, None order. Each triplet is
+one of `rwx`, `rw-`, `r-x`, `r--`, or `---`. None may receive at most
 Interactive's permissions, and Interactive at most System's. When running as
 Interactive, the installer requires `rwx` for System on every file. A package
-may install into directories writable by None and may grant None write access
-to installed files. [Motor FS permissions](fs-permissions.md#permission-model)
+may install into directories writable by None and may grant None write access to
+installed files (see [Motor FS permissions](fs-permissions.md#permission-model)).
 
 ## Optional signing keys
 
-To start signing packages, generate one ML-DSA-65 keypair on the signing
-host with OpenSSL 3.5 or later. These Linux shell commands create a private
-directory and stop if it already exists. Keep the private key on the signer.
-The packager reads seed-only PKCS#8 DER, and the installer reads the public
-key as SubjectPublicKeyInfo DER. [OpenSSL ML-DSA key formats](https://docs.openssl.org/3.5/man7/EVP_PKEY-ML-DSA/)
+To start signing packages, generate one ML-DSA-65 keypair on the signing host
+with OpenSSL 3.5 or later. These Linux shell commands create a private directory
+and stop if it already exists. Keep the private key on the signer. The packager
+reads seed-only PKCS#8 DER, and the installer reads the public key as
+SubjectPublicKeyInfo DER (see
+[OpenSSL ML-DSA key formats](https://docs.openssl.org/3.5/man7/EVP_PKEY-ML-DSA/)).
 
 ```sh
 keydir="$HOME/.local/share/motor/packaging"
@@ -147,10 +148,10 @@ published files in place.
 
 ## Package format v1
 
-The outer zstd-compressed tar has one regular member, `payload.tar.zst`,
-and an optional `payload.sig`. The signature is the raw 3,309-byte pure
-ML-DSA-65 signature over the exact compressed payload, with an empty
-context. [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)
+The outer zstd-compressed tar has one regular member, `payload.tar.zst`, and an
+optional `payload.sig`. The signature is the raw 3,309-byte pure ML-DSA-65
+signature over the exact compressed payload, with an empty context (see
+[FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)).
 
 The first member inside `payload.tar.zst` is `package.toml`. It records
 `version = "1"`, one `[[files]]` entry with the final `destination` and

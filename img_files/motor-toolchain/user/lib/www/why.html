@@ -424,7 +424,7 @@ performance and efficiency.</p>
 <h2>What Motor OS does differently</h2>
 <ul>
   <li><strong>Only VirtIO.</strong> Motor OS runs inside a VM, so it needs drivers for VirtIO
-  block and network devices and nothing else. There is no device model to maintain.</li>
+  block, network, and vsock devices and nothing else. There is no device model to maintain.</li>
   <li><strong>A microkernel.</strong> The kernel manages memory, threads, and IPC, and never
   blocks. Drivers, the filesystem, and the network stack are one userspace process; a
   bug there cannot corrupt the kernel, and if that process dies the machine halts with a
@@ -436,10 +436,12 @@ performance and efficiency.</p>
   roles derived from it drive filesystem permissions. This removes whole classes of
   problems that a Unix-like system has to manage.</li>
   <li><strong>Configuration is part of the image.</strong> Services, networking, and
-  permissions are declared in a few files and in a declarative image policy, so an image
-  is reproducible and inspectable.</li>
-  <li><strong>Boot time matters.</strong> Motor OS boots in about 100 ms; boot-time work
-  is treated as a cost that needs justification.</li>
+  permissions are declared in a few files and in a declarative image policy, updates can use
+  signed packages (<code>packager</code>/<code>installer</code>), and native Rust builds use
+  Lorry's offline dependency approval, so an image is reproducible and inspectable.</li>
+  <li><strong>Boot time matters.</strong> Motor OS boots in tens of milliseconds (~15 ms on
+  Firecracker and ~35 ms on Cloud Hypervisor via PVH; ~110 ms on QEMU via MBR); boot-time
+  work is treated as a cost that needs justification.</li>
 </ul>
 <nav class="pager">
 <a class="pager-prev" href="what.html"><span>Previous</span>Overview</a>

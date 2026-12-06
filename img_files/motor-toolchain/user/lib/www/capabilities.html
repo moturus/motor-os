@@ -414,8 +414,8 @@ them, see <a href="processes.html">Processes and roles</a>.</p>
 <table>
   <tr><th>Capability</th><th>Bit</th><th>Mask</th><th>What it allows</th></tr>
   <tr><td><code>CAP_SYS</code></td><td>0</td><td><code>0x01</code></td><td>The System role: protection from being killed by ordinary userspace processes, and broad authority to grant capabilities to children.</td></tr>
-  <tr><td><code>CAP_IO_MANAGER</code></td><td>1</td><td><code>0x02</code></td><td>IO-manager operations: mapping device memory (MMIO) and the serial console. Held by sys-io.</td></tr>
-  <tr><td><code>CAP_SPAWN</code></td><td>2</td><td><code>0x04</code></td><td>Creating processes. The kernel checks it when a child address space is created.</td></tr>
+  <tr><td><code>CAP_IO_MANAGER</code></td><td>1</td><td><code>0x02</code></td><td>IO-manager operations: mapping device memory (MMIO), accessing the serial console, and submitting raw kernel log records to strobe. Held by sys-io and sys-tty.</td></tr>
+  <tr><td><code>CAP_SPAWN</code></td><td>2</td><td><code>0x04</code></td><td>Creating processes. Checked by sys-io on delegated spawns (<code>CMD_SPAWN</code>) and by the kernel in <code>Process::new_child</code> and direct <code>address_space:</code> creation.</td></tr>
   <tr><td><code>CAP_LOG</code></td><td>3</td><td><code>0x08</code></td><td>Writing records to the kernel log and to strobe, the logging service.</td></tr>
   <tr><td><code>CAP_SHUTDOWN</code></td><td>4</td><td><code>0x10</code></td><td>Shutting the system down.</td></tr>
   <tr><td><code>CAP_SPAWN_DETACHED</code></td><td>5</td><td><code>0x20</code></td><td>Creating detached children, which outlive their parent.</td></tr>
@@ -430,7 +430,9 @@ them, see <a href="processes.html">Processes and roles</a>.</p>
   <li><code>CAP_SYS</code> does not imply the other bits. A System process still needs
   <code>CAP_SPAWN</code> to create a child, <code>CAP_SHUTDOWN</code> to shut down,
   <code>CAP_NET</code> to use the network, and <code>CAP_FS_WRITE</code> to change files.
-  Its broader authority applies only to granting capabilities, below.</li>
+  Its broader authority over other bits applies to granting capabilities at spawn, with the
+  <code>CAP_VSOCK</code>, <code>CAP_NET</code>, and <code>CAP_FS_WRITE</code> exceptions
+  below.</li>
   <li><code>CAP_LOG</code> does not open <code>/system/logs</code>. Reading log files is a
   matter of filesystem permissions; <code>CAP_LOG</code> only allows sending records. A
   panic message or a backtrace goes to the process's stderr and needs no capability.</li>
@@ -533,16 +535,20 @@ no capability.</p>
 
 <h2 id="filesystem-writes">Filesystem writes</h2>
 <p>Without <code>CAP_FS_WRITE</code>, a process still connects to the filesystem and can
-stat, read, and list what its role allows. Every other request fails with
-<code>PermissionDenied</code>, and the connection stays usable. That includes creating,
-writing, resizing, copying into, deleting, moving, and changing permissions of entries,
-flushing the filesystem, and every file-lock operation, unlock included. Denying locks is
-a provisional policy. The runtime refuses opens with write, append, create, or truncate
-intent early, even of an existing file, but sys-io enforces the rule for any client that
-bypasses the runtime.</p>
+run read commands allowed by its role (stat, read, metadata, and directory listing), plus
+<code>CMD_GET_MOUNTS</code> and <code>CMD_SPAWN</code> (the latter gated by
+<code>CAP_SPAWN</code>). Every other known request fails with <code>PermissionDenied</code>
+(<code>NotAllowed</code>), and the connection stays usable. That includes creating, writing,
+resizing, copying into, deleting, moving, and changing permissions of entries, flushing the
+filesystem, and every file-lock operation, unlock included. Denying locks is a provisional
+policy. The runtime refuses opens with write, append, create, or truncate intent early, even
+of an existing file, but sys-io enforces the rule for any client that bypasses the
+runtime.</p>
 <p><code>CAP_FS_WRITE</code> never overrides filesystem permissions: a change needs both
-the capability and the role's permission. Without the capability, <code>flush</code> on a
-read-only file does nothing, and flushing a writable file is refused.</p>
+the capability and the role's permission. Without the capability, <code>Write::flush</code>
+on a read-only <code>File</code> is a no-op, and flushing a writable file is refused;
+processes with <code>CAP_FS_WRITE</code> retain the native global filesystem flush,
+including through read-only handles.</p>
 <p>The checks follow the process that talks to sys-io:</p>
 <ul>
   <li>A file handed to a child as a standard stream with <code>Stdio::from(file)</code> is
@@ -567,18 +573,20 @@ let can_spawn = caps &amp; moto_sys::caps::CAP_SPAWN != 0;</code></pre>
 <code>SysObj::get_pid(handle)</code> its PID. Both answers come from the kernel, so they
 cannot be forged; servers should authorize with them, as sys-io, strobe, and the DNS
 resolver do.</p>
-<p>From the shell, <code>caps PID</code> prints a process's mask in hex and by name, and
-<code>caps</code> alone prints the shell's own:</p>
+<p>Process statistics expose the derived role as <code>process_role</code> (displayed by
+<code>ps</code>; <code>top</code> does not show roles), and <code>ProcessInfoV2</code>
+(version 2 of the process list query) also carries the full capability mask. From the shell,
+<code>caps PID</code> prints a process's mask in hex and by name, and <code>caps</code> alone
+prints the shell's own:</p>
 <pre><code>$ caps
 PID 10: capabilities: 0x3ec = CAP_SPAWN | CAP_LOG | CAP_SPAWN_DETACHED | CAP_INTERACTIVE | CAP_VSOCK | CAP_NET | CAP_FS_WRITE
 $ MOTOR_OS_CAPS=0x204 caps
 PID 13: capabilities: 0x204 = CAP_SPAWN | CAP_FS_WRITE</code></pre>
 <p>Without a PID, <code>caps</code> reports its parent process. Rush runs the
-<code>/user/bin/caps</code> wrapper script in its own process, so the parent is the shell;
-with a mask, it is the restricted rush started for the script. <code>ps</code> and
-<code>top</code> show only the derived role. Process statistics, including
-<code>caps</code>, are for observation, not authorization: a PID can be reused between a
-listing and its use.</p>
+<code>/user/bin/caps</code> wrapper script in-process (in the shell's own process), so the
+parent is the shell; with a mask, rush starts a restricted shell for the script, so that
+shell is the parent. Process statistics, including <code>caps</code>, are for observation,
+not authorization: a PID can be reused between a listing and its use.</p>
 
 <h2 id="named-ipc-services">Named IPC services</h2>
 <p>A server registers a service name by creating a listener for it, usually through
@@ -589,22 +597,25 @@ listing and its use.</p>
   and loses it when it closes the last one or exits. A running <code>LocalServer</code>
   never gives its name up: when memory runs low it keeps serving its open connections
   and retries adding listeners every 100 ms.</li>
-  <li>While the owner is alive, another process cannot register the name. Once the owner
-  has exited, another process can take it.</li>
+  <li>While the owner is alive, another process cannot register the name (its attempt fails
+  with <code>E_INVALID_ARGUMENT</code>). Once the owner has exited, another process can take
+  the name over, even if handles to the old endpoints are still open.</li>
 </ul>
 <p>Only the <code>sys-io</code> name is reserved. Any other name belongs to whoever
 registers it first, so a name alone does not prove who the server is. Check both ends
-through the connection: a server checks each client's mask before serving it, and a client
-that sends anything sensitive checks the server's mask first. Never trust a mask or a PID
-that the other side sends as data.</p>
+through the connection: a server checks each client's mask with
+<code>SysObj::get_capabilities(handle)</code> before serving it, and a client that sends
+anything sensitive checks the server's mask the same way using
+<code>ClientConnection::handle()</code> (with <code>SysObj::get_pid(handle)</code> for the
+server's PID). Never trust a mask or a PID that the other side sends as data.</p>
 
 <h2 id="rush">Capabilities in rush</h2>
 <p>An Interactive shell's commands are Interactive by the default rule. A System console
 shell explicitly grants <code>CAP_SYS</code> to the ordinary commands it runs, because the
 default rule never passes System on. Programs listed by name under
 <code>spawn-detached</code> in <code>/user/cfg/rush.toml</code> (the image lists
-<code>rmux</code>) also get <code>CAP_SPAWN_DETACHED</code>, so they can leave a server
-running after the session ends.</p>
+<code>rmux</code> and <code>wg-tool</code>) also get <code>CAP_SPAWN_DETACHED</code>, so
+they can leave a server running after the session ends.</p>
 <p>Rush's default prompt shows the shell's role: red for System, amber for Interactive,
 and light green for None. The color comes from the shell's own mask, so
 <code>MOTOR_OS_CAPS=0x204 sh</code> in an SSH session starts a shell with a green
@@ -639,10 +650,12 @@ same way.</p>
 <code>wait</code>, <code>unset</code>, <code>trap</code>, <code>if</code>, loops, and
 other compounds are all refused with status 126. A refusal is an ordinary failure: without
 <code>set -e</code>, a script continues past a refused <code>exit</code>, and a refused
-<code>wait</code> does not wait. So prefer a command assignment. Rush's emulated
-subshells do not isolate exported variables; use a separate shell process when an export
-must not affect the caller. Bare assignments without redirections are ordinary shell
-setup.</p>
+<code>wait</code> does not wait. In-process commands in <code>EXIT</code> traps are subject
+to the same rule. So prefer a command assignment. Rush's emulated subshells do not isolate
+exported variables; use a separate shell process when an export must not affect the caller.
+An assignment before <code>exec</code> is temporary even when rush emulates that invocation
+inside a background job or command substitution. Bare assignments without redirections are
+ordinary shell setup.</p>
 <p>Refusal happens when rush reaches the command; it does not scan a script in advance.
 Command-line expansions, and the redirections of a permitted child launch, still run
 with the calling shell's authority: with <code>MOTOR_OS_CAPS=0x44 prog &gt; out</code>,
@@ -665,9 +678,12 @@ On Motor OS the rmux client and server therefore meet over a
 kernel for the other's mask.</p>
 <ul>
   <li><strong>The server's mask.</strong> The server is spawned with the default mask of
-  the process that starts it. Its service name is that mask in hex:
-  <code>rmux/&lt;mask&gt;</code>, or <code>rmux/&lt;mask&gt;/&lt;TMPDIR&gt;</code> when
-  <code>TMPDIR</code> is set.</li>
+  the process that starts it. Its service name is <code>rmux/&lt;mask&gt;/&lt;TMPDIR&gt;</code>
+  whenever <code>TMPDIR</code> is set and non-empty (with <code>%</code>, <code>;</code>,
+  <code>&amp;</code>, <code>:</code>, and <code>=</code> percent-escaped), or
+  <code>rmux/&lt;mask&gt;</code> when <code>TMPDIR</code> is unset or empty. Because
+  <code>rt.vdso</code> sets <code>TMPDIR</code> by default on spawned processes (for example,
+  <code>/user/tmp</code>), ordinary sessions use the <code>/&lt;TMPDIR&gt;</code> form.</li>
   <li><strong>Finding a server.</strong> A client computes the mask its own server would
   get, <code>default_child_capabilities(own mask)</code>, and looks up that name. Before it
   sends anything, it checks that the server holding the name has exactly that mask, so a
@@ -696,7 +712,7 @@ kernel for the other's mask.</p>
 <div class="table-wrap">
 <table>
   <tr><th>Launched as</th><th>Client mask</th><th>Server and pane mask</th></tr>
-  <tr><td><code>rmux</code> from an SSH shell</td><td><code>0x3e4</code></td><td><code>0x3c4</code> (Interactive)</td></tr>
+  <tr><td><code>rmux</code> from an SSH shell</td><td><code>0x3ec</code></td><td><code>0x3c4</code> (Interactive)</td></tr>
   <tr><td><code>rmux attach</code> typed in one of that server's panes</td><td><code>0x3c4</code></td><td><code>0x3c4</code>, the same server</td></tr>
   <tr><td><code>MOTOR_OS_CAPS=0x2ec rmux</code> (no <code>CAP_NET</code>)</td><td><code>0x2ec</code></td><td><code>0x2c4</code>, a separate server</td></tr>
   <tr><td><code>MOTOR_OS_CAPS=0x3a4 rmux</code> (None role)</td><td><code>0x3a4</code></td><td><code>0x384</code>, a separate None-role server</td></tr>
@@ -710,12 +726,14 @@ different server. The design is in <code>src/bin/rmux/details.md</code>, section
 
 <h2 id="configured">Masks in the shipped image</h2>
 <p><code>/system/cfg/sys-init.cfg</code> starts each service with an explicit mask, and
-services get only what they need. russhd runs with <code>0x3fc</code>, and each
-authenticated SSH shell gets the Interactive part of it, <code>0x3ec</code>. The DNS
-resolver runs with <code>0x108</code> (<code>CAP_LOG | CAP_NET</code>), so it has the
-network but cannot write files; strobe has the reverse. These launch chains pass
-<code>CAP_NET</code> and <code>CAP_FS_WRITE</code> on only where they hold them. How a
-session gets its role is described under
+services get only what they need. russhd runs with <code>0x3fc</code> (decimal 1020), and
+each authenticated SSH shell gets the Interactive part of it, <code>0x3ec</code>. The DNS
+resolver runs with <code>0x148</code> (decimal 328 = <code>CAP_LOG | CAP_INTERACTIVE |
+CAP_NET</code>), so it runs as Interactive to read <code>/system/tmp/sys-io/dhcp.toml</code>
+and has the network without <code>CAP_FS_WRITE</code>; strobe runs as System
+(<code>0x209</code> = <code>CAP_SYS | CAP_LOG | CAP_FS_WRITE</code>) with the reverse.
+These launch chains pass <code>CAP_NET</code> and <code>CAP_FS_WRITE</code> on only where
+they hold them. How a session gets its role is described under
 <a href="processes.html#how-a-session-gets-its-role">Processes and roles</a>.</p>
 <nav class="pager">
 <a class="pager-prev" href="processes.html"><span>Previous</span>Processes and roles</a>

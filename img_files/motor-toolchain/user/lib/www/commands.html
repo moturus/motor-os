@@ -398,70 +398,92 @@ a.card h3 { color: var(--accent); }
 <div class="eyebrow">Userspace</div>
 <h1>Commands</h1>
 <p class="lead">Motor OS boots into <a href="rush.html">rush</a>, a POSIX-style shell.
-<code>PATH</code> is <code>/user/bin</code>, plus <code>/user/bin/dev</code> on
-the development environment. <code>ls /user/bin</code> lists what is
+<code>PATH</code> is <code>/user/bin</code>, plus <code>/user/bin/dev</code> after
+installing the native toolchain archive. <code>ls /user/bin</code> lists what is
 installed.</p>
 
 <h2>sysbox</h2>
 <p>Most everyday commands are calls into <code>/user/bin/sysbox</code>, which was inspired
-by <code>busybox</code> in Linux.
-Motor OS has no symbolic links, so each command is a two-line rush script of the
-same name in <code>/user/bin</code> that forwards to sysbox; <code>sysbox help</code> lists
-them.</p>
+by <code>busybox</code> in Linux. Motor OS has no symbolic links, so each command is a
+small rush script of the same name in <code>/user/bin</code> that forwards to sysbox;
+<code>sysbox help</code> lists them. All sysbox wrappers below ship on the base image
+except <code>timeout</code>, which ships on the standard image.</p>
 <div class="table-wrap">
 <table>
   <tr><th>Command</th><th>What it does</th></tr>
   <tr><td><code>cat</code>, <code>less</code>, <code>wc</code></td><td>Print, page, and count files. <code>less</code> is a full pager built on the crossterm port.</td></tr>
   <tr><td><code>head [-n [-]NUM | -c [-]NUM] [-q | -v] [-z] [FILE]...</code></td><td>The first 10 lines of each file, or the first NUM lines or bytes; a leading <code>-</code> on NUM prints all but the last NUM. With several files, each gets a <code>==&gt; NAME &lt;==</code> header. Options follow GNU <code>head</code>.</td></tr>
   <tr><td><code>tail [-f] [-n [+]NUM | -c [+]NUM] [-q | -v] [-z] [FILE]...</code></td><td>The last 10 lines of each file, or the last NUM lines or bytes. A leading <code>+</code> on NUM starts at line or byte NUM instead. With <code>-f</code> or <code>--follow</code>, checks each open regular file once a second and prints appended bytes. Follows the original file across a rename and reads from the start if it sees the file shrink below its read position.</td></tr>
-  <tr><td><code>diff [-u | -U NUM | -c | -C NUM] [-q] [-s] [-r] [-N] [-i] [-b] [-w] FILE1 FILE2</code></td><td>Compare files, or directories, line by line. Output formats, messages, exit status (0 same, 1 different, 2 trouble), and the hunks themselves follow GNU <code>diff</code>. Side-by-side and ed output, <code>-B</code>, <code>-I</code>, and <code>-x</code> are not supported.</td></tr>
+  <tr><td><code>diff [-u | -U NUM | -c | -C NUM] [-q] [-s] [-r] [-N] [-i] [-b] [-w] [-a] [-d] [--label LABEL]... FILE1 FILE2</code></td><td>Compare files or directories line by line. Output formats, messages, exit status (0 same, 1 different, 2 trouble), and hunks follow GNU <code>diff</code>. Side-by-side and ed output, <code>-B</code>, <code>-I</code>, and <code>-x</code> are not supported.</td></tr>
   <tr><td><code>sort [-nhrufsc] [-k KEY] [-t BYTE] [-o FILE] [FILE]...</code></td><td>Sort byte lines by whole lines or field/byte ranges; exact numeric and human-size comparisons, reverse, unique, ASCII case folding, stable ties, order checking, and output files. Local key modifiers override global ordering flags; keys can skip leading blanks, compare numbers or human sizes, fold ASCII case, or reverse their order.</td></tr>
   <tr><td><code>uniq [-cdui] [INPUT [OUTPUT]]</code></td><td>Group consecutive equal byte lines, preserving the first spelling; count groups, keep repeated or single groups, or ignore ASCII case. Streams input; sort first to group nonadjacent duplicates.</td></tr>
-  <tr><td><code>cut (-b LIST | -c LIST | -f LIST) [-d BYTE] [-s] [--complement] [FILE]...</code></td><td>Select one-based byte positions or ranges; -c counts bytes in the C locale. Overlaps appear once in input order; --complement selects other positions. -f selects fields separated by TAB or -d; -s suppresses undelimited lines.</td></tr>
-  <tr><td><code>tr [-dsc] SET1 [SET2]</code></td><td>Stream bytes, translating, deleting or squeezing, optionally complementing the first set. Supports aligned ASCII case-class translation and two-set deletion/squeezing. Supports byte ranges, backslash/octal escapes and C-locale POSIX classes.</td></tr>
-  <tr><td><code>echo [-neE] [ARG]...</code></td><td>Print arguments with optional newline suppression and byte escapes. Select sysbox echo or /user/bin/echo explicitly; Rush keeps its built-in echo.</td></tr>
-  <tr><td><code>xargs [-0rt] [-d BYTE] [-n COUNT] [-I MARKER] [COMMAND [ARG]...]</code></td><td>Run a command directly with bounded batches of UTF-8 arguments. Default input handles quotes and backslashes; -0/-d are literal, -n limits arguments per batch and -r skips empty input. -I replaces markers using one input record per invocation; -t traces a quoted command display. With no command it runs sysbox echo.</td></tr>
+  <tr><td><code>cut (-b LIST | -c LIST | -f LIST) [-d BYTE] [-s] [--complement] [FILE]...</code></td><td>Select one-based byte positions or ranges; <code>-c</code> counts bytes in the C locale. Overlaps appear once in input order; <code>--complement</code> selects other positions. <code>-f</code> selects fields separated by TAB or <code>-d</code>; <code>-s</code> suppresses undelimited lines.</td></tr>
+  <tr><td><code>tr [-dsc] SET1 [SET2]</code></td><td>Stream bytes, translating, deleting or squeezing, optionally complementing the first set. Supports aligned ASCII case-class translation, two-set deletion/squeezing, byte ranges, backslash/octal escapes, and C-locale POSIX classes.</td></tr>
+  <tr><td><code>echo [-neE] [ARG]...</code></td><td>Print arguments with optional newline suppression and byte escapes. Select <code>sysbox echo</code> or <code>/user/bin/echo</code> explicitly; rush keeps its built-in <code>echo</code>.</td></tr>
+  <tr><td><code>xargs [-0rt] [-d BYTE] [-n COUNT] [-I MARKER] [COMMAND [ARG]...]</code></td><td>Run a command directly with bounded batches of UTF-8 arguments. Default input handles quotes and backslashes; <code>-0</code>/<code>-d</code> are literal, <code>-n</code> limits arguments per batch, and <code>-r</code> skips empty input. <code>-I</code> replaces markers using one input record per invocation; <code>-t</code> traces a quoted command display. With no command it runs <code>sysbox echo</code>.</td></tr>
   <tr><td><code>ls</code>, <code>find</code></td><td>List and search directories.</td></tr>
-  <tr><td><code>cp</code>, <code>mv</code>, <code>rm</code>, <code>mkdir</code>, <code>rmdir</code></td><td>Copy (preserving permissions), move, and delete files and directories. A denied operation fails with a nonzero status.</td></tr>
-  <tr><td><code>chmod [-r] MODE PATH...</code></td><td>Set permissions (see <a href="filesystem.html">Filesystem</a>). MODE is nine characters in System, Interactive, None order, such as <code>rwxr-xr--</code>, or a change such as <code>n+w</code>: one or more of the roles <code>s</code>, <code>i</code> and <code>n</code>, then <code>+</code>, <code>-</code> or <code>=</code>, then zero or more of <code>r</code>, <code>w</code> and <code>x</code>. Removing <code>r</code> also removes <code>w</code> and <code>x</code>, and a permission removed from a role is also removed from the roles below it. A change that would leave <code>w</code> or <code>x</code> without <code>r</code>, or give a role more than the role above it, fails instead of granting anything else. <code>-r</code> also changes everything inside each directory, including mounted filesystems. A directory change that removes permissions is made after the directory's contents, any other one before them, so a caller can narrow or restore its own <code>w</code> on a whole tree. An entry that cannot be changed is reported, the others are still changed, and the exit status is 1.</td></tr>
-  <tr><td><code>ps</code>, <code>pstat</code>, <code>top</code>, <code>free</code>, <code>uptime</code>, <code>stats</code></td><td>Processes (with role markers <code>*</code> System and <code>+</code> Interactive), CPU usage, memory, and any metric (see <a href="diagnostics.html">Logs and diagnostics</a>).</td></tr>
+  <tr><td><code>cp</code>, <code>mv</code>, <code>rm</code>, <code>mkdir [-p]</code>, <code>rmdir</code></td><td>Copy (preserving permissions), move, create, and delete files and directories. <code>mkdir -p</code> / <code>--parents</code> creates missing parents and accepts existing directories. A denied operation fails with a nonzero status.</td></tr>
+  <tr><td><code>chmod [-r] MODE PATH...</code></td><td>Set permissions in System, Interactive, None order (e.g. <code>rwxr-xr--</code> or symbolic <code>s</code>/<code>i</code>/<code>n</code> with <code>+</code>/<code>-</code>/<code>=</code> and <code>r</code>/<code>w</code>/<code>x</code>). Dropping <code>r</code> drops <code>w</code>/<code>x</code> and cascades down roles; non-monotonic changes fail. <code>-r</code> recurses including mounts (removing permissions after children, adding before so callers can narrow/restore own trees); partial failures report each error and exit 1. See <a href="filesystem.html">Filesystem</a>.</td></tr>
+  <tr><td><code>ps</code>, <code>pstat</code>, <code>top</code>, <code>free</code>, <code>uptime</code>, <code>stats</code></td><td>Processes (with role markers <code>*</code> System and <code>+</code> Interactive), CPU usage, memory, and metrics (see <a href="diagnostics.html">Logs and diagnostics</a>).</td></tr>
+  <tr><td><code>kill PID</code></td><td>Terminate a process directly by PID (Motor OS has no POSIX signals).</td></tr>
   <tr><td><code>caps [PID]</code></td><td>A process's capability mask in hex and by name; without a PID, the shell's own mask (see <a href="capabilities.html#checking">Capabilities</a>).</td></tr>
+  <tr><td><code>nproc</code></td><td>Print the number of CPUs.</td></tr>
+  <tr><td><code>which [-a] COMMAND...</code></td><td>Locate executable commands in <code>PATH</code>.</td></tr>
   <tr><td><code>findmnt</code>, <code>df</code></td><td>Mounted filesystems by mount ID: target, source (<code>virtio1p2</code> for an MBR slot, <code>virtio1</code> for a whole device, <code>-</code> for memfs), type, state (<code>rw</code>, <code>ro</code>, or <code>quarantined</code>), and sampled usage, capacity, and entries (see <a href="filesystem.html#mounts">Filesystem</a>).</td></tr>
   <tr><td><code>ss</code></td><td>TCP sockets known to sys-io.</td></tr>
   <tr><td><code>ping [-c COUNT] [-i SECONDS] [-W SECONDS] [-s BYTES] DESTINATION</code></td><td>ICMP echo to an IPv4 or IPv6 address, <code>localhost</code>, or a DNS name.</td></tr>
   <tr><td><code>date</code>, <code>time</code>, <code>sleep</code></td><td>The current time, timing a command, and pausing.</td></tr>
+  <tr><td><code>timeout [OPTION]... DURATION COMMAND [ARG]...</code></td><td>Standard image: run a command and kill the direct child after <code>DURATION</code> (<code>s</code>/<code>m</code>/<code>h</code>/<code>d</code>). Supports <code>-k</code>, <code>-p</code>, <code>-s</code> (<code>TERM</code>, <code>KILL</code>, <code>0</code>), and <code>-v</code>; <code>TERM</code> and <code>KILL</code> both kill outright.</td></tr>
   <tr><td><code>printenv</code></td><td>The environment.</td></tr>
   <tr><td><code>loop</code></td><td>Run a command repeatedly.</td></tr>
 </table>
 </div>
-<p>A few names in <code>/user/bin</code> are scripts without a sysbox applet behind
-them: <code>uname</code> (prints "Motor OS"),
-<code>sh</code> (forwards to rush, so C library <code>system()</code> and
-<code>popen()</code> work), and <code>exit</code> (so that <code>ssh host exit 5</code>,
-which looks for an executable, works). <code>kill</code>, <code>cd</code>,
-<code>history</code>, <code>clear</code>, and the other shell builtins are part of rush.
-<code>rg</code> is ripgrep, a real binary, on the standard image.</p>
+<p>A few base-image names in <code>/user/bin</code> are scripts without a sysbox applet
+behind them: <code>uname</code> (prints "Motor OS"), <code>sh</code> (forwards to rush,
+so C library <code>system()</code> and <code>popen()</code> work), <code>exit</code> (so
+that <code>ssh host exit 5</code>, which looks for an executable, works), and
+<code>run-as-none</code> (runs a command in the None role with
+<code>MOTOR_OS_CAPS=0x324</code>). <code>cd</code>, <code>history</code>,
+<code>clear</code>, and the other shell builtins are part of rush; on Motor OS,
+<code>kill</code> is the external sysbox applet listed above.</p>
 
 <h2>Programs</h2>
 <div class="table-wrap">
 <table>
-  <tr><th>Program</th><th>Where</th><th>What it is</th></tr>
-  <tr><td><a href="rush.html">rush</a></td><td><code>/user/bin</code></td><td>The shell, on the console and over SSH.</td></tr>
-  <tr><td><a href="rmux.html">rmux</a></td><td><code>/user/bin</code></td><td>A tmux-like terminal multiplexer with detachable sessions.</td></tr>
-  <tr><td><a href="editors.html">red</a></td><td><code>/user/bin</code></td><td>A vi-like editor with syntax highlighting.</td></tr>
-  <tr><td><a href="editors.html">kibim</a></td><td><code>/user/bin</code></td><td>A small kilo-style editor; standard image.</td></tr>
-  <tr><td>httpd</td><td><code>/user/bin</code></td><td>A small static-file HTTP server with optional TLS: <code>httpd -a ADDR:PORT -d DIR [--ssl-cert PEM --ssl-key PEM]</code>.</td></tr>
-  <tr><td>httpd-axum</td><td><code>/user/bin</code></td><td>The same job on axum, tower-http, and Tokio, with TLS through rustls. Serves this website.</td></tr>
-  <tr><td><a href="#ssh-client">ssh, scp, sftp, ssh-keygen, ssh-copy-id</a></td><td><code>/user/bin</code></td><td>SSH shells and commands, SFTP file transfers, key generation and installation; see the client reference below.</td></tr>
-  <tr><td>russhd</td><td><code>/system/services</code></td><td>The SSH server; started by sys-init (see <a href="running.html">Running Motor OS</a>).</td></tr>
-  <tr><td>curl</td><td><code>/user/bin</code></td><td>Development tools: a small curl-compatible HTTPS client written in Rust, used by Lorry to fetch crates and by gix for Git transfers.</td></tr>
-  <tr><td>gix</td><td><code>/user/bin/dev</code></td><td>Development tools: a small Git client with <code>init</code>, <code>clone</code> and <code>fetch</code> over HTTPS or SSH, <code>status</code>, <code>log</code>, <code>diff</code>, <code>apply</code>, <code>add</code>, <code>unstage</code>, <code>restore</code>, <code>commit</code>, <code>branch</code>, <code>tag</code>, <code>remote</code>, <code>switch</code>, <code>checkout</code>, <code>merge</code>, <code>recover</code>, and <code>push</code> of one branch or tag over SSH. See the <a href="gix.html">gix</a> page.</td></tr>
-  <tr><td>lua</td><td><code>/user/bin/dev</code></td><td>Development tools: Lua 5.4, built natively against the C library.</td></tr>
-  <tr><td>sed</td><td><code>/user/bin/dev</code></td><td>Development tools: the stream editor, uutils sed (GNU-compatible, in Rust). <code>sed -i</code> edits a file in place: the file keeps its permissions, and so must be writable.</td></tr>
+  <tr><th>Program</th><th>Where</th><th>Package</th><th>What it is</th></tr>
+  <tr><td><a href="rush.html">rush</a></td><td><code>/user/bin</code></td><td>Base</td><td>The shell, on the console and over SSH.</td></tr>
+  <tr><td><a href="rmux.html">rmux</a></td><td><code>/user/bin</code></td><td>Base</td><td>A tmux-like terminal multiplexer with detachable sessions.</td></tr>
+  <tr><td><a href="editors.html">red</a></td><td><code>/user/bin</code></td><td>Base</td><td>A vi-like editor with syntax highlighting.</td></tr>
+  <tr><td>russhd</td><td><code>/system/services</code></td><td>Base</td><td>The SSH server; started by sys-init (see <a href="running.html">Running Motor OS</a>).</td></tr>
+  <tr><td><a href="editors.html">kibim</a></td><td><code>/user/bin</code></td><td>Standard</td><td>A small kilo-style editor.</td></tr>
+  <tr><td>curl</td><td><code>/user/bin</code></td><td>Standard</td><td>A small curl-compatible HTTPS client written in Rust, used by Lorry to fetch crates and by gix for Git transfers.</td></tr>
+  <tr><td><a href="#ssh-client">ssh, scp, sftp, ssh-keygen, ssh-copy-id</a></td><td><code>/user/bin</code></td><td>Standard</td><td>SSH shells and commands, SFTP file transfers, key generation and installation; see the client reference below.</td></tr>
+  <tr><td>httpd</td><td><code>/user/bin</code></td><td>Standard</td><td>A small static-file HTTP server with optional TLS: <code>httpd -a ADDR:PORT -d DIR [--ssl-cert PEM --ssl-key PEM]</code>.</td></tr>
+  <tr><td>httpd-axum</td><td><code>/user/bin</code></td><td>Standard</td><td>The same job on axum, tower-http, and Tokio, with TLS through rustls. Serves this website.</td></tr>
+  <tr><td>rg</td><td><code>/user/bin</code></td><td>Standard</td><td>ripgrep.</td></tr>
+  <tr><td>tar, zstd</td><td><code>/user/bin</code></td><td>Standard</td><td>Archive and Zstandard compression utilities.</td></tr>
+  <tr><td>tree</td><td><code>/user/bin</code></td><td>Standard</td><td>Directory tree listing script.</td></tr>
+  <tr><td><a href="wireguard.html">wg, wg-tool</a></td><td><code>/user/bin</code></td><td>Standard</td><td>WireGuard tunnel daemon and management CLI.</td></tr>
+  <tr><td><a href="packaging.html">installer</a></td><td><code>/user/bin</code></td><td>Standard</td><td>Motor OS package installer.</td></tr>
+  <tr><td><a href="dns.html">dns-resolver</a></td><td><code>/system/services</code></td><td>Standard</td><td>Native DNS resolver service (Interactive role; serves IPC and <code>127.0.0.1:53</code>).</td></tr>
+  <tr><td><a href="gix.html">gix</a></td><td><code>/user/bin/dev</code></td><td>Toolchain</td><td>A small Git client with <code>init</code>, <code>clone</code> and <code>fetch</code> over HTTPS or SSH, <code>pull</code> (merge or <code>--rebase</code>), <code>status</code>, <code>log</code>, <code>diff</code>, <code>apply</code>, <code>add</code>, <code>unstage</code>, <code>restore</code>, <code>commit</code>, <code>branch</code>, <code>tag</code>, <code>remote</code>, <code>switch</code>, <code>checkout</code>, <code>merge</code>, <code>rebase</code> (<code>--continue</code>/<code>--skip</code>/<code>--abort</code>), <code>recover</code>, and <code>push</code> of one branch or tag over HTTPS or SSH.</td></tr>
+  <tr><td><a href="jujutsu.html">jj</a></td><td><code>/user/bin/dev</code></td><td>Toolchain</td><td>Jujutsu version control client.</td></tr>
+  <tr><td><a href="lorry.html">lorry</a></td><td><code>/user/bin/dev</code></td><td>Toolchain</td><td>Offline, policy-driven Rust package manager and build driver.</td></tr>
+  <tr><td><a href="packaging.html">packager</a></td><td><code>/user/bin/dev</code></td><td>Toolchain</td><td>Motor OS package builder.</td></tr>
+  <tr><td><a href="editors.html">hx</a></td><td><code>/user/bin/dev</code></td><td>Toolchain</td><td>Helix editor with native rust-analyzer and rustfmt.</td></tr>
+  <tr><td><a href="diagnostics.html">mdbg</a></td><td><code>/user/bin/dev</code></td><td>Toolchain</td><td>Process stack dumper (<code>mdbg print-stacks PID</code>).</td></tr>
+  <tr><td>lua</td><td><code>/user/bin/dev</code></td><td>Toolchain</td><td>Lua 5.4, built natively against the C library.</td></tr>
+  <tr><td><a href="quickjs.html">qjs, qjsc</a></td><td><code>/user/bin/dev</code></td><td>Toolchain</td><td>QuickJS-NG JavaScript interpreter and compiler.</td></tr>
+  <tr><td>sed</td><td><code>/user/bin/dev</code></td><td>Toolchain</td><td>GNU-compatible stream editor (uutils sed). <code>sed -i</code> edits in place, keeping permissions so the file must be writable.</td></tr>
+  <tr><td><a href="wasm.html">javy, wasmi, wasmtime, wasmtime-rt</a></td><td><code>/user/bin/dev</code></td><td>Toolchain</td><td>WebAssembly compilers and runtimes.</td></tr>
 </table>
 </div>
-<p>The toolchain archive adds gix, Lorry, mdbg, and the native compilers;
-see <a href="devtools.html">Development tools</a>. Tests stay in their Cargo repositories.</p>
+<p>The native toolchain archive installs onto the standard image and also adds the C, C++,
+and Rust compiler launchers (<code>cc</code>, <code>c++</code>, <code>ar</code>,
+<code>rustc</code>, <code>rustfmt</code>, <code>clippy-driver</code>,
+<code>rust-analyzer</code>), <code>rlc</code>, <code>www</code>, and the host imager under
+<code>/user/lib/imager/</code>; see <a href="devtools.html">Development tools</a>. Tests
+stay in their Cargo repositories.</p>
 
 <h2 id="ssh-client">SSH clients</h2>
 
@@ -754,13 +776,15 @@ locations, as normalized absolute paths:</p>
 
 <pre><code>version = 2
 listen_on = '0.0.0.0:2222'
-path = '/user/bin'
+allow_tcp_forwarding = true
+gateway_ports = false
 host_key = '...OpenSSH private key...'
 users_file = '/user/cfg/russhd/users.toml'
 authorized_keys_dir = '/user/cfg/ssh'</code></pre>
 
 <p>Version 1 configurations, <code>[users]</code> sections, and unknown fields are rejected:
-this file holds no login credentials.</p>
+this file holds no login credentials (<code>PATH</code> is set in
+<code>/user/cfg/profile</code>).</p>
 
 <h3 id="host-configuration-and-jump-hosts">Host configuration and jump hosts</h3>
 
@@ -846,15 +870,19 @@ a missing file explicitly selected with <code>-F</code> is an error.</p>
 <table>
   <tr><th>File</th><th>Used by</th></tr>
   <tr><td><code>/system/cfg/sys-init.cfg</code></td><td>sys-init: the console program and role, strobe, and the services with their capability masks.</td></tr>
+  <tr><td><code>/system/cfg/sys-fs.toml</code></td><td>sys-io: boot mounts, including memfs tmp directories and extra Motor FS mounts (see <a href="filesystem.html#mounts">Filesystem</a>).</td></tr>
   <tr><td><code>/system/cfg/sys-net.toml</code></td><td>sys-io: network devices, addresses, routes, DNS servers, and limits.</td></tr>
-  <tr><td><code>/user/cfg/sshd.toml</code></td><td>russhd: listen address, host key, and where the credentials below are.</td></tr>
+  <tr><td><code>/system/cfg/sys-tty.cfg</code></td><td>sys-tty: kernel-log routing (<code>kernel-log:strobe</code> by default) and the console shell command.</td></tr>
+  <tr><td><code>/user/cfg/sshd.toml</code></td><td>russhd: listen address, forwarding flags, host key, and credential paths.</td></tr>
   <tr><td><code>/user/cfg/russhd/users.toml</code>, <code>/user/cfg/ssh/authorized_keys.NAME</code></td><td>russhd: login names, password verifiers, and each name's public keys; see <a href="#log-in-to-a-motor-os-server">Log in to a Motor OS server</a>.</td></tr>
   <tr><td><code>/user/cfg/ssh/config</code>, <code>id_ed25519</code>, <code>known_hosts</code></td><td>SSH clients: host configuration, default private identity, and trusted server keys; see <a href="#ssh-client">SSH clients</a>.</td></tr>
-  <tr><td><code>/system/cfg/sys-tty.cfg</code></td><td>The console's shell command.</td></tr>
   <tr><td><code>/user/cfg/profile</code></td><td>The login profile, read by the console's shell and each SSH session's; it sets <code>PATH</code>.</td></tr>
+  <tr><td><code>/user/cfg/rush.toml</code></td><td>rush: <code>spawn-detached</code> allowlist (ships <code>["rmux", "wg-tool"]</code>).</td></tr>
   <tr><td><code>/system/cfg/libc/hosts</code></td><td>Local names for the DNS resolver and C library. Without <code>resolv.conf</code>, mlibc uses the DNS service at <code>127.0.0.1:53</code>.</td></tr>
   <tr><td><code>/system/tmp/sys-io/dhcp.toml</code></td><td>sys-io's current DHCP leases and active interface names; read by the Interactive DNS service.</td></tr>
-  <tr><td><code>/user/cfg/red.toml</code>, <code>rmux.toml</code>, <code>kibim/</code>, <code>lorry.toml</code></td><td>Per-program settings, all optional.</td></tr>
+  <tr><td><code>/user/cfg/red.toml</code>, <code>rmux.toml</code>, <code>kibim/</code></td><td>Optional per-program editor and multiplexer settings (<code>rmux.toml.example</code> and <code>kibim/config.ini.example</code> ship as templates).</td></tr>
+  <tr><td><code>/user/cfg/gix.config</code></td><td>gix: user identity and Git client settings (toolchain; see <a href="gix.html">gix</a>).</td></tr>
+  <tr><td><code>/user/cfg/helix/languages.toml</code>, <code>/user/cfg/cargo/config.toml</code>, <code>/user/cfg/lorry.toml</code>, <code>/none/cfg/lorry.toml</code></td><td>Installed by the native toolchain archive for Helix, C/C++ build scripts, and Lorry (Interactive and None roles).</td></tr>
 </table>
 </div>
 <nav class="pager">

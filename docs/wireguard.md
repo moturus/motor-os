@@ -225,13 +225,11 @@ stack and all application sockets. `wg` sends encrypted packets using
 ordinary UDP through sys-io's physical network.
 
 | Component             | Responsibility                                                           |
-|-----------------------|--------------------------------------------------------------------------|
-| sys-io                | Application socket protocol, TCP/UDP/ICMP, interface routes and sources, |
-|                       | socket admission, physical NICs and outer UDP delivery                   |
-| Packet-device adapter | Device registration, bounded packet transfer, notifications and removal  |
-| `wg`                  | Config and keys, peer ownership, WireGuard authentication/encryption,    |
-|                       | endpoint learning, outer UDP sockets and timers                          |
-| Applications          | Existing socket APIs and the existing sys-io connection pool             |
+| --------------------- | ------------------------------------------------------------------------ |
+| `sys-io`              | Socket protocol, TCP/UDP/ICMP, routes, admission, NICs, outer UDP        |
+| Packet-device adapter | Device registration, bounded packet transfer, notifications, and removal |
+| `wg`                  | Config, keys, peer ownership, crypto, endpoint learning, UDP, and timers |
+| Applications          | Existing socket APIs and the existing `sys-io` connection pool           |
 
 ```text
 +-------------------------+
@@ -268,17 +266,16 @@ fail independently while keeping one socket server. Applications retain
 their existing socket APIs and sys-io connection pool; `wg` exchanges IP
 packets and does not run another TCP/IP stack.
 
-V1 supports IPv4/IPv6 IP packets, one device per registration channel and
-MTU 1420 for WireGuard. Multiple devices, such as `wg0` and `wg1`, may be
-registered concurrently and unregistered independently, within the device
-quota. This is an IP device, not an Ethernet/TAP device.
-V1 includes Motor OS's `ping`: ICMPv4/ICMPv6 Echo Request/Reply through the
-tunnel, both guest-initiated probes and policy-controlled replies to peers
-that ping a local tunnel address.
-Inter-interface forwarding, bridging, automatic transport failover,
-persistent devices, live configuration reload and a persistent kill switch
-are outside v1. `wg` is started by the user; automatic boot startup is not
-provided.
+WireGuard supports IPv4/IPv6 IP packets, one device per registration channel,
+and MTU 1420. Multiple devices, such as `wg0` and `wg1`, may be registered
+concurrently and unregistered independently, within the device quota. This is
+an IP device, not an Ethernet/TAP device. Motor OS's `ping` works over tunnels
+for both ICMPv4 and ICMPv6 Echo Request/Reply (guest-initiated probes and
+policy-controlled replies to peers that ping a local tunnel address).
+Inter-interface forwarding, bridging, automatic transport failover, persistent
+devices, live configuration reload, a persistent kill switch, and automatic
+boot startup are not currently supported; `wg` is started explicitly by the
+user.
 
 Device lifecycle follows its provider: a device is added when `wg` registers
 and removed when `wg` unregisters or exits. Routes and addresses come and go,
@@ -292,8 +289,7 @@ released.
   builds them and their C/assembly sources.
 * Configs with inline keys default to `/user/cfg/wireguard/`; explicit paths
   elsewhere are supported. The binaries ship as `/user/bin/wg` and
-  `/user/bin/wg-tool`.
-* `wg` is started by the user; starting it at boot is out of scope.
+  `/user/bin/wg-tool` on the standard image.
 * The boringtun fork supplies the clock fallback and verified-packet entry
   point described below; its protocol and crypto implementation are unchanged.
 
@@ -352,13 +348,12 @@ channel if it abandons an in-progress registration.
 
 Packet transfer uses the existing
 [io_channel and IoPage machinery](../src/sys/lib/moto-sdk/src/ipc/io_channel.rs).
-Each message describes one complete IP packet and its length. V1 packets
-fit in one shared page, with a page-sized maximum registered MTU and
-the IPv6 minimum MTU where applicable. Socket-level MTU handling stays in
-the netstack: fragment where supported or report the applicable send error.
-IPC neither transfers packets larger than the registered MTU nor fragments
-them.
-WireGuard's fixed 1420-byte MTU is not a path-MTU guarantee.
+Each message describes one complete IP packet and its length. Packets fit in
+one shared page, with a page-sized maximum registered MTU and the IPv6 minimum
+MTU where applicable. Socket-level MTU handling stays in the netstack: fragment
+where supported or report the applicable send error. IPC neither transfers
+packets larger than the registered MTU nor fragments them. WireGuard's fixed
+1420-byte MTU is not a path-MTU guarantee.
 
 * Outbound: sys-io emits an IP packet into the device's bounded TX queue.
   The IPC adapter transfers it to `wg`, which selects a peer, encrypts it
@@ -497,18 +492,17 @@ waiting senders and receivers to observe the error. Subsequent sends and
 receives fail. This notification is part of the native SDK/socket protocol,
 not a new moto-rt/stdlib API or a general network-change subscription.
 
-V1 uses stable configured physical addresses. Address loss/replacement
+`wg` uses stable configured physical addresses. Address loss or replacement
 invalidates the affected transport binding through that notification and
-discards queued output using the old source. `wg` treats this as fatal,
-closes its registration channel and outer sockets, and exits. sys-io retires
-the device without making process exit wait for slow application clients.
-Restart `wg` to bind the new address.
-There is no automatic rebinding or NIC failover. Peer silence or temporary
-transport unreachability does not invalidate the binding or withdraw tunnel
-routes while registration remains alive. Peer endpoint roaming still works
-within the available outer address families.
+discards queued output using the old source. `wg` treats this as fatal, closes
+its registration channel and outer sockets, and exits. `sys-io` retires the
+device without making process exit wait for slow application clients. Restart
+`wg` to bind the new address. There is no automatic rebinding or NIC failover.
+Peer silence or temporary transport unreachability does not invalidate the
+binding or withdraw tunnel routes while registration remains alive. Peer
+endpoint roaming still works within the available outer address families.
 
-## Ping / ICMP echo (v1)
+## Ping / ICMP echo
 
 Motor OS's `ping` keeps its existing `IcmpEchoClient` connection to sys-io.
 The `NetCmd::IcmpEcho` handler selects the packet device and an inner source
@@ -599,8 +593,8 @@ separate workspace/lockfile.
 [The workspace manifest](../src/sys/Cargo.toml) patches `ring` to the Motor OS
 port that [russhd's manifest](../src/bin/russhd/Cargo.toml) also uses, next to
 its `parking_lot` and `parking_lot_core` patches. The Makefile builds `ring`'s
-C/assembly sources with the selected Motor OS toolchain's `motor-clang` and
-`ar`.
+C/assembly sources with `motor-clang` from the Motor sysroot
+(`$(MOTOR_SYSROOT)/bin/motor-clang`) and the host `ar` on `PATH`.
 
 ### Peer ownership, dispatch and roaming
 
@@ -663,8 +657,8 @@ Reusable 2048-byte crypto buffers hold handshakes, MTU-sized data and
 padding. Oversized or truncated outer datagrams are rejected before library
 calls, as are inner packets over the 1420-byte tunnel MTU. boringtun always
 receives a sufficiently sized output buffer. Outer UDP uses the physical
-stack's existing fragmentation/PMTU handling. Tunnel PMTU propagation is
-outside v1.
+stack's existing fragmentation/PMTU handling; tunnel PMTU propagation is not
+supported.
 
 If the SDK cannot accept an outer send yet, `wg` retains at most one
 additional ciphertext datagram per device and registers its send waker. Plaintext TX
@@ -700,7 +694,7 @@ per enabled outer family. At least one is required; duplicate families and
 nonphysical addresses are rejected. `listen_port` is an explicit nonzero
 `u16` port.
 Endpoint addresses are numeric unicast socket addresses with nonzero ports;
-DNS endpoint resolution is outside v1. Their families must have a configured
+DNS endpoint resolution is not supported. Their families must have a configured
 physical transport. The bound physical device provides link-local IPv6 scope;
 explicit scope IDs are rejected rather than silently discarded. An omitted
 endpoint permits responder-only operation. Keepalive absent or zero means
@@ -711,27 +705,27 @@ routes and peer ownership. Each allowed-IP family requires a local tunnel
 address. Local CIDRs retain their host addresses; allowed prefixes are
 normalized to network addresses. Nested prefixes use longest-prefix
 ownership. Unknown fields, malformed keys/CIDRs, duplicate peer public keys,
-duplicate exact prefix owners, missing identity fields, unsupported families
-and local address/device-name conflicts are rejected. Port reservations use
-the ordinary physical UDP admission rules; conflicts fail before activation.
+duplicate exact prefix owners, missing identity fields, unsupported families,
+and local address/device-name conflicts are rejected. Port reservations use the
+ordinary physical UDP admission rules; conflicts fail before activation.
 
-Each file read is bounded at 64 KiB, and each process allows at most 16 peers,
-16 local addresses and 128 allowed prefixes before allocating peer runtime
-state. Peer limits account for their internal queues; sys-io's device quota
-is separate from these process-local crypto limits. The config is validated
-and resources reserved before activation. Failures close any opened outer
-sockets and registration channel, releasing their reservations. The private key and
+The per-process limits listed in
+[Routing and troubleshooting](#routing-and-troubleshooting) (64 KiB file size,
+16 peers, 16 local addresses, 128 allowed prefixes) are enforced before
+allocating peer runtime state; `sys-io`'s 4-device quota is separate. Config
+validation and resource reservation complete before activation, and failures
+close any opened outer sockets and registration channel. The private key and
 any PSK-bearing TOML are secrets.
 
-`wg-tool` creates files with `rwxrw----` and directories with `rwxrwx---`.
-All Interactive processes share this access; None has none. `wg` checks the
-actual entry's permissions and rejects None-readable configs and None-writable
-ancestry before reading secret bytes by that same entry ID. This applies to
-every config, including those without a PSK. `wg` does not change permissions.
-Errors are sanitized; they never include keys, packet contents or TOML
-excerpts containing secrets. Displayed paths escape control characters.
-sys-io has no WireGuard-specific loader or crypto state, although it remains
-the filesystem service through which config bytes are read.
+With the permissions described in
+[Create a configuration and add peers](#create-a-configuration-and-add-peers),
+`wg` checks the actual entry's permissions and rejects None-readable configs
+and None-writable ancestry before reading secret bytes by that same entry ID.
+This applies to every config, including those without a PSK. `wg` does not
+change permissions. Errors are sanitized; they never include keys, packet
+contents, or TOML excerpts containing secrets, and displayed paths escape
+control characters. `sys-io` has no WireGuard-specific loader or crypto state,
+although it remains the filesystem service through which config bytes are read.
 
 The writer creates staging files with their final permissions before writing
 any secret bytes. It writes and flushes a private staging file in the destination
@@ -815,8 +809,11 @@ for inspection with `status`. See [`launch.rs`](../src/sys/tools/wg/src/launch.r
 
 ## Validation
 
-The cross runner builds native test binaries, then runs
-with a hermetic local host peer. With the repository's VM test networking
+`src/tests/full-test.sh` builds the images and native test binaries (`systest`,
+`wg-self-test`, etc.) via `make`, then invokes `src/tests/cross-test.sh`, which
+builds the host `wg-peer`, uploads the prebuilt test binaries, and runs against
+a hermetic local host peer (running `cross-test.sh` directly also builds the
+needed targets via `make`). With the repository's VM test networking
 configured, run either build mode from the repository root:
 
 ```sh
@@ -825,31 +822,32 @@ src/tests/full-test.sh --release
 ```
 
 This exercises configuration creation and edits, native permissions and
-capabilities, discovery and malformed IPC, startup/stop failure paths,
-detached lifetime, and IPv4/IPv6 traffic with the independent upstream peer.
-The cross runner's System-console phase covers System-role
-rejection, including a System caller that also has `CAP_INTERACTIVE`.
+capabilities, discovery and malformed IPC, startup/stop failure paths, detached
+lifetime, and IPv4/IPv6 traffic with the independent upstream peer. The
+System-console phase (run by both `cross-test.sh` and `core-test.sh`) covers
+System-role rejection (`wg-self-test system`), including a System caller that
+also has `CAP_INTERACTIVE`.
 
-Host parser, prompt, editor, redacted-protocol and interoperability tests run
+Host parser, prompt, editor, redacted-protocol, and interoperability tests run
 with `cargo test --manifest-path src/sys/tools/wg/Cargo.toml --locked`; add
-`--release` for the release build. These checks and the native discovery
-API tests are reached through `src/tests/full-test.sh` in the selected build
-mode. WireGuard uses Cargo on Linux and Lorry on Motor; Linux `cdylib`
-support in Lorry is outside the image-layout migration. WireGuard tests use
-local peers and do not require Internet access.
-When changing forwarding or statistics publication, run the
-[WireGuard benchmark](testing.md#cross-testsh).
+`--release` for the release build. These checks and the native discovery API
+tests are reached through `src/tests/full-test.sh` in the selected build mode.
+WireGuard tests run with Cargo on Linux and with Lorry on Motor OS (Lorry does
+not build Linux `cdylib` targets). WireGuard tests use local peers and do not
+require Internet access. When changing forwarding or statistics publication,
+run the [WireGuard benchmark](testing.md#cross-testsh)
+(`src/tests/cross-test.sh --benchmark wireguard`).
 
 ## Tradeoffs and reuse
 
-This keeps WireGuard failures outside sys-io while retaining one socket
-implementation and its admission policies. It adds packet IPC, device
-lifecycle and routing work; it does not eliminate sys-io TCP/IP processing.
-V1 copies packet data into shared pages and sends one packet per IPC message.
-Batching is a possible profiling follow-up.
+This keeps WireGuard failures outside `sys-io` while retaining one socket
+implementation and its admission policies. It adds packet IPC, device lifecycle,
+and routing work; it does not eliminate `sys-io` TCP/IP processing. WireGuard
+currently copies packet data into shared pages and sends one packet per IPC
+message; batching is a possible profiling follow-up.
 
 The same IP-device contract could support other VPN/mesh transports, a host
 link over vsock, controlled loss/delay/reordering test links, or packet
-inspection/shaping for traffic deliberately routed through the device.
-These are future consumers, not additional v1 implementations. Ethernet
-bridging would require a separate extension.
+inspection/shaping for traffic deliberately routed through the device. These
+are possible future consumers, not current implementations. Ethernet bridging
+would require a separate extension.

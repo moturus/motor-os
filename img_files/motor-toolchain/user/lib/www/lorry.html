@@ -403,7 +403,7 @@ package's <code>Cargo.toml</code> and <code>Cargo.lock</code> as they are, and a
 byte-identical binaries. Builds are always offline, and Lorry never invokes Cargo. On
 Motor OS, dependencies come only from Lorry's own repositories: each one was fetched once,
 checked, shown to a person, and recorded. Lorry runs on Linux and on Motor OS. On Motor
-OS it is the Rust build driver, because the development environment has no Cargo.</p>
+OS it is the Rust build driver, because Motor OS has no Cargo.</p>
 
 <h2>Cargo compatibility</h2>
 <p>A Lorry project is a Cargo project. Nothing about the package changes, and Cargo can
@@ -423,11 +423,11 @@ still build it:</p>
   <code>target/lorry</code>.</li>
   <li><code>--message-format json</code> writes Cargo's JSON messages, and
   <code>lorry metadata</code> writes Cargo's metadata format, so tools such as
-  rust-analyzer work with Lorry. Helix on the development environment uses this.</li>
+  rust-analyzer work with Lorry. Helix on Motor OS uses this.</li>
   <li>A clean release build is required to be byte-identical whichever tool builds it:
   Cargo on Linux, Lorry on Linux, or Lorry natively on Motor OS. Lorry's test suite
   checks this, and compares Lorry's dependency resolution against Cargo's.</li>
-  <li>A configured <code>cargo-compat-version</code> (1.99 on the development environment) says
+  <li>A configured <code>cargo-compat-version</code> (1.99 in the native toolchain) says
   which Cargo's behavior Lorry follows.</li>
   <li>Lorry reads the parts of Cargo's configuration that shape a build: the default
   target, rustflags, the target directory, the job count, and per-target linkers and
@@ -443,16 +443,18 @@ model</a>. Anything outside it is rejected with a clear error, not approximated.
 <ul>
   <li><strong>Lorry repositories, with admission.</strong> <code>lorry vendor</code> fetches
   and checks each package, asks for approval, and records the result. Builds then use
-  only those verified sources. This is the only mode on Motor OS, and the rest of this
-  page describes it.</li>
-  <li><strong>Cargo's cache.</strong> On Linux, by default, Lorry reads the sources that
-  Cargo has already downloaded below <code>~/.cargo/registry</code>, and trusts them as
-  Cargo does: there is no admission, and build scripts and procedural macros need no
-  grants. On first use, Lorry checks each archive against its extracted source and
-  <code>Cargo.lock</code>. Lorry never fetches into or repairs Cargo's cache. If the
-  cache lacks a package, Lorry falls back to its own repositories.
-  <code>--no-use-cargo-registry</code>, or <code>use-cargo-registry = false</code> in
-  your <code>lorry.toml</code>, turns this mode off.</li>
+  only those verified sources. Because Motor OS has no Cargo or Cargo cache, this is the
+  mode used in practice on Motor OS, and the rest of this page describes it.</li>
+  <li><strong>Cargo's cache.</strong> By default, when
+  <code>CARGO_HOME/registry/{src,cache}</code> exists (default <code>~/.cargo</code> on Linux,
+  <code>/user/cfg/cargo</code> on Motor OS), Lorry reads the sources that Cargo has already
+  downloaded and trusts them as Cargo does: there is no admission, and build scripts and
+  procedural macros need no grants. On first use, Lorry checks each archive against its
+  extracted source and <code>Cargo.lock</code>. Lorry never fetches into or repairs Cargo's
+  cache. If there is no Cargo cache (as on Motor OS) or it lacks a package, Lorry falls back
+  to its own repositories. <code>--no-use-cargo-registry</code>, or
+  <code>use-cargo-registry = false</code> in your <code>lorry.toml</code>, turns this mode
+  off.</li>
 </ul>
 <p>Git dependencies come from Lorry's verified snapshots. Lorry copies internal
 file and directory links and fetches direct HTTPS submodules at the commits
@@ -477,9 +479,9 @@ environments where that is not acceptable:</p>
   it. The result is a review document that can be read, diffed, and checked into version
   control, and a record that later builds verify.</li>
   <li><strong>Code that runs at build time needs a grant.</strong> A build script or a
-  procedural macro runs only for a package named in the policy at an exact version and
-  checksum. Build scripts run in a sandbox on Linux; procedural macros run in a separate
-  process on Motor OS.</li>
+  procedural macro runs only for a package allowed by a policy rule, an approved review, or
+  <code>--accept-all</code>. Build scripts run in a sandbox on Linux; procedural macros run
+  in a separate process on Motor OS.</li>
   <li><strong>Fetching is locked down.</strong> HTTPS only, through a small curl-compatible
   client run without a shell, with proxies and credentials stripped, no redirects unless
   the site is on your list, and Git served by an embedded client rather than a
@@ -490,8 +492,7 @@ environments where that is not acceptable:</p>
   implement is refused explicitly, never approximated, so a build cannot quietly do
   something the reviewer did not see.</li>
   <li><strong>The same tool everywhere.</strong> Lorry runs on Linux and natively on Motor
-  OS, and a clean release build of a package is required to be byte-identical whichever
-  of the three builds it: Cargo on Linux, Lorry on Linux, or Lorry on Motor OS.</li>
+  OS, keeping clean release builds byte-identical across Cargo and Lorry.</li>
 </ul>
 <p>Lorry does not replace reading the code you depend on; it makes sure that nothing
 enters a build without having been seen, and nothing runs during a build without having
@@ -530,8 +531,10 @@ As None it removes only the None cache. These cache locations are fixed.</p>
   <tr><td><code>--lorry-messages</code></td><td>Lorry's own errors as JSON lines on stderr, for tools and agents.</td></tr>
   <tr><td><code>--keep-going</code>, <code>--no-fail-fast</code></td><td>Keep building after a compile error; keep testing after a failed test.</td></tr>
   <tr><td><code>--bundle</code></td><td>Package the test harnesses and the binary into one self-extracting executable for the target, to run on another machine.</td></tr>
+  <tr><td><code>--locked</code>, <code>--offline</code>, <code>--frozen</code></td><td>For <code>vendor</code> and <code>fetch</code>, require an unchanged <code>Cargo.lock</code>, disallow network access, or both; accepted as no-ops on already-offline commands.</td></tr>
+  <tr><td><code>--max-packages N</code></td><td>Override this run's outside-package limit, subject to system constraints.</td></tr>
   <tr><td><code>--strict-validation</code></td><td>Rehash every source, tool, cache entry, and artifact before reusing it.</td></tr>
-  <tr><td><code>--use-cargo-registry</code>, <code>--no-use-cargo-registry</code></td><td>Require Cargo's cache, or use only Lorry repositories (Linux).</td></tr>
+  <tr><td><code>--use-cargo-registry</code>, <code>--no-use-cargo-registry</code></td><td>Require Cargo's cache, or use only Lorry repositories.</td></tr>
   <tr><td><code>-q</code>, <code>-v</code>, <code>--color</code></td><td>Output control.</td></tr>
 </table>
 </div>
@@ -549,7 +552,7 @@ operational failures exit 101; an interrupted run exits 130.</p>
   <tr><td><code>/user/cfg/lorry.toml</code></td><td>Your Lorry configuration: the Cargo compatibility version (1.99), policy limits, and the reviewed grants for build scripts and procedural macros. Rules for one workspace go in its <code>[workspaces."/path"]</code> table. The curl program and CA bundle have built-in defaults.</td></tr>
   <tr><td><code>/user/cfg/cargo/config.toml</code></td><td>Shared Cargo configuration for both roles, including ordinary Motor C/C++ defaults. An explicit <code>CARGO_HOME</code> selects another directory.</td></tr>
   <tr><td><code>/user/cfg/lorry-workspaces/</code></td><td>Lorry's record of your decisions for each workspace: <code>vendor --accept-all</code>, the review you approved, and the build-time code and repository Cargo files you approved. Delete a file to forget them.</td></tr>
-  <tr><td><code>/user/dev/lorry/vendor</code></td><td>The user repository: content-addressed, immutable objects under <code>objects/crates-io/sha256/</code>, a <code>.staging</code> area, and a <code>repository.toml</code>. Ships empty.</td></tr>
+  <tr><td><code>/user/dev/lorry/vendor</code></td><td>The user repository: content-addressed, immutable objects under <code>objects/crates-io/sha256/</code>, a <code>.staging</code> area, and a <code>repository.toml</code>. Created on first write.</td></tr>
   <tr><td><code>/none/dev/lorry/cache</code></td><td>Compiled dependency units shared between projects, source views, and saved answers from rustc. Builds read this cache before the user cache.</td></tr>
   <tr><td><code>/user/dev/lorry/cache</code></td><td>Saved answers from Interactive acquisition's rustc queries, and any preinstalled compiled entries. Builds read but never write this cache.</td></tr>
   <tr><td><code>/user/cfg/lorry-redirect-sites.toml</code></td><td>The list of sites whose HTTP redirects have been allowed or denied.</td></tr>
@@ -562,14 +565,16 @@ operational failures exit 101; an interrupted run exits 130.</p>
 <p>Configuration files are merged in order: your file, then the workspace root's own
 <code>lorry.toml</code>. Every file declares <code>config-version = 1</code>, and an unknown
 key is an error. A project's own file grants nothing, because a cloned repository
-controls it: it may set only the Cargo compatibility version, vendor targets, and which
-dependency forms to keep. Policy, tools, and paths come from your file. On Linux your file
+controls it: it may set only the Cargo compatibility version, vendor targets, and the
+<code>repositories.keep-artifacts</code> and <code>repositories.keep-sources</code> retention
+flags. Policy, tools, and paths come from your file. On Linux your file
 is <code>$HOME/.config/lorry/lorry.toml</code> and the cache is <code>$HOME/.cache/lorry</code>.
-Repositories are <code>local</code>, <code>none</code>, and <code>user</code>, searched
-in that order. <code>prefer-user-vendored-sources = true</code> swaps the last two with
-fallback; on Motor both roles read this setting from <code>/user/cfg/lorry.toml</code>.
-Vendoring writes to the local repository if configured, otherwise to the caller's role
-repository on Motor or the user repository on Linux.</p>
+On Motor OS, workspaces must live under <code>/none</code>, with sources readable and the
+workspace writable by None. Repositories are <code>local</code>, <code>none</code>, and
+<code>user</code>, searched in that order. <code>prefer-user-vendored-sources = true</code> swaps
+the last two with fallback; on Motor both roles read this setting from
+<code>/user/cfg/lorry.toml</code>. Vendoring writes to the local repository if configured,
+otherwise to the caller's role repository on Motor or the user repository on Linux.</p>
 
 <h2>Vendoring and admission</h2>
 <p><code>lorry vendor</code> resolves the whole workspace from <code>Cargo.toml</code> and
@@ -579,8 +584,8 @@ for one approval, showing each new package's exact version, checksum, license, s
 whether it has a build script or is a procedural macro, and the dependency edges it adds.
 The review also lists build scripts and procedural macros that no rule grants, and
 repository <code>.cargo</code> files that set a linker, a runner, or other risky options;
-one "yes" approves exactly what it shows, and Lorry records it for this workspace.
-<code>--accept-all</code> approves after all checks have passed, and Lorry remembers it:
+one "yes" approves exactly what it shows, and Lorry records it for this workspace.</p>
+<p><code>--accept-all</code> approves after all checks have passed, and Lorry remembers it:
 the workspace's build-time code then runs as it does with Cargo. It cannot bypass an
 integrity failure, a policy denial, or the redirect list. A fresh clone's committed
 admission record counts only after you approve its review with one <code>lorry vendor</code>.
@@ -616,13 +621,16 @@ an editor; building needs a review.</p>
 
 <h3>Policy</h3>
 <p>The policy in your <code>lorry.toml</code> decides what may be admitted. It has a default
-action, optional path roots, limits, and per-package rules. On the development environment the
-limits are: at most 384 packages from outside the workspace, 16 MiB per package archive
+action, optional path roots, limits, and per-package rules. In the shipped Motor OS configuration
+the limits are: at most 384 packages from outside the workspace, 16 MiB per package archive
 and 128 MiB or 20,000 files extracted, 256 MiB per transaction and 1 GiB extracted, and
 300 seconds and 8 MiB of output per build script. Dependency depth is not limited unless
-configured. A rule names the package, its exact version, its source, and its checksum.
-Rules, an approved review, or <code>--accept-all</code> are the only ways to grant the two
-things that run code at build time:</p>
+configured. A rule may match by package name, version requirement, source
+(<code>crates.io</code>, <code>git</code>, or <code>path</code>), and digest
+(<code>checksum</code> for crates.io or <code>source-tree-sha256</code> for Git); workspace member
+path rules omit <code>version</code> and <code>checksum</code>. Rules, an approved review, or
+<code>--accept-all</code> are the only ways to grant the two things that run code at build
+time:</p>
 <pre><code>[policy.rules.serde_derive-1_0_229]
 action = "allow"
 name = "serde_derive"
@@ -640,18 +648,18 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 allow-build-script = true</code></pre>
 <p><code>allow-build-script</code> and <code>allow-proc-macro</code> are independent grants,
 required even when the default action is <code>allow</code>. A workspace member's own build
-script needs a rule with <code>source = "path"</code> that names the member. A build script
-that needs a C compiler or an archiver finds it through <code>PATH</code> or the caller's
-compiler variables, such as <code>CC</code>, <code>CFLAGS</code>, and <code>AR</code>.
-The image supplies <code>cc</code>, <code>c++</code>, and <code>ar</code> in
-<code>/user/bin/dev</code>, which is on <code>PATH</code>.
-Shared C/C++ target flags and the C++ standard
-library are ordinary <code>[env]</code> defaults in
+script needs a rule with <code>source = "path"</code> that names the member. Interactive's
+<code>/user/cfg/lorry.toml</code> ships grants for the common crates that the in-tree programs
+need (serde and its derive macro, libc, proc-macro2, quote, rustls, thiserror, and others);
+None's <code>/none/cfg/lorry.toml</code> ships limits only.</p>
+<p>A build script that needs a C compiler or an archiver finds it through <code>PATH</code> or
+the caller's compiler variables, such as <code>CC</code>, <code>CFLAGS</code>, and
+<code>AR</code>. The native toolchain archive supplies <code>cc</code>, <code>c++</code>, and
+<code>ar</code> in <code>/user/bin/dev</code>, which is on <code>PATH</code>. Shared C/C++ target
+flags and the C++ standard library are ordinary <code>[env]</code> defaults in
 <code>/user/cfg/cargo/config.toml</code>. Both roles use that Cargo home unless
-<code>CARGO_HOME</code> selects another; caller values and workspace configuration
-can override the defaults. The development environment ships grants for the common crates that the
-in-tree programs need (serde and its derive macro, libc, proc-macro2, quote, rustls,
-thiserror, and others).</p>
+<code>CARGO_HOME</code> selects another; caller values and workspace configuration can override
+the defaults.</p>
 
 <h2>Building</h2>
 <ul>
@@ -688,12 +696,13 @@ thiserror, and others).</p>
   inside the script's <code>OUT_DIR</code>.</li>
   <li><strong>Check and Clippy.</strong> <code>lorry check</code> compiles to metadata
   without linking. <code>lorry clippy</code> uses the <code>clippy-driver</code> next to
-  rustc, which the development environment ships. <code>check --compile-time-deps</code> runs only
+  rustc, which the native toolchain installs. <code>check --compile-time-deps</code> runs only
   the build scripts and procedural macros that an editor needs.</li>
   <li><strong>Bundles.</strong> <code>--bundle</code> produces one self-extracting executable
   for the target that carries the test harnesses and the binary, verifies its payload
-  table, extracts under a private root (<code>/user/tmp/lorry/test-extraction</code> on Motor
-  OS), runs each payload without a shell, and reports the aggregate result.</li>
+  table, extracts under a private root (<code>/user/tmp/lorry/test-extraction</code> as
+  Interactive or <code>/none/tmp/lorry/test-extraction</code> as None on Motor OS), runs each
+  payload without a shell, and reports the aggregate result.</li>
 </ul>
 
 <h2 id="model">The package model</h2>
@@ -704,13 +713,17 @@ finds them or declared explicitly; build scripts of members and dependencies;
 procedural macros; crates.io, Git, and path dependencies, including renamed and optional
 ones, default and forwarded features, and target-conditioned dependencies; crates.io
 patches by path or Git; lock versions 1 through 4; editions 2015 through 2024; resolvers
-1 through 3; <code>rust-version</code>; and Rust and Clippy lints.</p>
+1 through 3; <code>rust-version</code>; and Rust and Clippy lints. One exception to Cargo's
+workspace membership rules: a package in a subdirectory below a workspace root that neither lists
+nor excludes it builds as a standalone package, whereas Cargo refuses it.</p>
 <p>Not supported, by decision: alternative registries, artifact dependencies, custom
 JSON targets and build-std, rustc wrappers, dynamic and procedural-macro example types,
 <code>clippy --fix</code>, and running Cargo aliases. Builds never create or update
 <code>Cargo.lock</code>; <code>lorry vendor</code> does that, after a review. Lorry's
-<code>spec.md</code> gives the details, and its <code>future-work.md</code> lists the
-remaining differences from Cargo that may change.</p>
+<a href="https://github.com/moturus/motor-os/blob/main/src/bin/lorry/spec.md"><code>spec.md</code></a>
+gives the details, and its
+<a href="https://github.com/moturus/motor-os/blob/main/src/bin/lorry/future-work.md"><code>future-work.md</code></a>
+lists the remaining differences from Cargo that may change.</p>
 
 <h2>Self-hosting</h2>
 <p>Lorry builds Motor OS programs on Motor OS. The full gate uploads the working tree
@@ -718,11 +731,12 @@ to <code>/none/dev/motor-os</code>, admits its locked sources offline in each ro
 and runs native crate tests as Interactive and None. These include Red, Lorry,
 the runtime libraries, build-script permissions, and incremental compilation.
 Cross-system checks compare Cargo and Lorry output from a generated workspace.
-Replacing the repository's Cargo-driven
-build of every component with Lorry is not there yet. Lorry's
-<code>future-work.md</code> lists what remains: the kernel's custom target and its
-build-std needs, the imager's Linux-only dependencies, admission records for the other
-projects, and switching the <code>Makefile</code> from Cargo to Lorry.</p>
+Replacing the repository's Cargo-driven build of every component with Lorry is not there yet.
+Lorry's
+<a href="https://github.com/moturus/motor-os/blob/main/src/bin/lorry/future-work.md"><code>future-work.md</code></a>
+lists what remains: the kernel's custom target and its build-std needs, the imager's Linux-only
+dependencies, admission records for the other projects, and switching the <code>Makefile</code>
+from Cargo to Lorry.</p>
 
 <h2>Tests</h2>
 <p>Lorry has Rust tests in its Cargo crate. <code>src/tests/full-native-test.sh</code>
@@ -730,8 +744,14 @@ runs them through Cargo and Lorry on Linux, and Lorry on Motor, including the ig
 curl integration cases with a loopback TLS server. <code>--full</code> selects the
 optional native Helix build. The full gate compares frozen resolution results with
 Cargo, and <code>cross-test.sh</code> compares Cargo/Lorry build output on both systems.
-No crate test boots a VM or invokes Cargo. Lorry's README, specification, design,
-and future-work list are under <code>src/bin/lorry/</code>.</p>
+No crate test boots a VM or invokes Cargo. Lorry's
+<a href="https://github.com/moturus/motor-os/blob/main/src/bin/lorry/README.md">README</a>,
+<a href="https://github.com/moturus/motor-os/blob/main/src/bin/lorry/spec.md">specification</a>,
+<a href="https://github.com/moturus/motor-os/blob/main/src/bin/lorry/design.md">design</a>,
+and
+<a href="https://github.com/moturus/motor-os/blob/main/src/bin/lorry/future-work.md">future-work list</a>
+are under
+<a href="https://github.com/moturus/motor-os/tree/main/src/bin/lorry"><code>src/bin/lorry/</code></a>.</p>
 <nav class="pager">
 <a class="pager-prev" href="wasm.html"><span>Previous</span>WebAssembly</a>
 <a class="pager-next" href="packaging.html"><span>Next</span>Motor OS packages</a>

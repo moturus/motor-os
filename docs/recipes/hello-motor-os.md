@@ -1,16 +1,20 @@
 # Hello Motor OS
 
-In this example, we will compile and run the final project
-([a multithreaded web server](https://doc.rust-lang.org/book/ch20-00-final-project-a-web-server.html))
-from [Rust Book](https://doc.rust-lang.org/book/title-page.html) inside a Motor OS VM, with minor changes.
+In this example, we compile the final project—a
+[multithreaded web server](https://doc.rust-lang.org/book/ch21-00-final-project-a-web-server.html)
+from the [Rust Book](https://doc.rust-lang.org/book/title-page.html)—for Motor OS, copy it into a
+running Motor OS VM, and open it from the host.
 
-First, make sure that you can [build and run Motor OS](https://github.com/moturus/motor-os/blob/main/docs/build.md).
+First, make sure you can [build and run Motor OS](../build.md).
 
-To build the program inside a VM with the toolchain installed, see
+To build the program inside a VM with the native toolchain installed instead, see
 [Hello Motor OS, natively](hello-motor-os-native.md).
 
-On the host, start from the Motor OS checkout. Create the example below it
-so the repository's exact toolchain selector applies:
+## The program
+
+On the host, start from the Motor OS checkout. Create the project inside it so that the
+repository's `rust-toolchain.toml` selects the installed Motor OS toolchain (`build/` is ignored
+by git):
 
 ```sh
 mkdir -p build/examples
@@ -18,9 +22,9 @@ cargo new build/examples/hello
 cd build/examples/hello
 ```
 
-Replace ```src/main.rs``` with this:
+Replace `src/main.rs` with this:
 
-```Rust
+```rust
 use hello::ThreadPool;
 use std::fs;
 use std::io::prelude::*;
@@ -74,15 +78,14 @@ fn handle_connection(mut stream: TcpStream) {
 }
 ```
 
-This code is the same as in Rust Book, with a single change: instead of
-```TcpListener::bind("127.0.0.1:7878")``` we call ```TcpListener::bind("0.0.0.0:5542")```.
+This code is adapted from the Rust Book, listening on `0.0.0.0:5542` instead of
+`127.0.0.1:7878` so the host can reach the VM's network (TAP) address rather than only guest
+loopback. (Current editions of Chapter 21 use `BufReader` to parse requests; this fixed-buffer
+version compiles and behaves identically for the example.)
 
-The address is changed because the host connects to the VM's TAP address, not
-to the guest loopback interface.
+Then create `src/lib.rs`, as in the Rust Book:
 
-Then create ```src/lib.rs```:
-
-```Rust
+```rust
 use std::{
     sync::{mpsc, Arc, Mutex},
     thread,
@@ -177,18 +180,9 @@ impl Worker {
 }
 ```
 
-This code is exactly the same as in Rust Book.
+Create the two pages the server reads, next to `Cargo.toml`.
 
-Now build the web server for Motor OS:
-
-```sh
-cargo build --release \
-  --target x86_64-unknown-motor
-```
-
-Create the following two files in the project directory.
-
-Filename: ```hello.html```:
+`hello.html`:
 
 ```html
 <!DOCTYPE html>
@@ -204,7 +198,7 @@ Filename: ```hello.html```:
 </html>
 ```
 
-Filename: ```404.html```:
+`404.html`:
 
 ```html
 <!DOCTYPE html>
@@ -220,43 +214,71 @@ Filename: ```404.html```:
 </html>
 ```
 
-In a second host terminal, start from the Motor OS checkout and boot the
-already-built standard image:
+## Build it for Motor OS
+
+```sh
+cargo build --release --target x86_64-unknown-motor
+```
+
+No toolchain selector flag is needed: the checkout's `rust-toolchain.toml` selects the installed
+Motor OS toolchain (`x86_64-unknown-motor`). For a project outside the checkout, copy that file
+next to its `Cargo.toml`; see [toolchain.md](../toolchain.md). The compiled binary is
+`target/x86_64-unknown-motor/release/hello`.
+
+## Copy it into the VM
+
+In a second host terminal, start from the Motor OS checkout and boot the standard image:
 
 ```sh
 cd vm_images/release
 ./run-qemu.sh
 ```
 
-In another host terminal, start from the Motor OS checkout and upload the
-executable and its data files:
+In another host terminal, again from the Motor OS checkout, upload the binary and its HTML files
+over SFTP through the SSH server. `/user/bin` is where an interactive session may install
+programs, and `/user/tmp` is scratch space; the server reads its two pages from the current
+directory, so give it a directory of its own:
 
 ```sh
-SSH_KEY=vm_images/release/test.key
-ssh -p 2222 -o IdentitiesOnly=yes -i "$SSH_KEY" \
-  motor@192.168.4.2 /user/bin/mkdir /user/tmp/hello
-scp -P 2222 -o IdentitiesOnly=yes -i "$SSH_KEY" \
+KEY=vm_images/release/test.key
+ssh -p 2222 -o IdentitiesOnly=yes -i "$KEY" \
+  motor@192.168.4.2 /user/bin/mkdir -p /user/tmp/hello
+scp -P 2222 -o IdentitiesOnly=yes -i "$KEY" \
   build/examples/hello/target/x86_64-unknown-motor/release/hello \
   build/examples/hello/hello.html \
   build/examples/hello/404.html \
   motor@192.168.4.2:/user/tmp/hello/
-ssh -p 2222 -o IdentitiesOnly=yes -i "$SSH_KEY" \
+ssh -p 2222 -o IdentitiesOnly=yes -i "$KEY" \
   motor@192.168.4.2 /user/bin/chmod rwxr-xr-x /user/tmp/hello/hello
 ```
 
-Motor OS `chmod` takes a nine-character mode such as `rwxr-xr-x`, or a
-change such as `n+w`, not an octal number.
+`test.key` lives in the image directory next to `run-qemu.sh` (`src/vm_scripts/test.key` is the
+same key). `scp` preserves the executable bit; the `chmod` ensures it is set. Motor OS `chmod`
+takes a nine-character mode such as `rwxr-xr-x`, or a change such as `n+w`, not an octal number.
 
-Start the server through SSH or from a Motor OS shell:
+## Run it
+
+On the VM's console, or over `ssh-into-motor-os-vm.sh`:
 
 ```sh
-ssh -p 2222 -o IdentitiesOnly=yes -i "$SSH_KEY" \
-  motor@192.168.4.2 \
+cd /user/tmp/hello
+./hello
+```
+
+Or start the server from the host in one command:
+
+```sh
+ssh -p 2222 -o IdentitiesOnly=yes -i "$KEY" motor@192.168.4.2 \
   'cd /user/tmp/hello && ./hello'
 ```
 
-The SSH server runs the quoted line in `rush`, so the `cd` applies to
-`./hello`.
+The SSH server runs the quoted line in `rush`, so the `cd` applies to `./hello`.
 
-On the host, open `http://192.168.4.2:5542/`. The server accepts two requests
-and then exits, as specified by the example's `.take(2)` loop.
+On the host, open `http://192.168.4.2:5542/`. You should see `hello.html` served from Motor OS;
+a request to `/sleep` is answered after five seconds. As in the book, the server accepts two
+connections (`.take(2)`) and then shuts down its pool and exits; a browser may open more than one
+connection per page, so it can exit sooner than you expect.
+
+To ship a program inside an image instead of copying it in, add its files to the image description
+in `src/imager/` (or to a directory under `img_files/` that the description already includes) and
+rebuild the image.

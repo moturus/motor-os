@@ -39,18 +39,28 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
 
 If rustup was installed by `build-toolchain.sh --provision`, load it into your
 current shell with `. "$HOME/.cargo/env"`; otherwise ensure it is on `PATH`.
-From `motor-dev`, verify both archives, install the host toolchain, clone Motor
-OS, and build:
+From `motor-dev`, download (or place) both archives and their `.sha256` files
+(see [build.md](build.md) for the `curl` download loop), verify them, install
+the host toolchain, clone Motor OS, and build:
 
 ```sh
-sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-6-x86_64-linux.tar.zst.sha256
-sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-6.tar.zst.sha256
+TAG=1.99.1-6
+BASE="https://github.com/moturus/motor-os-toolchain/releases/download/$TAG"
+HOST="motor-toolchain-x86_64-unknown-motor-$TAG-x86_64-linux"
+NATIVE="motor-toolchain-x86_64-unknown-motor-$TAG"
+
+for f in "$HOST.tar.zst" "$HOST.tar.zst.sha256" "$NATIVE.tar.zst" "$NATIVE.tar.zst.sha256"; do
+  curl -fLO "$BASE/$f"
+done
+sha256sum -c "$HOST.tar.zst.sha256" "$NATIVE.tar.zst.sha256"
+
+tar -xaf "$HOST.tar.zst"
+"$HOST/install.sh"
+rm -rf "$HOST"
+
 git clone https://github.com/moturus/motor-os.git
-tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-6-x86_64-linux.tar.zst &&
-  motor-toolchain-x86_64-unknown-motor-1.99.1-6-x86_64-linux/install.sh &&
-  rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-6-x86_64-linux &&
-  cd motor-os &&
-  src/build-motor-os.sh
+cd motor-os
+src/build-motor-os.sh
 ```
 
 `install.sh` installs the Linux-host toolchain and links it into rustup
@@ -79,13 +89,14 @@ fetches no sources; the full test gate fetches the ones its tests need.
 
 `src/build-motor-os.sh` installs missing host packages and rustup, configures
 TAP/KVM prerequisites and the VM host, unpacks the native toolchain, and
-creates the base and standard release images and the native toolchain archive
-with this checkout's Lorry, mdbg, imager, and documentation. Package
-installation and VM networking setup use `sudo`, and every `sudo` command runs
-in this first step before anything is built, so the long build that follows
-never asks for a password and can be left unattended; external dependencies
-come from the network. Set `MOTOR_SKIP_HOST_NETWORK_SETUP=1` only after
-independently verifying that the required VM networking is already configured.
+creates the base and standard release images plus the native toolchain archive
+with this checkout's payloads (`lorry`, `packager`, `mdbg`, the Linux `imager`,
+documentation, and configuration defaults). Package installation and VM
+networking setup use `sudo`, and every `sudo` command runs in this first step
+before anything is built, so the long build that follows never asks for a
+password and can be left unattended; external dependencies come from the
+network. Set `MOTOR_SKIP_HOST_NETWORK_SETUP=1` only after independently
+verifying that the required VM networking is already configured.
 
 ## Building the toolchain from source
 
@@ -122,8 +133,9 @@ motor-toolchain-x86_64-unknown-motor-1.99.1-6.tar.zst.sha256
 ```
 
 Each toolchain build starts from scratch, replaces archives of the same name,
-and removes its `build/` directory after success. `--motor-os PATH` copies the
-working tree of an existing Motor OS checkout, including its uncommitted
+and removes its `build/` directory after success. Allow about 30 GB of disk
+space during the build (about 50 minutes on 24 cores). `--motor-os PATH` copies
+the working tree of an existing Motor OS checkout, including its uncommitted
 changes, instead of cloning it; the checkout is only read. See the toolchain
 repository's
 [build instructions](https://github.com/moturus/motor-os-toolchain#building)
@@ -235,26 +247,31 @@ The workflow performs these stages:
 3. Unpack the native toolchain's overlays into the assembly with GNU tar. The
    archive must carry every program this repository takes from it.
 4. Build the base and standard images and run `make toolchain-archive BUILD=release`.
-   This target compares the files Motor OS supplies, including Lorry, packager,
-   mdbg, the Linux imager, documentation and defaults. It reuses a matching
-   archive or calls the toolchain checkout's packager to update those files.
+   This target compares the binaries, launchers, and configuration defaults this
+   checkout supplies (`lorry`, `packager`, `mdbg`, the Linux `imager`, and
+   `img_files/motor-toolchain` excluding HTML docs under `user/lib/www/`). It
+   reuses a matching archive or calls the toolchain checkout's packaging helper
+   (`lib/toolchain-package.sh`) to update those files. HTML documentation edits
+   reuse the release archive's docs without triggering repackaging; full
+   toolchain builds package the updated site.
 
 The toolchain release builder does not run this script. It holds the build
-recipes for the development programs and takes only sources from this
-repository: Lorry, mdbg, the imager, the documentation site, and the
-configuration defaults. `build-toolchain.sh --motor-os PATH` copies the working
-tree of the supplied checkout and writes nothing into it.
+recipes for the other development programs and reads only sources for those
+checkout-supplied payloads from this repository. `build-toolchain.sh --motor-os
+PATH` copies the working tree of the supplied checkout and writes nothing into
+it.
 
 The checkout directories that the build and full gate write are ignored by Git:
 
 ```text
 build/assembly/  the unpacked native toolchain:
     images/      the native toolchain's overlays: libc, rg, and tar for the
-                 standard image; llvm, rustc, rust-analyzer, motor, helix,
+                 standard image; llvm, rustc, rust-analyzer, motor, jj, helix,
                  rlc, sed, lua, quickjs, javy, and wasmtime
     build/       build trees of the test inputs (the full gate)
     tests/       the Javy and Wasmtime test inputs (the full gate)
 build/obj/       the Motor OS build trees (build/obj/<profile>/<component>)
+build/bin/       stripped Motor OS binaries (build/bin/<profile>/)
 vm_images/       the images and host tools
 external-sources/
                  only after src/tests/full-test.sh: sources that the tests of
@@ -271,17 +288,16 @@ vm_images/release/motor-os-base.img
 vm_images/release/motor-os.qcow2
 ```
 
-The standard image includes the libc configuration, ripgrep, tar, and zstd,
-all from the native toolchain archive.
-The separately installed toolchain archive includes LLVM/Clang, the native Rust
-toolchain, rust-analyzer with matching `rust-src`, headers, and libraries.
-Published images contain no tests or staged source workspace; there is no
-`/devtools` tree or developer image. The full test gate installs the archive
-into a disposable standard image, then uploads the current working tree to
-`/none/dev/motor-os`, including uncommitted and new files. Host preparation
-fetches locked dependency objects and Git sources; guest admission, builds, and
-tests are offline. No placeholder packages replace the workspace's locked
-dependencies.
+The standard image takes `libc`, `rg`, and `tar` (with `zstd`) from the
+assembly, while LLVM/Clang, native Rust, `rust-analyzer` with matching
+`rust-src`, and the development tools live in the separately installed native
+toolchain archive. Published images contain no tests or staged source
+workspace; there is no `/devtools` tree or developer image. The full test gate
+installs the archive into a disposable standard image, then uploads the current
+working tree to `/none/dev/motor-os`, including uncommitted and new files. Host
+preparation fetches locked dependency objects and Git sources; guest admission,
+builds, and tests are offline. No placeholder packages replace the workspace's
+locked dependencies.
 
 The native rust-analyzer lives at `/user/lib/rust/bin/rust-analyzer` and its
 sources at `/user/lib/rust/lib/rustlib/src/rust/library`. The image contains
@@ -302,12 +318,12 @@ The second command is what `src/tests/full-test.sh` runs before its tests.
 
 ## WebAssembly tools and installed-tool checks
 
-Javy, Wasmi, and Wasmtime themselves come from the toolchain release, which
-builds them. The archive installs `/user/bin/dev/javy`, `/user/bin/dev/wasmi`,
-the full `/user/bin/dev/wasmtime` and runtime-only `/user/bin/dev/wasmtime-rt`,
-with Javy's default plugin at `/user/lib/javy/plugins/default.wasm` and build
-provenance under `/user/lib/javy` and `/user/lib/wasmtime`. See
-[WebAssembly on Motor OS](wasm.md) for the installed files.
+The native toolchain archive installs `/user/bin/dev/javy`,
+`/user/bin/dev/wasmi`, full `/user/bin/dev/wasmtime`, and runtime-only
+`/user/bin/dev/wasmtime-rt`, with Javy's default plugin at
+`/user/lib/javy/plugins/default.wasm` and build provenance in
+`/user/lib/javy/sources.txt` and `/user/lib/wasmtime/sources.txt`. See
+[WebAssembly on Motor OS](wasm.md) for usage and installed files.
 
 On Motor OS, compile into a writable directory and execute with explicit masks:
 
@@ -317,43 +333,33 @@ MOTOR_OS_CAPS=0 /user/bin/dev/wasmi /none/tmp/hello.wasm
 MOTOR_OS_CAPS=0 /user/bin/dev/wasmtime run /none/tmp/hello.wasm
 ```
 
-Javy and Wasmtime follow published `moturus` branches and record the built
-revisions and the toolchain in `/user/lib/javy/sources.txt` and
-`/user/lib/wasmtime/sources.txt`. Their test inputs are built here, staged
-outside the images in the assembly's `tests/javy` and `tests/wasmtime`, and
-uploaded by the tests. The Wasmtime fixtures are compiled from the fork
-revision that the installed Wasmtime records. On each run, the full gate reads
-the Rust version from the selected Motor toolchain. It installs that upstream
-release with the `wasm32-wasip1` and `wasm32-wasip2` targets for the Wasmtime
-guest programs and two custom Javy plugins, and sets it as the host user's
-rustup default. The plugins' QuickJS code uses the pinned wasi-sdk. The gate
-verifies build-time downloads by digest and runs the installed-tool tests
-offline.
+Their test inputs are built on the host, staged outside the images in
+`build/assembly/tests/{javy,wasmtime}`, and uploaded into disposable VMs by the
+tests. Wasmtime fixtures compile from the fork revision recorded in the
+installed `sources.txt`. On each run, `full-test.sh` reads the Rust version
+from the selected Motor toolchain, installs that upstream release with the
+`wasm32-wasip1` and `wasm32-wasip2` targets (setting it as the host user's
+rustup default) for Wasmtime guests and custom Javy plugins (whose QuickJS code
+uses the digest-verified `wasi-sdk`), and runs the installed-tool tests
+offline:
 
 ```sh
 src/tests/full-test.sh --release
 ```
 
-The native Rust harnesses cover Javy static and dynamic compilation, TypeScript,
-default and custom plugins, Wasmi execution, memory limits and a deliberately
-refused page fault, errors, fuel and permission refusals, and Wasmtime native
-compilation, raw execution/serving, native loading in both CLIs, explicit
-Pulley, lifecycle, limits, artifact refusals, TypeScript, WASI p2
-sockets/filesystem, and p2/p3 HTTP hello/echo. HTTP checks include fragmented
-headers, bounded concurrency, p3 defaults and instance turnover, foreground
-Ctrl-C and shutdown during an active response. `cross-test.sh` retains a
-256 MiB standard-image run and the comparison with Linux output. It uploads
-inputs only to disposable image copies. Engine regressions remain in the owning
-forks; Wasmtime's suite also runs its existing engine checks natively in the VM.
-Upstream Brotli is used; the Linux identity checks require equal output bytes,
-including compressed source, with the same inputs and plugin.
-
-For a focused change, run `lorry test --test installed` in
-`src/sys/tests/javy-smoke` or `src/sys/tests/wasmtime-smoke` on Motor with the
-prepared inputs. The cross runner also adds p2/p3 servers configured with
-`svc:256:` to a disposable image copy. The client checks their None role and
-sys-init parent, serves requests, and shuts them down. These service checks
-also run at 256 MiB.
+The native Rust harnesses (`src/sys/tests/javy-smoke` and
+`src/sys/tests/wasmtime-smoke`) cover Javy static/dynamic compilation,
+TypeScript, default/custom plugins, Wasmi execution, memory limits and refused
+page faults, fuel and permission refusals, Wasmtime native/Pulley execution,
+lifecycle/limits/artifact refusals, WASI p2 sockets/filesystem, and p2/p3 HTTP
+hello/echo (fragmented headers, bounded concurrency, p3 defaults, instance
+turnover, Ctrl-C, and shutdown during active responses). Wasmtime's suite also
+runs engine checks natively; engine regressions remain in the owning forks.
+`cross-test.sh` runs a 256 MiB standard-image check, Linux byte-identity checks
+(including upstream Brotli compressed source), and `svc:256:` p2/p3 server
+checks (None role, `sys-init` parent, serving, and shutdown). For a focused
+check on Motor OS with prepared inputs, run `lorry test --test installed` in
+either smoke crate. See [testing.md](testing.md) for runner options.
 
 ## Inspecting the toolchain
 
@@ -411,38 +417,50 @@ settings do not survive a host reboot; restore them afterwards with
 ## Building and testing the repository
 
 After the build, the root selector drives ordinary commands without a
-`+nightly`, `+stable`, or legacy `+dev-*` selector:
+`+nightly`, `+stable`, or legacy `+dev-*` selector (do not add one):
 
 ```sh
-make -j"$(nproc)"
-make -j"$(nproc)" BUILD=release
+make -j"$(nproc)"                  # base and standard debug images
+make -j"$(nproc)" BUILD=release    # release images into vm_images/release/
+make -j"$(nproc)" raw.img BUILD=release  # optional 256 MiB raw standard image
+make clippy
 cargo fmt --manifest-path src/sys/Cargo.toml --all --check
 src/tests/full-test.sh
 src/tests/full-test.sh --release
 ```
 
-Do not add explicit `+nightly`, `+stable`, or legacy `+dev-*` selectors.
+Every component has a Make target named after its binary (`kernel`, `vdso`,
+`sys-io`, `sys-init`, `sys-tty`, `strobe`, `dns-resolver`, `sysbox`, `rush`,
+`russhd`, `ssh`, `red`, `rmux`, `kibim`, `httpd`, `httpd-axum`, `lorry`,
+`packager`, `installer`, `curl`, `wg`, `mdbg`, `systest`, and so on); image
+targets are `base.img`, `main.img`, `images` (both), and `raw.img`. Stripped
+binaries go to `build/bin/<profile>/`, and unstripped Cargo outputs (needed by
+`addr2line`) stay in `build/obj/<profile>/<component>/`.
 
 Both `full-test.sh` runs build and boot the release image. `--release` selects
 the release profile for native tests. [testing.md](testing.md) describes every
 option of the test runners, including the manual-only `--all-debug`.
 
-`full-test.sh` defaults to Cloud Hypervisor and runs boot-option checks on
-every available VMM. `--vmm qemu` skips System-console checks; `--vmm fc` skips
-toolchain installation, native guest tests, and cross checks that need
-development tools. Each skip is named. Cloud Hypervisor runs require QEMU for
-the DHCP check on a read-only root. `--full` adds the optional native Helix
-build.
+`full-test.sh` defaults to Cloud Hypervisor with 8 GiB RAM for debug tests and
+4 GiB for `--release`, and runs boot-option checks on every available VMM.
+`--vmm qemu` skips System-console checks; `--vmm fc` skips toolchain
+installation, native guest tests, and cross checks that need development tools.
+Each skip is named. Cloud Hypervisor runs require QEMU for the DHCP check on a
+read-only root. `--full` adds the optional native Helix build.
 
-`src/tests/core-test.sh [--release]` is a faster gate for core OS changes. It
-runs the `src/sys` part of the full gate and prints how long each step took.
+`src/tests/core-test.sh [--release]` is the faster gate for core OS changes
+(three debug and three release runs in `AGENTS.md`). It covers `src/sys`,
+`src/bin/packager --no-default-features --lib`, and System console checks
+(including `wg-self-test system`), printing how long each step took.
 
-`src/tests/full-native-test.sh` runs Cargo and Lorry harnesses on Linux, with
-WireGuard using Cargo only, or Lorry harnesses on Motor.
-`src/tests/cross-test.sh --image IMAGE` runs the host/guest checks with a
-standard image that already has the toolchain installed. The full gate prepares
-that image automatically. `stress-soak.sh` remains a separate repository
-script; it is not included in the gate or published images.
+`src/tests/full-native-test.sh` runs Cargo and Lorry harnesses on Linux — with
+WireGuard, `src/bin/packager`, and `--core` runs using Cargo only on Linux — or
+Lorry harnesses on Motor OS. `src/tests/cross-test.sh --image IMAGE` runs the
+host/guest checks with a standard image that already has the toolchain
+installed (and `--benchmark physical|plain|wireguard` runs networking
+benchmarks). The full gate prepares that image automatically. `stress-soak.sh`
+remains a separate repository script; it is not included in the gate or
+published images.
 
 The SSH tests drive Motor OS with the host's OpenSSH client, and
 `ssh-copy-id -t` needs version 9.4 or newer. No test runs the host's `sshd`.

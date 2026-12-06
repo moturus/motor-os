@@ -9,6 +9,7 @@ For full details—building the toolchain from source, build stages, directories
 
 ## 1. Prerequisites
 
+You need an x86-64 Linux host with KVM (`/dev/kvm`), `sudo`, and network access.
 Install `git`, `curl`, `zstd`, and `rustup` (if not already installed):
 
 ```sh

@@ -1,5 +1,8 @@
 # Some unstructured notes on Rust's remote-test-server,
 # to be converted later to .md.
+#
+# Run the host commands below from a sibling Rust fork checkout next to
+# motor-os/ (so ../motor-os/vm_images/release/test.key resolves).
 
 # Build in Rust:
 
@@ -7,20 +10,24 @@ time ./x.py build --stage 2 clippy library src/tools/remote-test-server
 
 # Boot a disposable standard-image copy, then upload the server:
 
-scp -P 2222 -i ../motor-os/vm_images/release/test.key ./build/x86_64-unknown-linux-gnu/stage2-tools/x86_64-unknown-motor/release/remote-test-server motor@192.168.4.2:/none/tmp/remote-test-server
-
+scp -P 2222 -o IdentitiesOnly=yes -i ../motor-os/vm_images/release/test.key \
+  ./build/x86_64-unknown-linux-gnu/stage2-tools/x86_64-unknown-motor/release/remote-test-server \
+  motor@192.168.4.2:/none/tmp/remote-test-server
 
 # Run in Motor OS:
+# SFTP preserves the executable bit on 0755 uploads; keep System=rwx so
+# Interactive chmod succeeds (r-xr-xr-x fails with PermissionDenied).
 
-chmod r-xr-xr-x /none/tmp/remote-test-server
+chmod rwxr-xr-x /none/tmp/remote-test-server
 /none/tmp/remote-test-server --verbose --bind 0.0.0.0:12345
 
 # Run tests (doesn't work yet)
 
 export TEST_DEVICE_ADDR="192.168.4.2:12345"
 
-./x.py test --stage 2 compiler/rustc_data_structures/ --test-args thin_vec --target x86_64-unknown-motor
+./x.py test --stage 2 compiler/rustc_data_structures/ \
+  --test-args thin_vec --target x86_64-unknown-motor
 ./x.py test --stage 2 library/std --target x86_64-unknown-motor
 
-nc 192.168.4.2:12345
+nc 192.168.4.2 12345
 # type ping

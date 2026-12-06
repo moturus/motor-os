@@ -87,13 +87,13 @@ The launcher does a few things the direct command does not:
 
 **8. Check the mount in the guest.**
 
-```
+```sh
 findmnt
 ```
 
 The list includes the new filesystem:
 
-```
+```text
 4 /user/data virtio1 motor-fs rw ... 10737418240 -
 ```
 

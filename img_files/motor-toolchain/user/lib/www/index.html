@@ -322,38 +322,60 @@ table.plain td code { white-space: normal; }
 Motor OS targets virtualized workloads such as web serving, serverless computing,
 and edge caching, and avoids the overhead a general-purpose OS carries when it
 runs inside a VM.</p>
-<p class="lead">It is written entirely in Rust, from the kernel to the shell, and its
-system interface is Rust, not C. It runs as an x86-64 KVM guest under QEMU,
-Cloud Hypervisor, and Firecracker.</p>
+<p class="lead">It is written entirely in Rust, from the ~18k LoC microkernel to the
+shell, and its system interface is Rust, not C. It runs as an x86-64 KVM guest under QEMU,
+Cloud Hypervisor, and Firecracker, booting in tens of milliseconds (~15 ms on Firecracker,
+~35 ms on Cloud Hypervisor, ~110 ms on QEMU).</p>
 
 <h2><a href="architecture.html">A small kernel, everything else in userspace</a></h2>
-<p>The kernel does memory, scheduling, and IPC. One userspace process, sys-io, owns the
-VirtIO devices, the journaling filesystem, and the TCP/IP stack.</p>
+<p>The ~18k LoC <code>no_std</code> Rust kernel exposes four syscalls and handles memory,
+scheduling, capabilities, and IPC. One userspace process, <code>sys-io</code>, owns the
+VirtIO block, network, and vsock devices, the journaling filesystem (with multiple mounts
+and <code>memfs</code>), and the TCP/IP stack.</p>
 
-<h2><a href="rust.html">Rust's standard library</a></h2>
+<h2><a href="rust.html">Rust's standard library and native compilers</a></h2>
 <p>Programs that use <code>std</code> and do not depend on Unix or Windows APIs cross-compile
-and run. Tokio, mio, hyper, axum, rustls, and russh work. The development environment compiles
-Rust, C, and C++ natively.</p>
+and run (Tier-3 target <code>x86_64-unknown-motor</code>). Tokio, <code>mio</code>,
+<code>hyper</code>, <code>axum</code>, <code>rustls</code>, and <code>russh</code> work.
+Installing the native toolchain archive onto the standard image adds native Rust
+(<code>rustc</code>, <code>rust-analyzer</code>, <code>rustfmt</code>,
+<code>clippy-driver</code>) and Clang/LLVM C and C++ compilers.</p>
 
 <h2><a href="networking.html">A native networking stack</a></h2>
-<p>IPv4 and IPv6, DHCPv4, TCP with CUBIC, SACK, and RACK-TLP, SYN cookies, a DNS
-resolver service, and configuration from one TOML file.</p>
+<p>IPv4 and IPv6, DHCPv4, TCP with CUBIC, SACK, RACK-TLP, and SYN cookies (~10 Gbps
+host-to-guest TCP), <a href="wireguard.html">WireGuard</a> VPN, VirtIO-vsock, a
+<a href="dns.html">DNS resolver</a> service, and configuration from one TOML file.</p>
 
 <h2><a href="capabilities.html">Capability-based security</a></h2>
-<p>Every process carries an immutable capability word. Three roles, System, Interactive,
-and None, drive filesystem permissions. Network access and filesystem writes are
-capabilities of their own, which a process can only narrow for its children. There is
-no root account.</p>
+<p>Every process carries an immutable <code>u64</code> capability mask. Three roles,
+System, Interactive, and None, drive filesystem permissions. Network access
+(<code>CAP_NET</code>), filesystem writes (<code>CAP_FS_WRITE</code>), and vsock
+(<code>CAP_VSOCK</code>) are capabilities of their own, which a process can only narrow
+for its children. There is no <code>root</code> account.</p>
+
+<h2><a href="wasm.html">WebAssembly and JavaScript</a></h2>
+<p>The native toolchain includes <a href="wasm.html">Wasmtime</a> (WASI p2 and p3), Javy,
+and Wasmi for WebAssembly, <a href="quickjs.html">QuickJS-NG</a> (<code>qjs</code>,
+<code>qjsc</code>, and embeddable <code>libqjs.a</code>) for JavaScript, and Lua.</p>
 
 <h2><a href="commands.html">A working shell and tools</a></h2>
-<p>A POSIX-style shell, a terminal multiplexer, two editors, an SSH server with SFTP,
-HTTP servers with TLS, and the usual commands: ls, ps, top, ss, ping, free.</p>
+<p>A POSIX-style shell (<code>rush</code>), a terminal multiplexer (<code>rmux</code>),
+three editors (<code>red</code> and <code>kibim</code> in the standard image, plus
+<a href="editors.html">Helix</a> with <code>rust-analyzer</code> and <code>rustfmt</code>
+in the native toolchain), an SSH server with SFTP and TCP port forwarding, an SSH client
+suite (<code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>ssh-keygen</code>,
+<code>ssh-copy-id</code>), TLS HTTP servers, <code>curl</code>, <code>rg</code>,
+<code>tar</code>/<code>zstd</code>, signed packages (<a href="packaging.html">packager and
+installer</a>), <a href="gix.html">gix</a>, <a href="jujutsu.html">Jujutsu</a>
+(<code>jj</code>), and standard commands (<code>ls</code>, <code>ps</code>,
+<code>top</code>, <code>ss</code>, <code>ping</code>, <code>free</code>,
+<code>findmnt</code>).</p>
 
 <h2><a href="lorry.html">A native Rust package manager</a></h2>
-<p>Lorry takes a package's <code>Cargo.toml</code> and <code>Cargo.lock</code> unchanged
-and aims for byte-identical binaries, but builds offline, from dependencies that were
-fetched once, checked, and approved explicitly; build scripts and procedural macros
-run only with a recorded grant.</p>
+<p>Lorry takes a package's or Cargo workspace's <code>Cargo.toml</code> and
+<code>Cargo.lock</code> unchanged and aims for byte-identical binaries, but builds offline,
+from dependencies that were fetched once, checked, and approved explicitly; build scripts
+and procedural macros run only with a recorded grant.</p>
 
 <h2>Status</h2>
 <p>Motor OS is considered beta quality. Its development started in 2021, and in 2026 it went through

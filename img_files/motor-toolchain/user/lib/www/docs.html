@@ -377,10 +377,10 @@ also in its <code>docs/</code> directory and in the README files next to the cod
 <p>The reasoning behind a new OS for virtual machines.</p>
 
 <h3><a href="build.html">Building Motor OS</a></h3>
-<p>Installing the toolchain, the one-script image build, make, and the test suites.</p>
+<p>Installing the toolchain, the one-script image build, make, and the test runners.</p>
 
 <h3><a href="running.html">Running Motor OS</a></h3>
-<p>The four images, the VM scripts, the console, and SSH access.</p>
+<p>The two images (base and standard, plus the raw standard variant), the VM scripts, the console, and SSH access.</p>
 
 <h3><a href="imager.html">Imager</a></h3>
 <p>Create images and data filesystems, add guest files, change guest permissions, resize the data partition, and replace SSH and TLS credentials.</p>
@@ -400,10 +400,10 @@ also in its <code>docs/</code> directory and in the README files next to the cod
 <p>Pages and huge pages, the allocator, and the published free-page count.</p>
 
 <h3><a href="filesystem.html">Filesystem</a></h3>
-<p>Motor OS filesystem, the image layout, and per-role permissions.</p>
+<p>Motor OS filesystem, the image layout, multiple disks and <code>memfs</code> mounts, and per-role permissions.</p>
 
 <h3><a href="networking.html">Networking</a></h3>
-<p>Configuration, the stack's features, limits, and diagnostics.</p>
+<p>Configuration, the TCP/IP stack's features, VirtIO-vsock, limits, and diagnostics.</p>
 
 <h3><a href="dns.html">DNS resolver</a></h3>
 <p>How names are resolved and validated.</p>
@@ -420,7 +420,7 @@ also in its <code>docs/</code> directory and in the README files next to the cod
 
 <h2>Userspace</h2>
 <h3><a href="commands.html">Commands</a></h3>
-<p>Everything in /user/bin and /user/bin.</p>
+<p>Commands in <code>/user/bin</code> (sysbox applets, shell, editors, networking, and servers) and <code>/user/bin/dev</code> (native toolchain).</p>
 
 <h3><a href="rush.html">rush</a></h3>
 <p>The shell: what it supports and where it differs.</p>
@@ -429,15 +429,15 @@ also in its <code>docs/</code> directory and in the README files next to the cod
 <p>The terminal multiplexer and its keys.</p>
 
 <h3><a href="editors.html">Editors</a></h3>
-<p>red, a vi-like editor, and kibim.</p>
+<p>Helix (<code>hx</code>) with native Rust LSP and formatting (<code>rust-analyzer</code> and <code>rustfmt</code>), <code>red</code> (a vi-like editor), and <code>kibim</code>.</p>
 
 <h3><a href="devtools.html">Development tools</a></h3>
-<p>Lorry, mdbg, the test suites, and the native toolchain.</p>
+<p>The installable native toolchain archive: Lorry, compilers, <code>gix</code>, <code>jj</code>, <code>packager</code>, Helix, <code>mdbg</code>, <code>rlc</code>, Lua, QuickJS-NG, <code>sed</code>, and WebAssembly runtimes (no test suites ship in images).</p>
 
 
 <h2>Developing for Motor OS</h2>
 <h3><a href="toolchain.html">Toolchains</a></h3>
-<p>The cross-compiling toolchain on Linux, the native toolchain on the development environment, and the workflow for each.</p>
+<p>The cross-compiling toolchain on Linux, the installable native toolchain archive on the standard image, and the workflow for each.</p>
 
 <h3><a href="rust.html">Rust on Motor OS</a></h3>
 <p>The target, what std supports, ported crates, and porting notes.</p>
@@ -458,7 +458,7 @@ also in its <code>docs/</code> directory and in the README files next to the cod
 <p>Build and install packages from local files and Git repositories, and configure optional signing keys.</p>
 
 <h3><a href="gix.html">gix</a></h3>
-<p>A small Git client: clone, fetch, branch, commit, merge, and push over SSH, on the same repository files as Git.</p>
+<p>A small Git client: clone, fetch, branch, commit, merge, rebase, and push over HTTPS or SSH, on the same repository files as Git.</p>
 
 <h3><a href="jujutsu.html">Jujutsu</a></h3>
 <p>Work with Git repositories using the native toolchain’s <code>jj</code> command.</p>
@@ -467,7 +467,7 @@ also in its <code>docs/</code> directory and in the README files next to the cod
 <p>Compile a small web server and run it in a Motor OS VM.</p>
 
 <h3><a href="hello-native.html">Hello Motor OS, natively</a></h3>
-<p>Build the same web server inside the VM, on the development environment, with Lorry.</p>
+<p>Build the same web server inside the VM with the native toolchain and Lorry.</p>
 
 <h3><a href="profiling.html">Profiling</a></h3>
 <p>Flame graphs from a Motor OS binary with the tracing crate.</p>
