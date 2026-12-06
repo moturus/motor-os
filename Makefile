@@ -246,8 +246,6 @@ packager installer:
 		CARGO_TARGET_DIR="$(OBJ_DIR)/packager" $(DO_BUILD) --locked $(PACKAGER_FLAGS) --bin $@
 	$(PACKAGE_STRIP) -o "$(BIN_DIR)/$@" "$(OBJ_DIR)/packager/$(SUB_DIR)/$@"
 
-# ring's Git checkout generates packaged assembly on the Linux host. Curl is
-# therefore cross-built by Cargo and is not part of the native Lorry surface.
 curl:
 	mkdir -p $(BIN_DIR)
 	cd src/bin/curl && MOTO_BIN="$(BIN_DIR)" \

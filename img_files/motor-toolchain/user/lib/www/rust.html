@@ -447,8 +447,8 @@ built natively with <code>rustc</code> or with <a href="lorry.html">Lorry</a> (s
   readiness interface. The runtime, async TCP and UDP, async child processes, and async
   stdio work; not every Tokio feature is ported.</li>
   <li><strong>hyper, axum, tower-http</strong>: httpd-axum serves this site with them.</li>
-  <li><strong>rustls with ring</strong>: TLS on both the client (curl, Gears) and server
-  (httpd, httpd-axum) side.</li>
+  <li><strong>rustls</strong> provides TLS. Curl uses the AWS-LC provider.
+  Gears, httpd, and httpd-axum use ring.</li>
   <li><strong>russh</strong> and russh-sftp: the SSH server and clients. The russh fork
   supports application-controlled receive windows on both the client and server,
   including cancellation-safe credit handoff for outgoing forwarding channels.</li>

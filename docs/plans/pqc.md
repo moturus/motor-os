@@ -7,8 +7,8 @@ profile for National Security Systems.
 
 ## HTTPS
 
-- Replace the `ring` provider in `curl`, `httpd`, and `httpd-axum`. The
-  proposed `aws-lc-rs` port is one provider option. [Motor OS port plan](aws-lc-rs-port.md)
+- Curl uses `aws-lc-rs`. Evaluate the same provider for `httpd` and
+  `httpd-axum`. [Motor OS port plan](aws-lc-rs-port.md)
 - Update the older `rustls` pins along with their `rustls-webpki` dependency.
 
 ## SSH
