@@ -166,7 +166,7 @@ the runners, and replace the output paths with `/none/tmp/hello.wasm` and
 `/none/tmp/hello.cwasm`. The default plugin is embedded, and the example runs
 offline. Edit `hello.js` and repeat the commands to try changes.
 
-See [Building Motor OS](build.md) for image construction and the focused
+See [Building Motor OS](build-motor-os.md) for image construction and the focused
 installed-tool checks, and [capabilities](caps.md) for the masks.
 
 `src/tests/full-native-test.sh` runs the installed-tool Cargo harnesses on

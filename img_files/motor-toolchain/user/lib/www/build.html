@@ -410,9 +410,11 @@ builds the system and the VM images from a clean checkout; after that,
   <li><code>sudo</code>, for installing packages and for the host side of VM networking,
   and network access, for the crates the system depends on.</li>
   <li>A Motor OS toolchain, such as <code>x86_64-unknown-motor-1.99.1-6</code>: its two
-  archives, from the release of
-  <a href="https://github.com/moturus/motor-os-toolchain">motor-os-toolchain</a> or a build
-  of that repository, and a checkout of that repository beside this one.
+  archives, from a
+  <a href="https://github.com/moturus/motor-os-toolchain/releases">motor-os-toolchain release</a>
+  or a local build of that repository (a checkout of <code>motor-os-toolchain</code>
+  beside this one is only needed when repackaging changed files or running the full
+  test suite).
   <code>rust-toolchain.toml</code> names no version: it selects the Motor toolchain that
   was installed last.</li>
 </ul>
@@ -423,10 +425,53 @@ builds the system and the VM images from a clean checkout; after that,
 toolchain. Cloud Hypervisor and Firecracker are not installed; QEMU is enough to build
 and test.</p>
 
-<h2>Build the toolchain first</h2>
-<p>The toolchain builder clones Motor OS alongside the Rust and LLVM forks to
-build the development tools included in the native archive. On Ubuntu 24.04 or
-26.04, create the development root and clone the toolchain repository inside it:</p>
+<h2>Get a prebuilt toolchain and build</h2>
+<p>Download both archives and their <code>.sha256</code> checksum files from the latest
+release at
+<a href="https://github.com/moturus/motor-os-toolchain/releases">motor-os-toolchain releases</a>.
+GNU tar needs <code>zstd</code> on the host to extract <code>.tar.zst</code> archives,
+and <code>rustup</code> must be installed and on <code>PATH</code> before running
+<code>install.sh</code>. On Ubuntu 24.04 or 26.04:</p>
+<pre><code>sudo apt-get update
+sudo apt-get install git curl zstd
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+  sh -s -- -y --default-toolchain none
+. "$HOME/.cargo/env"</code></pre>
+<p>Create a development root, download and verify both archives (replace <code>TAG</code>
+with the latest release tag if newer), install the Linux-host toolchain, clone Motor OS,
+and build:</p>
+<pre><code>mkdir motor-dev
+cd motor-dev
+
+TAG=1.99.1-6
+BASE="https://github.com/moturus/motor-os-toolchain/releases/download/$TAG"
+HOST="motor-toolchain-x86_64-unknown-motor-$TAG-x86_64-linux"
+NATIVE="motor-toolchain-x86_64-unknown-motor-$TAG"
+
+for f in "$HOST.tar.zst" "$HOST.tar.zst.sha256" "$NATIVE.tar.zst" "$NATIVE.tar.zst.sha256"; do
+  curl -fLO "$BASE/$f"
+done
+sha256sum -c "$HOST.tar.zst.sha256" "$NATIVE.tar.zst.sha256"
+
+tar -xaf "$HOST.tar.zst"
+"$HOST/install.sh"
+rm -rf "$HOST"
+
+git clone https://github.com/moturus/motor-os.git
+cd motor-os
+src/build-motor-os.sh</code></pre>
+<p>The archive's <code>install.sh</code> installs the Linux-host toolchain and links it into
+rustup; the native archive, <code>motor-toolchain-x86_64-unknown-motor-1.99.1-6.tar.zst</code>,
+stays next to the checkout. The downloaded archives suffice when the files Motor OS
+supplies match; repackaging changed files and running the full test suite require a
+<code>motor-os-toolchain</code> checkout beside Motor OS (or at
+<code>MOTOR_TOOLCHAIN_SOURCE</code>).</p>
+
+<h2>Or build the toolchain from source</h2>
+<p>Instead of downloading a release, you can build the toolchain from source. The toolchain
+builder clones Motor OS alongside the Rust and LLVM forks to build the development tools
+included in the native archive. On Ubuntu 24.04 or 26.04, create the development root and
+clone the toolchain repository inside it:</p>
 <pre><code>sudo apt-get update
 sudo apt-get install git zstd
 mkdir motor-dev
@@ -438,7 +483,9 @@ cd ..</code></pre>
 <p><code>--provision</code> installs missing build packages with <code>sudo</code>
 and installs rustup, without a toolchain. <code>--install</code> installs the
 Linux-host toolchain when the build is done, which makes it the toolchain that the
-Motor OS checkout builds with; without it, the build only writes the archives.
+Motor OS checkout builds with; without it, the build only writes the archives (install
+the host archive by hand as above, loading rustup with
+<code>. "$HOME/.cargo/env"</code> after <code>--provision</code>).
 The build fetches the sources selected by the toolchain
 repository's <code>versions.sh</code> and builds both the Linux-host cross
 toolchain and the native Motor OS toolchain. Pass <code>--motor-os PATH</code>
@@ -455,37 +502,14 @@ disk space during the build; the toolchain README estimates about 50 minutes on
 24 cores. See its
 <a href="https://github.com/moturus/motor-os-toolchain#building">build instructions</a>
 for details.</p>
-<p>Alternatively, download both archives and their checksum files from a matching
-toolchain release into <code>motor-dev</code>, then enter that directory. GNU tar
-needs <code>zstd</code> on the host to extract the <code>.tar.zst</code> archive.</p>
-
-<h2>The one-script build</h2>
-<p>With the toolchain installed, clone and build Motor OS from
+<p>With a toolchain built using <code>--install</code>, clone and build Motor OS from
 <code>motor-dev</code>:</p>
 <pre><code>git clone https://github.com/moturus/motor-os.git
 cd motor-os
 src/build-motor-os.sh</code></pre>
-<p>Downloaded archives, and those of a build without <code>--install</code>, are
-installed by hand. Install rustup before the host toolchain. If it is not installed
-yet:</p>
-<pre><code>curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-  sh -s -- -y --default-toolchain none
-. "$HOME/.cargo/env"</code></pre>
-<p>If rustup was installed by <code>--provision</code>, load it into your current
-shell with <code>. "$HOME/.cargo/env"</code>; otherwise ensure it is on
-<code>PATH</code>. From <code>motor-dev</code>, verify both archives, install the
-host toolchain, and build Motor OS:</p>
-<pre><code>sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-6-x86_64-linux.tar.zst.sha256
-sha256sum -c motor-toolchain-x86_64-unknown-motor-1.99.1-6.tar.zst.sha256
-git clone https://github.com/moturus/motor-os.git
-tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-6-x86_64-linux.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-6-x86_64-linux/install.sh
-rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-6-x86_64-linux
-cd motor-os
-src/build-motor-os.sh</code></pre>
-<p>The archive's <code>install.sh</code> installs the Linux-host toolchain and links it into
-rustup; the native archive, <code>motor-toolchain-x86_64-unknown-motor-1.99.1-6.tar.zst</code>,
-stays next to the checkout. <code>src/build-motor-os.sh</code> is the single supported entry
+
+<h2>The one-script build</h2>
+<p><code>src/build-motor-os.sh</code> is the single supported entry
 point. In order, it:</p>
 <ol>
   <li>installs the missing host packages and rustup, creates the <code>moto-tap</code>
@@ -626,9 +650,10 @@ names, local ones included, and packages them as the two archives. A local build
 <h2>Further reading</h2>
 <p>The repository describes the build in more depth:
 <a href="https://github.com/moturus/motor-os/blob/main/docs/build.md"><code>docs/build.md</code></a>
-(the quick start),
+(short quick start with a prebuilt toolchain),
 <a href="https://github.com/moturus/motor-os/blob/main/docs/build-motor-os.md"><code>docs/build-motor-os.md</code></a>
-(the build order, outputs, and the tests' external sources),
+(complete build guide: prebuilt and source toolchains, build order, outputs, WebAssembly
+tools, running and testing, and the tests' external sources),
 <a href="https://github.com/moturus/motor-os/blob/main/docs/build-llvm.md"><code>docs/build-llvm.md</code></a>
 and
 <a href="https://github.com/moturus/motor-os/blob/main/docs/build-rustc.md"><code>docs/build-rustc.md</code></a>
