@@ -236,20 +236,6 @@ impl PermissionPolicy {
                     )
                 })?;
 
-            if path.parent() == Some(Path::new("/system/bin"))
-                && matches!(
-                    kind,
-                    ImageEntryKind::File(FileClass::Script | FileClass::Elf)
-                )
-                && mode != RolePermissions::all(AccessPermissions::Rx)
-            {
-                return Err(format!(
-                    "permission policy '{}': executable '{}' must resolve to 'r-xr-xr-x'",
-                    self.source.display(),
-                    path.display()
-                ));
-            }
-
             if path.starts_with("/system/logs")
                 && matches!(
                     kind,
