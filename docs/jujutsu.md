@@ -23,7 +23,7 @@ HTTPS or SSH.
 
 - Run `jj config path --user` and `jj config path --repo` to see which configuration files `jj`
   uses.
-- As None, toolchain `x86_64-unknown-motor-1.99.1-6` automatically puts user configuration at
+- As None, starting with `1.99.1-6`, `jj` automatically puts user configuration at
   `/none/cfg/jj/config.toml` and per-repository settings under `/none/cfg/jj/repos/*/config.toml`.
   (Only the `1.99.1-5` binary needed `XDG_CONFIG_HOME=/none/cfg` when running as None.)
 - Set your author identity in configuration, or pass `JJ_USER` and `JJ_EMAIL` in the environment.

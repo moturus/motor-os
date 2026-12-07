@@ -79,9 +79,8 @@ compares the Motor target's Rust libraries and C startup object (`crt1.o`) byte
 for byte. The reference archive comes from `$MOTORH` (the checkout's parent
 directory by default) and is named after the version reported by the selected
 compiler. On a mismatch, install the Linux-host toolchain from the same release
-build. For toolchains `>= x86_64-unknown-motor-1.99.1-6` (the current release),
-`full-test.sh` also runs
-`${MOTOR_TOOLCHAIN_SOURCE:-$ROOT_DIR/../motor-os-toolchain}/test-linux-portability.sh`
+build. For toolchains `>= x86_64-unknown-motor-1.99.1-6`, `full-test.sh` also
+runs `${MOTOR_TOOLCHAIN_SOURCE:-$ROOT_DIR/../motor-os-toolchain}/test-linux-portability.sh`
 against the installed sysroot before building, which requires a
 `motor-os-toolchain` checkout alongside the repository or pointed to by
 `MOTOR_TOOLCHAIN_SOURCE`.

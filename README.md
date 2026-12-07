@@ -11,6 +11,12 @@ bare-metal legacy, C ABI, or `root` attack surface of a general-purpose OS. It r
 > Full documentation and live site (served from Motor OS VMs):
 > **[motor-os.org](https://motor-os.org)**
 
+![Motor OS running rmux with Helix, rust-analyzer, Gears, and Jujutsu](docs/native-gears.png)
+
+*Self-hosting inside a Motor OS VM with `rmux`: Helix with live `rust-analyzer` (left), the
+[Gears](https://github.com/moturus/gears) coding agent running natively on Motor OS (top right),
+and Jujutsu (`jj`) history (bottom right).*
+
 ## At a glance
 
 | Area             | Summary                                                                     |

@@ -4,7 +4,7 @@ Motor OS is built with a Motor OS toolchain that is built and released outside
 this repository, by
 [motor-os-toolchain](https://github.com/moturus/motor-os-toolchain), whose
 README describes how it is built, packaged, and changed. The current release,
-`x86_64-unknown-motor-1.99.1-6`, is based on Rust 1.99.1 and comes as two
+`x86_64-unknown-motor-1.99.1-7`, is based on Rust 1.99.1 and comes as two
 archives. This document describes how this repository uses them. The quick
 start is in [build.md](build.md), the build of the images in
 [build-motor-os.md](build-motor-os.md).
@@ -17,7 +17,7 @@ resolves that name to the Motor toolchain installed last, and its compiler
 reports the release it was built as; the build takes the native archive of
 that version. A published release is immutable. A Motor OS-side change under
 the same Rust version gets a release number, for example
-`x86_64-unknown-motor-1.99.1-6`; local builds add `-dev`. A beta baseline may
+`x86_64-unknown-motor-1.99.1-7`; local builds add `-dev`. A beta baseline may
 be named `x86_64-unknown-motor-1.100.0-beta`.
 
 The toolchain builder fetches the heads of the Rust, mlibc, motor-os-tar, and
@@ -91,9 +91,9 @@ install it by hand:
 
 ```sh
 cd "$MOTORH"
-tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-6-x86_64-linux.tar.zst &&
-  motor-toolchain-x86_64-unknown-motor-1.99.1-6-x86_64-linux/install.sh &&
-  rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-6-x86_64-linux
+tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-7-x86_64-linux.tar.zst &&
+  motor-toolchain-x86_64-unknown-motor-1.99.1-7-x86_64-linux/install.sh &&
+  rm -rf motor-toolchain-x86_64-unknown-motor-1.99.1-7-x86_64-linux
 ```
 
 GNU tar needs the `zstd` program for `-a` with a `.zst` archive.
@@ -229,8 +229,8 @@ empty directory and run its installer:
 ```sh
 mkdir /user/toolchain
 cd /user/toolchain
-tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.99.1-6.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-6/install.sh
+tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.99.1-7.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-7/install.sh
 ```
 
 `install.sh` replaces the owned library trees, installs commands through

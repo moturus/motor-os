@@ -31,7 +31,7 @@ newer), install the Linux-host toolchain, clone Motor OS, and build:
 mkdir motor-dev
 cd motor-dev
 
-TAG=1.99.1-6
+TAG=1.99.1-7
 BASE="https://github.com/moturus/motor-os-toolchain/releases/download/$TAG"
 HOST="motor-toolchain-x86_64-unknown-motor-$TAG-x86_64-linux"
 NATIVE="motor-toolchain-x86_64-unknown-motor-$TAG"

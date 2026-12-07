@@ -442,7 +442,7 @@ for initialization and ELF layout requirements.</p>
 
 <h3>Rust</h3>
 <p>The Motor OS toolchain installs as one rustup toolchain named after the Motor OS target and
-the Rust version it is based on, such as <code>x86_64-unknown-motor-1.99.1-6</code>, and
+the Rust version it is based on, such as <code>x86_64-unknown-motor-1.99.1-7</code>, and
 also under the target's name alone, <code>x86_64-unknown-motor</code>, which always
 selects the toolchain installed last. Starting with <code>1.99.1-6</code>, its Linux-host
 binaries are statically linked for portability across x86-64 Linux hosts. It contains
@@ -585,13 +585,13 @@ sed), and the WebAssembly tools (<code>javy</code>, <code>wasmi</code>, <code>wa
 <a href="devtools.html">Development tools</a>.</p>
 
 <h3 id="install-native">Installing or updating the native toolchain</h3>
-<p>Copy <code>motor-toolchain-x86_64-unknown-motor-1.99.1-6.tar.zst</code> into
+<p>Copy <code>motor-toolchain-x86_64-unknown-motor-1.99.1-7.tar.zst</code> into
 <code>/user/</code> on the VM, then extract it into an empty directory and run its
 installer from an ordinary Interactive session:</p>
 <pre><code>mkdir /user/toolchain
 cd /user/toolchain
-tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.99.1-6.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-6/install.sh</code></pre>
+tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.99.1-7.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.99.1-7/install.sh</code></pre>
 <p>The installer replaces the development tools in <code>/user/bin/dev</code> and
 <code>/user/lib</code>, and installs examples in <code>/none/dev/hello-world</code>.
 It preserves existing configuration, including the shared Cargo defaults in
@@ -674,7 +674,7 @@ under <code>build/toolchain/release</code>.</p>
 <h2 id="versioning">Versioning</h2>
 <p>A toolchain is named like Rust's own, by the Motor OS target and the Rust version it is
 based on: <code>x86_64-unknown-motor-1.99.1</code>. The current release is
-<code>x86_64-unknown-motor-1.99.1-6</code>,
+<code>x86_64-unknown-motor-1.99.1-7</code>,
 and a local build adds <code>-dev</code>. The toolchain repository's
 <code>versions.sh</code> is the recipe of a release: the Motor OS Rust, mlibc,
 motor-os-tar, and Motor OS branches, and the sources of the other development programs.

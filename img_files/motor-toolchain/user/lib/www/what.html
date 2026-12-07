@@ -450,9 +450,10 @@ pages describe each piece.</p>
   and protected Interactive services and 2 MiB for User and unclaimed address spaces; paused
   debuggees are skipped as ineligible (see <a href="memory.html">Memory</a>).</li>
   <li>Capability-based security with an immutable <code>u64</code> capability word
-  (<code>CAP_NET</code>, <code>CAP_FS_WRITE</code>, <code>CAP_VSOCK</code>, and more), three
-  roles (<code>System</code>, <code>Interactive</code>, <code>None</code>), and no
-  <code>root</code> account (see <a href="capabilities.html">Capabilities</a>).</li>
+  (<code>CAP_NET</code>, <code>CAP_FS_WRITE</code>, <code>CAP_VSOCK</code>, and more) that a
+  process can only narrow for its children, three roles (<code>System</code>,
+  <code>Interactive</code>, <code>None</code>), and no <code>root</code> account (see
+  <a href="capabilities.html">Capabilities</a>).</li>
 </ul>
 
 <h3>I/O, in userspace</h3>
@@ -463,7 +464,8 @@ pages describe each piece.</p>
   locks, executable-in-use locks, multiple VirtIO-blk static
   <a href="filesystem.html#mounts">mounts</a>, and in-memory <code>memfs</code> for temporary
   directories (see <a href="filesystem.html">Filesystem</a>).</li>
-  <li><code>moto-netstack</code>, the Motor OS networking stack: IPv4 and IPv6, DHCPv4, ARP
+  <li><code>moto-netstack</code>, the Motor OS networking stack, configured from one TOML
+  file (<code>/system/cfg/sys-net.toml</code>): IPv4 and IPv6, DHCPv4, ARP
   and neighbor discovery, TCP with CUBIC congestion control, SACK, RACK-TLP loss recovery,
   timestamps and window scaling, SYN cookies, and rate limits; UDP; ICMP echo. Host-to-guest
   TCP throughput is about 10 Gbps under Cloud Hypervisor (see
@@ -480,7 +482,7 @@ pages describe each piece.</p>
 <ul>
   <li>Multiple processes with preemption, threads, and thread-local storage.</li>
   <li>Rust Tier-3 target <code>x86_64-unknown-motor</code> (current release Rust 1.99.1 /
-  <code>x86_64-unknown-motor-1.99.1-6</code>): programs using <code>std</code> without Unix
+  <code>x86_64-unknown-motor-1.99.1-7</code>): programs using <code>std</code> without Unix
   or Windows dependencies cross-compile and run (see <a href="rust.html">Rust on Motor
   OS</a>).</li>
   <li>The Tokio runtime, and the Tokio and <code>mio</code> asynchronous TCP and UDP APIs,
