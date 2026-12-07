@@ -292,8 +292,6 @@ The imager rejects:
   children in every directory it constructs;
 - script profiles that do not grant System execute;
 - ELF profiles that do not grant System execute or that grant write to any role;
-- any script or ELF directly under `/system/bin` (a legacy path no longer shipped in
-  images) whose resolved mode is not `r-xr-xr-x`;
 - any script or ELF under `/system/logs`;
 - any entry under `/system` or `/user` that grants None write access, including
   explicit `imager mkdir`, `put`, and `chmod` modes;

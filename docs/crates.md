@@ -32,11 +32,9 @@ The other libraries in `src/sys/lib` are internal and not published:
   two copies' types do not match.
 - A program that needs SDK services depends on `moto-sdk = "0.2"` and uses
   `moto_sdk::rt` and `moto_sdk::sys` rather than adding separate `moto-rt` and
-  `moto-sys` dependencies. (Currently `src/bin/lorry` still carries a direct
-  `moto-rt` dependency alongside `moto-sdk = "0.2"`.) A program that needs only
-  `moto-rt` or `moto-sys` depends on them directly, as `curl`, `httpd-axum`,
-  `gix`, and `rush` do. Do not add the SDK where it is not needed, and never to
-  the toolchain.
+  `moto-sys` dependencies. A program that needs only `moto-rt` or `moto-sys`
+  depends on them directly, as `curl`, `httpd-axum`, `gix`, and `rush` do. Do
+  not add the SDK where it is not needed, and never to the toolchain.
 - Two in-tree crates are exceptions that use path dependencies without mixing
   crates.io copies:
   - `src/imager` takes `moto-sdk` and `motor-fs` by path because it is in-tree
