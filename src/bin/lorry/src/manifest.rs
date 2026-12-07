@@ -3599,12 +3599,7 @@ members = ["ignored-member"]
         assert!(root.join("Cargo.toml").is_file());
         let manifest = Manifest::load_for_build(root).unwrap();
         assert_eq!(manifest.name, "lorry");
-        assert_eq!(manifest.dependencies.len(), 16);
-        assert!(manifest.dependencies.iter().any(|dependency| {
-            dependency.package == "moto-rt"
-                && dependency.target.as_deref() == Some("cfg(target_os = \"motor\")")
-                && matches!(dependency.source, DependencySource::CratesIo)
-        }));
+        assert_eq!(manifest.dependencies.len(), 15);
         assert!(manifest.dependencies.iter().any(|dependency| {
             dependency.package == "moto-sdk"
                 && dependency.target.as_deref() == Some("cfg(target_os = \"motor\")")
