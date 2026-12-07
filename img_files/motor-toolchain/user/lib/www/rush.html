@@ -516,7 +516,9 @@ inside <code>$(...)</code> needs <code>(pat)</code> form for parenthesis balanci
   replaces both grants unchanged and can narrow the child; an inline assignment wins over an
   export. Because a mask requires a real child process, rush refuses a masked builtin,
   function, <code>eval</code>, or <code>.</code> with status 126 rather than run it with the
-  shell's own authority.</li>
+  shell's own authority. To drop to the None role without typing a mask, use
+  <code>untrusted rush</code> or <code>untrusted &lt;command&gt;</code> (see
+  <a href="capabilities.html#untrusted">Capabilities</a>).</li>
   <li><strong>Temp-file staging:</strong> pipelines and command substitutions stage data
   through temporary files and therefore need <code>CAP_FS_WRITE</code>. See
   <a href="capabilities.html#rush">Capabilities in rush</a> for the full rules.</li>

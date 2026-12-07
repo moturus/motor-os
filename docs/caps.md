@@ -9,6 +9,23 @@ A process cannot change its own capabilities. It can request a capability mask
 for a new child, subject to the kernel's grant rules. Environment variables used
 to request a child mask do not confer authority on the caller.
 
+## Running untrusted commands
+
+To run a command—or switch to a **None**-role shell—from an Interactive (or
+System) session, prefix it with `untrusted` (`/user/bin/untrusted`):
+
+```sh
+untrusted rush           # start a None-role shell (light-green prompt)
+untrusted <command> ...  # run a single command in the None role
+```
+
+`untrusted` runs the command with `MOTOR_OS_CAPS=0x324`
+(`CAP_SPAWN | CAP_SPAWN_DETACHED | CAP_NET | CAP_FS_WRITE`): no `CAP_SYS` or
+`CAP_INTERACTIVE`, so the process can write only under `/none` and cannot read
+private `/user` or `/system` files. For tighter sandboxes (for example, no
+network or no filesystem writes), set `MOTOR_OS_CAPS` explicitly, such as
+`MOTOR_OS_CAPS=0 <command>`.
+
 ## Defined capabilities
 
 Combine capabilities with bitwise OR (`|`).

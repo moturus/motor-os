@@ -152,7 +152,7 @@ reverse search, pipelines, functions, aliases, and role-colored prompts.
   `findmnt`, `free`, `head`, `kill`, `less`, `loop`, `ls`, `mkdir`, `mv`,
   `nproc`, `ping`, `printenv`, `ps`, `pstat`, `rm`, `rmdir`, `sleep`, `sort`,
   `ss`, `stats`, `tail`, `time`, `timeout`, `top`, `tr`, `uname`, `uniq`,
-  `uptime`, `wc`, `which`, `xargs`), `run-as-none`, `rush`, `rmux`, `red`,
+  `uptime`, `wc`, `which`, `xargs`), `untrusted`, `rush`, `rmux`, `red`,
   `kibim`, `curl`, `rg`, `tar`, `zstd`, `tree`, `installer`, `httpd`,
   `httpd-axum`, the SSH client suite (`ssh`, `scp`, `sftp`, `ssh-keygen`,
   `ssh-copy-id`), and WireGuard (`wg`, `wg-tool`).

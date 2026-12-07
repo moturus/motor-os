@@ -408,6 +408,19 @@ default child policy live in <code>moto_sys::caps</code>
 <code>docs/caps.md</code> and <code>docs/process-roles.md</code>. For the process model around
 them, see <a href="processes.html">Processes and roles</a>.</p>
 
+<h2 id="untrusted">Running untrusted commands</h2>
+<p>To run a command—or switch to an unprivileged <strong>None</strong>-role shell—from an
+Interactive (or System) session, prefix it with <code>untrusted</code>
+(<code>/user/bin/untrusted</code>):</p>
+<pre><code>untrusted rush           # start a None-role shell (light-green prompt)
+untrusted &lt;command&gt; ...  # run a single command in the None role</code></pre>
+<p><code>untrusted</code> runs the command with <code>MOTOR_OS_CAPS=0x324</code>
+(<code>CAP_SPAWN | CAP_SPAWN_DETACHED | CAP_NET | CAP_FS_WRITE</code>): no
+<code>CAP_SYS</code> or <code>CAP_INTERACTIVE</code>, so the process can write only under
+<code>/none</code> and cannot read private <code>/user</code> or <code>/system</code>
+files. For tighter sandboxes (such as no network or no filesystem writes), set
+<code>MOTOR_OS_CAPS</code> explicitly—for example, <code>MOTOR_OS_CAPS=0 &lt;command&gt;</code>.</p>
+
 <h2 id="the-bits">The capability bits</h2>
 <p>Masks are written in hexadecimal and combined with bitwise OR.</p>
 <div class="table-wrap">

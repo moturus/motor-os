@@ -511,6 +511,9 @@ rules.</p>
   <li>Interactive can install programs and edit configuration under <code>/user</code>,
   and edit sources under <code>/none/dev</code>, but cannot replace anything in
   <code>/system</code>.</li>
+  <li>To run a command—or open a shell—in the None role from an Interactive session, use
+  <code>untrusted &lt;command&gt;</code> or <code>untrusted rush</code> (see
+  <a href="capabilities.html#untrusted">Running untrusted commands</a>).</li>
   <li>None can read and run public installed content and write anywhere under
   <code>/none</code> (<code>/none/cfg</code>, <code>/none/tmp</code>, and
   <code>/none/dev</code>). It can traverse <code>/user/cfg</code> and read explicitly shared

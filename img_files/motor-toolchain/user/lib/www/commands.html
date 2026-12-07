@@ -442,8 +442,9 @@ except <code>timeout</code>, which ships on the standard image.</p>
 behind them: <code>uname</code> (prints "Motor OS"), <code>sh</code> (forwards to rush,
 so C library <code>system()</code> and <code>popen()</code> work), <code>exit</code> (so
 that <code>ssh host exit 5</code>, which looks for an executable, works), and
-<code>run-as-none</code> (runs a command in the None role with
-<code>MOTOR_OS_CAPS=0x324</code>). <code>cd</code>, <code>history</code>,
+<code>untrusted</code> (runs a command—or a shell, e.g. <code>untrusted rush</code>—in the
+None role with <code>MOTOR_OS_CAPS=0x324</code>; see
+<a href="capabilities.html#untrusted">Capabilities</a>). <code>cd</code>, <code>history</code>,
 <code>clear</code>, and the other shell builtins are part of rush; on Motor OS,
 <code>kill</code> is the external sysbox applet listed above.</p>
 
