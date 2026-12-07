@@ -1683,6 +1683,7 @@ fn install_unhashed(source: &Path, destination: &Path) -> Result<()> {
             destination.display()
         )));
     }
+    #[cfg(not(target_os = "motor"))]
     if fs::hard_link(source, destination).is_ok() {
         return Ok(());
     }
