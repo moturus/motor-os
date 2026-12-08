@@ -616,14 +616,14 @@ configuration at <code>/none/cfg/jj/config.toml</code> and per-repository settin
 of the branches its <code>versions.sh</code> names, in about 50 minutes on 24 cores. The
 order matters because each layer is built with the one before it:</p>
 <ol>
-  <li>The Rust, mlibc, motor-os-tar, and Motor OS branches and the sources of the other
-  development programs are fetched; LLVM and Cargo come in as the Rust checkout's
+  <li>The builder fetches the heads of the Rust, mlibc, Motor OS, and motor-os-tar branches
+  and the sources of the other development programs. LLVM and Cargo come in as the Rust checkout's
   submodules, so one LLVM tree serves every LLVM build. <code>--motor-os PATH</code>
   copies the working tree of an existing Motor OS checkout instead of cloning.</li>
   <li>The host Clang and lld are built from that LLVM tree.</li>
-  <li>One <code>x.py</code> run from the Rust fork builds and installs the cross toolchain:
-  rustc, rustdoc, Cargo, Clippy, rustfmt, both standard libraries, and the library
-  sources. Every later step uses it.</li>
+  <li>Rust bootstrap installs the cross toolchain and the standard libraries for
+  GNU Linux, musl Linux, and Motor OS. The static Linux imager and the host
+  archive encoder <code>libexec/motor-zstd</code> use the musl target.</li>
   <li>The runtime shim (<code>moto-rt-cabi</code>) is built from the mlibc source with the
   cross toolchain and its locked registry dependencies, then the compiler-rt builtins, then
   mlibc against the shim, then libunwind, libc++abi, and libc++ against mlibc.</li>
@@ -653,6 +653,11 @@ Its copy of the Motor OS sources lives in that build tree; an explicitly selecte
 checkout is only read. The
 <a href="https://github.com/moturus/motor-os-toolchain#the-motor-runtime-crates">runtime-crate guide</a>
 describes the published runtime dependencies and local overrides for unpublished work.</p>
+<p>System Clang bootstraps LLVM. The newly built Clang compiles C and C++ for
+Linux and Motor OS. Static Linux tools use the pinned musl SDK. Rust and
+Clang map build paths during compilation, and packaging checks both archives
+for personal build directories. If repackaging finds a path inherited from
+an older release, rebuild the release and install its matching Linux toolchain.</p>
 <p>Each archive extracts into one directory with an <code>install.sh</code> and its
 payload: <code>toolchain/</code> in the Linux-host archive and <code>images/</code> in the
 native archive. Native overlays carry <code>libc</code>, <code>rg</code>, <code>tar</code>,
@@ -669,15 +674,17 @@ binaries, launchers, and configuration defaults with the native archive's
 repackaging (full toolchain builds package the updated site). It reuses a
 matching release or local archive. Updating checked payloads requires the
 packaging helper in <code>../motor-os-toolchain</code>. The result is available
-under <code>build/toolchain/release</code>.</p>
+under <code>build/toolchain/release</code>. The release builder compiles the Linux
+and Motor zstd encoders from the same motor-os-tar checkout. Local repackaging
+uses the toolchain's Linux encoder at the same compression level, 3.</p>
 
 <h2 id="versioning">Versioning</h2>
 <p>A toolchain is named like Rust's own, by the Motor OS target and the Rust version it is
 based on: <code>x86_64-unknown-motor-1.99.1</code>. The current release is
 <code>x86_64-unknown-motor-1.99.1-7</code>,
 and a local build adds <code>-dev</code>. The toolchain repository's
-<code>versions.sh</code> is the recipe of a release: the Motor OS Rust, mlibc,
-motor-os-tar, and Motor OS branches, and the sources of the other development programs.
+<code>versions.sh</code> records the Rust, mlibc, Motor OS, and motor-os-tar
+branches and the sources of the other development programs.
 <code>rust-toolchain.toml</code> names no version, source commit, or digest: it selects
 the toolchain installed last, and the build asks its compiler for the version.
 The standard library links the <code>moto-rt</code> release that the
@@ -685,7 +692,7 @@ Rust fork selects; nothing compares it with the <code>moto-rt</code> in this rep
 and <code>rt.vdso</code> checks compatibility at run time.</p>
 <ul>
   <li><strong>One toolchain, one name.</strong> rustc, rustdoc, Cargo, Clippy, rustfmt, the
-  library sources, both standard libraries, Clang, and the C/C++ sysroot live in one rustup
+  library sources, standard libraries, Clang, and the C/C++ sysroot live in one rustup
   toolchain, built from one Rust revision, with no host nightly involved. The repository's
   <code>rust-toolchain.toml</code> selects it by the target's name.</li>
   <li><strong>The same C wrappers.</strong> <code>motor-clang</code>, <code>motor-clang++</code>,
@@ -701,15 +708,15 @@ and <code>rt.vdso</code> checks compatibility at run time.</p>
   <li>Put the native archive in <code>MOTORH</code> and install the host archive. Its
   installer moves the name <code>x86_64-unknown-motor</code> to the new toolchain, so no
   file in the repository changes.</li>
-  <li>Run <code>make clean</code>, then <code>src/build-motor-os.sh</code> to unpack the
-  new native toolchain and rebuild the images.</li>
+  <li>Run <code>src/build-motor-os.sh</code> to unpack the new native toolchain
+  and rebuild the images. Make uses a separate Cargo cache for each host installation.</li>
   <li>Run <code>src/tests/full-test.sh</code> three times in debug and three times with
   <code>--release</code> (covering both the <code>AGENTS.md</code> core OS gate, which uses
   <code>core-test.sh</code>, and the native compiler and tool suites).</li>
   <li>Commit any changes the new toolchain required.</li>
 </ol>
-<p>Replacing an archive under the same name also changes the toolchain: reinstall the
-host archive, clean, rebuild, and run the same validation gates.</p>
+<p>For an archive rebuilt under the same name, reinstall the host archive, run
+<code>src/build-motor-os.sh</code>, and run the same validation gates.</p>
 <nav class="pager">
 <a class="pager-prev" href="devtools.html"><span>Previous</span>Development tools</a>
 <a class="pager-next" href="rust.html"><span>Next</span>Rust on Motor OS</a>

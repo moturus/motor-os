@@ -36,8 +36,8 @@ if [ "${NEW_HASH}" != "${PREV_HASH}" ]; then
         rm "${TARGET_FNAME}"
     fi
     mv "${TEMP_FNAME}" "${TARGET_FNAME}"
-    echo "did build"
+    echo "rt.vdso updated"
 else
     rm "${TEMP_FNAME}"
-    echo "nothing done"
+    echo "rt.vdso unchanged"
 fi

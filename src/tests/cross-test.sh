@@ -2919,7 +2919,7 @@ cross_vsock_outgoing() {
 }
 
 cross_vsock_discovery() {
-  local mode imager="$ROOT_DIR/build/obj/$BUILD/imager/$BUILD/imager"
+  local mode imager="$ROOT_DIR/vm_images/$BUILD/tools/imager"
   for mode in present disabled; do
     copy_test_image "$CROSS_IMAGE" "vsock-$mode"
     printf 'auto_icmp_echo_reply = false\nloopback = false\n\n[devices]\n' > "$RUN_DIR/no-ip.toml"
@@ -2991,7 +2991,7 @@ cross_boot_options() {
 }
 
 cross_boot_options_for_vmm() {
-  local label system cmdline imager="$ROOT_DIR/build/obj/$BUILD/imager/$BUILD/imager"
+  local label system cmdline imager="$ROOT_DIR/vm_images/$BUILD/tools/imager"
   local args=()
   for label in default empty lookalikes system no-network; do
     case "$VMM:$label" in
@@ -3042,7 +3042,7 @@ cross_block_mounts() {
   # runs when its mount is at most 1 GiB. Keep that coverage in this boot phase.
   local MOTO_MEMORY_MIB="$MOTO_MEMORY_MIB"
   [ "$MOTO_MEMORY_MIB" -le 1024 ] || MOTO_MEMORY_MIB=1024
-  local imager="$ROOT_DIR/build/obj/$BUILD/imager/$BUILD/imager"
+  local imager="$ROOT_DIR/vm_images/$BUILD/tools/imager"
   local SCRATCH="$RUN_DIR/block-inputs" image baseline BLOCK_BOOT=0
   mkdir "$SCRATCH"
   # Start with the standard raw image. No fixture image is built or published.
@@ -3977,7 +3977,7 @@ finish_session
 # (auth_store.rs, client_protocol.rs and, for the None role, motor_trust.rs)
 # and src/imager/tests/set.rs.
 cross_sshd_keys() {
-  local IMAGER="$ROOT_DIR/build/obj/$BUILD/imager/$BUILD/imager"
+  local IMAGER="$ROOT_DIR/vm_images/$BUILD/tools/imager"
   local HOST=192.168.4.2 USERS=/user/cfg/russhd/users.toml KEYS=/user/cfg/ssh
   local GUEST_TMP=/user/tmp/sshd-keys FIXTURE="$RUN_DIR/sshd-keys-data"
   local SOCKETS ADMIN KEYS_HOME LOGIN key standard copy
@@ -4172,7 +4172,7 @@ cross_wasm() {
   fi
   local MOTO_MEMORY_MIB=256 MOTO_SMP=2
   export MOTO_MEMORY_MIB MOTO_SMP
-  local imager="$ROOT_DIR/build/obj/$BUILD/imager/$BUILD/imager" name tool
+  local imager="$ROOT_DIR/vm_images/$BUILD/tools/imager" name tool
   copy_test_image "$CROSS_IMAGE" wasm-small
   boot_test_image wasm-small
   wait_vm_ssh
@@ -5160,7 +5160,7 @@ cross_fresh_boot() {
   # A private disk marker verifies that the fresh RAM mount hides its backing
   # directory. No marker is present in either published image.
   printf 'hidden by memfs\n' > "$RUN_DIR/memfs-marker"
-  "$ROOT_DIR/build/obj/$BUILD/imager/$BUILD/imager" put "$VM_DIR/$MOTO_IMAGE" \
+  "$ROOT_DIR/vm_images/$BUILD/tools/imager" put "$VM_DIR/$MOTO_IMAGE" \
     "$RUN_DIR/memfs-marker" /none/tmp/.shadowed-by-memfs
   boot_test_image standard
   wait_vm_ssh

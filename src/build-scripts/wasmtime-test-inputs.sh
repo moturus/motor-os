@@ -41,11 +41,12 @@ WASMTIME_P3_PROGRAMS=(p3_cli_hello_stdout p3_cli_hello_stdout_post_return
 build_wasmtime_fixtures() {
 	local root="$EXTERNAL_SOURCES/wasmtime" build="$ASSEMBLY_BUILD_ROOT/wasmtime"
 	local out="$WASMTIME_TESTS"
-	local plugin="$ASSEMBLY_BUILD_ROOT/javy-inputs/plugin.wasm"
+	local plugin
+	plugin=$(javy_default_plugin) || return
 	local javy_linux="$ASSEMBLY_BUILD_ROOT/javy-inputs/javy-linux"
 	local typescript="$ASSEMBLY_ROOT/tests/javy/typescript-workload.js"
 	# Upstream Javy 9.1.0 for Linux compiles the TypeScript fixture.
-	printf '%s  %s\n%s  %s\n%s  %s\n' "$JAVY_PLUGIN_SHA" "$plugin" "$JAVY_LINUX_SHA" "$javy_linux" \
+	printf '%s  %s\n%s  %s\n' "$JAVY_LINUX_SHA" "$javy_linux" \
 		"$JAVY_TYPESCRIPT_SHA" "$typescript" |
 		sha256sum --quiet -c - || die "the Wasmtime fixtures need Javy's build inputs"
 	(

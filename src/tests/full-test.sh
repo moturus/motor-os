@@ -228,7 +228,7 @@ full_upload_native_inputs() {
 full_package_inputs() (
   set -euo pipefail
   local crate="$ROOT_DIR/src/bin/packager" work="$RUN_DIR/packages"
-  local imager="$ROOT_DIR/build/obj/$BUILD/imager/$BUILD/imager"
+  local imager="$ROOT_DIR/vm_images/$BUILD/tools/imager"
   local packager="$crate/target/debug/packager"
   mkdir -p "$work/tree/nested" "$work/repo/nested"
   (cd "$crate" && cargo build --locked --offline --target-dir "$crate/target" --bin packager --example test_keys)
@@ -521,6 +521,34 @@ grep -qF -- "$failing" "$temporary/out" || fail 'dry run hides the first goal'
 grep -q 'x64.mbr' "$temporary/out" || fail 'dry run hides the second goal'
 [ ! -e "$MOTOR_MAKE_LOG" ] || fail 'dry run wrote a log'
 
+# The installer replaces rustc at the same path, even for the same version.
+# Check the Cargo environment that Make actually passes to a build recipe.
+mkdir -p "$temporary/sysroot/bin"
+touch "$temporary/sysroot/bin/rustc"
+cat > "$temporary/probe" <<'EOF'
+#!/bin/sh
+set -eu
+case "$MAKEFLAGS" in *--jobserver-*) ;; *) exit 1 ;; esac
+rustc --print cfg > /dev/null
+printf '%s\n' "${CARGO_BUILD_BUILD_DIR:?}" > "$CARGO_TARGET_DIR/cache-dir"
+EOF
+chmod +x "$temporary/probe"
+cache_dir() {
+  [ "$(run_make -j2 strobe "DO_BUILD=$temporary/probe" "TOOLCHAIN_SYSROOT=$temporary/sysroot" "${outputs[@]}")" -eq 0 ] ||
+    fail 'parallel Cargo environment probe failed'
+  if grep -q 'failed to connect to jobserver' "$temporary/err"; then
+    fail 'rustc could not use the Make jobserver'
+  fi
+  cat "$temporary/objects/strobe/cache-dir"
+}
+first=$(cache_dir)
+second=$(cache_dir)
+[ "$first" = "$second" ] || fail 'the same installation lost its Cargo cache'
+touch "$temporary/sysroot/bin/replacement"
+mv "$temporary/sysroot/bin/replacement" "$temporary/sysroot/bin/rustc"
+replacement=$(cache_dir)
+[ "$first" != "$replacement" ] || fail 'replacing rustc reused the old Cargo cache'
+
 echo 'test-make-driver PASS'
 
 )
@@ -696,6 +724,13 @@ printf 'rustc=fixture\nwasmtime=%s motor-test %s\n  "git+fixture"\n' "$remote" "
 	fail "the Wasmtime source is not the revision the native toolchain records"
 GIX_URL="$remote" GIX_BRANCH=gix-test TAR_URL="$remote" TAR_BRANCH=tar-test
 HELIX_URL="$remote" HELIX_BRANCH=helix-test
+git -C "$seed" push -q origin "$third:refs/heads/tar-test"
+tar_checkout="$EXTERNAL_SOURCES/motor-os-tar"
+update_external_source motor-os-tar "$tar_checkout" "$remote" tar-test "$first" >/dev/null 2>&1
+[ -z "$(git -C "$tar_checkout" branch --show-current)" ] || fail "tar fixture did not detach"
+update_external_source motor-os-tar "$tar_checkout" "$remote" tar-test >/dev/null 2>&1
+[ "$(git -C "$tar_checkout" branch --show-current)" = tar-test ] &&
+	[ "$(git -C "$tar_checkout" rev-parse HEAD)" = "$third" ] || fail "tar did not resume its branch"
 select_external_sources all
 [ "${EXTERNAL_REPOS[*]}" = "gix|gix-test|$remote| motor-os-tar|tar-test|$remote| wasmtime|motor-test|$remote|$first" ] ||
 	fail "the test sources are not gix, tar, and the native toolchain's Wasmtime"
@@ -733,6 +768,16 @@ esac
 javy_root="$temporary/javy"
 javy_log="$javy_root/toolchains.log"
 mkdir -p "$javy_root/external-sources/wasmtime"
+(
+	ASSEMBLY_IMAGE_ROOT="$javy_root/images"
+	data="$ASSEMBLY_IMAGE_ROOT/javy/user/lib/javy"
+	mkdir -p "$data/plugins"
+	printf 'packaged plugin\n' > "$data/plugins/default.wasm"
+	(cd "$ASSEMBLY_IMAGE_ROOT/javy" && sha256sum user/lib/javy/plugins/default.wasm > user/lib/javy/SHA256SUMS)
+	[ "$(javy_default_plugin)" = "$data/plugins/default.wasm" ] || fail 'selected a different Javy plugin'
+	printf 'changed' >> "$data/plugins/default.wasm"
+	if javy_default_plugin 2>/dev/null; then fail 'accepted a changed Javy plugin'; fi
+)
 for selection in first-probe second-probe; do
 	(
 		export RUSTUP_TOOLCHAIN="$selection" JAVY_TOOLCHAIN_LOG="$javy_log"
@@ -740,7 +785,7 @@ for selection in first-probe second-probe; do
 		SYSROOT="$javy_root/sysroot"
 		ASSEMBLY_BUILD_ROOT="$javy_root/build"
 		JAVY_TESTS="$javy_root/tests/javy" WASMTIME_TESTS="$javy_root/tests/wasmtime"
-		JAVY_PLUGIN_SHA=plugin JAVY_TYPESCRIPT_SHA=typescript
+		JAVY_TYPESCRIPT_SHA=typescript
 		javy_download() { : > "$3"; }
 		cargo() {
 			printf 'cargo %s %s %s\n' "$RUSTUP_TOOLCHAIN" "${PWD##*/}" "$*" >> "$JAVY_TOOLCHAIN_LOG"
@@ -855,6 +900,9 @@ host_toolchain_archive() (
 # Offline contracts for collecting this checkout's payloads and repackaging a release with them.
 set -euo pipefail
 ROOT="$ROOT_DIR"
+# The small fixture trees omit packager's sources. Older toolchains build the
+# archive encoder from the real checkout's cached Cargo dependency.
+export MOTOR_OS_DIR="$ROOT"
 source "$ROOT/src/build-scripts/toolchain-overlays.sh"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -920,12 +968,26 @@ for path in llvm/user/lib/llvm/bin/llvm rustc/user/lib/rust/bin/rustc \
 done
 printf '#!/bin/sh\necho "host compiler"\n' > "$WORK/expected-rustc"
 install -m 755 "$WORK/expected-rustc" "$WORK/host/bin/rustc"
+manifests="$WORK/host/lib/rustlib"
+mkdir -p "$manifests"
+cp "$(rustc --print sysroot)"/lib/rustlib/{uninstall.sh,rust-installer-version} "$manifests/"
+printf 'rustc\n' > "$manifests/components"
+printf 'file:%s/bin/rustc\n' "$WORK/host" > "$manifests/manifest-rustc"
+printf 'installed in %s\n' "$WORK/host" > "$manifests/install.log"
+host_encoder="$(rustc --print sysroot)/libexec/motor-zstd"
+if [ -x "$host_encoder" ]; then
+    install -D -m 755 "$host_encoder" "$WORK/host/libexec/motor-zstd"
+fi
 # LLVM's Android linker names are unrelated to the retired Motor layout.
 printf '/system/bin/linker64\0' >> "$images/llvm/user/lib/llvm/bin/llvm"
 name=x86_64-unknown-motor-1.99.1-5
 package="motor-toolchain-$name"
 cp -a "$images" "$WORK/expected-images"
-bash "$package_script" "$WORK/output" "$name" "$images" "$WORK/host"
+# A different system zstd must have no influence on either archive's bytes.
+mkdir "$WORK/system-tools"
+printf '#!/bin/sh\necho "used the system zstd for compression" >&2\nexit 1\n' > "$WORK/system-tools/zstd"
+chmod 755 "$WORK/system-tools/zstd"
+PATH="$WORK/system-tools:$PATH" bash "$package_script" "$WORK/output" "$name" "$images" "$WORK/host"
 (cd "$WORK/output" && sha256sum -c "$package.tar.zst.sha256" "$package-x86_64-linux.tar.zst.sha256")
 # Motor OS's tar writes the same: no times or owners, and modes reduced to
 # executable or not.
@@ -939,6 +1001,13 @@ tar -xaf "$WORK/output/$package-x86_64-linux.tar.zst" -C "$WORK/extracted"
 diff -r "$WORK/expected-images" "$WORK/extracted/$package/images"
 cmp "$WORK/expected-rustc" "$WORK/extracted/$package-x86_64-linux/toolchain/bin/rustc" ||
     fail 'host payload changed'
+cp -a "$WORK/extracted/$package-x86_64-linux/toolchain" "$WORK/relocated Linux prefix"
+manifests="$WORK/relocated Linux prefix/lib/rustlib"
+grep -Fxq 'file:bin/rustc' "$manifests/manifest-rustc" && [ ! -e "$manifests/install.log" ] ||
+    fail 'Linux archive retained bootstrap install paths'
+(cd "$WORK" && 'relocated Linux prefix/lib/rustlib/uninstall.sh') > "$WORK/uninstall.log" 2>&1
+[ ! -e "$WORK/relocated Linux prefix/bin/rustc" ] && [ -x "$WORK/extracted/$package-x86_64-linux/toolchain/bin/rustc" ] ||
+    fail 'uninstaller did not operate on the relocated prefix'
 grep -qx '#!/user/bin/rush' "$WORK/extracted/$package/install.sh" || fail 'wrong installer shell'
 if grep -Eq '/devtools|/system/bin' "$WORK/extracted/$package/install.sh"; then
     fail 'installer contains an obsolete path'
@@ -987,6 +1056,33 @@ fi
 # A failed validation leaves the previous archive intact.
 before="$(sha256sum "$WORK/output/$package.tar.zst")"
 cp -a "$WORK/extracted/$package/images" "$images"
+# A non-executable metadata file can carry an absolute path after a NUL.
+source "$package_script"
+cmp "$ROOT/src/build-scripts/toolchain-check-paths.sh" "$toolchain_source/lib/toolchain-check-paths.sh"
+printf '/usr/lib/ssl\0/user/lib/rust\n' > "$images/rustc/paths.rmeta"
+toolchain_check_host_paths "$images/rustc/paths.rmeta" "$WORK"
+printf '\0%s/private.rs\0' "$WORK" >> "$images/rustc/paths.rmeta"
+if TMPDIR="$WORK" bash "$package_script" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
+    fail 'packager accepted a private path in Rust metadata'
+fi
+grep -Fq 'paths.rmeta' "$WORK/error" || fail 'missing name of the file with a private path'
+[ "$(sha256sum "$WORK/output/$package.tar.zst")" = "$before" ] || fail 'published an archive with a build-host path'
+printf '\0/home/another-builder/.cargo/git/checkouts/crate/src/lib.rs\0' > "$images/rustc/paths.rmeta"
+if toolchain_check_host_paths "$images/rustc/paths.rmeta" 2> "$WORK/error"; then
+    fail "accepted a Cargo cache path inherited from another build account"
+fi
+printf '\0/home/runner/work/project/src/example.c\0' > "$images/rustc/paths.rmeta"
+if toolchain_check_host_paths "$images/rustc/paths.rmeta" 2> "$WORK/error"; then
+    fail 'accepted an upstream CI checkout path'
+fi
+private_root="$WORK/check.out+[a]"
+printf '\0%s\0' "$private_root" > "$images/rustc/paths.rmeta"
+if toolchain_check_host_paths "$images/rustc/paths.rmeta" "$private_root" 2> "$WORK/error"; then
+    fail 'accepted a NUL-terminated checkout directory'
+fi
+printf '\0%s\0' "$private_root-other" > "$images/rustc/paths.rmeta"
+TMPDIR=/tmp/ toolchain_check_host_paths "$images/rustc/paths.rmeta" "$private_root"
+rm "$images/rustc/paths.rmeta"
 chmod 644 "$images/rlc/user/bin/dev/rlc"
 if bash "$package_script" "$WORK/output" "$name" "$images" > "$WORK/error" 2>&1; then
     fail 'packager accepted a non-executable rlc'
@@ -1028,7 +1124,8 @@ echo 'test-toolchain-archive PASS'
 check_toolchain_program_inputs() (
     local work=$1 builder=$2 producer="$1/release sources" repo="$1/local-sources"
     local release="$work/recorded" absent="$work/no-checkout" profile=release
-    local crate program shared=src/sys/lib/shared asset=src/sys/lib/shared/src/value.txt
+    local crate program shared=src/sys/lib/shared
+    local asset=$shared/src/value.txt
     export RUSTUP_TOOLCHAIN CARGO_NET_OFFLINE=true
     RUSTUP_TOOLCHAIN=$(motor_toolchain_name "$ROOT_DIR")
     local name pkg
@@ -1036,23 +1133,24 @@ check_toolchain_program_inputs() (
     pkg=motor-toolchain-$name
     mkdir -p "$producer/$shared/src" "$producer/src/build-scripts"
     cp "$ROOT_DIR"/{Makefile,rust-toolchain.toml} "$producer/"
-    cp "$ROOT_DIR/src/build-scripts/"{make-driver,toolchain-archive,toolchain-motor-inputs,toolchain-overlays,toolchain-version}.sh "$producer/src/build-scripts/"
+    cp "$ROOT_DIR/src/build-scripts/"{make-driver,toolchain-archive,toolchain-check-paths,toolchain-motor-inputs,toolchain-overlays,toolchain-version}.sh "$producer/src/build-scripts/"
     cp -a "$work/repo/img_files" "$producer/"
     printf '[workspace]\nmembers=["tools/mdbg","lib/shared"]\nresolver="2"\n' > "$producer/src/sys/Cargo.toml"
     printf '[package]\nname="shared"\nversion="0.1.0"\nedition="2021"\n' > "$producer/$shared/Cargo.toml"
-    echo 'pub const VALUE: &str = include_str!("value.txt");' > "$producer/$shared/src/lib.rs"
+    echo 'pub struct Marker; pub const VALUE: &str = include_str!("value.txt");' > "$producer/$shared/src/lib.rs"
     echo original > "$producer/$asset"
     # Small, offline Cargo builds exercise the real writers and dep-info format.
-    # Embedding the workspace path guarantees different bytes in the two trees.
+    # TypeId exposes the local dependency's crate identity in stripped binaries.
+    # Lorry and mdbg deliberately embed the checkout length to exercise archive reuse.
     for crate in src/bin/lorry src/bin/packager src/sys/tools/mdbg src/imager; do
         program=${crate##*/}
         mkdir -p "$producer/$crate/src"
         printf '[package]\nname="%s"\nversion="0.1.0"\nedition="2021"\n' "$program" > "$producer/$crate/Cargo.toml"
         if [[ $program == packager || $program == imager ]]; then
             printf '[dependencies]\nshared={path="%s"}\n' "$(realpath --relative-to="$producer/$crate" "$producer/$shared")" >> "$producer/$crate/Cargo.toml"
-            echo 'fn main() { println!("{} {}", env!("CARGO_MANIFEST_DIR"), shared::VALUE); }' > "$producer/$crate/src/main.rs"
+            echo 'fn main() { println!("{:?} {}", std::any::TypeId::of::<shared::Marker>(), shared::VALUE); }' > "$producer/$crate/src/main.rs"
         else
-            echo 'fn main() { println!("{}", env!("CARGO_MANIFEST_DIR")); }' > "$producer/$crate/src/main.rs"
+            echo 'const N: usize = env!("CARGO_MANIFEST_DIR").len(); fn main() { println!("{}", N); }' > "$producer/$crate/src/main.rs"
         fi
     done
     for crate in src/bin/lorry src/bin/packager src/sys src/imager; do
@@ -1083,6 +1181,16 @@ check_toolchain_program_inputs() (
             { cat "$log" >&2; fail "wrong diagnostic for $1"; }
     }
     build_recorded
+    tar -xOf "$release/$pkg.tar.zst" "$pkg/images/motor/user/bin/dev/packager" | cmp - "$repo/build/bin/release/packager" ||
+        fail 'packager changed across checkout paths'
+    tar -xOf "$release/$pkg.tar.zst" "$pkg/images/motor/user/lib/imager/imager" | cmp - "$repo/build/bin/release/imager" ||
+        fail 'imager changed across checkout paths'
+    local record
+    for program in packager imager; do
+        record=$(grep "^$program " "$work/record-builder/motor-inputs-v1") &&
+            grep -Fxq "$record" "$repo/build/bin/release/motor-inputs-v1" ||
+            fail "missing or different $program input record across checkout paths"
+    done
     cmp "$release/$pkg.tar.zst" "$out"
     touch -d @7 "$out"
     build_recorded
@@ -1107,10 +1215,10 @@ check_toolchain_program_inputs() (
     # Replacing a binary under the same release name invalidates its input proof.
     mkdir "$work/stale-record"
     tar -xf "$out" -C "$work/stale-record"
-    printf 'different bytes' >> "$work/stale-record/$pkg/images/motor/user/lib/imager/imager"
+    printf 'different bytes' >> "$work/stale-record/$pkg/images/motor/user/bin/dev/lorry"
     tar -caf "$work/stale-record/$pkg.tar.zst" -C "$work/stale-record" "$pkg"
-    (release="$work/stale-record"; needs_checkout user/lib/imager/imager)
-    echo 'fn main() { println!("updated Lorry {}", env!("CARGO_MANIFEST_DIR")); }' > "$repo/src/bin/lorry/src/main.rs"
+    (release="$work/stale-record"; needs_checkout user/bin/dev/lorry)
+    echo 'const N: usize = env!("CARGO_MANIFEST_DIR").len(); fn main() { println!("updated Lorry {}", N); }' > "$repo/src/bin/lorry/src/main.rs"
     needs_checkout user/bin/dev/lorry
     build_recorded "$builder"
     tar -xOf "$out" "$pkg/motor-inputs-v1" > "$work/repacked-record"
@@ -1121,8 +1229,8 @@ check_toolchain_program_inputs() (
     # Keep the previous archive and rebuild from scratch at a different path.
     touch -d @8 "$out"
     mv "$repo/build/obj" "$work/old-objects"
-    mv "$repo" "$work/moved-sources"
-    repo="$work/moved-sources"
+    mv "$repo" "$work/relocated-sources"
+    repo="$work/relocated-sources"
     out="$repo/build/toolchain/release/$pkg.tar.zst"
     build_recorded
     if cmp -s "$work/updated-lorry" "$repo/build/bin/release/lorry"; then
@@ -1146,9 +1254,10 @@ local before
 before="$(sha256sum "$original")"
 fail() { echo "test-toolchain-repackaging: $*" >&2; exit 1; }
 mkdir -p "$repo/src/build-scripts" "$repo/build/bin" "$WORK/compiler"
-cp "$ROOT_DIR/src/build-scripts/"toolchain-{archive,overlays,version}.sh "$repo/src/build-scripts/"
+cp "$ROOT_DIR/src/build-scripts/"toolchain-{archive,check-paths,overlays,version}.sh "$repo/src/build-scripts/"
 cp -a "$WORK/bin" "$repo/build/bin/release"
-printf '#!/bin/sh\necho "rustc 1.0 (abc123 2026-01-01) (%s)"\n' "$name" > "$WORK/compiler/rustc"
+printf '#!/bin/sh\nif [ "$1" = --version ]; then echo "rustc 1.0 (abc123 2026-01-01) (%s)"; else exec "%s" "$@"; fi\n' \
+    "$name" "$(rustc --print sysroot)/bin/rustc" > "$WORK/compiler/rustc"
 chmod 755 "$WORK/compiler/rustc"
 repackage() {
     PATH="$WORK/compiler:$PATH" MOTORH="${1:-$WORK/output}" \
@@ -1236,6 +1345,21 @@ WORK="$temporary/build"
 MOTOR_SOURCE="$WORK/motor-os"
 seed="$temporary/local Motor OS"
 mkdir -p "$seed/src/bin/lorry" "$WORK"
+# Debug information and __FILE__ from a dependency header must be portable.
+(
+    clang="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/clang"
+    for dir in one 'second build'; do
+        WORK="$temporary/$dir"
+        CARGO_HOME="$WORK/cache"
+        mkdir -p "$CARGO_HOME"
+        printf 'static const char header[] = __FILE__;\n' > "$CARGO_HOME/dep.h"
+        printf '#include <dep.h>\nconst char *names[] = {header, __FILE__};\n' > "$WORK/probe.c"
+        toolchain_write_clang_driver "$WORK/clang" "$clang"
+        (cd "$WORK" && ./clang -g -I "$CARGO_HOME" -c "$WORK/probe.c" -o probe.o)
+        toolchain_check_host_paths "$WORK/probe.o" "$temporary"
+    done
+    cmp "$temporary/one/probe.o" "$temporary/second build/probe.o"
+)
 git init -q -b main "$seed"
 printf 'target\n' > "$seed/.gitignore"
 printf '[package]\nname = "lorry"\n' > "$seed/src/bin/lorry/Cargo.toml"
@@ -1290,6 +1414,18 @@ cmp "$seed/src/bin/lorry/Cargo.toml" "$MOTOR_SOURCE/src/bin/lorry/Cargo.toml" &&
 [ ! -e "$MOTOR_SOURCE/target" ] && [ ! -e "$MOTOR_SOURCE/.git" ] ||
     fail 'copied build outputs or Git metadata'
 [ "$(checkout_files)" = "$before" ] || fail 'the local checkout was changed'
+
+# Javy's source manifest needs the snapshot's commit and its edited files.
+printf '#!/bin/sh\nexit 0\n' > "$seed/motor-build.sh"
+chmod 755 "$seed/motor-build.sh"
+parse_options --javy "$seed"
+PROGRAM_SOURCES="$WORK/programs"
+mkdir -p "$PROGRAM_SOURCES"
+toolchain_fetch_javy
+cmp "$seed/motor-build.sh" "$PROGRAM_SOURCES/javy/motor-build.sh"
+cmp "$seed/src/untracked" "$PROGRAM_SOURCES/javy/src/untracked"
+[ "$(git -C "$seed" rev-parse HEAD)" = "$(git -C "$PROGRAM_SOURCES/javy" rev-parse HEAD)" ]
+[ ! -e "$PROGRAM_SOURCES/javy/target" ]
 
 # The release builder holds the recipes of the development programs itself.
 if grep -rnE 'build-motor-os|build-scripts|make -C' "$toolchain_source/build-toolchain.sh" \
@@ -2131,7 +2267,7 @@ fi
 
 host_tool_sizes() (
   [ "$BUILD" = release ] || return 0
-  local assembly="$ROOT_DIR/build/assembly/images" imager="$ROOT_DIR/build/obj/release/imager/release/imager"
+  local assembly="$ROOT_DIR/build/assembly/images" imager="$ROOT_DIR/vm_images/release/tools/imager"
   local evidence variant overlay bytes_without bytes_with bytes
   check_size() {
     local label="$1" observed="$2" limit="$3"

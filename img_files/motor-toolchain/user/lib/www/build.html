@@ -453,6 +453,9 @@ networking, then builds the base and standard release images in
 <pre><code>ssh -p 2222 -o IdentitiesOnly=yes -i src/vm_scripts/test.key motor@192.168.4.2</code></pre>
 
 <h2>Rebuilding, testing, and further reading</h2>
+<p>After installing a new or rebuilt host toolchain, run <code>src/build-motor-os.sh</code>.
+Make starts a fresh Cargo cache even when the version stays the same. To reclaim
+old caches along with all other build outputs, run <code>make clean</code>.</p>
 <p>After the first build, <code>make</code> rebuilds images incrementally and the test
 runners validate changes:</p>
 <pre><code>make -j"$(nproc)"                  # debug images in vm_images/debug/

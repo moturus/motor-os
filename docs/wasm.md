@@ -23,7 +23,9 @@ compiler.
 The toolchain build builds the four tools, and the native toolchain archive carries them, along
 with the HTML documentation, for installation onto the standard image.
 `/user/lib/javy/plugins/default.wasm` is installed for explicit plugin selection and dynamic
-modules in addition to being embedded in Javy.
+modules in addition to being embedded in Javy. The toolchain builder compiles
+this plugin from the Javy checkout's locked sources. The Linux reference tests
+use the plugin from the native archive.
 
 ## Running Wasmtime
 

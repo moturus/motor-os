@@ -377,20 +377,16 @@ If the build is interrupted or fails, run the same command again. Every run of
 `src/build-motor-os.sh` unpacks the native toolchain's overlays and builds the
 images again; Cargo and make rebuild only what changed.
 
-After installing a different toolchain, or a rebuild of the same one, remove
-all build artifacts first:
+After installing a toolchain, run `src/build-motor-os.sh`. Make keeps Cargo
+intermediates under `build/obj/<profile>/<component>/.build/` by installation.
+Replacing the host toolchain starts a fresh cache even when its version stays
+the same. Executables and their debug symbols keep their usual paths.
 
-```sh
-make clean
-src/build-motor-os.sh
-```
-
-`make clean` removes `build/` (including the assembly), VM images, Cargo and
-Lorry outputs, and `external-sources/`, which the full gate fetches again. It
-preserves local edits to tracked files and files outside those paths. There are
-no toolchain or assembly content keys to isolate old objects. Follow the
-[toolchain update procedure](toolchain.md#7-changing-the-toolchain), including
-its validation gates, for either a new version or a replacement `-dev` build.
+To reclaim the old caches along with all other build outputs, run `make clean`.
+It removes `build/` (including the assembly), VM images, Cargo and Lorry
+outputs, and `external-sources/`, which the full gate fetches again. Follow
+the validation gates for a new version or a replacement `-dev` build in the
+[toolchain update procedure](toolchain.md#7-changing-the-toolchain).
 
 ## Running Motor OS
 

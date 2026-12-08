@@ -17,7 +17,7 @@ program_record() (
     case "$program" in
         lorry|packager) crate=src/bin/$program; workspace=$crate ;;
         mdbg) crate=src/sys/tools/mdbg; workspace=src/sys ;;
-        imager) crate=src/imager; workspace=$crate; target= ;;
+        imager) crate=src/imager; workspace=$crate; target=${MOTOR_IMAGER_TARGET:-} ;;
         *) echo "unknown Motor toolchain program: $program" >&2; return 1 ;;
     esac
     local depfile="$objects/$program/${target:+$target/}$profile/$program.d"
@@ -35,6 +35,12 @@ program_record() (
     local path dir manifest config
     for path in "${paths[@]}"; do
         path=${path//"$escape"/ }
+        # These two builds ask Cargo for dep-info relative to the checkout.
+        if [[ $path != /* ]]; then
+            [[ $program == packager || $program == imager ]] || return 0
+            [[ /$path/ != */../* ]] || return 0
+            path=$root/$path
+        fi
         # An external path dependency or generated input with no portable name
         # gets the ordinary byte comparison.
         [[ $path == "$root/"* && $path != "$objects/"* && -f $path ]] || return 0
@@ -64,7 +70,12 @@ program_record() (
     done
     local inputs binary_sum cargo_home=${CARGO_HOME:-$HOME/.cargo}
     inputs=$({
-        printf '%s\0' motor-inputs-v1 "$program" "${target:-host-crt-static}" "$profile" "$compiler"
+        printf '%s\0' motor-inputs-v1 trim-paths-all "$program" "${target:-host-crt-static}" "$profile" "$compiler"
+        # Distinguish the recipes from earlier releases under the same name.
+        case "$program" in
+            packager|imager) printf '%s\0' /proc/self/fd/8 -Zremap-cwd-prefix=. ;;
+            mdbg) printf '%s\0' motor-clang ;;
+        esac
         # Also account for configuration inherited from outside the checkout.
         dir=$(dirname "$root")
         while :; do
@@ -84,6 +95,8 @@ program_record() (
 )
 
 cd "$root"
+# The version queries do not use Make's jobserver.
+unset MAKEFLAGS MFLAGS CARGO_MAKEFLAGS
 tmp=$(mktemp "$output.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
 # Custom recipes and tool overrides still get the exact executable comparison.
@@ -92,8 +105,8 @@ while read -r var; do
         RUSTFLAGS|RUSTC|RUSTC_*|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUST*|CARGO_BUILD_TARGET|\
         CARGO_PROFILE_*|CARGO_TARGET_*_LINKER|CARGO_TARGET_*_RUSTFLAGS|CARGO_SOURCE_*|CARGO_PATCH_*|\
         CC|CC_*|CXX|CXX_*|AR|AR_*|CFLAGS|CFLAGS_*|CPPFLAGS|CXXFLAGS|LDFLAGS|\
-        DO_BUILD|BUILD_IMAGER|PACKAGER_FLAGS|CARGO_RELEASE|MOTOR_PROGRAM_STRIP|PACKAGE_STRIP|\
-        MOTOR_SYSROOT|TOOLCHAIN_SYSROOT|IMAGER_INSTALL_STRIP)
+        DO_BUILD|BUILD_IMAGER|PACKAGER_FLAGS|ARCHIVE_CARGO_FLAGS|ARCHIVE_HOST_CC|ARCHIVE_MANIFEST|CARGO_RELEASE|MOTOR_PROGRAM_STRIP|PACKAGE_STRIP|\
+        MOTOR_SYSROOT|TOOLCHAIN_SYSROOT|HOST_LLVM_BIN|MUSL_TARGET|IMAGER_TARGET|IMAGER_INSTALL_STRIP)
             mv -f "$tmp" "$output"
             exit 0 ;;
     esac

@@ -421,7 +421,9 @@ artifacts without linking a compiler.</p>
 </table>
 </div>
 <p>The toolchain build builds the four tools, and the native toolchain archive carries them—along
-with the HTML documentation—for installation on a standard image.</p>
+with the HTML documentation—for installation on a standard image. The builder compiles
+Javy's default plugin from the Javy checkout's locked sources. The Linux reference
+tests use the plugin from the native archive.</p>
 
 <h2>Running Wasmtime</h2>
 <p>All four tools and their compile, run, plugin and serve workflows run as None,

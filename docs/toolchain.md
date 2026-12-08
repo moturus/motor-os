@@ -20,10 +20,10 @@ the same Rust version gets a release number, for example
 `x86_64-unknown-motor-1.99.1-7`; local builds add `-dev`. A beta baseline may
 be named `x86_64-unknown-motor-1.100.0-beta`.
 
-The toolchain builder fetches the heads of the Rust, mlibc, motor-os-tar, and
-Motor OS branches in its `versions.sh`, and the sources of the development
-programs that have repositories of their own; Rust's gitlinks select LLVM and
-Cargo. Every toolchain build starts from an empty build tree and produces both
+The toolchain builder fetches the heads of the Rust, mlibc, Motor OS, and
+motor-os-tar branches in `versions.sh`, along with the development programs'
+sources. Rust's gitlinks select LLVM and Cargo. Every toolchain build starts
+from an empty build tree and produces both
 archives and their `.sha256` files next to its checkout. Published versions are
 distributed as GitHub releases tagged with the version. The builder holds the
 build recipes of the development programs in the native archive and builds
@@ -32,6 +32,13 @@ Lorry, `packager`, mdbg, the imager, the documentation site, and the
 configuration defaults. `build-toolchain.sh --motor-os PATH` copies the working
 tree of an existing checkout instead of cloning Motor OS. The builder runs no
 script of this repository and writes nothing into the checkout.
+
+System Clang bootstraps LLVM. The newly built Clang compiles C and C++ for
+Linux and Motor OS. The static Linux tools use the pinned musl SDK. Rust
+and Clang map build paths during compilation, and packaging checks both
+archives for personal build directories. Repackaging an older release can
+detect paths inherited from its compiler or standard library. In that
+case, rebuild the release and install its matching Linux toolchain.
 
 | Piece                  | Location                                        | Tracked? |
 | ---------------------- | ----------------------------------------------- | -------- |
@@ -97,6 +104,9 @@ tar -xaf motor-toolchain-x86_64-unknown-motor-1.99.1-7-x86_64-linux.tar.zst &&
 ```
 
 GNU tar needs the `zstd` program for `-a` with a `.zst` archive.
+The release builder compiles the Linux and Motor zstd encoders from the same
+motor-os-tar checkout. Local repackaging uses the toolchain's Linux encoder
+at the same compression level, 3.
 Each archive extracts into one directory named after the archive, containing
 `install.sh` and either `toolchain/` (Linux-host payload) or `images/`
 (native overlays). The host archive can be removed after installation;
@@ -136,7 +146,9 @@ The host installation follows Rust's directory layout:
 bin/                                           rustc, rustdoc, Cargo, Clippy,
                                                rustfmt, rust-analyzer
 libexec/rust-analyzer-proc-macro-srv             host proc-macro server
+libexec/motor-zstd                              release archive encoder
 lib/rustlib/x86_64-unknown-linux-gnu/lib/         host standard library
+lib/rustlib/x86_64-unknown-linux-musl/lib/        static Linux imager and encoder target
 lib/rustlib/x86_64-unknown-linux-gnu/bin/         Clang, LLD, LLVM tools
 lib/rustlib/x86_64-unknown-linux-gnu/lib/clang/23/ Clang resource directory
 lib/rustlib/x86_64-unknown-motor/lib/             Motor OS standard library
@@ -321,9 +333,8 @@ editor cases in the native installed-tool harness.
 2. With both archives in `$MOTORH`, install the host archive. Its installer
    moves the name `x86_64-unknown-motor` to the new toolchain, so no file in
    this repository changes.
-3. Run `make clean`, which removes all build artifacts, then
-   `src/build-motor-os.sh`, which unpacks the new native toolchain and builds
-   the images again.
+3. Run `src/build-motor-os.sh` to unpack the new native toolchain and rebuild
+   the images. Make uses a separate Cargo cache for each host installation.
 4. Because the standard library of every OS binary changes, run three debug and
    three release runs of `src/tests/full-test.sh`, covering both the core OS
    checks (`AGENTS.md` requires three debug and three release runs of
@@ -334,9 +345,8 @@ editor cases in the native installed-tool harness.
 To return to an installed toolchain, link the name to it again:
 `rustup toolchain link x86_64-unknown-motor ~/.local/share/motor/toolchains/<version>`.
 
-An archive rebuilt under the same name, as a local `-dev` build is, is a
-toolchain change too: install the host archive again, run `make clean`, and
-run `src/build-motor-os.sh`, then the same validation gates.
+For an archive rebuilt under the same name, reinstall the host archive, run
+`src/build-motor-os.sh`, and run the same validation gates.
 
 ## 8. Failures you will see, and what they mean
 

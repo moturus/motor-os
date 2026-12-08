@@ -39,7 +39,7 @@ select_external_sources() {
 # edited files or with commits that are not in the repository is left alone;
 # files that the tests leave beside the sources do not count.
 update_external_source() {
-	local name="$1" checkout="$2" url="$3" branch="$4" revision="${5:-}" head remote
+	local name="$1" checkout="$2" url="$3" branch="$4" revision="${5:-}" head remote current_branch
 	if [ ! -e "$checkout" ]; then
 		log "cloning $name ($branch)"
 		mkdir -p "$(dirname "$checkout")"
@@ -49,7 +49,8 @@ update_external_source() {
 	# It sits inside the Motor OS checkout, so it needs a .git of its own.
 	[ -e "$checkout/.git" ] && git -C "$checkout" rev-parse --is-inside-work-tree >/dev/null 2>&1 ||
 		die "$checkout exists but is not a Git checkout"
-	[ -n "$revision" ] || [ "$(git -C "$checkout" branch --show-current)" = "$branch" ] ||
+	current_branch="$(git -C "$checkout" branch --show-current)"
+	[ -n "$revision" ] || [ -z "$current_branch" ] || [ "$current_branch" = "$branch" ] ||
 		die "$name checkout must be on branch $branch: $checkout"
 	[ -z "$(git -C "$checkout" status --porcelain --untracked-files=no)" ] ||
 		die "$name checkout is dirty — preserve its changes and re-run: $checkout"
@@ -58,9 +59,16 @@ update_external_source() {
 	head="$(git -C "$checkout" rev-parse HEAD)"
 	remote="$(git -C "$checkout" rev-parse FETCH_HEAD)"
 	if [ -z "$revision" ]; then
-		[ "$head" != "$remote" ] || return 0
 		git -C "$checkout" merge-base --is-ancestor "$head" "$remote" ||
 			die "$name checkout has local or diverged commits — update it manually: $checkout"
+		if [ -z "$current_branch" ]; then
+			# A previous release may have checked out an older revision of this branch.
+			git -C "$checkout" merge-base --is-ancestor "refs/heads/$branch" "$remote" ||
+				die "$name cannot resume $branch without leaving local work: $checkout"
+			git -C "$checkout" switch "$branch" || return 1
+			head="$(git -C "$checkout" rev-parse HEAD)"
+		fi
+		[ "$head" != "$remote" ] || return 0
 		log "updating $name ($branch)"
 		git -C "$checkout" merge --ff-only "$remote"
 		return
