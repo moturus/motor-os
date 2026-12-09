@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="A recipe: instrument a Motor OS program with the tracing crate and turn the trace into a flame graph on the host; the microbenchmarks built into systest.">
+<meta name="description" content="A recipe: instrument a Motor OS program with tracing to build flame graphs, run built-in microbenchmarks and probes, and inspect live counters and stack traces.">
 <meta name="theme-color" content="#0a0a0a">
 <title>Profiling | Motor OS</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ffaf00'/%3E%3Cpath d='M7 25V7h4l5 9 5-9h4v18h-4V14.5l-5 8.5-5-8.5V25z' fill='%23121212'/%3E%3C/svg%3E">
@@ -417,7 +417,9 @@ contention.</p>
 tracing-subscriber = "0.3"
 tracing-flame = "0.2"</code></pre></li>
   <li>In the binary, wrap the region you want to profile. Write the trace somewhere an
-  interactive program may create files, such as <code>/user/tmp</code>:
+  Interactive program can create files, such as <code>/user/tmp</code> (<code>/</code> has
+  default mode <code>rwxr-xr-x</code>, so Interactive and None cannot write directly to
+  <code>/</code>):
 <pre><code>use tracing_flame::FlameLayer;
 use tracing_subscriber::prelude::*;
 
@@ -434,104 +436,195 @@ core::mem::drop(guard); // writes the trace to the file</code></pre></li>
 <h2>Collect and visualize</h2>
 <ul>
   <li>Run the binary in Motor OS.</li>
-  <li>Copy the profile to the Linux host:
-  <code>scp -P 2222 -o IdentitiesOnly=yes -i test.key motor@192.168.4.2:/user/tmp/profile.folded .</code></li>
-  <li><code>cargo install inferno</code></li>
-  <li><code>cat profile.folded | inferno-flamegraph &gt; profile.svg</code></li>
+  <li>From the Motor OS checkout on your Linux host, copy the trace out:
+<pre><code>scp -P 2222 -o IdentitiesOnly=yes -i vm_images/release/test.key \
+    motor@192.168.4.2:/user/tmp/profile.folded .</code></pre></li>
+  <li>Install Inferno and generate the flame graph:
+<pre><code>cargo install inferno
+cat profile.folded | inferno-flamegraph &gt; profile.svg</code></pre></li>
 </ul>
 <p><code>profile.svg</code> is the CPU profile flame graph. <code>profile.folded</code> is a
-text file; you may need to edit it by hand or adjust inferno's options to make the graph
+plain text file; you may need to edit it by hand or adjust Inferno's options to make the graph
 readable.</p>
+
 <h2>Built-in microbenchmarks</h2>
-<p><code>systest</code> carries three measurement tools next to its test suite. Copy
-<code>build/bin/release/systest</code> into the VM first. A bare <code>systest</code> runs the
-suite only; each tool has its own subcommand and prints to stdout.</p>
-<ul>
-  <li><code>systest wake-bench</code> measures a cross-thread wake/wait hop: ns per roundtrip
-  and per hop for the kernel's three wake shapes (<code>wake()</code> then <code>wait()</code>,
-  <code>wait(wake_target)</code>, <code>wait(swap_target)</code>), with the two threads
-  unaffined, on the same CPU, and on different CPUs (the last needs at least three CPUs). It is
-  the first number to look at on a new host or hypervisor: a synchronous file operation costs
-  several such hops, and on KVM a cross-CPU hop is about 1 us with the kernel's idle polling and
-  about 25 us without it (an IPI exit plus a halted vCPU wake-up).</li>
-  <li><code>systest fs-bench [prefix]</code> measures file I/O per phase: cache-hot sequential
-  reads of 4 KB to 1 MB (<code>hot_seq_4k</code> .. <code>hot_seq_1m</code>), hot random 4 KB
-  reads, writes with 1 MB, 64 KB and 4 KB chunks, cold reads that go to the device
-  (<code>cold_seq_4k</code>, <code>cold_seq_1m</code>, <code>cold_fs_read</code>,
-  <code>cold_rand_4k</code>), <code>stat</code> and <code>open_close</code>. Each phase prints
-  us/op and MB/s with the counters that explain them: wait/wake syscalls and page maps of sys-io
-  and of the benchmark process, kernel IRQs and wake-up IPIs, block cache hits/misses and device
-  reads/writes, and CPU time per CPU. A prefix runs only the phases whose name starts with it,
-  for example <code>systest fs-bench hot_seq</code> (the large writes always run: the cold phases
-  read the files they leave). The files go under <code>TMPDIR</code>, which must be writable:
-  <code>TMPDIR=/user/tmp systest fs-bench</code>. Wait a few seconds after boot; the tool reads
-  sys-io's statistics provider, which registers shortly after start.</li>
-  <li><code>systest close-race [iters]</code> and <code>systest close-race-child [iters]</code>
-  reproduce loopback TCP close ordering: a server accepts, reads <code>ping</code>, writes
-  <code>pong</code> and drops the stream; the client must read <code>pong</code>, never a
-  connection reset. The first keeps everything in one process (default 2000 iterations;
-  accepting from one's own listener slows to about one per second after a dozen connections, so
-  a small count is enough), the second uses a fresh listener per iteration and a child process
-  for the client (default 200; it needs the spawn capability a shell child has). Both print the
-  ok / ConnectionReset / other counts.</li>
-</ul>
+<p><code>systest</code> carries built-in measurement and stress tools next to its test suite.
+Default <code>make</code> (<code>base.img main.img</code>) does not build <code>systest</code>,
+and <code>systest</code> does not ship in either image. Build and upload it from the Motor OS
+checkout first:</p>
+<pre><code>make BUILD=release systest
+scp -P 2222 -o IdentitiesOnly=yes -i vm_images/release/test.key \
+    build/bin/release/systest motor@192.168.4.2:/user/tmp/systest</code></pre>
+<p>A bare <code>systest</code> runs the test suite only; each tool has its own subcommand and
+prints to stdout.</p>
+
+<h3>wake-bench</h3>
+<pre><code>/user/tmp/systest wake-bench</code></pre>
+<p>Measures a cross-thread wake/wait hop: ns per roundtrip and per hop for the kernel's three
+wake shapes (<code>wake()</code> then <code>wait()</code>, <code>wait(wake_target)</code>,
+<code>wait(swap_target)</code>), with the two threads unaffined, on the same CPU
+<code>(1,1)</code>, and on different CPUs <code>(1,2)</code>. Both <code>same cpu (1,1)</code>
+and <code>diff cpu (1,2)</code> require at least three guest CPUs (<code>ncpus &gt;= 3</code>);
+with fewer than three CPUs, only <code>unaffined</code> runs.</p>
+<p>It is the first number to check on a new host or hypervisor: a synchronous file operation
+costs several such hops, and on KVM a cross-CPU hop is about 1 us with the kernel's idle polling
+and about 25 us without it (an IPI exit plus a halted vCPU wake-up).</p>
+
+<h3>fs-bench</h3>
+<pre><code>TMPDIR=/none/dev /user/tmp/systest fs-bench [prefix]</code></pre>
+<p>Measures file I/O per phase: cache-hot sequential reads of 4 KB, 16 KB, 64 KB, and 1 MB
+(<code>hot_seq_4k</code> .. <code>hot_seq_1m</code>), hot random 4 KB reads
+(<code>hot_rand_4k</code>), writes with 1 MB, 64 KB, and 4 KB chunks (<code>write_1m</code>,
+<code>write_64k</code>, <code>write_4k</code>), cold reads that go to the device
+(<code>cold_seq_4k</code>, <code>cold_seq_1m</code>, <code>cold_fs_read</code>,
+<code>cold_rand_4k</code>), <code>open_close</code>, and <code>stat</code>.</p>
+<p>Each phase prints <code>us/op</code> and <code>MB/s</code> alongside the counters that explain
+them: wait/wake syscalls and page maps/unmaps of <code>sys-io</code> and the benchmark process,
+kernel IRQs and wake-up/TLB IPIs, block cache hits/misses/dedup/readahead and device
+reads/writes, and CPU time per CPU. A prefix runs only matching phases (for example
+<code>TMPDIR=/none/dev /user/tmp/systest fs-bench hot_seq</code>), except <code>write_1m</code>
+and <code>write_64k</code> always run because the cold phases read the files they leave.</p>
+<p><code>fs-bench</code> creates its files under <code>TMPDIR</code>. Do not use
+<code>/user/tmp</code> or <code>/none/tmp</code> when benchmarking disk-backed
+<code>motor-fs</code>: every role's <code>tmp</code> directory is mounted as RAM-backed
+<code>memfs</code> (<code>sys-fs.toml</code>), so cold reads never hit the block device and
+<code>sys-io</code>'s block-cache and device counters stay zero. Point <code>TMPDIR</code> at a
+writable <code>motor-fs</code> directory such as <code>/none/dev</code>. Wait a few seconds after
+boot so <code>sys-io</code>'s statistics provider has registered.</p>
+
+<h3>alloc-bench</h3>
+<pre><code>/user/tmp/systest alloc-bench</code></pre>
+<p>Profiles the process allocator (<code>frusa</code> in <code>rt.vdso</code>; see
+<a href="memory.html">Memory</a>) across retained 64-byte populations (16,384 and 65,536 live
+objects, freed in insertion or random order), immediate fixed-size alloc/free (64 B on 1 and all
+CPUs; 4 KiB on all CPUs), immediate random-size alloc/free up to 4 KiB (1, 2, and all CPUs), a
+64-byte FIFO queue (depth 64), rings of 4,096 live random-size objects (1 and all CPUs), and a
+cross-thread producer/consumer pair.</p>
+
+<h3>close-race</h3>
+<pre><code>/user/tmp/systest close-race [iters]
+/user/tmp/systest close-race-child [iters]</code></pre>
+<p>Reproduce loopback TCP close ordering: a server accepts, reads <code>ping</code>, writes
+<code>pong</code>, and drops the stream; the client must read <code>pong</code>, never
+<code>ConnectionReset</code>. <code>close-race</code> keeps everything in one process on one
+listener (default 2000 iterations; pass a smaller count for a quick check).
+<code>close-race-child</code> binds a fresh listener per iteration and spawns a child process for
+the client (default 200 iterations; needs <code>CAP_SPAWN</code>, which a shell child holds).
+Both print <code>ok</code>, <code>ConnectionReset</code>, and <code>other</code> counts
+(<code>close-race</code> also prints <code>timeouts</code>).</p>
+
+<h3>Reading counters directly</h3>
 <p>For your own experiments, <code>stats get</code> (see
-<a href="diagnostics.html">Logs and diagnostics</a>) reads the same counters: the kernel's
-include <code>sched.poll_hit</code>, <code>sched.ipi_elided</code>, <code>sys_cpu_waits</code>
-and <code>sys_cpu_wakes</code>; read them before and after a run and take the difference.</p>
+<a href="diagnostics.html">Logs and diagnostics</a>) reads the same kernel and
+<code>sys-io</code> counters. Metric IDs must be numeric (look them up with
+<code>stats list</code>, not by metric name):</p>
+<pre><code>stats list
+stats get 1::1       # kernel-scope counters (sched.poll_hit, sched.ipi_elided, IRQs)
+stats get 1::2       # per-process kernel counters for sys-io (sys_cpu_waits, sys_cpu_wakes)
+stats get 1:56:1     # single bare value (metric 56 = sched.poll_hit at scope 1)
+stats get 2          # all sys-io filesystem and network counters</code></pre>
+<p>Read counters before and after a run and take the difference.</p>
+
 <h2>Other benchmarks</h2>
+
+<h3>rnetbench</h3>
+<p><code>rnetbench</code> (<code>src/bin/rnetbench</code>) measures TCP between the VM and the
+host. Default <code>make</code> does not build it and images do not ship it. Build and upload it
+from the Motor OS checkout:</p>
+<pre><code>make BUILD=release rnetbench
+scp -P 2222 -o IdentitiesOnly=yes -i vm_images/release/test.key \
+    build/bin/release/rnetbench motor@192.168.4.2:/none/tmp/rnetbench</code></pre>
+<p>Start the server in the VM (port 40000 by default; <code>-p</code> changes it):</p>
+<pre><code>/none/tmp/rnetbench --server</code></pre>
+<p>Run the client on the host from <code>src/bin/rnetbench</code>:</p>
+<pre><code>cargo run --release -- --client 192.168.4.2:40000</code></pre>
+<p>The client runs three phases of <code>-t</code> seconds each (default 5): a round-robin
+exchange of 64-byte messages (iterations per second and usec per round trip), then
+client-to-server and server-to-client throughput in MiB/s, over <code>-P</code> parallel streams
+(default 1) with <code>-b</code> bytes of application buffer (default 1024 with random write
+sizes, stressing per-write costs; 65536 measures the pipe).
+<code>--flow-bytes N --flow-count M</code> (default 200) replaces the three phases with fresh
+server-to-client connections carrying <code>N</code> bytes each and prints transfer-time
+percentiles, measuring what a connection's opening round trips cost. Read the round-trip line
+first: it gauges host interference, and throughput numbers are comparable only between runs whose
+round-trip latency agrees.</p>
+
+<h3>crossbench</h3>
+<p><code>crossbench</code> (<code>src/sys/tests/crossbench</code>) is a file benchmark that also
+builds for Linux, so a guest run can be compared with the host filesystem. Build and upload the
+Motor OS binary from the checkout:</p>
+<pre><code>make BUILD=release crossbench
+scp -P 2222 -o IdentitiesOnly=yes -i vm_images/release/test.key \
+    build/bin/release/crossbench motor@192.168.4.2:/user/tmp/crossbench</code></pre>
+<p>Run it in the VM against a file on disk-backed <code>motor-fs</code> such as
+<code>/none/dev/cb.dat</code> (not <code>/user/tmp</code>, which is RAM-backed
+<code>memfs</code> and invalidates comparisons with a disk-backed host filesystem):</p>
+<pre><code>/user/tmp/crossbench -f /none/dev/cb.dat -i 500</code></pre>
+<p><code>crossbench</code> runs three phases in order: it creates a 20 MB file (sequential write
+throughput), performs <code>-i</code> aligned random 4 KB reads (default 100, printing latency
+mean, standard deviation, min, max, percentiles in usec, and throughput), and finally reads the
+20 MB file sequentially (sequential read throughput). On Linux, <code>crossbench</code> opens the
+file with <code>O_DIRECT</code>; on Motor OS, <code>open_direct</code> calls
+<code>std::fs::File::open</code> without bypassing <code>sys-io</code>'s block cache, so keep
+that difference in mind when comparing guest and host results.</p>
+<p>On the host, run <code>cargo build --release</code> in <code>src/sys/tests/crossbench</code>,
+then run the same command line against a file on the host.</p>
+
+<h3>Numbers printed by the systest suite</h3>
+<p>The <code>systest</code> suite itself prints several timings while checking them against
+sanity bounds: <code>test_syscall</code> (ns per no-op syscall), <code>test_ipc</code> (ns per
+synchronous IPC round trip), <code>bench_thread_swap</code> (ns per handoff through
+<code>wait(swap_target)</code>), <code>bench_page_faults</code> (ns per first-touch page fault),
+<code>test_liveness</code> (scheduling latency p50/p99/max in ms with busy background threads),
+<code>io_channel::test_ping_pong</code> (ns per <code>io_channel</code> round trip), and
+<code>test_udp_large_packets</code> (usec per UDP round trip).</p>
+<p>Run the suite the way <code>full-test.sh</code> and <code>core-test.sh</code> do for
+Interactive (<code>rt.vdso</code> already sets <code>TMPDIR=/user/tmp</code>, and
+<code>0x3ec</code> adds <code>CAP_SPAWN_DETACHED</code> on top of
+<code>FULL_RUN_CAPS=0x3cc</code> so detached-spawn tests also run) and grep the numbers out:</p>
+<pre><code>MOTOR_OS_CAPS=0x3ec /user/tmp/systest</code></pre>
+<p>(<code>MOTOR_OS_CAPS=0x3cc</code> runs the suite without the detached-spawn tests, as
+<code>stress-soak.sh</code> does.)</p>
+
+<h3>Reproducers and stress probes</h3>
+<p>Additional <code>systest</code> subcommands drive specific workloads and past bug shapes (see
+their doc comments in <code>src/sys/tests/systest/src</code>):</p>
 <ul>
-  <li><code>rnetbench</code> (<code>src/bin/rnetbench</code>) measures TCP between the VM and
-  the host. Upload the binary to the VM, then run <code>/none/tmp/rnetbench --server</code> (port 40000 by
-  default, <code>-p</code> changes it; on the standard image copy
-  <code>build/bin/release/rnetbench</code> in first). Client on the host, from
-  <code>src/bin/rnetbench</code>: <code>cargo run --release -- --client 192.168.4.2:40000</code>.
-  The client runs three phases of <code>-t</code> seconds each (default 5): a round-robin
-  exchange of 64-byte messages (iterations per second and usec per round trip), then throughput
-  client to server and server to client in MiB/s, over <code>-P</code> parallel streams
-  (default 1) with <code>-b</code> bytes of application buffer (default 1024 with random write
-  sizes, which stresses the per-write costs; 65536 measures the pipe).
-  <code>--flow-bytes N --flow-count M</code> (default 200) replaces the phases with fresh
-  connections carrying N bytes each and prints the transfer-time percentiles, which is what a
-  connection's opening round trips cost. Read the round-trip line first: it is the gauge of host
-  interference, and throughput numbers are comparable only between runs whose round-trip latency
-  agrees.</li>
-  <li><code>crossbench</code> (<code>src/sys/tests/crossbench</code>) is a file benchmark that
-  also builds for Linux, so one run can be compared with the host's filesystem.
-  <code>crossbench -f /user/tmp/cb.dat -i 500</code> creates a 20 MB file (sequential write
-  throughput), reads it back (sequential read throughput) and does <code>-i</code> random 4 KB
-  reads (default 100) at aligned offsets with <code>O_DIRECT</code>, printing their latency
-  distribution in usec (mean, standard deviation, min, max, percentiles) and throughput. On the
-  host: <code>cargo build --release</code> in <code>src/sys/tests/crossbench</code>, then the
-  same command line against a file on the host.</li>
-  <li>The <code>systest</code> suite itself prints a few numbers while it runs (it checks them
-  only against sanity bounds): <code>test_syscall</code> (ns per no-op syscall),
-  <code>test_ipc</code> (ns per synchronous IPC round trip), <code>bench_thread_swap</code> (ns
-  per handoff through <code>wait(swap_target)</code>), <code>bench_page_faults</code> (ns per
-  first-touch page fault), <code>test_liveness</code> (scheduling latency p50/p99/max in ms with
-  busy background threads), <code>io_channel::test_ping_pong</code> (ns per io_channel round
-  trip) and <code>test_udp_large_packets</code> (usec per UDP round trip). Run the suite the way
-  <code>full-test.sh</code> does (<code>TMPDIR=/user/tmp MOTOR_OS_CAPS=0x3cc systest</code>) and
-  grep them out.</li>
-  <li>Reproducers and probes, also <code>systest</code> subcommands:
-  <code>listener-exhaustion-probe [cap]</code> floods listeners and prints sys-io's page counts
-  stage by stage; <code>test-tcp-shutdown-repro</code>, <code>mio-accept-pump-repro</code>,
-  <code>stdio-poll-stress</code> and <code>udp-rebind-soak</code> drive the shapes of specific
-  past bugs. Their doc comments in <code>src/sys/tests/systest/src</code> say what each one
-  exercises.</li>
+  <li><code>systest test-tcp-shutdown-repro</code> &mdash; runs 96 concurrent TCP
+  backpressure/shutdown exchanges and reports how many lost data.</li>
+  <li><code>systest stdio-poll-stress &lt;poll_stress|read_stress|child_stress&gt; &lt;rounds&gt;</code>
+  &mdash; runs a long soak of stdin/stdout polling races for <code>&lt;rounds&gt;</code>
+  iterations.</li>
+  <li><code>systest udp-rebind-soak &lt;rounds&gt;</code> &mdash; repeats the UDP close/rebind
+  race test for <code>&lt;rounds&gt;</code> rounds.</li>
+  <li><code>systest futex-stress [seconds] [phase]</code> &mdash; multi-threaded synchronization
+  stress across eight phases (<code>mutex</code>, <code>condvar</code>, <code>pingpong</code>,
+  <code>timeouts</code>, <code>wake-all</code>, <code>park</code>, <code>rwlock</code>,
+  <code>barrier</code>; default 30 seconds) with a 30-second stall watchdog that prints every
+  raw-futex waiter.</li>
+  <li><code>systest wireguard-measure &lt;pid&gt; &lt;endpoint&gt;</code> &mdash; runs
+  <code>rnetbench</code> (placed next to <code>systest</code>) against <code>&lt;endpoint&gt;</code>
+  with 64-byte and 64 KiB buffers and reports CPU, wait, and wake deltas for
+  <code>&lt;pid&gt;</code> plus <code>sys-io</code>'s <code>net.ip_device.*</code> counters.</li>
 </ul>
+
 <h2>Observing a running system</h2>
-<p><code>top</code>, <code>ps</code>, <code>pstat</code>, <code>free</code> and
+<p><code>top</code>, <code>ps</code>, <code>pstat</code>, <code>free</code>, and
 <code>uptime</code> show CPU and memory per process; <code>time CMD</code> times a command;
-<code>ss</code> lists the TCP sockets sys-io knows. <code>stats list</code>,
-<code>stats providers</code> and
-<code>stats get &lt;provider&gt;[:&lt;metric&gt;][:&lt;scope&gt;]</code> read any metric from
-any provider: the kernel is provider 1 and sys-io provider 2, the scope is a PID (0 is the
-aggregate), so <code>stats get 1::2</code> is the kernel's view of sys-io (its syscalls, waits,
-wakes and page maps) and <code>stats get 2</code> sys-io's own filesystem and network counters.
-For a hung or slow process, <code>/user/bin/dev/mdbg print-stacks PID</code> prints every
-thread's stack as addresses; <code>addr2line</code> against the unstripped binary under
-<code>build/obj</code> turns them into symbols (see
+<code>ss</code> lists the TCP sockets <code>sys-io</code> knows. <code>stats list</code>,
+<code>stats providers</code>, and
+<code>stats get [-h] &lt;provider_id&gt;[:&lt;metric_id&gt;][:&lt;scope_id&gt;]</code> read any
+metric from any provider: <code>&lt;metric_id&gt;</code> is a numeric ID from
+<code>stats list</code> (omit it to read every metric at that scope). Provider <code>1</code> is
+the kernel (scope <code>0</code> is the system-wide aggregate, scope <code>1</code> is
+kernel-level counters, and a PID selects a process, so <code>stats get 1::1</code> reads kernel
+counters and <code>stats get 1::2</code> reads the kernel's view of <code>sys-io</code>&mdash;its
+syscalls, waits, wakes, and page maps) and provider <code>2</code> is <code>sys-io</code>
+(<code>stats get 2</code> reads <code>sys-io</code>'s own filesystem and network counters).</p>
+<p>For a hung or slow process, <code>/user/bin/dev/mdbg print-stacks PID</code> prints every
+thread's stack as addresses (<code>mdbg</code> comes from the native toolchain archive and is not
+present in the base or standard image until installed). <code>addr2line</code> against the
+unstripped binary under <code>build/obj</code> turns those addresses into symbols (see
 <a href="diagnostics.html">Logs and diagnostics</a>).</p>
 <nav class="pager">
 <a class="pager-prev" href="hello-native.html"><span>Previous</span>Hello, world (native)</a>

@@ -176,9 +176,9 @@ impl AtomicFile {
             use std::os::fd::AsRawFd;
             let file = self.file.as_ref().unwrap();
             // Motor permits the transition from writable staging to read/execute.
-            moto_rt::fs::set_file_perm(
+            moto_sdk::rt::fs::set_file_perm(
                 file.as_raw_fd(),
-                moto_rt::fs::PERM_READ | moto_rt::fs::PERM_EXEC,
+                moto_sdk::rt::fs::PERM_READ | moto_sdk::rt::fs::PERM_EXEC,
             )
             .map_err(|error| {
                 Error::failure(format!(
@@ -597,9 +597,9 @@ pub(crate) fn move_no_replace(source: &Path, destination: &Path) -> Result<bool>
             destination.display()
         ))
     })?;
-    match moto_rt::fs::move_noreplace(source, destination_path) {
+    match moto_sdk::rt::fs::move_noreplace(source, destination_path) {
         Ok(()) => Ok(true),
-        Err(moto_rt::Error::AlreadyInUse) => Ok(false),
+        Err(moto_sdk::rt::Error::AlreadyInUse) => Ok(false),
         Err(error) => Err(Error::failure(format!(
             "failed to atomically install output `{}`: {error}",
             destination.display()

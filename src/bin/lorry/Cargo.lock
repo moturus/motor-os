@@ -1336,7 +1336,6 @@ dependencies = [
  "gix-features",
  "gix-transport",
  "libc",
- "moto-rt",
  "moto-sdk",
  "motor-analyzer-tests",
  "semver",

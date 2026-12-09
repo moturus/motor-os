@@ -1,10 +1,10 @@
 # Porting aws-lc-rs to Motor OS
 
-Bring up the non-FIPS AWS-LC provider for rustls on
-`x86_64-unknown-motor`. The first consumers are `httpd-axum` and `httpd`.
-Adopting the provider for curl also requires a reproducible Lorry build.
-The C changes belong in the external AWS-LC fork and its pinned submodule
-in the aws-lc-rs fork.
+Curl uses the non-FIPS AWS-LC provider for rustls on
+`x86_64-unknown-motor`. Its lockfile pins the published `motor-os-port`
+branch of `moturus/aws-lc-rs`. That revision pins the C library in
+`moturus/aws-lc`. The remaining consumers to evaluate are `httpd-axum`
+and `httpd`.
 
 ## Cross-build and guest runtime
 
@@ -13,8 +13,8 @@ in the aws-lc-rs fork.
    cannot supply entropy on Motor. Consider the separate no-fork
    classification in `crypto/ube/fork_ube_detect.c` to avoid redundant
    DRBG initialization.
-2. Pin a matching aws-lc-rs/aws-lc-sys pair. The plan targets 1.17.3 and
-   0.43.0 respectively. Use the target-independent crypto bindings and
+2. Pin a matching aws-lc-rs/aws-lc-sys pair. Curl uses 1.19.0 and
+   0.48.0 respectively. Use the target-independent crypto bindings and
    the x86-64 ELF assembly. Keep the feature selection narrow enough to
    avoid generating target bindings or building the C SSL library.
 3. Supply the Motor target and mlibc sysroot explicitly to clang and link
@@ -28,16 +28,8 @@ in the aws-lc-rs fork.
 
 ## Lorry and curl
 
-Determine whether the pinned AWS-LC C builder can run with Lorry's
-per-package tool grants, target compiler and archiver on both hosts.
-Its `links` metadata can use Lorry's `DEP_<LINKS>_<KEY>` forwarding.
-Check include paths, version-prefixed symbols and the selected dependency
-features in the consuming build.
-
-If building C during a native install is too expensive, stage the
-version-matched static archive and headers in the external toolchain
-sysroot. Record the compiler inputs and digest. Have the sys crate link
-that archive and export the metadata its Rust consumer reads. Keep the
-Rust layers source-built and check a curl HTTPS transfer against a local
-fixture. Decide whether the resulting footprint and maintenance cost
-justify switching curl or retiring ring.
+Lorry fetches the C commit recorded in the `aws-lc-sys/aws-lc` gitlink.
+It keeps the files selected by the crate's Cargo manifest and copies the
+shared builder directory into the snapshot. The native test gate admits
+the snapshot offline and builds curl with Motor's C toolchain. Curl's
+loopback HTTP and HTTPS suites run as Interactive and None.

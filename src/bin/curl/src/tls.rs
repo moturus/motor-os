@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rustls::crypto::aws_lc_rs;
 use rustls::version::{TLS12, TLS13};
 use rustls::{ClientConfig, RootCertStore};
 
@@ -38,15 +39,14 @@ fn config_from_reader(mut reader: impl BufRead) -> CurlResult<Arc<ClientConfig>>
         return Err(ca_error("CA certificate file contains no usable roots"));
     }
 
-    let builder =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&TLS13, &TLS12])
-            .map_err(|error| {
-                CurlError::new(
-                    CurlError::TLS_CONNECT,
-                    format!("failed configuring TLS versions: {error}"),
-                )
-            })?;
+    let builder = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_protocol_versions(&[&TLS13, &TLS12])
+        .map_err(|error| {
+            CurlError::new(
+                CurlError::TLS_CONNECT,
+                format!("failed configuring TLS versions: {error}"),
+            )
+        })?;
     let mut config = builder.with_root_certificates(roots).with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))

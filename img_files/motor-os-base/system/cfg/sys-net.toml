@@ -14,13 +14,13 @@ loopback = true
 
 # How deep a pool of listening sockets may grow. A pool starts at the size the
 # program asked for -- 4 by default -- and doubles whenever a burst of
-# simultaneous connections empties it, because a connection that finds no
-# listening socket is refused rather than queued. Growth is what demand has
-# already shown it needs, so raise these for a server that meets large
-# connection bursts: each listening socket holds 32 KiB, per_listener bounds one
-# listening address and global bounds the growth of all of them together. The
-# defaults are 128 and 32, or a quarter of that below 256 MiB of RAM; omitting
-# either key keeps its default. Zero is rejected.
+# simultaneous connections empties it; a SYN arriving while the pool is drained
+# is dropped (so the peer retransmits once the pool refills or deepens) rather
+# than queued. Growth is what demand has already shown it needs, so raise these
+# for a server that meets large connection bursts: each listening socket holds
+# 32 KiB, per_listener bounds one listening address and global bounds the growth
+# of all of them together. The defaults are 128 and 32, or a quarter of that
+# below 256 MiB of RAM; omitting either key keeps its default. Zero is rejected.
 # max_backlog_global = 128
 # max_backlog_per_listener = 32
 
@@ -43,10 +43,11 @@ max_syn_cookie_rate = 1000
 # deterministic name order. Set `mac = "a4:a1:c2:00:00:01"` to pin an entry
 # when device order is not the desired mapping.
 #
-# For a DHCP-configured cloud interface, replace the IPv4 CIDR and IPv4 route
-# below with `dhcp = true`. DHCP owns that device's IPv4 address, default
-# route, and DNS servers; static IPv4 configuration cannot be combined with
-# it. A static IPv6 CIDR and IPv6 routes may remain alongside DHCPv4.
+# For a DHCP-configured cloud interface, replace the IPv4 CIDR, IPv4 route, and
+# `dns_servers` below with `dhcp = true`. DHCP owns that device's IPv4 address,
+# default route, and DNS servers; static IPv4 configuration and any static
+# `dns_servers` cannot be combined with it. A static IPv6 CIDR and IPv6 routes
+# may remain alongside DHCPv4.
 cidrs = ["192.168.4.2/24", "2001:db8::2/64"]
 dns_servers = ["8.8.8.8"]
 

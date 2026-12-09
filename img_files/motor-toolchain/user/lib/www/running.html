@@ -406,19 +406,29 @@ This page describes what is in the images and how to start and reach a VM.</p>
 <div class="table-wrap">
 <table>
   <tr><th>Image</th><th>Format</th><th>Contents</th></tr>
-  <tr><td><code>motor-os-base.img</code></td><td>raw, 64 MB</td>
-    <td>The minimal bootable system: sys-init, sys-tty, strobe, russhd; the rush shell, sysbox
-    and its command scripts; the red editor and rmux. No DNS resolver.</td></tr>
+  <tr><td><code>motor-os-base.img</code></td><td>raw, 64 MiB</td>
+    <td>The minimal bootable system: <code>sys-init</code>, <code>sys-tty</code>,
+    <code>strobe</code>, and <code>russhd</code>; static IPv4/IPv6 networking;
+    the <code>rush</code> shell, <code>sysbox</code> and its command scripts
+    (including <code>ping</code> and <code>ss</code>); the <code>red</code> editor
+    and <code>rmux</code>. No DNS resolver.</td></tr>
   <tr><td><code>motor-os.qcow2</code></td><td>qcow2, 32 GiB</td>
-    <td>The standard image: everything in base plus the DNS resolver, httpd and httpd-axum,
-    kibim, ripgrep, and the C library configuration.</td></tr>
+    <td>The standard image: everything in base plus <code>dns-resolver</code>,
+    WireGuard (<code>wg</code>, <code>wg-tool</code>), <code>curl</code>, the SSH
+    client suite (<code>ssh</code>, <code>scp</code>, <code>sftp</code>,
+    <code>ssh-keygen</code>, <code>ssh-copy-id</code>), <code>httpd</code> and
+    <code>httpd-axum</code>, <code>kibim</code>, <code>installer</code>,
+    <code>rg</code> (ripgrep), <code>tar</code>, <code>zstd</code>,
+    <code>tree</code>, <code>timeout</code>, and the C library configuration.</td></tr>
   <tr><td><code>motor-os.img</code></td><td>raw, 256 MiB</td>
-    <td>The standard contents for Firecracker, built explicitly with <code>make raw.img</code>.</td></tr>
+    <td>The standard contents in raw format for Firecracker, built explicitly with
+    <code>make raw.img</code> (or <code>make raw.img BUILD=release</code>).</td></tr>
 </table>
 </div>
 <p>System-console and vsock tests use disposable copies of these images, with inputs
-uploaded at test time. Native tools are installed from the toolchain archive.
-Neither published image contains tests or a development toolchain.</p>
+uploaded at test time. Native compilers and development tools are installed from the
+toolchain archive onto the standard image. Neither published image contains tests or
+a development toolchain.</p>
 <p>Every image is built by <a href="imager.html">imager</a> from a YAML description in <code>src/imager/</code>
 and a declarative permission policy; see <a href="filesystem.html">Filesystem</a> for the
 layout and permissions, and <a href="build.html">Building Motor OS</a> for how the images
@@ -429,46 +439,71 @@ raw images.</p>
 <p>Motor OS boots via MBR under QEMU and via PVH under Cloud Hypervisor and Firecracker.
 For the latter two, the image directory also holds <code>kloader</code> and
 <code>initrd</code>, the kernel loader and initial RAM disk the hypervisor loads directly.
-QEMU is installed by the build; Cloud Hypervisor and Firecracker are not, and the scripts
-expect <code>cloud-hypervisor-static</code> and <code>firecracker</code> on
-<code>PATH</code>. The scripts are:</p>
+<code>src/build-motor-os.sh</code> installs QEMU (plain <code>make</code> does not);
+Cloud Hypervisor and Firecracker are not installed automatically, and the scripts expect
+<code>cloud-hypervisor-static</code> and <code>firecracker</code> on <code>PATH</code>.
+The scripts are:</p>
 <div class="table-wrap">
 <table>
   <tr><th>Script</th><th>What it does</th></tr>
   <tr><td><code>create-tap.sh</code></td><td>Creates the <code>moto-tap</code> interface the VMs use
     (host side <code>192.168.4.1/24</code> and <code>2001:db8::1/64</code>), enables IPv4 forwarding,
-    and adds an nftables masquerade rule so VMs can reach the Internet. The build script performs
-    the same steps, so after a build the interface exists; run this after a host reboot, because
-    the settings do not survive one. Needs sudo.</td></tr>
+    and adds an nftables masquerade rule so VMs can reach the Internet.
+    <code>src/build-motor-os.sh</code> performs the same steps (plain <code>make</code> does not),
+    so after running it the interface exists; run <code>create-tap.sh</code> after a host reboot,
+    because the settings do not survive one. Needs sudo.</td></tr>
   <tr><td><code>run-qemu.sh</code></td><td>Runs the image named by <code>MOTO_IMAGE</code> (default
     <code>motor-os.qcow2</code>) under QEMU with <code>-nographic</code>, so the serial console is
     your terminal. <code>MOTO_SMP</code> (default 4) and <code>MOTO_MEMORY_MIB</code> (default 1024)
     set the VM size. <code>MOTO_QEMU_USER_NET=1</code> uses QEMU's user-mode networking instead of
-    the tap, which needs no sudo; the VM's SSH port is then <code>localhost:10023</code>. Extra
-    arguments are passed to QEMU. A lock file prevents two VMs from sharing the tap.</td></tr>
+    the tap, which needs no sudo; the VM's SSH port is then <code>localhost:10023</code>.
+    <code>MOTO_HUGEPAGES=0</code> skips host hugepage backing, and <code>MOTO_SHARED_MEM=1</code>
+    uses shared memfd RAM (for vhost-user devices). Extra arguments are passed to QEMU.</td></tr>
   <tr><td><code>run-qemu-echr.sh</code></td><td>The same, with QEMU's escape character moved off
-    <kbd>Ctrl</kbd>+<kbd>A</kbd> (to <kbd>Ctrl</kbd>+<kbd>T</kbd>) so that rmux can use it as its
-    prefix.</td></tr>
+    <kbd>Ctrl</kbd>+<kbd>A</kbd> (to <kbd>Ctrl</kbd>+<kbd>T</kbd>) so that <code>rmux</code> can
+    use it as its prefix. Forwards the same launcher flags as <code>run-qemu.sh</code>.</td></tr>
   <tr><td><code>run-chv.sh</code></td><td>Runs the image under Cloud Hypervisor, with the same
     variables and defaults. The API socket and the log go under <code>/tmp</code>
     (<code>MOTO_CHV_RUNTIME_DIR</code>).</td></tr>
   <tr><td><code>run-fc.sh</code></td><td>Runs a raw image under Firecracker: by default
     <code>motor-os-base.img</code> with 2 vCPUs and 64 MiB. The generated configuration, the
-    socket, and the log go under <code>/tmp</code> (<code>MOTO_FC_RUNTIME_DIR</code>).</td></tr>
+    socket, and the log go under <code>/tmp</code> (<code>MOTO_FC_RUNTIME_DIR</code>).
+    <code>MOTO_FC_VSOCK_UDS</code> optionally configures a vsock UDS path (guest CID 3).</td></tr>
   <tr><td><code>ssh-into-motor-os-vm.sh</code></td><td>Opens an SSH session to the running VM using the
     bundled <code>test.key</code>; any arguments are passed to <code>ssh</code>, so
     <code>./ssh-into-motor-os-vm.sh ls /user/bin</code> runs a command.</td></tr>
 </table>
 </div>
 
-<p><code>run-qemu.sh</code>, <code>run-chv.sh</code>, and <code>run-fc.sh</code> also take
-<code>--cpus N</code> and <code>--memory SIZE</code> (with an <code>M</code> or
-<code>G</code> suffix), which override the variables above. <code>--extra-disk FILE</code>
-attaches another disk, and <code>--extra-disk-ro FILE</code> attaches one read-only; both
-may repeat, and FILE is a plain file name in the launcher's directory. <code>--root-read-only</code>
-attaches the image itself read-only, which needs a read-only root configured in the image.
-Extra disks are used only through <a href="filesystem.html#mounts">mounts</a> configured
-in <code>/system/cfg/sys-fs.toml</code>; Firecracker requires raw disks.</p>
+<p><code>run-qemu.sh</code>, <code>run-qemu-echr.sh</code>, <code>run-chv.sh</code>, and
+<code>run-fc.sh</code> share a host-wide lock file (<code>MOTO_QEMU_LOCK</code>, default
+<code>/tmp/motor-os-qemu.$(id -u).lock</code>) so concurrent VMs do not clash on
+<code>moto-tap</code>.</p>
+
+<p>All four launchers accept common options placed before <code>--</code> or any
+VMM-specific arguments:</p>
+<ul>
+  <li><code>--cpus N</code> and <code>--memory SIZE</code> (positive integer with an
+  <code>M</code> or <code>G</code> suffix) override <code>MOTO_SMP</code> and
+  <code>MOTO_MEMORY_MIB</code>.</li>
+  <li><code>--system-tty</code> (<code>run-chv.sh</code> and <code>run-fc.sh</code> only)
+  appends the bare <code>system-tty</code> kernel option to select a System serial console
+  for that boot, overriding the console role in <code>sys-init.cfg</code> while preserving
+  existing boot arguments and other capabilities. <code>run-qemu.sh</code> and
+  <code>run-qemu-echr.sh</code> refuse it because disk boot has no kernel command line.</li>
+  <li><code>--no-network</code> omits the VirtIO network device on all launchers (including
+  <code>run-qemu-echr.sh</code>); the serial console stays available and guest loopback
+  follows <code>/system/cfg/sys-net.toml</code>.</li>
+  <li><code>--root-read-only</code> attaches the root image read-only, which needs a
+  read-only root configured in the image.</li>
+  <li><code>--extra-disk FILE</code> and <code>--extra-disk-ro FILE</code> (repeatable;
+  <code>FILE</code> is a plain file name in the launcher's directory) attach extra disks,
+  used only through <a href="filesystem.html#mounts">mounts</a> configured in
+  <code>/system/cfg/sys-fs.toml</code>; Firecracker requires raw disks.</li>
+</ul>
+<pre><code>./run-chv.sh --system-tty --no-network
+MOTO_IMAGE=motor-os.img ./run-fc.sh --system-tty
+./run-qemu-echr.sh --no-network</code></pre>
 
 <p>The VM's address is <code>192.168.4.2</code>. Serial console output, including the
 kernel log and the logs of headless services, appears in the terminal that started the
@@ -486,8 +521,10 @@ such as red and rmux ask that terminal for its size; see
 <h2>Connecting over SSH</h2>
 <p><code>russhd</code>, the SSH server, is started by sys-init on every image and
 listens on port 2222 in the shipped configuration (<code>/user/cfg/sshd.toml</code>).
-It supports password and public-key authentication, interactive shells with a pty,
-command execution without one (<code>ssh host command</code>), and the SFTP subsystem, so
+It supports password and public-key authentication, interactive terminal sessions
+(accepting SSH <code>pty-req</code> without Unix PTYs), non-interactive command execution
+(<code>ssh host command</code>), TCP port forwarding (<code>allow_tcp_forwarding = true</code>,
+<code>gateway_ports = false</code> in the shipped config), and the SFTP subsystem, so
 <code>scp</code> and <code>sftp</code> work for copying files in and out.</p>
 <pre><code>ssh -p 2222 -o IdentitiesOnly=yes -i test.key motor@192.168.4.2
 scp -P 2222 -o IdentitiesOnly=yes -i test.key ./hello motor@192.168.4.2:/user/bin/</code></pre>
@@ -507,10 +544,12 @@ host key in a stopped VM's image. The same interface can install a TLS certifica
 the shipped file gives the VM the static addresses <code>192.168.4.2/24</code> and
 <code>2001:db8::2/64</code>, default routes through the host side of
 <code>moto-tap</code>, and <code>8.8.8.8</code> as the DNS server. With the masquerade
-rule that the build, or <code>create-tap.sh</code>, installs on the host,
-<code>ping google.com</code> and <code>curl</code> (on the development environment) reach the
-Internet. See <a href="networking.html">Networking</a> for the configuration format and
-for DHCP.</p>
+rule that <code>src/build-motor-os.sh</code> (or <code>create-tap.sh</code>) installs on
+the host, <code>ping</code> reaches numeric IP addresses from either image; DNS names
+(<code>ping google.com</code>) and <code>/user/bin/curl</code> reach the Internet on the
+standard image (<code>motor-os.qcow2</code> or <code>motor-os.img</code>), which ships
+<code>dns-resolver</code> and <code>curl</code>. See <a href="networking.html">Networking</a>
+for the configuration format and for DHCP.</p>
 
 <h2>Stopping the VM</h2>
 <p>Exiting the serial console exits the VM (type <code>exit</code> in the terminal).</p>

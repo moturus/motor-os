@@ -476,6 +476,12 @@ tested, so a difference cannot be quietly introduced or quietly fixed.</p>
 continue return</code>. Regular: <code>cd pwd echo printf test [ read true false getopts
 command type hash alias unalias umask wait jobs fg bg</code>. Extensions:
 <code>history</code>, <code>clear</code>, and <code>quit</code>.</p>
+<p>A few builtins are stubs or bookkeeping-only on Motor OS: <code>bg</code> always
+reports that job control is unsupported and returns status 2 (a job can never be stopped),
+<code>umask</code> is bookkeeping-only (it does not affect file creation),
+<code>times</code> reports zeros, and <code>hash</code> is a no-op. <code>kill</code> is a
+builtin only on Unix builds; on Motor OS, <code>kill</code> invokes the external
+<code>/user/bin/kill</code> (<code>sysbox kill</code>) wrapper.</p>
 
 <h2>Deliberate differences from dash</h2>
 <p><code>set -o pipefail</code> exists (POSIX.1-2024 added it). <code>-h</code> is accepted
@@ -486,26 +492,45 @@ default prompt is colored (<code>PS1='$ '</code> restores dash's). <code>history
 image needs because it ships no external <code>clear</code>. Aliases expand at execution
 rather than parse time, so <code>alias e=echo; e hi</code> works in a single
 <code>-c</code> string.</p>
+<p>Redirections to descriptors above 2 (<code>exec 3&gt;f</code>, <code>&gt;&amp;3</code>)
+are not wired, because Motor OS does not pass arbitrary descriptors to child processes.
+Here-documents reach external commands through a pipe, so bytes an external command reads
+from one are not consumed from the shell's position; on Motor OS the same holds for
+file-backed input shared with an external command inside a redirected loop or pipeline,
+because the child receives a snapshot of the file position. Backgrounding a builtin or
+compound command isolates it without concurrency (no <code>fork</code>); a <code>case</code>
+inside <code>$(...)</code> needs <code>(pat)</code> form for parenthesis balancing; and
+<code>~user</code> expansion, <code>fc</code>, and bash history expansion
+(<code>!!</code>, <code>!n</code>) are not supported.</p>
 
 <h2>Motor OS specifics</h2>
-<p>A System-role console shell explicitly grants <code>CAP_SYS</code> to the commands it
-runs, because the default spawn rule never propagates System; an Interactive shell's
-commands inherit Interactive by the default rule. Programs on rush's detached-spawn
-list, such as rmux, are started with <code>CAP_SPAWN_DETACHED</code> so that they can leave
-a server running after the session ends. An explicit <code>MOTOR_OS_CAPS</code>, either
-a <code>MOTOR_OS_CAPS=... command</code> assignment or an exported variable, replaces both
-grants unchanged and can narrow the child; the assignment wins over the export. A mask
-needs a real child process: rush refuses a masked builtin, function, <code>eval</code>, or
-<code>.</code> with status 126 rather than run it with the shell's own authority.
-Pipelines and command substitutions are staged through temporary files, so they need
-<code>CAP_FS_WRITE</code>. <a href="capabilities.html#rush">Capabilities in rush</a> has the
-full rules. Background jobs are started without the terminal input stream, since Motor OS has no
-<code>SIGTTIN</code> to stop them from stealing keystrokes, and for the same reason there is
-no interactive job control (<kbd>^Z</kbd>, <code>bg</code>): a foreground command runs until
-it exits or is interrupted. rush re-exports
-<code>$COLUMNS</code> and <code>$LINES</code> before every command so that a full-screen
-program starts at the right size, and it sets the rmux window title to the foreground
-command's name.</p>
+<ul>
+  <li><strong>Role propagation:</strong> a System-role console shell explicitly grants
+  <code>CAP_SYS</code> to the commands it runs, because the default spawn rule never
+  propagates System; an Interactive shell's commands inherit Interactive by default.</li>
+  <li><strong>Detached servers:</strong> programs listed in <code>/user/cfg/rush.toml</code>
+  (which ships <code>spawn-detached = ["rmux", "wg-tool"]</code>) are started with
+  <code>CAP_SPAWN_DETACHED</code> so they can leave a daemon running after the session ends.</li>
+  <li><strong>Explicit capability masks:</strong> setting <code>MOTOR_OS_CAPS</code> (either
+  as an inline <code>MOTOR_OS_CAPS=... command</code> assignment or an exported variable)
+  replaces both grants unchanged and can narrow the child; an inline assignment wins over an
+  export. Because a mask requires a real child process, rush refuses a masked builtin,
+  function, <code>eval</code>, or <code>.</code> with status 126 rather than run it with the
+  shell's own authority. To drop to the None role without typing a mask, use
+  <code>untrusted rush</code> or <code>untrusted &lt;command&gt;</code> (see
+  <a href="capabilities.html#untrusted">Capabilities</a>).</li>
+  <li><strong>Temp-file staging:</strong> pipelines and command substitutions stage data
+  through temporary files and therefore need <code>CAP_FS_WRITE</code>. See
+  <a href="capabilities.html#rush">Capabilities in rush</a> for the full rules.</li>
+  <li><strong>Background jobs and job control:</strong> background jobs start without the
+  terminal input stream (fd 3), since Motor OS has no <code>SIGTTIN</code> to stop them from
+  stealing keystrokes. For the same reason there is no interactive job control
+  (<kbd>^Z</kbd>, <code>bg</code>): a foreground command runs until it exits or is
+  interrupted.</li>
+  <li><strong>Terminal size and titles:</strong> rush re-exports <code>$COLUMNS</code> and
+  <code>$LINES</code> before every command so full-screen programs start at the right size,
+  and sets the rmux window title to the foreground command's name.</li>
+</ul>
 <nav class="pager">
 <a class="pager-prev" href="commands.html"><span>Previous</span>Commands</a>
 <a class="pager-next" href="rmux.html"><span>Next</span>rmux: the multiplexer</a>

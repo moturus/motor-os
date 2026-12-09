@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use curl::{CurlError, Options};
+use rustls::crypto::aws_lc_rs;
 use rustls::version::{TLS12, TLS13};
 use rustls::{ServerConfig, ServerConnection, Stream};
 
@@ -29,13 +30,12 @@ fn server_config(certificate: &[u8], private_key: &[u8]) -> Arc<ServerConfig> {
     let private_key = rustls_pemfile::private_key(&mut BufReader::new(private_key))
         .unwrap()
         .unwrap();
-    let mut config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&TLS13, &TLS12])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(certificates, private_key)
-            .unwrap();
+    let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_protocol_versions(&[&TLS13, &TLS12])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certificates, private_key)
+        .unwrap();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(config)
 }
@@ -225,8 +225,9 @@ fn options(url: String) -> Options {
 fn obtains_distinct_system_random_values() {
     let mut first = [0u8; 64];
     let mut second = [0u8; 64];
-    getrandom::getrandom(&mut first).unwrap();
-    getrandom::getrandom(&mut second).unwrap();
+    let random = aws_lc_rs::default_provider().secure_random;
+    random.fill(&mut first).unwrap();
+    random.fill(&mut second).unwrap();
     assert_ne!(first, [0; 64]);
     assert_ne!(first, second);
 }

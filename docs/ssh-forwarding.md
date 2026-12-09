@@ -21,31 +21,35 @@ per-destination policy; several session channels per connection; OpenSSH's
 commits above upstream v0.65.1 (`b33092a`). `src/bin/russhd/Cargo.lock` records
 the exact revision. Upstream already provides the protocol at both ends:
 
-| Need | russh |
-|---|---|
-| Server: open a forward | `Handler::channel_open_direct_tcpip`, given the host, port, and a `ChannelOpenHandle` |
-| Reply after connecting | `accept` and `reject` only queue a message, so a spawned task can call them later |
-| Failure reasons | `ConnectFailed`, `ResourceShortage`, `AdministrativelyProhibited` |
-| Server: remote forwarding | `Handler::tcpip_forward`, `cancel_tcpip_forward`, `Handle::channel_open_forwarded_tcpip` |
-| Client: open a forward | `Handle::channel_open_direct_tcpip`, already used for `ProxyJump` |
-| Client: remote forwarding | `Handle::tcpip_forward`, `cancel_tcpip_forward`, `Handler::server_channel_open_forwarded_tcpip` |
-| Window-aware sending | `Channel::make_writer`, which waits for the peer's window (with upstream #790's accounting for queued writes) |
+- **Server — open a forward:** `Handler::channel_open_direct_tcpip`, given the
+  host, port, and a `ChannelOpenHandle`.
+- **Reply after connecting:** `accept` and `reject` only queue a message, so a
+  spawned task can call them later.
+- **Failure reasons:** `ConnectFailed`, `ResourceShortage`, and
+  `AdministrativelyProhibited`.
+- **Server — remote forwarding:** `Handler::tcpip_forward`,
+  `cancel_tcpip_forward`, and `Handle::channel_open_forwarded_tcpip`.
+- **Client — open a forward:** `Handle::channel_open_direct_tcpip`, already
+  used for `ProxyJump`.
+- **Client — remote forwarding:** `Handle::tcpip_forward`,
+  `cancel_tcpip_forward`, and `Handler::server_channel_open_forwarded_tcpip`.
+- **Window-aware sending:** `Channel::make_writer`, which waits for the peer's
+  window (with upstream #790's accounting for queued writes).
 
 The fork adds what forwarding needs and upstream lacks:
 
 - **Receive credit at both ends.** `Session::receive_credit` (server) and
-  `client::Session::receive_credit` put a channel in credit mode: window
-  credit returns only when the application reports bytes consumed, and a full
-  channel queue no longer blocks the session loop.
+  `client::Session::receive_credit` put a channel in credit mode: window credit
+  returns only when the application reports bytes consumed, and a full channel
+  queue no longer blocks the session loop.
 - **Credit-mode opens.** `channel_open_direct_tcpip_with_credit` (client) and
   `channel_open_forwarded_tcpip_with_credit` (server) install the credit before
   the open is sent, so no automatic credit is returned before the opener holds
   its handle. They defer close acknowledgement from dispatch until the
-  application drains and closes, or drops the last credit handle. Cancelled
-  opens follow OpenSSH: the small unconfirmed protocol
-  record stays until the reply or disconnect, application handoff state is
-  freed at once, a late success is closed, and unknown confirmations are
-  rejected.
+  application drains and closes, or drops the last credit handle. Canceled
+  opens follow OpenSSH: the small unconfirmed protocol record stays until the
+  reply or disconnect, application handoff state is freed at once, a late
+  success is closed, and unknown confirmations are rejected.
 - **Close paths.** `Encrypted::close_from_peer` discards unsent outbound data
   on a peer close, replies without waiting for window credit, and removes the
   channel so other channels resume. A local close removes the `ChannelRef` at
@@ -53,15 +57,14 @@ The fork adds what forwarding needs and upstream lacks:
   (`ReceiveCredit::defer_close`) drains received payload before the close is
   acknowledged, then waits for the peer's reply with `wait_closed`; dropping
   every credit handle releases that state without waiting.
-- **Session abort and transport fixes.** `RunningSession::abort()` for the login
-  deadline, concurrent transport reads and writes, blocked-reply limits, and
-  the compression repair. A received SSH disconnect releases the session,
-  transport and handler without waiting for a flush, shutdown, or peer TCP EOF.
-  Locally initiated disconnects retain their orderly shutdown path.
+- **Session abort and transport fixes.** `RunningSession::abort()` for the
+  login deadline, concurrent transport reads and writes, blocked-reply limits,
+  and the compression repair. A received SSH disconnect releases the session,
+  transport, and handler without waiting for a flush, shutdown, or peer TCP
+  EOF. Locally initiated disconnects retain their orderly shutdown path.
 
-Any further fork change must be proposed explicitly before it is made. Fork
-changes live outside the main Motor OS repository and are identified separately
-in patch reviews.
+Any further fork change lives outside the main Motor OS repository and must be
+proposed explicitly before it is made.
 
 ## Why a plain copy is not enough
 
@@ -95,15 +98,15 @@ session loop at both ends.
   session completion and stops stdin; it does not disconnect the final peer.
 - **Memory.** Both programs run on one thread with a current-thread runtime. A
   failed allocation aborts the process, and a refused page kills the faulting
-  thread (`oom-handling.md`). A backlog that grows under memory pressure can end
-  every session on `russhd`, including the operator's way in, so queues are
-  bounded and admission is pressure-aware.
+  thread ([oom-handling.md](oom-handling.md)). A backlog that grows under
+  memory pressure can end every session on `russhd`, including the operator's
+  way in, so queues are bounded and admission is pressure-aware.
 
 ## Server design
 
 `src/bin/russhd/src/forward.rs` runs each forward as its own task. Forwards use
-none of `ConnectionHandler`'s session state, so the one-session rule stays.
-The connection owns their cancellation and reaps completed tasks. Dropping its
+none of `ConnectionHandler`'s session state, so the one-session rule stays. The
+connection owns their cancellation and reaps completed tasks. Dropping its
 handler or losing the transport cancels all pending opens, relays, and
 listeners; completed task records do not accumulate on a long-lived connection.
 
@@ -113,8 +116,8 @@ listeners; completed task records do not accumulate on a long-lived connection.
 running:
 
 1. Without `allow_tcp_forwarding`, drop the reply: `AdministrativelyProhibited`.
-2. Reject a port above 65535 with `AdministrativelyProhibited`, as OpenSSH does,
-   and a port of 0 or a host that fails validation with `ConnectFailed`.
+2. Reject a port above 65535 with `AdministrativelyProhibited`, as OpenSSH
+   does, and a port of 0 or a host that fails validation with `ConnectFailed`.
 3. Reject with `ResourceShortage` past the forward limit, or under
    `memory_pressure()`.
 4. Take a permit and `session.receive_credit(channel.id())`, select deferred
@@ -123,7 +126,7 @@ running:
 
 The task resolves and connects with `tokio::net::lookup_host`, which keeps the
 blocking resolver off the loop, and tries each address in order. It adds no
-timeout of its own, as in OpenSSH: sys-io gives up on a connect after 123 s
+timeout of its own, as in OpenSSH: `sys-io` gives up on a connect after 123 s
 (`DEFAULT_CONNECT_TIMEOUT`, six SYN retransmissions, as on Linux). It sets
 `nodelay`, then calls `accept`, or `reject` with `ConnectFailed`. Resolution,
 connection attempts, and reply completion are cancellable: after disconnect
@@ -147,9 +150,9 @@ the same setting as the advertised window.
   retained per SSH packet.
 - **Socket to channel.** Read the socket and write through `make_writer()`.
   Rekeying may defer data temporarily. A pending write does not prevent
-  channel-event handling or cancellation, and an in-progress write is
-  preserved until it completes or the relay ends; cancelling a reserved write
-  and reusing the channel can permanently lose credit.
+  channel-event handling or cancellation, and an in-progress write is preserved
+  until it completes or the relay ends; cancelling a reserved write and reusing
+  the channel can permanently lose credit.
 - **Half-close.** Channel EOF shuts down the socket's write side after queued
   bytes drain. Socket EOF sends channel EOF after the outstanding write
   completes. The other direction continues. When both drain, the relay sends
@@ -168,37 +171,39 @@ the same setting as the advertised window.
 
 ### Limits
 
-- **Count.** Up to 16,384 forwards per connection, OpenSSH's
-  `CHANNELS_MAX_CHANNELS`, and no limit per server. Past that, `russhd`
-  refuses with `ResourceShortage`, where OpenSSH ends the connection. The
-  budget covers `-L`, `-D`, and `-R` connections, including SOCKS handshakes
-  and remote-channel opens. Permits are acquired without waiting, before
-  spawning, and are owned by the task, so every exit releases them. Forwards
-  to one device also need sys-io's 16,384 ephemeral ports.
+- **Count.** Up to 16,384 forwards per connection (OpenSSH's
+  `CHANNELS_MAX_CHANNELS`) and no server-wide cap. Past that, `russhd` refuses
+  with `ResourceShortage`, where OpenSSH ends the connection. The budget covers
+  `-L`, `-D`, and `-R` connections, including SOCKS handshakes and
+  remote-channel opens. Permits are acquired without waiting, before spawning,
+  and are owned by the task, so every exit releases them. Forwards to one
+  device also need `sys-io`'s 16,384 ephemeral ports.
 - **Memory** is the real ceiling, as on Linux. Every forward's socket reserves
-  sys-io buffers from the moment it opens (`networking.md`). Queued payload is
-  bounded by the receive window: at most `ceil(window / block_size) + 1`
-  blocks of 32 KiB, released as they drain. Sending and the russh queues add
-  bounded buffers.
+  `sys-io` buffers from the moment it opens ([networking.md](networking.md)).
+  Queued payload is bounded by the receive window: at most
+  `ceil(window / block_size) + 1` blocks of 32 KiB, released as they drain.
+  Sending and the `russh` queues add bounded buffers.
 - **Memory pressure** is not a count and acts only when about 2 MiB remain:
-  `memory_pressure()` reads `moto_sdk::sys::free_pages() < 512`. It refuses
-  new forwards, and a relay whose queue would have to grow ends that forward.
-  `low_memory()`, whose 4 MiB threshold serves other admission policies, is
-  not substituted. Shedding is best effort: a free-page reading is not a
-  reservation, and fallible allocation cannot recover from a refused lazy page
-  fault, so one process shares this risk across all sessions. A guest test of
-  shedding under real pressure is deferred (decision 6).
+  `memory_pressure()` reads `moto_sdk::sys::free_pages() < 512`. It refuses new
+  forwards, and a relay whose queue would have to grow ends that forward.
+  `low_memory()`, whose 4 MiB threshold serves other admission policies, is not
+  substituted. Shedding is best effort and does not isolate sessions: a
+  free-page reading is not a reservation, and fallible allocation cannot
+  recover from a refused lazy page fault, so one process shares this risk
+  across all sessions. A guest test of shedding under real pressure is
+  deferred.
 
 ### Configuration
 
-`sshd.toml` takes an optional `allow_tcp_forwarding = true`, the counterpart of
-OpenSSH's `AllowTcpForwarding`. It governs both directions; absent means off.
-Both shipped configs enable it, matching OpenSSH's default, while a custom
-config has to opt in. The optional `gateway_ports = true` is the counterpart of
-`GatewayPorts yes`: remote listeners bind every address, whatever the client
-asked for. Absent means off, and both shipped configs leave it off.
-`clientspecified` is left out: it would have to resolve client-supplied names
-inside the session loop.
+`sshd.toml` takes an optional boolean `allow_tcp_forwarding = true`, the
+counterpart of OpenSSH's `AllowTcpForwarding`. It governs both directions;
+absent means off. The shipped config (`img_files/motor-os-base/user/cfg/sshd.toml`,
+shared by both base and standard images) enables it, matching OpenSSH's
+default, while a custom config has to opt in. The optional
+`gateway_ports = true` is the counterpart of `GatewayPorts yes`: remote
+listeners bind every address, whatever the client asked for. Absent means off,
+and the shipped config leaves it off. `clientspecified` is left out: it would
+have to resolve client-supplied names inside the session loop.
 
 `src/imager/src/set/bare_toml.rs` lists each field in `SERVICE_FIELDS`; imager
 refuses any field it does not list.
@@ -210,8 +215,8 @@ refuses any field it does not list.
 following OpenSSH's `LoginGraceTime`: `login::Grace` supervises the session,
 `auth_succeeded` rejects completion at or after the deadline, and expiry aborts
 and awaits the session task, including a suspended authentication callback.
-After authentication, sys-io's 20 s keepalive and 300 s timeout detect dead TCP
-peers. Tests use a controlled clock, not wall-clock waits.
+After authentication, `sys-io`'s 20 s keepalive and 300 s timeout detect dead
+TCP peers. Tests use a controlled clock, not wall-clock waits.
 
 ### Remote forwarding
 
@@ -258,14 +263,14 @@ allowing the same key to be registered again while admitted relays continue.
 
 ### Options
 
-| Option | Setting | Meaning |
-|---|---|---|
-| `-L [bind:]port:host:hostport` | `LocalForward` | Listen here; the server connects to `host` |
-| `-R [bind:]port:host:hostport` | `RemoteForward` | The server listens; connect to `host` from here |
-| `-D [bind:]port` | `DynamicForward` | Listen here as a SOCKS proxy |
-| `-N` | | Run no command or shell |
-| `-g` | `GatewayPorts` | Listen on all interfaces by default |
-| | `ExitOnForwardFailure` | Exit 255 if a forward cannot be set up |
+| Option                         | Setting                | Meaning                              |
+| ------------------------------ | ---------------------- | ------------------------------------ |
+| `-L [bind:]port:host:hostport` | `LocalForward`         | Listen here; server connects to host |
+| `-R [bind:]port:host:hostport` | `RemoteForward`        | Server listens; connect to host here |
+| `-D [bind:]port`               | `DynamicForward`       | Listen here as a SOCKS proxy         |
+| `-N`                           |                        | Run no command or shell              |
+| `-g`                           | `GatewayPorts`         | Listen on all interfaces by default  |
+|                                | `ExitOnForwardFailure` | Exit 255 if forward setup fails      |
 
 Endpoint parsing is shared, including bracketed IPv6 and `*`. `LocalForward`
 and `RemoteForward` take two arguments in configuration, `DynamicForward` one;
@@ -273,8 +278,8 @@ and `RemoteForward` take two arguments in configuration, `DynamicForward` one;
 `IdentityFile`, and run only for `ssh`'s final destination, never on jump
 peers. `scp` and `sftp` accept the directives without starting listeners.
 `ExitOnForwardFailure` governs setup failures, not a later refused target
-connection: on setup failure `ssh` warns and continues, or, with the option set,
-releases the forwards already set up and exits 255.
+connection: on setup failure `ssh` warns and continues, or, with the option
+set, releases the forwards already set up and exits 255.
 
 ### Running forwards
 
@@ -299,31 +304,31 @@ releases the forwards already set up and exits 255.
 - The session channel stays in automatic mode, so a blocked stdout, as in
   `ssh -L ... host cmd | slow`, can pause forwards until the pipe drains. This
   coupling is accepted; `-N` tunnels have no such dependency.
-- A jump peer still disconnects when its sole transport channel closes.
-  The next session uses the jump channel directly; the fork's concurrent
-  transport reads and writes keep it reading while output waits for credit.
+- A jump peer still disconnects when its sole transport channel closes. The
+  next session uses the jump channel directly; the fork's concurrent transport
+  reads and writes keep it reading while output waits for credit.
 
 ### `-D`
 
-`client/socks.rs` speaks SOCKS4, 4a, and 5: `CONNECT` only, no authentication.
-The handshake is bounded in size and has no time limit, as in OpenSSH: a
-stalled one holds only its permit and task. Domain names go to the server
-unresolved, so DNS happens at the far end. `ChannelOpenFailure` maps to a SOCKS
-reply; a failed reply drops the channel and credit. Then the socket goes to the
-relay.
+`src/bin/russhd/src/client/socks.rs` speaks SOCKS4, 4a, and 5: `CONNECT` only,
+no authentication. The handshake is bounded in size and has no time limit, as
+in OpenSSH: a stalled one holds only its permit and task. Domain names go to
+the server unresolved, so DNS happens at the far end. `ChannelOpenFailure` maps
+to a SOCKS reply; a failed reply drops the channel and credit. Then the socket
+goes to the relay.
 
 ### `-R`
 
-`ssh` overrides `server_channel_open_forwarded_tcpip`, because russh's default
-accepts every such channel. It keeps a list of the forwards the server has
-accepted, each with its requested bind, its port, and its target from the
+`ssh` overrides `server_channel_open_forwarded_tcpip`, because `russh`'s
+default accepts every such channel. It keeps a list of the forwards the server
+has accepted, each with its requested bind, its port, and its target from the
 client's own options; the server never supplies the local target. The callback
 takes the permit and receive credit, selects deferred close, and hands the
 channel to a task without waiting or connecting.
 
 Forwards are set up once, one request at a time, after authentication and
 before the session channel opens, so one "setup finished" signal is enough. A
-`tcpip_forward` success wakes its caller, but russh can dispatch a forwarded
+`tcpip_forward` success wakes its caller, but `russh` can dispatch a forwarded
 open before that caller resumes, so each task waits for the signal before
 reading the list; a pending port-0 request authorizes nothing. Allocated ports
 are validated as 1–65535 and printed to stderr. A task dials only on an exact
@@ -346,8 +351,8 @@ ends, `ssh` rejects new opens individually while admitted forwards drain.
 - Hosts are client text. `russhd` accepts at most 255 bytes of
   `[A-Za-z0-9._:-]` and logs only validated text: one info line per forward,
   with host and port, never any data.
-- A client can chain forwards through one server. Counts and per-forward
-  queues are bounded, but aggregate memory use remains a shared-process risk.
+- A client can chain forwards through one server. Counts and per-forward queues
+  are bounded, but aggregate memory use remains a shared-process risk.
 - A client's listener has no authentication. Any local process with `CAP_NET`
   can use it to reach the destination over the user's SSH connection, as any
   local user can with OpenSSH. Listeners therefore default to loopback, and
@@ -366,51 +371,28 @@ tests run transitively from `src/tests/full-test.sh`.
   `russhd` and `ssh` binaries: data and half-close, jumps with `scp` and
   `sftp`, refusals by reason, permit exhaustion and release, 256 concurrent
   forwards, a shell sharing the loop with stalled forwards, flow control with
-  conforming and hostile peers, teardown during every stall, the login
-  deadline with a controlled clock, remote listeners, `gateway_ports`, option
-  parsing against `ssh -G`, `-L`/`-D`/`-R` lifetimes, and a hostile server's
+  conforming and hostile peers, teardown during every stall, the login deadline
+  with a controlled clock, remote listeners, `gateway_ports`, option parsing
+  against `ssh -G`, `-L`/`-D`/`-R` lifetimes, and a hostile server's
   unrequested `-R` channel. Pressure refusal and shedding use an injected
   signal, because `memory_pressure()` exists only on Motor OS.
-- Guest checks in `src/tests/cross-test.sh` run
-  the Motor client through a jump, OpenSSH through Motor OS as the jump, 100
-  forwards at once, name resolution by `russhd`, `gateway_ports` with `-R 0`,
-  and one guest check each for `-L`, `-D`, and `-R`.
-- Fork behavior is tested in the fork's own suite; no fork test is copied
-  into the Motor tree.
+- Guest checks in `src/tests/cross-test.sh` run the Motor client through a
+  jump, OpenSSH through Motor OS as the jump, 100 forwards at once, name
+  resolution by `russhd`, `gateway_ports` with `-R 0`, and one guest check each
+  for `-L`, `-D`, and `-R`.
+- Fork behavior is tested in the fork's own suite; no fork test is copied into
+  the Motor tree.
 
 Known gaps: the client is tested only against `russhd`, not an OpenSSH server;
 native Ctrl+C is covered only by the Unix signal test; and the guest pressure
 test is deferred.
 
-## Decisions
+## Differences from OpenSSH
 
-1. **The russh fork changes** are approved: close paths, receive credit in the
-   client, credit-mode opens with OpenSSH-style cancellation, the session
-   abort for the login deadline, and the transport and compression fixes.
-   Further fork changes must be proposed explicitly first.
-2. **`allow_tcp_forwarding`** is the counterpart of OpenSSH's
-   `AllowTcpForwarding`; a boolean, enabled in shipped configs.
-3. **Count policy:** 16,384 forwards per connection, no smaller Motor-specific
-   cap and no server-wide cap. Memory-pressure shedding is best effort and does
-   not isolate sessions.
-4. **Separate authentication and idle lifetime:** OS connect timeouts and the
-   finite login deadline, with no application idle timeout. Connection and
-   task cancellation release forwarding resources.
-5. **`gateway_ports`** is the counterpart of `GatewayPorts yes`; remote
-   listeners stay on loopback unless it is set, and shipped configs leave it
-   off.
-6. **The guest pressure test is deferred.** Shipped forwarding does not wait
-   for it.
-7. **Canceled outgoing opens follow OpenSSH:** retain the small unconfirmed
-   protocol record until the reply or disconnect, free application handoff
-   state immediately, close a late success, and reject unknown confirmations.
-
-Differences from OpenSSH that remain:
-
-- `russhd` runs one session per connection, where `MaxSessions` allows 10.
-  That limits sessions, not forwards; lifting it would be a separate refactor
-  of `ConnectionHandler`.
-- `allow_tcp_forwarding` has no `local` and `remote` values, and
-  `gateway_ports` has no `clientspecified`.
-- Past 16,384 forwards `russhd` refuses the new one, where OpenSSH ends the
-  connection, and memory pressure sheds forwards.
+- `russhd` runs one session per connection, where `MaxSessions` allows 10. That
+  limits sessions, not forwards; lifting it would be a separate refactor of
+  `ConnectionHandler`.
+- `allow_tcp_forwarding` is a boolean (no `local` or `remote` values), and
+  `gateway_ports` is a boolean (no `clientspecified`).
+- Past 16,384 forwards `russhd` refuses the new one with `ResourceShortage`,
+  where OpenSSH ends the connection, and `memory_pressure()` sheds forwards.

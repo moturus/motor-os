@@ -9,6 +9,10 @@ pub type Dtor = unsafe extern "C" fn(*mut u8);
 static NEXT_KEY: AtomicUsize = AtomicUsize::new(1); // Rust does not accept zeroes.
 static KEYS: SpinLock<BTreeMap<Key, Option<Dtor>>> = SpinLock::new(BTreeMap::new());
 
+/// Never created, so free for libc to say which of a thread's keys comes
+/// last: the thread stores that key's number here. See `on_thread_exiting`.
+const LAST_KEY_SLOT: Key = 0;
+
 type PerThreadMap = BTreeMap<Key, usize>;
 
 /// What a thread keeps in the `tls` word of its control block: its TLS
@@ -134,12 +138,15 @@ pub unsafe extern "C" fn destroy(key: Key) {
     KEYS.lock().remove(&key);
 }
 
-/// The first key after `after` that has both a value and a destructor.
+/// The first key after `after` that has both a value and a destructor. The
+/// thread's last key is left out: it waits for the rounds to finish.
 fn next_with_dtor(map: &PerThreadMap, after: Option<Key>) -> Option<(Key, Dtor)> {
     use core::ops::Bound::{Excluded, Unbounded};
     let keys = KEYS.lock();
+    let last = map.get(&LAST_KEY_SLOT).copied();
     let lower = after.map_or(Unbounded, Excluded);
     map.range((lower, Unbounded))
+        .filter(|(key, _)| Some(**key) != last)
         .find_map(|(key, _)| match keys.get(key) {
             Some(Some(dtor)) => Some((*key, *dtor)),
             _ => None,
@@ -169,6 +176,27 @@ fn run_dtor_round() -> bool {
     ran
 }
 
+/// The turn of the thread's last key, once the rounds have nothing left to
+/// do: its value is taken out and its destructor runs. Returns whether it ran.
+fn run_last_dtor() -> bool {
+    let Some(block) = ThreadBlock::current() else {
+        return false;
+    };
+    let Some(key) = block.map.get(&LAST_KEY_SLOT).copied() else {
+        return false;
+    };
+    // Looked up in a statement of its own: the destructor can take KEYS.
+    let dtor = KEYS.lock().get(&key).copied().flatten();
+    let Some(dtor) = dtor else {
+        return false;
+    };
+    let Some(value) = block.map.remove(&key) else {
+        return false;
+    };
+    unsafe { dtor(value as *mut u8) };
+    true
+}
+
 pub(super) unsafe fn on_thread_exiting() {
     if ThreadBlock::current().is_none() {
         return;
@@ -177,7 +205,18 @@ pub(super) unsafe fn on_thread_exiting() {
     // guard defers itself to a later round, and runs only in a round where no
     // other destructor of its runtime ran. Every non-null value is passed
     // on: 1 is that guard's "defer" state, not a sentinel.
-    while run_dtor_round() {}
+    //
+    // libc owns what the other destructors of its thread use: C thread-local
+    // storage and the thread's pthread state. It names the key it keeps them
+    // under in LAST_KEY_SLOT, and that key's destructor runs only when the
+    // rounds are over. If it leaves values behind, or sets its own again, the
+    // rounds resume and it gets another turn after them.
+    loop {
+        while run_dtor_round() {}
+        if !run_last_dtor() {
+            break;
+        }
+    }
     let Some(block) = ThreadBlock::current() else {
         return;
     };

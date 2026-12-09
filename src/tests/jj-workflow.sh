@@ -96,7 +96,7 @@ toolchain_test_jj() (
 )
 
 motor_jj_none_clone() {
-    local jj="GIT_SSL_CAINFO=$4 run-as-none $1" root="$2/none" url="$3" version="$5" config
+    local jj="GIT_SSL_CAINFO=$4 untrusted $1" root="$2/none" url="$3" version="$5" config
     config="$(vm_ssh "$jj config path --user")"
     # Only the binary shipped in 1.99.1-5 needs the documented override.
     if [ "$version" = 'jj 0.47.1-4eecdf7520bacdf85ae8736fd754059bd7b2175a' ] &&
@@ -110,7 +110,7 @@ motor_jj_none_clone() {
     vm_ssh "cd $root && $jj git clone '$url'"
     config="$(vm_ssh "cd $root/repo && $jj config path --repo")"
     [[ "$config" == /none/cfg/jj/repos/*/config.toml ]] || fail "None repo config is at $config"
-    [ "$(vm_ssh "cd $root/repo && run-as-none cat tracked")" = seed ] || fail 'None clone did not check out HEAD'
+    [ "$(vm_ssh "cd $root/repo && untrusted cat tracked")" = seed ] || fail 'None clone did not check out HEAD'
 }
 
 motor_jj_help_pager() {

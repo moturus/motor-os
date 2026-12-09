@@ -60,41 +60,48 @@ receive plain output, so `gix diff > change.diff` produces an applicable patch.
 
 ## Commands
 
-| Command | What it does |
-| --- | --- |
-| `init [DIR]` | Create a new repository. |
-| `clone URL [DIR]` | Clone over HTTPS or SSH. DIR defaults to the repository name. |
-| `fetch [REMOTE]` | Download new commits and tags from a remote, `origin` by default. Your current branch and your files do not change. |
-| `pull [OPTIONS] [REMOTE [BRANCH]]` | Fetch, then merge the remote branch into the current branch or rebase onto it. |
-| `status` | Show what has changed, and whether a merge or another operation is unfinished. |
-| `log` | Show the history of the current branch. |
-| `diff [--staged] [--stat] [PATH…]` | Show unstaged or staged changes as a patch. Use `--stat` for a per-file summary. |
-| `apply [OPTIONS] [PATCH…]` | Apply a patch to your files, to the index, or to both, as `git apply` does. |
-| `add PATH…`, `add -A` | Stage the named files, or with `-A` every new, changed and deleted file. `-A` skips new files that match an ignore rule; naming such a file yourself is an error. |
-| `unstage PATH…` | Take files out of the next commit without touching the files themselves. |
-| `restore PATH…` | Throw away your unstaged changes to the named files. |
-| `commit [-m MSG]` | Commit what is staged to the current branch. Without `-m`, edit the message in `vim` on Linux or `red` on Motor OS. |
-| `branch [-a] [-v]` | List branches. |
-| `branch list`, `branch create NAME [REV]` | Print the branch names only, or create a branch without switching to it. |
-| `tag list`, `tag create NAME [REV]` | List tags, or create a lightweight tag. |
-| `remote [-v]` | List the remotes. |
-| `switch BRANCH`, `checkout BRANCH` | Move to another local branch. |
-| `checkout [--track] -b NEW [START]` | Create a branch and move to it. |
-| `merge REV`, `merge --abort` | Merge a commit into the current branch, or give up on a merge. |
-| `rebase --continue`, `rebase --skip`, `rebase --abort` | Go on with a rebase that `pull --rebase` had to stop, or give it up. |
-| `recover` | Finish or undo an operation that was interrupted. |
-| `push [OPTIONS] REMOTE SOURCE:DESTINATION` | Publish one branch or tag over HTTPS or SSH. |
+| Command                                    | What it does                                      |
+| ------------------------------------------ | ------------------------------------------------- |
+| `init [DIR]`                               | Create a new repository.                          |
+| `clone URL [DIR]`                          | Clone over HTTPS or SSH (default: repo name).     |
+| `fetch [REMOTE]`                           | Fetch commits and tags (`origin` by default).     |
+| `pull [OPTIONS] [REMOTE [BRANCH]]`         | Fetch, then merge or rebase the current branch.   |
+| `status`                                   | Show changes and any unfinished operation.        |
+| `log`                                      | Show the history of the current branch.           |
+| `diff [--staged] [--stat] [PATH…]`         | Show patch (`--staged`), or summary (`--stat`).   |
+| `apply [OPTIONS] [PATCH…]`                 | Apply a patch to files, the index, or both.       |
+| `add PATH…`, `add -A`                      | Stage named files, or all changes with `-A`.      |
+| `unstage PATH…`                            | Unstage files without touching the working files. |
+| `restore PATH…`                            | Discard unstaged changes to the named files.      |
+| `commit [-m MSG]`                          | Commit staged changes to the current branch.      |
+| `branch [-a] [-v]`                         | List branches.                                    |
+| `branch list`                              | Print branch names only.                          |
+| `branch create NAME [REV]`                 | Create a branch without switching to it.          |
+| `tag list`                                 | List tags.                                        |
+| `tag create NAME [REV]`                    | Create a lightweight tag.                         |
+| `remote [-v]`                              | List remotes.                                     |
+| `switch BRANCH`, `checkout BRANCH`         | Switch to another local branch.                   |
+| `checkout [--track] -b NEW [START]`        | Create a branch and switch to it.                 |
+| `merge REV`, `merge --abort`               | Merge a commit into the current branch, or abort. |
+| `rebase --continue`, `--skip`, `--abort`   | Continue, skip, or abort a `pull --rebase`.       |
+| `recover`                                  | Finish or undo an interrupted operation.          |
+| `push [OPTIONS] REMOTE SOURCE:DESTINATION` | Publish one branch or tag over HTTPS or SSH.      |
 
 A few things work differently from Git:
 
+- `fetch` downloads new commits and tags without changing your current branch
+  or files.
 - A rebase starts only with `pull --rebase`. `rebase --continue` keeps the
   message of the commit and does not open an editor.
-- To stage a deleted file, delete it in the shell and then run `add` on its
-  name.
+- `add -A` stages every new, changed, and deleted file while skipping new
+  files that match an ignore rule; naming an ignored file explicitly is an
+  error. To stage a deleted file by name, delete it in the shell and run `add`
+  on its name.
 - `commit` refuses to make an empty commit, except to conclude a merge, and
-  refuses while a merge still has unresolved conflicts.
-  Without `-m`, it opens `.git/COMMIT_EDITMSG`; save and quit to commit, or
-  leave the message empty to abort. Lines starting with `#` are ignored.
+  refuses while a merge still has unresolved conflicts. Without `-m`, it opens
+  `.git/COMMIT_EDITMSG` in `red` on Motor OS or `vim` on Linux; save and quit
+  to commit, or leave the message empty to abort. Lines starting with `#` are
+  ignored.
 - `unstage` on a branch that has no commits yet simply removes the files from
   the index.
 - `restore` will not touch a file that is in conflict.
@@ -134,14 +141,17 @@ byte sizes for binary changes, and totals for the selected paths.
 `apply` reads the named patch files one after the other. Without a file
 name, or for the name `-`, it reads standard input.
 
-| Option | What it does |
-| --- | --- |
-| (none) | Change your files and leave the index alone. A file that the patch creates is untracked afterwards. |
-| `--index` | Change your files and the index. Existing files must match the index. A missing source is read from the index and restored if the patch keeps it. |
-| `--cached` | Change only the index. |
-| `--check` | Only say whether the patch applies. |
-| `-R`, `--reverse` | Apply the patch backwards, which undoes it. |
-| `-p N` | Remove N leading directories from the file names in the patch. The default is 1, for the `a/` and `b/` of Git. |
+| Option            | What it does                                                             |
+| ----------------- | ------------------------------------------------------------------------ |
+| (none)            | Update files only, leaving the index alone; created files are untracked. |
+| `--index`         | Update files and index; existing files must match the index.             |
+| `--cached`        | Change only the index.                                                   |
+| `--check`         | Only say whether the patch applies.                                      |
+| `-R`, `--reverse` | Apply the patch backwards, undoing it.                                   |
+| `-p N`            | Strip N leading directories from patch paths (default 1, for `a/`/`b/`). |
+
+With `--index`, a missing source file is read from the index and restored if
+the patch keeps it.
 
 A patch file is applied completely or not at all. If a part of it does not
 match your files, `apply` names every file that the patch does not apply to
@@ -552,22 +562,25 @@ A few more things to know:
 
 ## Limits
 
-| What | Limit |
-| --- | --- |
-| Index file | 16 MiB |
-| Text diff | 262,144 lines on each side |
-| A patch file for `apply`, or its standard input | 128 MiB |
-| A loose reference file | 8 MiB |
-| An HTTPS service advertisement, a push response over HTTPS or SSH, or an outgoing push pack | 128 MiB each |
-| SSH session | 8 MiB for the list of references, 64 KiB of error output, 30 seconds to connect, 300 seconds in total |
-| HTTPS request | 30 seconds to connect, 300 seconds in total, 30 seconds without data; the last includes the time a server spends checking a pushed pack |
-| HTTPS login | 256 bytes of user name, 4 KiB of password or token |
-| One push | 65,536 objects, 65,536 commits, 131,072 parent links, and 65,536 changes between any two trees |
+| What                          | Limit                                                          |
+| ----------------------------- | -------------------------------------------------------------- |
+| Index file                    | 16 MiB                                                         |
+| Text diff                     | 262,144 lines on each side                                     |
+| Patch file or stdin (`apply`) | 128 MiB                                                        |
+| Loose reference file          | 8 MiB                                                          |
+| HTTPS service advertisement   | 128 MiB                                                        |
+| Push response (HTTPS or SSH)  | 128 MiB                                                        |
+| Outgoing push pack            | 128 MiB                                                        |
+| SSH session                   | 8 MiB refs, 64 KiB stderr, 30 s connect, 300 s total           |
+| HTTPS request                 | 30 s connect, 300 s total, 30 s without data                   |
+| HTTPS login                   | 256 bytes user name, 4 KiB password or token                   |
+| One push                      | 65,536 objects/commits/tree-pair changes; 131,072 parent links |
 
-Clones and fetches accept the object count encoded in the Git pack header.
-Available memory and disk space determine how large an incoming pack the
-VM can index. Gix holds each file or object in memory in full while it
-receives, checks out, stages, diffs or pushes it. The files in one checkout
+The 30-second HTTPS idle limit includes the time a server spends checking a
+pushed pack. Clones and fetches accept the object count encoded in the Git
+pack header. Available memory and disk space determine how large an incoming
+pack the VM can index. Gix holds each file or object in memory in full while
+it receives, checks out, stages, diffs or pushes it. The files in one checkout
 can add up to 128 MiB.
 
 ## Source and tests
@@ -583,15 +596,18 @@ formats. Generated repositories stay in temporary directories.
 
 ### Testing changes to the Gitoxide fork
 
-Gix is built on a fork of Gitoxide. The Motor OS tests cover gix itself and
-the way it uses the fork, at the fork revision recorded in `Cargo.lock`. They
-do not run the fork's own tests, because those need far more dependencies
-than gix does; fetching the dependencies of gix does not download them.
+The notes below are for maintainers updating the Gitoxide fork used by
+`moturus/gix`. Gix is built on that fork, pinned in `moturus/gix`'s
+`Cargo.lock` (aligned in `src/bin/lorry/Cargo.lock`) and delivered through
+`motor-os-toolchain`. The Motor OS tests cover gix itself and how it uses the
+fork at that revision. They do not run the fork's own tests, because those
+need far more dependencies than gix does; fetching the dependencies of gix
+does not download them.
 
-So when you change the fork, run its tests in a checkout of the fork before
-you move Motor OS to the new revision. The fork's
-`.github/workflows/ci.yml` runs the whole workspace. The commands below are
-the ones that matter most for the Motor OS port. Download the fork's
+When you change the fork, run its tests in a checkout of the fork before
+updating `moturus/gix` and `motor-os-toolchain` to the new revision. The
+fork's `.github/workflows/ci.yml` runs the whole workspace. The commands below
+are the ones that matter most for the Motor OS port. Download the fork's
 dependencies once with `cargo fetch --locked`, then run:
 
 ```sh

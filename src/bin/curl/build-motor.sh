@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
 # Build Motor OS curl and put it in $MOTO_BIN.
-#
-# ring generates files from its Git checkout with host Perl before compiling
-# them for Motor. Keep that host-only packaging step out of the native Lorry
-# surface and cross-build curl directly with Cargo.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -42,7 +38,6 @@ fail() {
 [ -x "$MOTOR_C_COMPILER" ] || fail "Motor C compiler '$MOTOR_C_COMPILER' is not executable"
 [ -d "$MOTOR_C_SYSROOT" ] || fail "Motor C sysroot '$MOTOR_C_SYSROOT' is not a directory"
 [ -x "$MOTOR_ARCHIVER" ] || fail "archiver '$MOTOR_ARCHIVER' is not executable"
-type -P perl >/dev/null || fail "ring's Git build requires host Perl"
 
 mkdir -p "$MOTO_BIN"
 (cd "$SCRIPT_DIR" && \
@@ -52,7 +47,7 @@ mkdir -p "$MOTO_BIN"
     AR_x86_64_unknown_motor="$MOTOR_ARCHIVER" \
     ARFLAGS_x86_64_unknown_motor="" \
     CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-    cargo build --target "$MOTOR_TARGET" "${RELEASE[@]}")
+    cargo build --locked --target "$MOTOR_TARGET" "${RELEASE[@]}")
 
 strip -o "$MOTO_BIN/curl" \
     "$CARGO_TARGET_DIR/$MOTOR_TARGET/$PROFILE/curl"

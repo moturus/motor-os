@@ -399,9 +399,10 @@ a.card h3 { color: var(--accent); }
 <h1>C/C++ on Motor OS</h1>
 <p class="lead">Rust is the preferred language on Motor OS, but C and C++ are fully
 supported. Motor OS has a working C library (mlibc), the LLVM C++ runtime (libc++,
-libc++abi, libunwind), and a Clang/LLVM toolchain that targets Motor OS directly. The
-development environment compiles C and C++ natively, the same toolchain cross-compiles on Linux,
-and Lua ships on the development environment as a stock C program built with it.</p>
+libc++abi, libunwind), and a Clang/LLVM toolchain that targets Motor OS directly. Installing
+the native toolchain archive onto the standard image enables compiling C and C++ natively on
+Motor OS, the same toolchain cross-compiles on Linux, and Lua ships in the native toolchain
+as a stock C program built with it.</p>
 
 <h2>How it fits together</h2>
 <pre><code>C or C++ program
@@ -416,9 +417,10 @@ pthreads, a POSIX-shaped filesystem API, <code>posix_spawn</code>, sockets, and 
 so the port consists of an OS layer for Motor OS and a C ABI shim over the same runtime that
 Rust's standard library uses. The C library is built with mlibc's ANSI and POSIX option
 groups. Its runtime configuration, including <code>hosts</code>, lives in
-<code>/system/cfg/libc</code> on standard image. Images omit
+<code>/system/cfg/libc</code> on the standard image. Images omit
 <code>resolv.conf</code>, so mlibc's default queries the native DNS service at
-<code>127.0.0.1:53</code>. C programs run on the standard image too.</p>
+<code>127.0.0.1:53</code>. Compiled C and C++ binaries are static executables and run on any
+Motor OS image.</p>
 
 <h2>The target</h2>
 <p><code>x86_64-unknown-motor</code> is a real Clang target, not a set of flags to remember:</p>
@@ -427,10 +429,15 @@ groups. Its runtime configuration, including <code>hosts</code>, lives in
   on Motor OS, so there is no <code>dlopen</code>; <code>-lm</code>, <code>-lpthread</code>,
   <code>-lrt</code>, <code>-ldl</code>, and similar link names are accepted for compatibility
   with existing build systems, and the code is in the one static <code>libc.a</code>.</li>
-  <li>Thread-local storage is emulated TLS, on by default, implemented over the runtime's
-  TLS API. <code>thread_local</code> variables and their destructors work.</li>
+  <li>Thread-local storage is emulated TLS, on by default, owned solely by
+  <code>libmoto_rt_cabi.a</code> over the runtime's TLS API (compiler-rt's
+  <code>emutls.c.o</code> is removed). <code>thread_local</code> variables and their
+  destructors work via <code>__cxa_thread_atexit</code>; destructors run at thread exit,
+  though returning from <code>main</code> can exit via <code>proc_exit</code> without
+  draining the main thread's destructor list.</li>
   <li>The linker is lld, the builtins come from compiler-rt, and the C++ standard library
-  is libc++. The Clang driver owns the link line (<code>crt1.o</code>, the runtime shim,
+  is libc++. The Clang driver owns the link line (<code>crt1.o</code>, which runs
+  <code>.init_array</code> ELF constructors, the runtime shim,
   libc++abi, libunwind, libc, the builtins), so <code>cc hello.c</code> needs no options;
   <code>-nostartfiles</code> and <code>-nodefaultlibs</code> are honored for code that wants
   to bring its own.</li>
@@ -445,16 +452,16 @@ libunwind; the driver does this automatically.</p>
 <div class="table-wrap">
 <table>
   <tr><th>Area</th><th>Supported</th></tr>
-  <tr><td>C standard library</td><td>stdio including memory streams, printf/scanf with correct float round trips, stdlib, string, math, locale, wide characters, <code>setjmp</code>/<code>longjmp</code>, <code>abort</code> (exit status 134), <code>atexit</code>.</td></tr>
+  <tr><td>C standard library</td><td>stdio including memory streams, printf/scanf with correct float round trips, stdlib, string, math, locale, wide characters, iterative heapsort <code>qsort</code>/<code>qsort_r</code> (constant stack, O(n log n)), <code>setjmp</code>/<code>longjmp</code>, <code>abort</code> (exit status 134), <code>atexit</code>.</td></tr>
   <tr><td>Memory</td><td><code>malloc</code> and friends, <code>aligned_alloc</code>, <code>posix_memalign</code>, anonymous <code>mmap</code>.</td></tr>
-  <tr><td>Files and directories</td><td><code>open</code>, <code>read</code>, <code>write</code>, <code>lseek</code>, <code>stat</code>/<code>fstat</code>, <code>dirent</code>, <code>getcwd</code>/<code>chdir</code>, <code>mkdir</code>, <code>rename</code>, <code>unlink</code>, <code>ftruncate</code>, <code>fsync</code>, temporary files and directories, <code>isatty</code>. Permissions follow the three-role model (see <a href="filesystem.html">Filesystem</a>).</td></tr>
+  <tr><td>Files and directories</td><td><code>open</code>, <code>read</code>, <code>write</code>, <code>lseek</code> (returns <code>ESPIPE</code> on pipes/streams), <code>stat</code>/<code>fstat</code>, <code>dirent</code>, <code>getcwd</code>/<code>chdir</code>, <code>mkdir</code>, <code>rename</code>, <code>unlink</code>, <code>ftruncate</code>, <code>fsync</code>, temporary files and directories, <code>isatty</code>. Creating a file via <code>open</code> with execute and write bits makes it executable, and <code>fchmod</code> can make a writable file executable; permissions follow the three-role model (see <a href="filesystem.html">Filesystem</a>).</td></tr>
   <tr><td>Threads</td><td>pthreads: threads, mutexes, condition variables, read-write locks, <code>pthread_once</code>, keys with destructors; thread-local storage.</td></tr>
   <tr><td>Networking</td><td>BSD sockets over TCP and UDP, IPv4 and IPv6; <code>getaddrinfo</code> using the shared <code>hosts</code> file and the DNS service on loopback; <code>poll</code> and <code>select</code>, bridged onto the runtime's readiness interface.</td></tr>
   <tr><td>Processes</td><td><code>posix_spawn</code> and <code>posix_spawnp</code>, with file actions for the working directory and for descriptors 0 to 2; <code>waitpid</code> for one child or any child, with <code>WNOHANG</code>; <code>system</code>, and <code>popen</code>/<code>pclose</code> through <code>/user/bin/rush</code>; <code>getenv</code>, <code>getpid</code>, exit codes.</td></tr>
   <tr><td>Signals</td><td>Synchronous only: <code>signal</code>, <code>sigaction</code>, and <code>sigprocmask</code> record dispositions, <code>raise</code> runs the handler in the calling thread. <code>kill</code> to another process supports signal 0, <code>SIGTERM</code> and <code>SIGKILL</code>, under the usual permission checks; the latter two terminate it. Nothing is delivered asynchronously; Ctrl+C is handled as described under <a href="terminals.html">Terminals</a>.</td></tr>
   <tr><td>Time</td><td><code>clock_gettime</code> with real-time and monotonic clocks, <code>nanosleep</code>, <code>strftime</code>.</td></tr>
   <tr><td>C++</td><td>libc++ with exceptions and RTTI on; <code>&lt;iostream&gt;</code>, containers, <code>&lt;thread&gt;</code>, <code>&lt;filesystem&gt;</code>, <code>&lt;random&gt;</code>, <code>&lt;chrono&gt;</code>, locales, wide characters, aligned <code>new</code>, static constructors and destructors in the right order.</td></tr>
-  <tr><td>Motor OS-specific calls</td><td><code>&lt;moto_rt.h&gt;</code> exposes the runtime's C ABI (files, sockets, memory, futexes, arguments and environment, random bytes, logging, terminal status) for programs that need something POSIX does not express.</td></tr>
+  <tr><td>Motor OS-specific calls</td><td><code>&lt;moto_rt.h&gt;</code> exposes the runtime's C ABI (files, sockets, memory, futexes, arguments and environment, random bytes, logging, terminal status) plus <code>moto_rt_exepath()</code> and <code>moto_rt_exepath_init()</code> (call before the first <code>chdir</code> if <code>argv[0]</code> may be relative).</td></tr>
 </table>
 </div>
 
@@ -480,24 +487,29 @@ below are deliberate properties of the system, described in detail on the
 </ul>
 
 <h2>Building</h2>
-<h3>On the development environment</h3>
-<p><code>cc</code> and <code>c++</code> in <code>/user/bin/dev</code> are short scripts over
-the LLVM multicall binary in <code>/user/lib/llvm/bin</code>; headers are under
-<code>/user/lib/llvm/include</code> and the libraries under <code>/user/lib/llvm/lib</code>.
-The samples in <code>/none/dev/hello-world</code> build like this:</p>
+<h3>Natively on Motor OS</h3>
+<p>After installing the <a href="toolchain.html#install-native">native toolchain archive</a>
+onto the standard image, <code>cc</code>, <code>c++</code>, and <code>ar</code> in
+<code>/user/bin/dev</code> are short scripts over the LLVM multicall binary in
+<code>/user/lib/llvm/bin</code>; headers are under <code>/user/lib/llvm/include</code>,
+libraries under <code>/user/lib/llvm/lib</code>, and target configuration under
+<code>/user/lib/llvm/cfg</code>. The samples in <code>/none/dev/hello-world</code> build like
+this:</p>
 <pre><code>cd /none/dev/hello-world
-cc -O2 hello.c -o /user/tmp/hello && /user/tmp/hello
-c++ -O2 hello.cpp -o /user/tmp/hello-cpp && /user/tmp/hello-cpp</code></pre>
+cc -O2 hello.c -o /user/tmp/hello &amp;&amp; /user/tmp/hello
+c++ -O2 hello.cpp -o /user/tmp/hello-cpp &amp;&amp; /user/tmp/hello-cpp</code></pre>
 <p>A freshly linked program is executable by its creator and by higher roles, so it can
-be run at once. The development environment has no <code>make</code>; small projects are built from
+be run at once. The native toolchain has no <code>make</code>; small projects are built from
 a rush script or by listing the sources on one <code>cc</code> line. Compiler temporary
-files go to <code>TMPDIR</code>, which Motor OS sets by role: <code>/user/tmp</code> for
-an interactive shell.</p>
+files go to <code>TMPDIR</code>, which Motor OS sets by role (<code>/user/tmp</code> for
+Interactive, <code>/none/tmp</code> for None).</p>
 
 <h3>On Linux</h3>
-<p>The Motor OS build produces the same Clang for the Linux host together with a
-sysroot and two wrappers, <code>motor-clang</code> and <code>motor-clang++</code>, that
-run it with <code>--target=x86_64-unknown-motor</code> and the sysroot:</p>
+<p>The <a href="https://github.com/moturus/motor-os-toolchain">motor-os-toolchain</a> build
+produces the same Clang for the Linux host together with a sysroot and three wrappers:
+<code>motor-clang</code>, <code>motor-clang++</code>, and <code>motor-rust-cc</code> (for
+Rust bootstrap). Use <code>motor-clang</code> and <code>motor-clang++</code> to compile and
+link with <code>--target=x86_64-unknown-motor</code> and the sysroot:</p>
 <pre><code>motor-clang -O2 hello.c -o hello
 motor-clang++ -O2 hello.cpp -o hello-cpp</code></pre>
 <p>Because the result is static, it runs on any Motor OS image; copy it in with
@@ -505,23 +517,26 @@ motor-clang++ -O2 hello.cpp -o hello-cpp</code></pre>
 wrappers are described on the <a href="toolchain.html">Toolchains</a> page.</p>
 
 <h2>Lua</h2>
-<p>Lua 5.4.8 ships on the development environment as <code>/user/bin/dev/lua</code>: the
-interpreter and its interactive REPL, built with the Motor OS toolchain from the unmodified
+<p>Lua 5.4.8 is installed by the native toolchain archive as <code>/user/bin/dev/lua</code>:
+the interpreter and its interactive REPL, built with the Motor OS toolchain from unmodified
 upstream sources, with no source patches, using Lua's POSIX configuration. It was the
-first real C program brought up on the C library, and its acceptance script is part of
-the libc test suite.</p>
+first real C program brought up on the C library, and its acceptance check runs in
+<code>src/sys/tests/toolchain</code> as part of the native installed-tool harness.</p>
 <pre><code>lua -e 'print(_VERSION)'
 lua script.lua</code></pre>
 
 <h2>How it is tested</h2>
-<p>The C library was brought up milestone by milestone, with a test program for each:
-toolchain, the runtime shim, mlibc bring-up, stdio and malloc, the filesystem, threads
-and TLS, sockets, poll/select and signals with Lua as the real program, and the C++
-stack. The plan and the record of each step are in <code>docs/porting-libc/</code> in the
-repository. The native installed-tool harness, reached by <code>src/tests/full-test.sh</code>, compiles
-and runs the shipped C and C++ samples natively in a VM, including a check that
-<code>fstat</code> answers correctly for files, sockets, and terminal descriptors and that
-the temporary-directory contract holds for both C and <code>std::filesystem</code>.</p>
+<p>The C library was brought up milestone by milestone — toolchain, runtime shim, mlibc
+bring-up, stdio and malloc, filesystem, threads and TLS, sockets, poll/select and signals
+with Lua as the real program, and the C++ stack. The current runtime reference is in
+<a href="https://github.com/moturus/motor-os/blob/main/docs/libc.md"><code>docs/libc.md</code></a>
+(the historical milestone guide formerly in <code>docs/porting-libc/</code> was removed after
+completion and remains in git history). The native installed-tool harness
+(<code>src/sys/tests/toolchain</code>, reached by <code>src/tests/full-test.sh</code>) compiles
+and runs the shipped C and C++ samples natively in a VM, verifies <code>/user/bin/dev/ar</code>,
+Lua, and <code>sed</code>, and checks that <code>fstat</code> answers correctly for files,
+sockets, and terminal descriptors and that the temporary-directory contract holds for both C
+and <code>std::filesystem</code>.</p>
 <nav class="pager">
 <a class="pager-prev" href="rust.html"><span>Previous</span>Rust on Motor OS</a>
 <a class="pager-next" href="quickjs.html"><span>Next</span>QuickJS: JavaScript</a>

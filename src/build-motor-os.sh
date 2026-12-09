@@ -53,10 +53,10 @@ Environment:
           Skip build-base.sh's privileged tap/NAT setup after independently
           verifying that host VM networking is already configured.
 
-Every run unpacks the native toolchain and builds the images again,
-incrementally through Cargo and make, so it is safe to rerun. After installing
-a different or rebuilt toolchain, run make clean first. The script builds in
-build/ and vm_images/ and fetches no sources. It uses sudo only at the start,
+Every run unpacks the native toolchain and builds the images again. Builds
+with the same installation reuse Cargo intermediates. Installing or replacing
+the host toolchain starts a fresh cache. The script builds in build/ and
+vm_images/ and fetches no sources. It uses sudo only at the start,
 for missing Ubuntu packages and host VM setup, and does not start a VM.
 EOF
 }

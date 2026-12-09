@@ -403,22 +403,23 @@ the devices, the filesystem, and the network stack. A per-process runtime object
 rt.vdso, implements the system interface that Rust's standard library calls.</p>
 
 <pre><code>  +----------------------------------------------------------------------+
-  |  programs: rush, russhd, httpd, red, rmux, your code ...              |
-  |     Rust std  -&gt;  moto-rt  -&gt;  rt.vdso (allocator, fs and net clients,|
-  |                                 spawn, threads, futex, poll, stdio)   |
+  |  programs: rush, rmux, red, hx, httpd, lorry, wg, your code ...      |
+  |     Rust std  -&gt;  moto-rt  -&gt;  rt.vdso (allocator, fs and net        |
+  |                                 clients, spawn, threads, futex,      |
+  |                                 poll, stdio)                         |
   +----------------------------------------------------------------------+
         | io_channel (shared memory rings)        | bounded IPC
         v                                         v
-  +----------------------------+   +-----------+  +--------------+  +--------+
-  | sys-io                     |   | sys-init  |  | dns-resolver |  | strobe |
-  |  virtio-blk  virtio-net    |   | sys-tty   |  +--------------+  +--------+
-  |  motor-fs    moto-netstack |   +-----------+
-  +----------------------------+
+  +--------------------------------------+  +----------+  +--------------+
+  | sys-io                               |  | sys-init |  | russhd       |
+  | virtio-blk  virtio-net  virtio-vsock |  | sys-tty  |  | dns-resolver |
+  | motor-fs  moto-netstack  ELF/pager   |  | strobe   |  +--------------+
+  +--------------------------------------+  +----------+
         | syscalls (4 of them)
         v
   +----------------------------------------------------------------------+
-  |  kernel: address spaces, paging, threads, scheduler, capabilities,    |
-  |          wait/wake objects, shared memory, IRQ routing, serial log    |
+  |  kernel: address spaces, paging, threads, scheduler, capabilities,   |
+  |          wait/wake objects, shared memory, IRQ routing, OOM, log     |
   +----------------------------------------------------------------------+</code></pre>
 
 <h2>Boot</h2>
@@ -427,30 +428,33 @@ Firecracker it boots via PVH. Either way a small loader brings the CPUs up in 64
 and loads the kernel from the initrd into high memory (hence "himem kernel"), at a fixed
 address with no address randomization. The initrd also carries <code>sys-io</code>; the
 kernel loads it as the first process, with every capability, and halts the machine if it
-ever exits. sys-io initializes the VirtIO devices, mounts the root filesystem and those
-listed in <code>/system/cfg/sys-fs.toml</code>, and starts
-<code>sys-init</code>, which reads <code>/system/cfg/sys-init.cfg</code> and starts
-strobe, the configured services, and the console.</p>
+ever exits. <code>sys-io</code> initializes the VirtIO devices, mounts the root filesystem
+and those listed in <code>/system/cfg/sys-fs.toml</code>, and starts <code>sys-init</code>.
+<code>sys-init</code> reads <code>/system/cfg/sys-init.cfg</code> and starts
+<code>sys-tty</code> first, then <code>strobe</code> (waiting up to 5 seconds), then spawns
+the configured services on a background thread.</p>
 
 <h2>The kernel</h2>
-<p>The kernel is about 18,600 lines of <code>no_std</code> Rust for x86-64, under
-<code>src/sys/kernel</code>. It contains no drivers other than the serial port, no
+<p>The kernel is about 18,000 lines of release runtime <code>no_std</code> Rust for x86-64
+under <code>src/sys/kernel</code> (about 27,900 total <code>.rs</code> lines including
+unit tests and debug self-tests). It contains no drivers other than the serial port, no
 filesystem, no network code, and no program loader. What it does:</p>
 <ul>
-  <li><strong>Address spaces and paging.</strong> 4 KiB pages for ordinary userspace;
-  eager mappings by default, lazy heap segments on request, always-lazy guarded stacks,
-  shared memory between two processes, and cross-address-space mappings that the loader
-  uses to build a new process. W^X is enforced per mapping.</li>
+  <li><strong>Address spaces and paging.</strong> 4 KiB pages for ordinary userspace and
+  2 MiB huge pages for large user heaps (above 1 MiB); eager mappings by default, lazy
+  and guarded (<code>F_GUARDED</code>) heap segments on request, always-lazy guarded
+  stacks, shared memory between two processes, and cross-address-space mappings used while
+  building a new process. W^X is enforced per mapping.</li>
   <li><strong>Scheduling.</strong> In-kernel scheduling is cooperative: the kernel never
   blocks except in the wait syscall, so it does not need to be preemptible. Userspace is
   preemptible on a 10 ms timer tick. Round-robin SMP with per-CPU ready queues and one
   global queue for stealing; no priorities today. A thread that another thread or an
   interrupt wakes runs ahead of the threads that were preempted, within about 0.2 ms even
   when every CPU is busy, and a page fault does not cost a thread its CPU. An idle CPU
-  other than the boot CPU stops its tick. Two fast
-  paths matter for I/O latency: an interrupt can return straight to the interrupted thread
-  when nothing else is runnable, and a wake can hand the CPU directly to the woken
-  thread. The details are in <a href="https://github.com/moturus/motor-os/blob/main/docs/scheduler.md"><code>docs/scheduler.md</code></a>.</li>
+  other than the boot CPU stops its tick. Two fast paths matter for I/O latency: an
+  interrupt can return straight to the interrupted thread when nothing else is runnable,
+  and a wake can hand the CPU directly to the woken thread. The details are in
+  <a href="https://github.com/moturus/motor-os/blob/main/docs/scheduler.md"><code>docs/scheduler.md</code></a>.</li>
   <li><strong>Processes and threads</strong> as kernel objects, with an immutable capability
   word per process (see <a href="processes.html">Processes and roles</a> and
   <a href="capabilities.html">Capabilities</a>).</li>
@@ -458,8 +462,11 @@ filesystem, no network code, and no program loader. What it does:</p>
   can be waited on. A wake is queued on a lock-free list that the scheduler drains, and a
   missed wake is latched per handle so a waiter cannot lose it. Userspace futexes, pipes,
   and the I/O channels are built on this.</li>
-  <li><strong>Admission control</strong> for memory, so that no unprivileged process can
-  exhaust physical memory (see <a href="memory.html">Memory</a>).</li>
+  <li><strong>Physical-memory floors and OOM handling.</strong> Free-memory floors by
+  allocation class (2 MiB for unprotected processes and unclaimed address spaces, 512 KiB
+  for protected services), parked allocations and faults under pressure, and newest-first
+  OOM killing of unprotected processes when memory runs low (see
+  <a href="memory.html">Memory</a>).</li>
   <li><strong>Interrupt routing</strong> to userspace: a driver waits on an
   <code>irq_wait</code> handle.</li>
   <li><strong>Timekeeping, metrics, and debugging</strong>: a self-describing metrics
@@ -474,11 +481,12 @@ predefined (<code>SELF</code>, <code>PARENT</code>, <code>KERNEL</code>, and so 
 <div class="table-wrap">
 <table>
   <tr><th>Syscall</th><th>Operations</th></tr>
-  <tr><td><code>SysObj</code></td><td>Create an object from a URL (<code>address_space</code>,
-    <code>process</code>, <code>shared</code> memory, <code>ipc_pair</code>, <code>irq_wait</code>,
-    <code>serial_console</code>); look up or connect to an object; drop or duplicate a handle;
-    query a handle (is it waitable, is the peer connected, the peer's PID and
-    capabilities).</td></tr>
+  <tr><td><code>SysObj</code></td><td>Create objects from a URL (<code>address_space</code>,
+    <code>process</code>, <code>shared</code> memory, <code>ipc_pair</code>); acquire or
+    connect to objects via <code>SysObj::get</code> (<code>shared</code>,
+    <code>irq_wait</code>, <code>serial_console</code>, <code>capabilities</code>,
+    <code>main_thread</code>); drop or duplicate a handle; query a handle (is it waitable,
+    is the peer connected, the peer's PID and capabilities).</td></tr>
   <tr><td><code>SysMem</code></td><td>Map and unmap memory: heap, reservations, shared and
     cross-address-space mappings, and, for the I/O manager only, MMIO and physically
     contiguous memory; query physical memory statistics.</td></tr>
@@ -495,79 +503,101 @@ them: they use Rust's standard library, and the runtime below it makes the calls
 
 <h2>sys-io</h2>
 <p><code>sys-io</code> is the I/O manager. It is one process that owns every VirtIO
-device, provides the filesystem service, and provides the network service. All of its
-work runs as tasks on a single-threaded asynchronous runtime, moto-sdk's <code>async_runtime</code>, on
-one thread pinned to CPU 0, where the device interrupts are routed; there are no locks in
-its hot paths. Two small helper threads answer synchronous statistics queries.</p>
+device, provides the filesystem and process-loading service, and provides the network
+service. All of its work runs as tasks on a single-threaded asynchronous runtime,
+moto-sdk's <code>async_runtime</code>, on one thread pinned to CPU 0, where the device
+interrupts are routed; there are no locks in its hot paths. Two small helper threads
+answer synchronous statistics queries.</p>
 <ul>
   <li><strong>Drivers</strong> (<code>src/sys/lib/virtio-async</code>): modern VirtIO over
-  PCI with MSI-X. virtio-blk uses 4 KiB blocks and batched multi-block requests;
-  virtio-net negotiates checksum offload and TSO on transmit and passes per-frame checksum
-  verdicts up to the stack. The first block device holds the root filesystem; further block
-  devices are opened only when a configured mount uses them. Any number of network devices
-  are supported.</li>
-  <li><strong>Filesystems</strong>: the journaling Motor OS filesystem for root and any
-  configured disk mounts, each with its own block cache,
-  and memfs for the volatile <code>tmp</code> directories; readahead and a lock manager
-  for advisory locks (see
-  <a href="filesystem.html">Filesystem</a>).</li>
+  PCI with MSI-X. <code>virtio-blk</code> uses 4 KiB blocks and batched multi-block
+  requests; <code>virtio-net</code> negotiates checksum offload and TSO on transmit and
+  passes per-frame checksum verdicts up to the stack; <code>virtio-vsock</code> provides
+  host-guest stream sockets and activates lazily on first use. The first block device holds
+  the root filesystem; further block devices are opened only when a configured mount uses
+  them. Any number of network devices are supported.</li>
+  <li><strong>Filesystems and process loading</strong>: the journaling Motor OS filesystem
+  for root and any configured disk mounts, each with its own block cache, and
+  <code>memfs</code> for the volatile <code>tmp</code> directories; readahead and a lock
+  manager for advisory locks (see <a href="filesystem.html">Filesystem</a>); plus
+  <code>CMD_SPAWN</code> executable authorization and locking, ELF and <code>rt.vdso</code>
+  mapping into a new address space, and demand paging of executable segments.</li>
   <li><strong>moto-netstack</strong>, the networking stack, which grew out of smoltcp but
   has diverged far enough (congestion control, SACK and RACK-TLP loss recovery, timestamps,
   admission and safety hardening) that it no longer tracks upstream (see
-  <a href="networking.html">Networking</a>).</li>
+  <a href="networking.html">Networking</a>). It also supports userspace virtual IP device
+  registration for tunnels such as <a href="wireguard.html">WireGuard</a>.</li>
 </ul>
-<p>Programs talk to sys-io over <code>io_channel</code>, a shared-memory channel inspired
-by io_uring: a submission ring and a completion ring of 64 entries each, with 64 pages of
-buffer space per direction split into four sub-channels, and kernel wait handles for
-cross-process wakeups. The wire definitions are moto-sdk's <code>sys_io</code> module; the
-native client library is its <code>io</code> module, and rt.vdso uses them on behalf of std. Because
-the kernel allows a process at most 1024 wait handles, sys-io serves at most 960
-channels, at most 896 per kind (filesystem or network); at four sub-channels per network
-channel that is roughly 3,500 concurrent sockets per machine.</p>
-<p>If a client misbehaves on its channel, sys-io drops that client. If sys-io itself
-exits or is killed, the kernel logs its status and halts the VM: sys-io holds live
-filesystem and network state that cannot be rebuilt safely by a replacement, so a clear
-stop is preferred over a partial restart.</p>
+<p>Programs talk to <code>sys-io</code> over <code>io_channel</code>, a shared-memory
+channel inspired by io_uring: a submission ring and a completion ring of 64 entries each,
+with 64 pages of buffer space per direction split into four sub-channels, and kernel wait
+handles for cross-process wakeups. The wire definitions are moto-sdk's <code>sys_io</code>
+module; the native client library is its <code>io</code> module, and <code>rt.vdso</code>
+uses them on behalf of std. Because the kernel allows a process at most 1024 wait handles,
+<code>sys-io</code> serves at most 960 channels, at most 896 per kind (filesystem or
+network); at four sub-channels per network channel that is roughly 3,500 concurrent
+sockets per machine.</p>
+<p>If a client misbehaves on its channel, <code>sys-io</code> drops that client. If
+<code>sys-io</code> itself exits or is killed, the kernel logs its status and halts the
+VM: <code>sys-io</code> holds live filesystem and network state that cannot be rebuilt
+safely by a replacement, so a clear stop is preferred over a partial restart.</p>
 
 <h2>The services</h2>
 <div class="table-wrap">
 <table>
   <tr><th>Service</th><th>Role</th></tr>
-  <tr><td><code>sys-init</code></td><td>Reads <code>/system/cfg/sys-init.cfg</code>: a <code>tty:</code>
-    line (required) names the console program and its role, <code>strobe:</code> names the logging
-    service, and <code>svc:CAPS:COMMAND</code> lines start services with an explicit capability
-    mask. It starts strobe first, then the services, then the console.</td></tr>
-  <tr><td><code>sys-tty</code></td><td>The serial console: a polled 16550 UART, driven as a byte pump.
-    It starts the console shell (rush) with the environment from <code>/system/cfg/sys-tty.cfg</code>.</td></tr>
-  <tr><td><code>strobe</code></td><td>Logging and the metrics registry. Services send log records
-    over IPC through moto-sdk's <code>log</code> module; strobe writes <code>/system/logs/TAG.log</code> and rotates
-    to <code>.prev</code>. Userspace metric providers register with it so that collectors such as
+  <tr><td><code>sys-init</code></td><td>Reads <code>/system/cfg/sys-init.cfg</code>: a
+    <code>tty:</code> line (required) names the console program and its role (overridable
+    to System via the <code>system-tty</code> kernel command-line option),
+    <code>strobe:</code> names the logging service, and <code>svc:CAPS:COMMAND</code> lines
+    start services with an explicit capability mask. It starts <code>sys-tty</code> first,
+    then <code>strobe</code> (waiting up to 5 seconds), then spawns the configured services
+    on a background thread.</td></tr>
+  <tr><td><code>sys-tty</code></td><td>The serial console: a polled 16550 UART byte pump
+    with single-writer ANSI arbitration across stdout, stderr, and the kernel log ring. By
+    default (<code>kernel-log:strobe</code> in <code>/system/cfg/sys-tty.cfg</code>), it
+    forwards every kernel record to <code>strobe</code>
+    (<code>/system/logs/kernel.log</code>) and prints only WARN and ERROR records to the
+    serial console. It starts the console shell (<code>rush</code>) with the configured
+    environment.</td></tr>
+  <tr><td><code>strobe</code></td><td>Logging and the metrics registry. Services send log
+    records over IPC through moto-sdk's <code>log</code> module, and <code>sys-tty</code>
+    forwards raw kernel logs under the reserved <code>kernel</code> tag. <code>strobe</code>
+    writes <code>/system/logs/TAG.log</code>, rotates at 4 MiB (and on reconnect) to
+    <code>.prev</code>, and evicts the oldest <code>.prev</code> files below 50 MiB free.
+    Userspace metric providers register with it so collectors such as
     <code>sysbox stats</code> can find them.</td></tr>
-  <tr><td><code>dns-resolver</code></td><td>A bounded IPC service that resolves names over UDP with
-    TCP fallback and a loopback DNS listener; runs as Interactive to read DHCP state
-    (see <a href="dns.html">DNS resolver</a>).</td></tr>
-  <tr><td><code>russhd</code></td><td>The SSH server: password and public-key authentication,
-    shells, command execution, and SFTP; runs with the Interactive role.</td></tr>
+  <tr><td><code>dns-resolver</code></td><td>A bounded IPC service that resolves names over
+    UDP with TCP fallback and a loopback DNS listener; runs in the Interactive role (mask
+    <code>328</code> / <code>0x148</code>) to read DHCP state (see
+    <a href="dns.html">DNS resolver</a>).</td></tr>
+  <tr><td><code>russhd</code></td><td>The SSH server: password and public-key
+    authentication, shells, command execution, SFTP, TCP port forwarding, and
+    <code>virtio-vsock</code> support (<code>CAP_VSOCK</code>); runs in the Interactive
+    role.</td></tr>
 </table>
 </div>
 
 <h2>rt.vdso and moto-rt</h2>
 <p>Motor OS has no dynamic linking, but it does have one shared component. The runtime,
-<code>rt.vdso</code>, is a position-independent ELF object that the spawning process maps
-into every new process at a fixed address, together with a one-page table of function
-pointers. Rust's standard library on Motor OS is deliberately thin: it calls
-<code>moto-rt</code>, a small crate that mostly forwards to that table. The runtime can
-therefore be updated with the OS, and already-compiled programs pick up the new version
-on their next start. The table is versioned (<code>RT_VERSION</code>, currently 17,
-matching moto-rt 0.17.x).</p>
-<p>rt.vdso is where most of what a Unix kernel would do in system calls actually happens:</p>
+<code>rt.vdso</code>, is a position-independent ELF object that <code>sys-io</code> maps
+into every new process at a fixed address during <code>CMD_SPAWN</code>, together with a
+one-page table of function pointers. Rust's standard library on Motor OS is deliberately
+thin: it calls <code>moto-rt</code>, a small crate that mostly forwards to that table. The
+runtime can therefore be updated with the OS, and already-compiled programs pick up the new
+version on their next start. The table is versioned (<code>RT_VERSION</code>, currently 17,
+matching <code>moto-rt</code> 0.17.x).</p>
+<p><code>rt.vdso</code> is where most of what a Unix kernel would do in system calls
+actually happens:</p>
 <ul>
-  <li>the heap allocator (frusa, a small no-std allocator written for Motor OS);</li>
-  <li>process spawning: the ELF loader, argument and environment passing, capability
-  assignment, stdio setup, and detached processes (there is no <code>fork</code> or
-  <code>exec</code>; spawn builds the child address space directly);</li>
+  <li>the heap allocator (<code>frusa</code>, a small <code>no_std</code> allocator written
+  for Motor OS);</li>
+  <li>process spawning: requesting <code>CMD_SPAWN</code> from <code>sys-io</code> (which
+  loads the ELF, maps <code>rt.vdso</code>, and creates the stopped child), mapping
+  arguments, environment, and stdio into the stopped child, and waking its main thread
+  (there is no <code>fork</code> or <code>exec</code>);</li>
   <li>threads, thread-local storage, futexes, sleeping, and time;</li>
-  <li>the filesystem client (about thirty entry points over io_channel);</li>
+  <li>the filesystem client (about thirty entry points over <code>io_channel</code>);</li>
   <li>the network client: TCP, UDP, socket options, name resolution through the DNS
   service, and an edge-triggered readiness interface (<code>poll</code>) that mio and
   Tokio are built on;</li>
@@ -593,22 +623,36 @@ capabilities, uses <code>moto-sys</code> or <code>moto-rt</code> directly.</p>
     sys-io clients and wire formats, filesystem traits, logging, metrics), <code>motor-fs</code>,
     <code>memfs</code>, <code>virtio-async</code>, <code>timeq</code>, <code>moto-dns</code>,
     <code>frusa</code>.</td></tr>
-  <tr><td><code>src/sys/tools</code></td><td><code>sysbox</code> (the commands) and <code>mdbg</code>.</td></tr>
+  <tr><td><code>src/sys/tools</code></td><td><code>sysbox</code> (the core commands),
+    <code>mdbg</code>, and <code>wg</code> (the <a href="wireguard.html">WireGuard</a>
+    daemon and <code>wg-tool</code> CLI).</td></tr>
   <tr><td><code>src/sys/tests</code></td><td>The in-VM test suites.</td></tr>
-  <tr><td><code>src/bin</code></td><td>User programs: rush, rmux, red, kibim, russhd, httpd, httpd-axum,
-    curl, lorry, rnetbench.</td></tr>
+  <tr><td><code>src/bin</code></td><td>User programs: <code>rush</code>, <code>rmux</code>,
+    <code>red</code>, <code>kibim</code>, <code>russhd</code> (also builds
+    <code>ssh</code>), <code>httpd</code>, <code>httpd-axum</code>, <code>curl</code>,
+    <code>lorry</code>, <code>packager</code> (builds <code>packager</code> and
+    <code>installer</code>; see <a href="packaging.html">Motor OS packages</a>),
+    <code>tree</code>, <code>rnetbench</code>.</td></tr>
   <tr><td><code>src/imager</code></td><td>The image builder and the image descriptions.</td></tr>
   <tr><td><code>src/vm_scripts</code></td><td>Scripts to run VMs; copied next to the images.</td></tr>
-  <tr><td><code>src/tests</code></td><td>The host-driven test scripts, including <code>full-test.sh</code>.</td></tr>
-  <tr><td><code>img_files</code></td><td>Static files placed into the images: configuration, scripts, this website.</td></tr>
+  <tr><td><code>src/tests</code></td><td>The host-driven test scripts, including <code>full-test.sh</code> and <code>core-test.sh</code>.</td></tr>
+  <tr><td><code>img_files</code></td><td>Static files for VM images
+    (<code>motor-os-base</code>, <code>motor-os</code>: configuration and scripts) and for
+    the installable native toolchain archive (<code>motor-toolchain</code>: dev wrappers,
+    configs, and this website under <code>user/lib/www/</code>).</td></tr>
   <tr><td><code>docs</code></td><td>Design documents, plans, and recipes.</td></tr>
 </table>
 </div>
 
 <h3>Size</h3>
-<p>Lines of Rust, including tests, as of August 2026: the kernel about 18,600; rt.vdso
-about 10,700; sys-io about 13,900 plus about 73,900 in the networking stack; the Motor OS filesystem about
-10,300; the VirtIO drivers about 3,400; the async runtime about 2,800.</p>
+<p>Lines of Rust as of December 2026 (total <code>.rs</code> lines including tests and
+comments, with non-blank/non-comment code counts in parentheses): the kernel has about
+18,000 lines of release runtime Rust and about 27,900 total lines (22,200 code) including
+unit tests and debug self-tests; <code>rt.vdso</code> about 10,900 (8,600 code);
+<code>sys-io</code> about 26,200 (21,900 code) plus about 74,800 (59,000 code) in
+<code>netstack</code>; <code>motor-fs</code> about 11,300 (8,800 code);
+<code>virtio-async</code> about 6,800 (5,700 code); and <code>async_runtime</code> about
+3,400 (2,400 code).</p>
 <nav class="pager">
 <a class="pager-prev" href="imager.html"><span>Previous</span>Imager: image tools</a>
 <a class="pager-next" href="processes.html"><span>Next</span>Processes and roles</a>

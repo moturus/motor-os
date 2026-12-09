@@ -422,9 +422,13 @@ imager publish-www &lt;SITE DIRECTORY&gt; --ssh-password &lt;PASSWORD&gt; \
 Makefile installs a statically linked copy as <code>vm_images/PROFILE/tools/imager</code>, whose
 editing commands need neither the Motor OS toolchain nor a checkout. To invoke it through Cargo, use
 the repository-selected toolchain, change to <code>src/imager</code>, and run <code>cargo run
---release -- &lt;arguments&gt;</code>. That directory&#x27;s Cargo configuration supplies the
-required build flags. Cargo&#x27;s <code>--release</code> selects the host tool&#x27;s build
+--release -- &lt;arguments&gt;</code>. That directory's Cargo configuration supplies the
+required build flags. Cargo's <code>--release</code> selects the host tool's build
 profile; the separate <code>debug|release</code> argument selects guest build inputs.</p>
+
+<p>The toolchain archive also installs this Linux binary at <code>/user/lib/imager/imager</code>,
+off the guest's <code>PATH</code>, so it can be copied out to a Linux host. It does not run on
+Motor OS.</p>
 
 <p>Host paths are relative to the current working directory unless absolute; quote arguments
 containing spaces. Guest paths name entries inside the image. Editing commands detect raw versus
@@ -432,9 +436,15 @@ qcow2 input by its contents, not its suffix. <code>qemu-img</code> must be on <c
 operations involving qcow2. No VM, mount, or guest service needs to run. Stop the VM and prevent
 concurrent image writers before using these commands.</p>
 
+<p>Image creation and the <code>mkdir</code>, <code>put</code>, and <code>chmod</code> commands
+reject modes that grant None write access under <code>/system</code> or <code>/user</code>. Use
+<code>/none/dev</code> for writable source trees; see
+<a href="filesystem.html#permissions">filesystem permissions</a> for the shared configuration and
+installation modes.</p>
+
 <p>Successful commands exit with status 0; errors exit nonzero and report a diagnostic. Running
-without arguments prints usage and exits nonzero. <code>imager --help</code> prints the same usage to
-standard output and exits 0.</p>
+without arguments prints usage and exits nonzero. <code>imager --help</code> (also <code>-h</code>
+or <code>help</code>) prints the same usage to standard output and exits 0.</p>
 
 <h2 id="create-an-image">Create an image</h2>
 
@@ -445,7 +455,7 @@ imager /path/to/motor-os release /path/to/motor-os/src/imager/motor-os-base.yaml
 <p><code>REPO ROOT</code> is the Motor OS checkout containing <code>build/bin/</code>,
 <code>img_files/</code>, and <code>vm_images/</code>. The built-in usage calls this argument
 <code>$MOTORH</code>; it is the checkout itself, whereas the build scripts normally use the
-<code>MOTORH</code> environment variable for the checkout&#x27;s parent development directory.</p>
+<code>MOTORH</code> environment variable for the checkout's parent development directory.</p>
 
 <p>Creation packages already-built binaries from <code>REPO ROOT/build/bin/PROFILE/</code> and the
 configured file trees. It assembles the MBR, boot loader, initrd, and Motor OS filesystem data partition. It
@@ -455,10 +465,11 @@ The image is written there under <code>img_name</code>, alongside <code>initrd</
 <code>REPO ROOT/build/vm_images/PROFILE/</code> are cleared; direct image builds using the same
 profile must not run concurrently.</p>
 
-<p><code>--raw-output</code> overrides both <code>img_name</code> and <code>image_format</code>. Its
-argument must be a filename ending in <code>.img</code> or <code>.raw</code>, with no directory
-components. It still writes into <code>vm_images/PROFILE/</code>. Place this option after the YAML
-argument, exactly as shown.</p>
+<p><code>--raw-output</code> overrides <code>img_name</code>, <code>image_format</code>, and (when
+set) <code>data_partition_size_mb</code> with <code>raw_data_partition_size_mb</code>. Its argument
+must be a filename ending in <code>.img</code> or <code>.raw</code>, with no directory components.
+It still writes into <code>vm_images/PROFILE/</code>. Place this option after the YAML argument,
+exactly as shown.</p>
 
 <p>For ordinary builds, use the <a href="build.html">build workflow</a> and Make targets, which
 prepare binaries, output directories, assembly inputs, and serialize image construction:</p>
@@ -467,16 +478,16 @@ prepare binaries, output directories, assembly inputs, and serialize image const
 make main.img BUILD=release
 make raw.img BUILD=release</code></pre>
 
-<p>These produce <code>motor-os-base.img</code>, <code>motor-os.qcow2</code>,
-and <code>motor-os.img</code> (the raw standard image),
-respectively, and each installs the imager it ran as <code>tools/imager</code> beside them. Later
-rebuilding an image replaces any customizations made directly to that output file.</p>
+<p>These produce <code>motor-os-base.img</code>, <code>motor-os.qcow2</code>, and
+<code>motor-os.img</code> (the raw standard image), respectively. Later rebuilding an image
+replaces any customizations made directly to that output file.</p>
 
 <h3 id="image-configuration">Image configuration</h3>
 
 <p>The YAML file is read from the supplied host path. Start from the image descriptions in <a
-href="https://github.com/moturus/motor-os/tree/main/src/imager"><code>src/imager</code></a>, such as
-<code>motor-os-base.yaml</code> and <code>motor-os.yaml</code>.</p>
+href="https://github.com/moturus/motor-os/tree/main/src/imager"><code>src/imager</code></a>,
+<code>motor-os-base.yaml</code> and <code>motor-os.yaml</code>. Neither image contains tests;
+development tools are installed from the native toolchain archive onto a standard image.</p>
 
 <div class="table-wrap">
 <table>
@@ -484,7 +495,7 @@ href="https://github.com/moturus/motor-os/tree/main/src/imager"><code>src/imager
   <tr><td><code>permission_policy</code></td><td>Required permission-policy file, resolved relative
 to the YAML file.</td></tr>
   <tr><td><code>input_files</code></td><td>Required list of absolute guest destinations. Each source
-is <code>build/bin/PROFILE/</code> plus the destination&#x27;s basename.</td></tr>
+is <code>build/bin/PROFILE/</code> plus the destination's basename.</td></tr>
   <tr><td><code>directories</code></td><td>Required list of guest directories, using normalized
 absolute paths. Parent directories are created as needed.</td></tr>
   <tr><td><code>static_dirs</code></td><td>Required list of host trees to overlay at guest
@@ -493,10 +504,13 @@ replace earlier files at the same destination.</td></tr>
   <tr><td><code>filesystem</code></td><td>Required; currently <code>motor-fs</code>.</td></tr>
   <tr><td><code>data_partition_size_mb</code></td><td>Required data-partition size in MiB (1,048,576
 bytes), excluding the preceding boot partitions.</td></tr>
+  <tr><td><code>raw_data_partition_size_mb</code></td><td>Optional size override used with
+<code>--raw-output</code>. The standard image uses 32 GiB for qcow2 and 256 MiB for raw
+output.</td></tr>
   <tr><td><code>img_name</code></td><td>Required output path, resolved against
 <code>vm_images/PROFILE/</code>; normally a filename.</td></tr>
   <tr><td><code>image_format</code></td><td>Required; <code>raw</code> or <code>qcow2</code>,
-independent of the image name&#x27;s suffix.</td></tr>
+independent of the image name's suffix.</td></tr>
   <tr><td><code>required_executables</code></td><td>Optional list of host files that must exist and
 have an execute bit. Relative paths use <code>REPO ROOT</code>. Defaults to an empty list.</td></tr>
   <tr><td><code>assembly_dirs</code></td><td>Optional list of overlay directories relative to
@@ -507,20 +521,32 @@ the same assembly root. Defaults to empty.</td></tr>
   <tr><td><code>source_dirs</code></td><td>Optional list of <code>{source, destination}</code>
 mappings. Relative host sources use <code>REPO ROOT</code>; destinations are absolute guest
 directories. Defaults to empty.</td></tr>
+  <tr><td><code>ca_bundle</code></td><td>Optional host PEM file installed as
+<code>/system/cfg/ssl/ca-certificates.crt</code>. Relative paths use <code>REPO ROOT</code>. The
+build fails unless it exists and contains only certificates; text outside PEM blocks is
+allowed.</td></tr>
 </table>
 </div>
 
 <p>Source snapshots are added after static overlays and exclude <code>.git</code>,
-<code>.lorry</code>, <code>__pycache__</code>, and <code>target</code> directories.
-Final images require exactly the <code>system</code>, <code>user</code> and <code>none</code>
-roots. File modes come from the <a href="filesystem.html">permission policy</a>, not
-host ownership or host read/write permissions.</p>
+<code>.lorry</code>, <code>__pycache__</code>, and <code>target</code> directories. Shipped image
+configurations and guest layout tests require final images to contain exactly the
+<code>system</code>, <code>user</code>, and <code>none</code> roots (<code>imager</code> does not
+restrict custom configs to those roots at runtime). File modes come from the
+<a href="filesystem.html#permissions">permission policy</a>, not host ownership or host read/write
+permissions.</p>
+
+<p>The CA bundle is added last and replaces any overlay file at its destination. Both shipped image
+configurations name the build host's <code>/etc/ssl/certs/ca-certificates.crt</code>, so the guest
+trust store holds exactly the roots the host trusted at build time: hosts with different bundles
+build different images, and a rebuild picks up host CA updates. The imager prints the bundle's
+certificate count and SHA-256.</p>
 
 <p>Configurations with assembly inputs require <code>MOTOR_ASSEMBLY_IMAGE_ROOT</code> to name a
 normalized absolute host directory. Assembly paths in YAML must be normalized relative paths. The
-Make recipes pass <code>build/assembly/images</code>, which holds the files of the native
-toolchain; see <a href="build.html">Building Motor OS</a> for the build
-workflow.</p>
+Make recipes pass <code>build/assembly/images</code>, which holds the overlays of the native
+toolchain; see <a href="build.html">Building from source</a> and
+<a href="toolchain.html">Toolchains</a> for the assembly and build workflow.</p>
 
 <h2 id="change-guest-permissions">Change guest permissions</h2>
 
@@ -554,10 +580,10 @@ means traversal.</p>
 
 <p>This offline command can change sealed entries through the image administration API. Raw images
 are edited directly. Qcow2 images are converted to a temporary raw image, edited, converted back,
-and replaced at the original path. The qcow2 result retains the host file&#x27;s permission mode.
+and replaced at the original path. The qcow2 result retains the host file's permission mode.
 <code>IMAGE</code> holds an MBR with one Motor OS filesystem partition, or a bare filesystem made by
-<code>mkfs</code>. See <a href="filesystem.html">filesystem permissions</a> for runtime permission
-rules.</p>
+<code>mkfs</code>. See <a href="filesystem.html#permissions">filesystem permissions</a> for runtime
+permission rules.</p>
 
 <h2 id="add-directories-and-files">Add directories and files</h2>
 
@@ -571,12 +597,12 @@ replacing an existing file but never a directory; its parent must exist. Guest p
 <code>chmod</code> rules and cannot be <code>/</code>.</p>
 
 <p>Without <code>--mode</code>, the entry gets the mode the shipped
-<a href="filesystem.html">permission policy</a> gives its path, as image creation would; for
-<code>put</code> the policy also uses the host file&#x27;s kind: regular, <code>#!</code> script, or
-ELF executable. A replaced file does not keep its old mode. <code>--mode</code> takes a
-<code>chmod</code> mode that obeys the policy&#x27;s rules: directories grant System
-<code>rwx</code>, only System may execute a regular file, and an ELF is executable and writable by
-no role.</p>
+<a href="filesystem.html#permissions">permission policy</a> gives its path, as image creation
+would; for <code>put</code> the policy also uses the host file's kind: regular, <code>#!</code>
+script, or ELF executable. A replaced file does not keep its old mode. <code>--mode</code> takes a
+<code>chmod</code> mode that obeys the policy's rules: directories grant System
+<code>rwx</code>, only System may execute a regular file, scripts grant System execute, and an ELF
+grants System execute and denies write to every role.</p>
 
 <p>Both commands accept the images <code>chmod</code> accepts, raw or qcow2, and update them as
 <code>set</code> does: they edit a raw copy next to the image and rename the result over the
@@ -593,20 +619,28 @@ mount that omits <code>partition</code> (see <a href="filesystem.html#mounts">Mo
 output suffix chooses qcow2 or raw, as for <code>resize</code>, and an existing file is never
 replaced. The filesystem root gets <code>--mode</code>, or <code>rwxrwxr-x</code>, which lets
 Interactive users write; a mount keeps that mode. The image is sparse and readable only by its
-owner; a qcow2 output&#x27;s raw scratch uses the host temporary directory. <code>mkdir</code>,
+owner; a qcow2 output's raw scratch uses the host temporary directory. <code>mkdir</code>,
 <code>put</code>, and <code>chmod</code> can populate it.</p>
 
 <p>To mount a new 10 GiB disk at <code>/user/data</code> in a copy of the standard image
-(<code>tools/imager</code> in <code>vm_images/PROFILE/</code> is the installed copy):</p>
+(<code>tools/imager</code> in <code>vm_images/PROFILE/</code> is the installed copy; run
+<code>./create-tap.sh</code> first if <code>moto-tap</code> does not exist yet):</p>
 
 <pre><code>cd vm_images/release
 tools/imager mkfs --size 10G data.qcow2
 cp motor-os.qcow2 my-os.qcow2
 tools/imager mkdir my-os.qcow2 /user/data
 cp ../../img_files/motor-os-base/system/cfg/sys-fs.toml .
-printf &#x27;\n[[mount]]\npath = &quot;/user/data&quot;\ntype = &quot;motor-fs&quot;\ndevice = 1\n&#x27; &gt;&gt; sys-fs.toml
+printf '\n[[mount]]\npath = "/user/data"\ntype = "motor-fs"\ndevice = 1\n' &gt;&gt; sys-fs.toml
 tools/imager put my-os.qcow2 sys-fs.toml /system/cfg/sys-fs.toml
 MOTO_IMAGE=my-os.qcow2 ./run-chv.sh --extra-disk data.qcow2</code></pre>
+
+<p>In the guest, <code>findmnt</code> lists the new filesystem (for example,
+<code>4 /user/data virtio1 motor-fs rw ... 10737418240 -</code>). Files can be pre-populated on
+the data disk before boot with <code>tools/imager put data.qcow2 HOST_FILE /PATH</code>. For a
+read-only mount, add <code>read_only = true</code> to the <code>[[mount]]</code> entry and attach
+the disk with <code>--extra-disk-ro data.qcow2</code>; for an MBR-partitioned disk, set
+<code>partition = N</code> in the entry.</p>
 
 <h2 id="resize-the-data-partition">Resize the data partition</h2>
 
@@ -629,7 +663,7 @@ the new image is complete.</p>
 growth and shrinking are supported; shrinking fails if the contents and filesystem metadata do not
 fit. Guest files and their metadata are copied to a newly formatted filesystem. Earlier boot
 contents are preserved, and the MBR data-partition size is updated. The input is only read; the
-output inherits the input file&#x27;s host permission mode.</p>
+output inherits the input file's host permission mode.</p>
 
 <p>Raw intermediates use the host temporary directory; the final staged image is created beside the
 output. Allow space in both locations. Qcow2 conversion does not preserve container snapshots.</p>
@@ -676,7 +710,7 @@ a selector says otherwise. <code>--ssh-user NAME</code> selects a name that has 
 exists, so orphaned keys are not reactivated. <code>--ssh-server-key</code> and
 <code>--ssl-keys</code> take no selector.</p>
 
-<pre><code>imager set --ssh-new-user alice --ssh-password &#x27;new-password&#x27; -i image.qcow2
+<pre><code>imager set --ssh-new-user alice --ssh-password 'new-password' -i image.qcow2
 imager set --ssh-user alice --ssh-key alice.pub -i image.qcow2</code></pre>
 
 <p>A name is 1 to 64 ASCII letters, digits, <code>_</code>, or <code>-</code>. Imager refuses a
@@ -685,17 +719,17 @@ every login with such a registry.</p>
 
 <h3 id="set-the-login-password">Set the login password</h3>
 
-<pre><code>imager set --ssh-password &#x27;your-new-password&#x27; -i image.qcow2</code></pre>
+<pre><code>imager set --ssh-password 'your-new-password' -i image.qcow2</code></pre>
 
 <p>The password is one literal argument for the selected name. It must be
 nonempty, at most 1 MiB, and contain no CR, LF, or U+FEFF byte-order mark. Spaces and other Unicode
 characters are preserved. It is never read as a filename. The argument may appear in shell history
 or process listings.</p>
 
-<p>Imager generates a fresh 32-byte salt from the host&#x27;s <code>/dev/urandom</code> and sets
-that name&#x27;s <code>salt</code> and <code>password_hash</code> in <code>users.toml</code> to
+<p>Imager generates a fresh 32-byte salt from the host's <code>/dev/urandom</code> and sets
+that name's <code>salt</code> and <code>password_hash</code> in <code>users.toml</code> to
 hexadecimal values for <code>SHA-256(salt_bytes || password_utf8_bytes)</code>, matching
-russhd&#x27;s login check, adding the fields to a record that lacks them. The plaintext password is
+russhd's login check, adding the fields to a record that lacks them. The plaintext password is
 not stored in the image.</p>
 
 <h3 id="set-the-login-public-key">Set the login public key</h3>
@@ -703,10 +737,10 @@ not stored in the image.</p>
 <pre><code>imager set --ssh-key /path/to/id_ed25519.pub -i image.qcow2</code></pre>
 
 <p>Reads one UTF-8 public-key line, strips its final LF/CRLF line ending if present, and replaces
-the selected name&#x27;s whole key file, creating it if missing. An optional key comment is retained.
+the selected name's whole key file, creating it if missing. An optional key comment is retained.
 Multiple lines, and a line over 16 KiB or containing NUL, are rejected. To add a key to a list, use
 <a href="commands.html#log-in-to-a-motor-os-server"><code>ssh-copy-id</code></a> on a running system.
-The user&#x27;s private login key stays on the client.</p>
+The user's private login key stays on the client.</p>
 
 <h3 id="set-the-ssh-server-private-key">Set the SSH server private key</h3>
 
@@ -714,7 +748,7 @@ The user&#x27;s private login key stays on the client.</p>
 
 <p>Reads the private-key file as UTF-8 and replaces <code>host_key</code> in <code>sshd.toml</code>.
 Supply an unencrypted OpenSSH private key that russhd can load. No separate public-key file is
-needed: the private-key object contains the server&#x27;s public identity. Existing clients must
+needed: the private-key object contains the server's public identity. Existing clients must
 verify and trust the replacement host identity when connecting again.</p>
 
 <h3 id="set-the-tls-certificate-and-private-key">Set the TLS certificate and private key</h3>
@@ -733,13 +767,13 @@ verify and trust the replacement host identity when connecting again.</p>
 chain (leaf first) and its matching unencrypted private key. Extra files are ignored;
 <code>ca-certificates.crt</code> is not replaced.</p>
 
-<p>Each setter changes only its selected credentials. Changing a password leaves the login&#x27;s
+<p>Each setter changes only its selected credentials. Changing a password leaves the login's
 keys, every other name, and the server host key unchanged. To replace all bundled credentials, set
 the password, login key, server key, and TLS pair. These operations do not erase old secrets from
 freed filesystem blocks, snapshots, or backups, and do not change other names or disable unused
 authentication methods.</p>
 <h2 id="publish-a-website">Publish a website</h2>
-<pre><code>imager publish-www /path/to/site --ssh-password &#x27;your-new-password&#x27; \
+<pre><code>imager publish-www /path/to/site --ssh-password 'your-new-password' \
     --ssh-key /path/to/id_ed25519.pub --ssl-keys /path/to/tls -i image.qcow2</code></pre>
 <p>All options are required, each exactly once, in any order after the site directory. They mean
 the same as for <code>imager set</code>, for the name <code>motor</code>. In one staged update, the
@@ -752,19 +786,19 @@ command:</p>
 <li>sets the login password, login public key, and TLS certificate and key;</li>
 <li>installs a newly generated Ed25519 SSH server key.</li>
 </ul>
-<p>The image must contain <code>/user/bin/httpd-axum</code>: the standard image do,
+<p>The image must contain <code>/user/bin/httpd-axum</code>: the standard image does,
 the base image does not. The site directory may contain only directories and regular files.
 Symlinks and special files are rejected, and hidden files are copied. Copied entries get the shared
-permission policy&#x27;s <code>/user</code> modes (<code>rwxrwxr-x</code> for directories,
+permission policy's <code>/user</code> modes (<code>rwxrwxr-x</code> for directories,
 <code>rw-rw-r--</code> for files); host execute bits are not carried over. An existing
 <code>/user/www-home</code> is removed first, and an existing <code>/user/bin/www</code> is
 overwritten.</p>
-<p>The server private key is generated in memory from the host&#x27;s <code>/dev/urandom</code> and
+<p>The server private key is generated in memory from the host's <code>/dev/urandom</code> and
 written only to the image. The command prints the matching public key and its SHA-256
 fingerprint:</p>
 <pre><code>SSH host key: ssh-ed25519 AAAA...
 SSH host key fingerprint: SHA256:...</code></pre>
-<p>Add the key to the client&#x27;s <code>known_hosts</code> as
+<p>Add the key to the client's <code>known_hosts</code> as
 <code>[ADDRESS]:2222 ssh-ed25519 AAAA...</code>, or compare the fingerprint on first connect. In
 the VM, run <code>/user/bin/www</code> to start serving.</p>
 <nav class="pager">

@@ -425,8 +425,8 @@ does not allow permission changes. See <a href="filesystem.html">Filesystem</a>.
 <table>
   <tr><th>Role</th><th>Meaning</th><th>Typical holders</th></tr>
   <tr><td>System</td><td>The OS itself; owns installed content and system logs.</td><td>sys-io, sys-init, strobe</td></tr>
-  <tr><td>Interactive</td><td>The logged-in user's authority: may read and run installed programs, and owns <code>/user</code>.</td><td>sys-tty, russhd, console and SSH shells, the commands they run, user daemons</td></tr>
-  <tr><td>None</td><td>Least privilege: public read and execute, writes only to shared scratch directories.</td><td>dns-resolver, other services, deliberately sandboxed children</td></tr>
+  <tr><td>Interactive</td><td>The logged-in user's authority: may read and run installed programs, and owns <code>/user</code>.</td><td>sys-tty, russhd, dns-resolver, console and SSH shells, the commands they run, user daemons</td></tr>
+  <tr><td>None</td><td>Least privilege: public read and execute, writes under <code>/none</code>.</td><td>other unprivileged services, deliberately sandboxed children</td></tr>
 </table>
 </div>
 <p>A server that wants to know who it is talking to asks the kernel for the capabilities
@@ -439,13 +439,17 @@ name check each other the same way; see
 
 <h2>Spawning</h2>
 <p>There is no <code>fork</code> and no <code>exec</code>. <code>std::process::Command</code>
-works, and behind it the runtime in the parent builds the child directly: it creates an
-address space, loads the ELF executable into it, maps the runtime, writes the arguments
-and environment, sets up stdio, creates the process object with the chosen capabilities,
-and wakes the main thread. The program file's execute permission for the parent's role is
-checked before loading; a script needs both the script and its interpreter to be
-executable. A failed spawn says why: <code>PermissionDenied</code> for a program the
-parent's role cannot execute, <code>InvalidInput</code> for a file that is not a loadable
+works through delegated spawning (<code>CMD_SPAWN</code>): the parent's runtime sends the
+executable to sys-io, which verifies the parent's <code>CAP_SPAWN</code> and the file's
+execute permission for the parent's role, locks the executable against conflicting
+modifications, creates the child address space, loads or sets up demand paging for the ELF,
+maps <code>rt.vdso</code>, and asks the kernel to create the stopped child with the parent as
+requester. The parent's runtime then writes the arguments and environment (including
+<code>TMPDIR</code>), sets up stdio, and wakes the main thread. For a <code>#!</code> script,
+the parent's runtime checks execute permission on both the script and its interpreter before
+delegating the interpreter ELF to sys-io. A failed spawn says why:
+<code>PermissionDenied</code> for a program the parent's role cannot execute (or missing
+spawn/grant authority), <code>InvalidInput</code> for a file that is not a loadable
 executable, and <code>OutOfMemory</code> when the kernel refuses memory for the program's
 segments.</p>
 <p>The child's capabilities come from an environment key that the parent's runtime
@@ -455,21 +459,23 @@ consumes at spawn time and the child never sees:</p>
   to demote a child (for example, a shell running an untrusted binary as None) and the way
   an explicit session boundary is created. An unparsable value fails the spawn rather than
   falling back to the default.</li>
-  <li><code>MOTOR_OS_DETACHED</code> makes the child detached: it is owned by the kernel
-  and survives its parent, which is how rmux's server outlives the SSH session that
-  started it. The parent needs <code>CAP_SPAWN_DETACHED</code>. An ordinary child is
-  killed when its parent is reaped.</li>
+  <li><code>MOTOR_OS_DETACHED</code>, set to exactly <code>true</code> or <code>TRUE</code>,
+  makes the child detached: it is owned by the kernel and survives its parent, which is how
+  rmux's server outlives the SSH session that started it. Other values do not detach, and the
+  runtime consumes the variable either way. The parent needs <code>CAP_SPAWN_DETACHED</code>.
+  An ordinary non-System child is killed when its parent is reaped.</li>
 </ul>
 <p>Without <code>MOTOR_OS_CAPS</code> the default depends on the parent's role. An
 Interactive parent gets an Interactive child (a shell and the commands it runs), without
-<code>CAP_LOG</code>. A System parent gets a <strong>None</strong> child by default: a
-system service must say explicitly when it is creating a user session, so that a
-logged-in session cannot appear by accident. A None parent gets a None child. In every
-case the default is intersected with what the parent holds, and <code>CAP_SPAWN</code> is
-included so that children can have children. <code>CAP_VSOCK</code>, <code>CAP_NET</code>,
-and <code>CAP_FS_WRITE</code> follow whenever the parent holds them, so a restriction
-applies to all descendants. The full rules are under
-<a href="capabilities.html#granting">Capabilities</a>.</p>
+<code>CAP_LOG</code>. A System parent gets a <strong>None</strong> child with
+<code>CAP_SPAWN</code> and <code>CAP_LOG</code> by default (even if the System parent lacks
+those two bits): a system service must say explicitly when it is creating a user session, so
+that a logged-in session cannot appear by accident. A None parent gets a None child. For
+non-System parents, the default is intersected with what the parent holds, and
+<code>CAP_SPAWN</code> is included when held so that children can have children.
+<code>CAP_VSOCK</code>, <code>CAP_NET</code>, and <code>CAP_FS_WRITE</code> follow whenever
+the parent holds them, whatever the parent's role, so a restriction applies to all
+descendants. The full rules are under <a href="capabilities.html#granting">Capabilities</a>.</p>
 
 <h3 id="how-a-session-gets-its-role">How a session gets its role</h3>
 <p>The chain is explicit at every step. sys-init starts sys-tty and russhd with a mask
@@ -477,33 +483,45 @@ that includes <code>CAP_INTERACTIVE</code>; sys-tty starts the console shell wit
 same role it has itself; russhd gives each authenticated session shell the Interactive
 bit; and from there the default rule carries Interactive down to every command. The
 shipped <code>sys-init.cfg</code> gives russhd the mask 1020
-(<code>CAP_SPAWN | CAP_LOG | CAP_SHUTDOWN | CAP_SPAWN_DETACHED | CAP_INTERACTIVE |
-CAP_VSOCK | CAP_NET | CAP_FS_WRITE</code>) and the DNS resolver the mask 264
-(<code>CAP_LOG | CAP_NET</code>). A test image variant runs the
-serial console as System instead, using <code>tty:system:</code> in the configuration.</p>
+(<code>0x3fc</code> = <code>CAP_SPAWN | CAP_LOG | CAP_SHUTDOWN | CAP_SPAWN_DETACHED |
+CAP_INTERACTIVE | CAP_VSOCK | CAP_NET | CAP_FS_WRITE</code>) and the DNS resolver the mask
+328 (<code>0x148</code> = <code>CAP_LOG | CAP_INTERACTIVE | CAP_NET</code>), so
+dns-resolver runs as Interactive to read <code>/system/tmp/sys-io/dhcp.toml</code> without
+filesystem-write authority. Tests boot the standard image with the <code>system-tty</code>
+kernel command-line option (<code>--system-tty</code> on the VM runners) to override the
+serial console to System; <code>tty:system:</code> in <code>sys-init.cfg</code> is also
+supported.</p>
 <p>russhd itself runs as Interactive, including its pre-authentication code and its
 in-process SFTP implementation. This is an explicit interim choice: a non-System parent
-cannot pass on a capability it does not hold, and SFTP needs filesystem authority. The
-authentication boundary protects that authority; a future change may keep the network
-front end at None and hand each authenticated session to an Interactive worker.</p>
-<p>An SFTP upload can edit an existing writable file under a protected parent,
-such as <code>/user/bin/dev/www</code>, while keeping its installed mode. Two
-uploads are refused there instead: one whose mode would take read access away
-from a lower role that can currently read the file, and a <code>put -p</code>
-or <code>scp -p</code> that asks for its mode to be installed. A separate SFTP
-chmod request still requires write access to the parent.</p>
+cannot pass on a capability it does not hold, and SFTP performs filesystem operations inside
+russhd. The authentication boundary protects that authority; a future change may keep the
+network front end at None and hand each authenticated session to an Interactive worker.</p>
+<p>An SFTP upload can edit an existing writable file in place under a protected parent (a
+directory whose Interactive <code>w</code> bit has been dropped) while keeping its installed
+mode. Two uploads are refused there instead: one whose mode would strip read access from a
+lower role that can currently read the file, and a <code>put -p</code> or <code>scp -p</code>
+that asks for its mode to be installed. A separate SFTP chmod request still requires write
+access to the parent; see <a href="filesystem.html#permissions">Filesystem</a> for the full
+rules.</p>
 
 <h2>What roles mean day to day</h2>
 <ul>
   <li><code>ps</code> marks each process's role: <code>*</code> System, <code>+</code>
   Interactive, blank for None.</li>
   <li>Interactive can install programs and edit configuration under <code>/user</code>,
-  and edit sources under <code>/none/dev</code> on the development environment, but cannot
-  replace anything in <code>/system</code>.</li>
-  <li>None can read and run public installed content and write only to
-  <code>/none/cfg</code> and <code>/none/tmp</code>; it cannot even list
-  <code>/user/cfg</code>, <code>/user/tmp</code>, <code>/system/tmp</code>, or
-  <code>/system/logs</code>.</li>
+  and edit sources under <code>/none/dev</code>, but cannot replace anything in
+  <code>/system</code>.</li>
+  <li>To run a command—or open a shell—in the None role from an Interactive session, use
+  <code>untrusted &lt;command&gt;</code> or <code>untrusted rush</code> (see
+  <a href="capabilities.html#untrusted">Running untrusted commands</a>).</li>
+  <li>None can read and run public installed content and write anywhere under
+  <code>/none</code> (<code>/none/cfg</code>, <code>/none/tmp</code>, and
+  <code>/none/dev</code>). It can traverse <code>/user/cfg</code> and read explicitly shared
+  configuration (such as <code>profile</code>, <code>rush.toml</code>,
+  <code>lorry.toml</code>, <code>rmux.toml</code>, <code>helix</code>, and
+  <code>cargo/config.toml</code>); private files and subdirectories under
+  <code>/user/cfg</code>, along with <code>/user/tmp</code>, <code>/system/tmp</code>, and
+  <code>/system/logs</code>, remain closed.</li>
   <li>Each process gets its role's temporary directory as <code>TMPDIR</code>:
   <code>/system/tmp</code>, <code>/user/tmp</code>, or <code>/none/tmp</code>. A
   <code>TMPDIR</code> that the parent sets explicitly is kept.</li>

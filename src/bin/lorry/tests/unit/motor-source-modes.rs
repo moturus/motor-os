@@ -63,6 +63,8 @@ fn materialize(workspace: &Path) {
         &tree,
         &source,
         tree_limits(&PolicyLimits::default()).unwrap(),
+        &mut Budget::default(),
+        |_| true,
     )
     .unwrap();
     let scan = Tree::scan(
@@ -96,9 +98,10 @@ fn main() { check_caps(); assert_eq!(mode_dependency::answer(), 42); println!("r
 }
 
 fn verify(workspace: &Path) {
+    let root = object_root(workspace, &locked().cargo_source);
     let limits = PolicyLimits::default();
     for validation in [ValidationMode::Strict, ValidationMode::Trusted] {
-        let object = load_object(workspace, &locked(), &limits, validation).unwrap();
+        let object = load_object(&root, &locked(), &limits, validation).unwrap();
         assert_eq!(hex(&object.source_tree.sha256), DIGEST);
         assert_eq!(
             object
@@ -120,7 +123,7 @@ fn tamper(workspace: &Path) {
     let file = fs::File::open(&path).unwrap();
     set_file_mode(&file, &path, false).unwrap();
     for validation in [ValidationMode::Strict, ValidationMode::Trusted] {
-        let error = load_object(workspace, &locked(), &PolicyLimits::default(), validation)
+        let error = load_object(&root, &locked(), &PolicyLimits::default(), validation)
             .err()
             .unwrap();
         assert!(error.render().contains("changed after approval"));

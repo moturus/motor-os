@@ -36,7 +36,7 @@
   --accent-2: #ffd787;
   --ink: #121212;
   --mono: "RobotoMono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
-  --wrap: 1120px;
+  --wrap: 52rem;
   --measure: 46rem;
 }
 
@@ -243,7 +243,12 @@ table.plain td code { white-space: normal; }
 .pill.dim { border-color: var(--line); color: var(--fg-2); }
 
 /* Home page */
-.home h2 { border-top: 0; padding-top: 0; margin-top: 2.5rem; }
+.home .content { max-width: none; }
+.home h2 { border-top: 0; padding-top: 0; margin-top: 2.2rem; }
+.shot { margin: 0 0 2rem; }
+.shot img { display: block; width: 100%; border: 1px solid var(--line); border-radius: 8px; }
+.shot figcaption { color: var(--fg-2); font-size: .88rem; margin-top: .6rem; }
+.home-links { margin-top: 1.2rem; }
 
 /* Pager and footer */
 .pager {
@@ -318,51 +323,55 @@ table.plain td code { white-space: normal; }
 <article class="content">
 <div class="eyebrow">An operating system for virtual machines</div>
 <h1>Motor OS</h1>
-<p class="lead">A simple, fast, and secure operating system built for the cloud.
-Motor OS targets virtualized workloads such as web serving, serverless computing,
-and edge caching, and avoids the overhead a general-purpose OS carries when it
-runs inside a VM.</p>
-<p class="lead">It is written entirely in Rust, from the kernel to the shell, and its
-system interface is Rust, not C. It runs as an x86-64 KVM guest under QEMU,
-Cloud Hypervisor, and Firecracker.</p>
+<p class="lead">A fast, capability-based microkernel OS written from scratch in Rust — built
+exclusively for x86-64 KVM virtual machines (QEMU, Cloud Hypervisor, and Firecracker).
+Four syscalls, no C ABI at the system boundary, no <code>root</code> account, ~15–110 ms
+release boot, and self-hosting with native Rust, Clang/LLVM, Helix, and WebAssembly.</p>
 
-<h2><a href="architecture.html">A small kernel, everything else in userspace</a></h2>
-<p>The kernel does memory, scheduling, and IPC. One userspace process, sys-io, owns the
-VirtIO devices, the journaling filesystem, and the TCP/IP stack.</p>
+<hr>
 
-<h2><a href="rust.html">Rust's standard library</a></h2>
-<p>Programs that use <code>std</code> and do not depend on Unix or Windows APIs cross-compile
-and run. Tokio, mio, hyper, axum, rustls, and russh work. The development environment compiles
-Rust, C, and C++ natively.</p>
+<figure class="shot">
+  <a href="native-gears.png"><img src="native-gears.png" width="2131" height="1305" alt="Motor OS running rmux with Helix, rust-analyzer, Gears, and Jujutsu"></a>
+  <figcaption>Self-hosting inside a Motor OS VM with <a href="rmux.html">rmux</a>:
+  <a href="editors.html">Helix</a> and live <code>rust-analyzer</code> (left), the
+  <a href="https://github.com/moturus/gears">Gears</a> coding agent running natively on
+  Motor OS (top right), and <a href="jujutsu.html">Jujutsu</a> (<code>jj</code>) history
+  (bottom right).</figcaption>
+</figure>
 
-<h2><a href="networking.html">A native networking stack</a></h2>
-<p>IPv4 and IPv6, DHCPv4, TCP with CUBIC, SACK, and RACK-TLP, SYN cookies, a DNS
-resolver service, and configuration from one TOML file.</p>
+<h2><a href="architecture.html">Microkernel &amp; userspace I/O</a></h2>
+<p>A ~18k LoC <code>no_std</code> Rust kernel handles memory, scheduling, capabilities, and
+IPC. One userspace process, <code>sys-io</code>, owns VirtIO block, network, and vsock
+devices, the journaling <a href="filesystem.html">Motor FS</a>, and the TCP/IP stack.</p>
 
-<h2><a href="capabilities.html">Capability-based security</a></h2>
-<p>Every process carries an immutable capability word. Three roles, System, Interactive,
-and None, drive filesystem permissions. Network access and filesystem writes are
-capabilities of their own, which a process can only narrow for its children. There is
-no root account.</p>
+<h2><a href="capabilities.html">Capabilities, not <code>root</code></a></h2>
+<p>Every process carries an immutable <code>u64</code> capability mask
+(<code>CAP_NET</code>, <code>CAP_FS_WRITE</code>, <code>CAP_VSOCK</code>, …) and one of
+three <a href="processes.html">roles</a> (System, Interactive, None) that can only narrow
+for children—no <code>root</code> account and no <code>fork</code>.</p>
 
-<h2><a href="commands.html">A working shell and tools</a></h2>
-<p>A POSIX-style shell, a terminal multiplexer, two editors, an SSH server with SFTP,
-HTTP servers with TLS, and the usual commands: ls, ps, top, ss, ping, free.</p>
+<h2><a href="networking.html">Networking &amp; runtimes</a></h2>
+<p>Native IPv4/IPv6 TCP (~10 Gbps host-to-guest), <a href="wireguard.html">WireGuard</a>,
+VirtIO-vsock, <a href="dns.html">DNS</a>, TLS, and SSH. Runs <a href="rust.html">Rust</a>
+(Tier-3 <code>x86_64-unknown-motor</code>, Tokio, <code>axum</code>),
+<a href="c-cpp.html">C/C++</a> (Clang and <code>mlibc</code>),
+<a href="wasm.html">WebAssembly</a> (Wasmtime, Javy, Wasmi),
+<a href="quickjs.html">QuickJS-NG</a>, and Lua.</p>
 
-<h2><a href="lorry.html">A native Rust package manager</a></h2>
-<p>Lorry takes a package's <code>Cargo.toml</code> and <code>Cargo.lock</code> unchanged
-and aims for byte-identical binaries, but builds offline, from dependencies that were
-fetched once, checked, and approved explicitly; build scripts and procedural macros
-run only with a recorded grant.</p>
+<h2><a href="toolchain.html">Self-hosting &amp; auditable builds</a></h2>
+<p>An installable native toolchain adds <code>rustc</code>, <code>rust-analyzer</code>,
+Clang/LLVM, <a href="editors.html">Helix</a>, <a href="gix.html">gix</a>,
+<a href="jujutsu.html">Jujutsu</a>, signed <a href="packaging.html">packages</a>, and
+<a href="lorry.html">Lorry</a> — an offline, Cargo-compatible Rust builder with explicit
+approval for dependencies, build scripts, and procedural macros.</p>
 
 <h2>Status</h2>
-<p>Motor OS is considered beta quality. Its development started in 2021, and in 2026 it went through
-months of systematic AI-assisted review and hardening, of the networking stack in particular.
-Networking is considered ready for production use within its
-supported feature set; the rest of the system is exercised daily by the full test suite,
-by long soak runs, and by this website, which is served from Motor OS VMs. There has been
-no independent security audit yet. See <a href="what.html">What is Motor OS</a> for a
-detailed list of what works.</p>
+<p>Motor OS is beta quality (started in 2021; hardened in 2026 through months of systematic
+AI-assisted review, with networking considered production-ready within its supported
+feature set; no independent security audit yet). Exercised daily by the full test suite,
+soak runs, and this website served from Motor OS VMs.</p>
+<p class="home-links"><a href="what.html">What works</a> · <a href="why.html">Why Motor OS</a> ·
+<a href="build.html">Build from source</a> · <a href="docs.html">Documentation</a></p>
 </article>
 </main>
 <footer class="foot">

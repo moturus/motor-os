@@ -3,14 +3,18 @@
 # Sourced by build-motor-os.sh after toolchain selection. Javy and Wasmi
 # themselves come from the native toolchain.
 
-# Digests of Javy's default plugin and the TypeScript workload; the Wasmtime
-# fixtures are compiled from the same inputs.
-JAVY_PLUGIN_SHA=180230f9346dc4b7d7139791280c9f4da09b2292eef751a3d35ae80154d88350
 JAVY_TYPESCRIPT_SHA=4969f6546b830e751b6797be028accd242fd24e6e506661c51ddcd16b2646d68
 # Upstream Javy 9.1.0 for Linux. With the same plugin and flags its output
 # equals Motor Javy's byte for byte, which javy-smoke checks.
 JAVY_LINUX_GZ_SHA=a68b122d48eb3dfc1b801d4e14c39271fde3638243d3272d206e376ac9189e39
 JAVY_LINUX_SHA=f6f12dc42ffcaa1c19244b1a332893d636d0d56d26e02089d94dc296b22fa719
+
+# Use the exact plugin installed on Motor for the Linux reference and Wasmtime fixtures.
+javy_default_plugin() (
+	cd "$ASSEMBLY_IMAGE_ROOT/javy" || return
+	sha256sum --check --quiet user/lib/javy/SHA256SUMS >&2 || return
+	printf '%s/user/lib/javy/plugins/default.wasm\n' "$PWD"
+)
 
 javy_download() {
 	local url="$1" digest="$2" output="$3"
@@ -35,7 +39,8 @@ wasm_build_jobs() {
 # Digests of what Linux Javy builds from javy-smoke's identity inputs, which
 # that suite compiles on Motor with the same flags.
 javy_linux_reference() {
-	local inputs="$1" tests="$2" out="$ASSEMBLY_BUILD_ROOT/javy-linux-reference" mode
+	local inputs="$1" tests="$2" out="$ASSEMBLY_BUILD_ROOT/javy-linux-reference" mode plugin
+	plugin=$(javy_default_plugin) || return
 	javy_download https://github.com/bytecodealliance/javy/releases/download/v9.1.0/javy-x86_64-linux-v9.1.0.gz \
 		"$JAVY_LINUX_GZ_SHA" "$inputs/javy-linux.gz"
 	gzip -dc "$inputs/javy-linux.gz" > "$inputs/javy-linux"
@@ -45,9 +50,9 @@ javy_linux_reference() {
 	mkdir -p "$out"
 	for mode in compressed uncompressed omitted; do
 		"$inputs/javy-linux" build "$inputs/source/hello.js" \
-			-C plugin="$inputs/plugin.wasm" -C deterministic -C source=$mode -o "$out/hello-$mode.wasm"
+			-C plugin="$plugin" -C deterministic -C source=$mode -o "$out/hello-$mode.wasm"
 	done
-	"$inputs/javy-linux" build "$tests/typescript-workload.js" -C plugin="$inputs/plugin.wasm" \
+	"$inputs/javy-linux" build "$tests/typescript-workload.js" -C plugin="$plugin" \
 		-C deterministic -C source=compressed -o "$out/typescript-compressed.wasm"
 	(cd "$out" && sha256sum hello-*.wasm typescript-compressed.wasm) > "$tests/linux-reference.txt"
 }
@@ -79,10 +84,6 @@ build_javy_tests() {
 	cargo fetch --locked --manifest-path "$manifest"
 	cargo run --locked --offline --manifest-path "$manifest" \
 		--bin prepare-inputs -- "$inputs/source"
-	javy_download https://github.com/bytecodealliance/javy/releases/download/v9.1.0/plugin.wasm.gz \
-		dc237a6fb9c7e58423456a12fc3c4e7a97d9d1eeb91b89ca73db76b78ae95e83 "$inputs/plugin.wasm.gz"
-	[ -f "$inputs/plugin.wasm" ] || gzip -dc "$inputs/plugin.wasm.gz" > "$inputs/plugin.wasm"
-	printf '%s  %s\n' "$JAVY_PLUGIN_SHA" "$inputs/plugin.wasm" | sha256sum -c -
 	javy_download https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz \
 		10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3 "$inputs/typescript.tgz"
 	rm -rf "$JAVY_TESTS"

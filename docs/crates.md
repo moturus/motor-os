@@ -19,41 +19,47 @@ The other libraries in `src/sys/lib` are internal and not published:
 
 ## Dependency rules
 
-- Crates in `src/sys` use each other by path. When a published crate has a
-  path dependency, it also names a version, for example
-  `moto-rt = { version = "0.17.9", path = "../moto-rt" }`. The published
-  package then takes that crate from crates.io.
-- Every other crate takes Motor OS crates from crates.io only. That covers
-  `src/bin`, `src/tests`, the forks and the toolchain. They use no path, Git
-  source or `[patch]` for these crates. A path copy next to a crates.io copy
-  links moto-rt twice, and the two copies' types do not match.
-- A program that needs SDK services depends on `moto-sdk = "0.2"`. It uses
-  `moto_sdk::rt` and `moto_sdk::sys` rather than its own moto-rt and moto-sys
-  dependencies. A program that needs only moto-rt or moto-sys depends on them
-  directly, as curl, gix and Lorry do. Do not add the SDK where it is not
-  needed, and never to the toolchain.
-- The one exception is the imager (`src/imager`). It takes `moto-sdk` and
-  `motor-fs` by path, because it is build tooling inside the tree and
-  motor-fs is not published. It links only in-tree copies, so it never mixes
-  the two sources.
+- Crates in `src/sys` (including workspace test crates under `src/sys/tests/`:
+  `systest`, `mio-test`, `tokio-tests`, and `virtio-task-tests`) use each other
+  by path. When a published crate has a path dependency, it also names a
+  version, for example `moto-rt = { version = "0.17.9", path = "../moto-rt" }`.
+  The published package then takes that crate from crates.io.
+- Other crates take Motor OS crates from crates.io only. That covers `src/bin`,
+  standalone test crates under `src/sys/tests/` (`toolchain`, `wasmtime-smoke`,
+  `wasm-smoke-suite`), external forks, and the toolchain (`src/tests/` contains
+  only shell runners). They use no path, Git source, or `[patch]` for Motor OS
+  crates: a path copy next to a crates.io copy links `moto-rt` twice, and the
+  two copies' types do not match.
+- A program that needs SDK services depends on `moto-sdk = "0.2"` and uses
+  `moto_sdk::rt` and `moto_sdk::sys` rather than adding separate `moto-rt` and
+  `moto-sys` dependencies. A program that needs only `moto-rt` or `moto-sys`
+  depends on them directly, as `curl`, `httpd-axum`, `gix`, and `rush` do. Do
+  not add the SDK where it is not needed, and never to the toolchain.
+- Two in-tree crates are exceptions that use path dependencies without mixing
+  crates.io copies:
+  - `src/imager` takes `moto-sdk` and `motor-fs` by path because it is in-tree
+    build tooling and `motor-fs` is not published.
+  - `src/bin/packager` takes `moto-sdk` by path and patches `moto-rt` and
+    `moto-sys` to `../../sys/lib/` in `[patch.crates-io]`, keeping its entire
+    Motor OS dependency graph on in-tree copies.
 
 ## SDK module map
 
 The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
 
-| Former crate | SDK module or type |
-| --- | --- |
-| `fittings` | `iobuf::IoBuf` |
-| `moto-mpmc` | `mpmc` |
-| `moto-async` | `async_runtime` |
-| `moto-ipc` | `ipc` (`io_channel`, `sync`, `stdio_pipe`) |
-| `moto-tooling` | `tooling::mode2048`; its DMA `IoBuf` becomes `iobuf::VirtioIoBuf` |
-| `async-fs` | `async_fs` (block device and filesystem traits, block cache) |
-| `moto-sys-io` | `sys_io` (`api_fs`, `api_net`, `api_vsock`, `icmp`, `stats`) |
-| `moto-io-internal` | `io_internal` (hidden from generated API documentation) |
-| `moto-io` | `io` (`fs`, `net`) |
-| `moto-stats` | `stats` |
-| `moto-log` | `log` |
+| Former crate       | SDK module or type                                                 |
+| ------------------ | ------------------------------------------------------------------ |
+| `fittings`         | `iobuf::IoBuf`                                                     |
+| `moto-mpmc`        | `mpmc`                                                             |
+| `moto-async`       | `async_runtime`                                                    |
+| `moto-ipc`         | `ipc::{io_channel, sync, stdio_pipe}`                              |
+| `moto-tooling`     | `tooling::mode2048`; DMA `IoBuf` becomes `iobuf::VirtioIoBuf`      |
+| `async-fs`         | `async_fs` (block device and filesystem traits, block cache)       |
+| `moto-sys-io`      | `sys_io::{api_fs, api_ip_device, api_net, api_vsock, icmp, stats}` |
+| `moto-io-internal` | `io_internal` (hidden from generated API documentation)            |
+| `moto-io`          | `io::{fs, ip_device, net, ConnectBackoff}`                         |
+| `moto-stats`       | `stats`                                                            |
+| `moto-log`         | `log`                                                              |
 
 ## The SDK's features and targets
 
@@ -87,37 +93,26 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
 
 ### Published releases: moto-sys 0.4.0 and moto-sdk 0.2.0
 
-Both versions are published. The version changes follow
-[Cargo's semver rules](https://doc.rust-lang.org/cargo/reference/semver.html):
-removing public APIs requires a new compatibility range, including through
-the SDK's `sys` re-export.
+Both versions are published following
+[Cargo's semver rules](https://doc.rust-lang.org/cargo/reference/semver.html)
+(removing public APIs requires a new compatibility range, including through the
+SDK's `sys` re-export):
 
-- `moto-sys 0.4.0` exposes `free_pages()` and `low_memory()` for the current
-  kernel's shared-page layout. It removes `memory_pressure()`, the old
-  admission reservation fields, `stats::AdmissionStats`, and
-  `SysMem::query_admission_stats()` and its query flag.
-- `moto-sdk 0.2.0` requires `moto-sys 0.4.0`, re-exports those APIs on Motor
-  OS with `std`, and includes IP-device support and TCP protocol-state stats
-  for the matching sys-io service. The published runtime remains
+- `moto-sys 0.4.0` (published from commit `70da7181`) exposes `free_pages()`
+  and `low_memory()` for the current kernel shared-page layout, and removes
+  `memory_pressure()`, the old admission reservation fields,
+  `stats::AdmissionStats`, and `SysMem::query_admission_stats()` with its query
+  flag.
+- `moto-sdk 0.2.0` (published from commit `f8f22e77`) requires `moto-sys 0.4.0`,
+  re-exports those APIs on Motor OS with `std`, and includes IP-device support
+  and TCP protocol-state stats for `sys-io`. The published runtime remains
   `moto-rt 0.17.9`.
 
-`moto-sys 0.4.0` is published from commit `70da7181`, and `moto-sdk 0.2.0`
-from `f8f22e77`. The SDK package-test
-lock is refreshed with its final registry checksum, retaining all unrelated
-dependency versions and the declared direct dependency floors. The standalone
-SDK Motor OS publish dry run passes against the published system crate.
-
-The required three debug and three release full-image gates pass on the
-repaired OOM cancellation test and refreshed SDK package lock. The test now
-covers recovery before cancellation and requires child resources to be
-reclaimed before releasing pressure allocations or retained handles. The
-original failure, diagnosis and complete validation results are recorded in
-the git history of `docs/plans/russhd-forwarding.md`, removed after commit `85f39f3d`.
-
-Russhd now uses both published versions. Applications that need the new API
-use `moto-sdk = "0.2"` and update their registry lockfiles. Existing `0.1`
-consumers keep their current requirement until they migrate. These releases
-did not change runtime or kernel implementations.
+`russhd` and `lorry` use `moto-sdk = "0.2"`; existing `0.1` consumers keep
+their requirement until they migrate. These releases did not change runtime or
+kernel implementations. (The validation record for the forwarding work that
+accompanied these releases lives in git history before `c020a16a`, which
+removed `docs/plans/russhd-forwarding.md`.)
 
 ### Not yet published: moto-sys 0.4.1
 

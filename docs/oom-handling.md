@@ -1,10 +1,10 @@
 # Physical memory pressure and OOM handling
 
 The kernel decides from the live count of free physical pages whether an
-allocation proceeds, waits or fails. When free memory gets low, it kills
+allocation proceeds, waits, or fails. When free memory gets low, it kills
 unprotected processes, newest first, until enough memory comes back. There
 is no reservation or admission control. Per-process memory limits,
-filesystem capacities, capabilities and socket or channel limits are
+filesystem capacities, capabilities, and socket or channel limits are
 separate and unchanged.
 
 All sizes below are binary; a page is 4 KiB.
@@ -14,16 +14,16 @@ All sizes below are binary; a page is 4 KiB.
 A process is protected if any of these holds:
 
 - it has the System role;
-- it is sys-io;
-- its parent or grandparent is sys-io.
+- it is `sys-io`;
+- its parent or grandparent is `sys-io`.
 
 Everything else is unprotected. Protection is not inherited further: a
-great-grandchild of sys-io is unprotected unless it has the System role.
-Parentage is the actual one, also for a spawn that sys-io performs on
-another process's behalf. In the shipped image the protected set is sys-io,
-sys-init and strobe (System), and sys-tty, russhd and dns-resolver (Interactive).
-Every program a user starts is a great-grandchild of
-sys-io and can be killed.
+great-grandchild of `sys-io` is unprotected unless it has the System role.
+Parentage is the actual one, also for a spawn that `sys-io` performs on
+another process's behalf. In the shipped image the protected set is
+`sys-io`, `sys-init`, and `strobe` (System), and `sys-tty`, `russhd`, and
+`dns-resolver` (Interactive). Every program a user starts is a
+great-grandchild of `sys-io` and can be killed.
 
 Protected processes are never chosen as OOM victims and allocate under the
 smaller System floor below. Protection changes neither roles nor
@@ -39,19 +39,18 @@ change to that abort policy is recorded in
 
 Every physical allocation is charged to the address space that receives the
 memory, including mappings made by another process, both stacks, page
-tables and memory-manager metadata. The recipient decides the class:
+tables, and memory-manager metadata. The recipient decides the class:
 
-| Recipient                          | Class  | Must leave free     | Blocked                      |
-|------------------------------------|--------|---------------------|------------------------------|
-| Unprotected process, or an address | User   | 512 pages (2 MiB)   | While killing or latched     |
-| space with no process yet          |        |                     |                              |
-| Protected process                  | System | 128 pages (512 KiB) | When the System block is set |
-| Kernel                             | Kernel | Nothing             | Never                        |
+| Recipient                              | Class  | Must leave free     | Blocked                  |
+|----------------------------------------|--------|---------------------|--------------------------|
+| Unprotected process or unclaimed space | User   | 512 pages (2 MiB)   | While killing or latched |
+| Protected process                      | System | 128 pages (512 KiB) | When System block is set |
+| Kernel                                 | Kernel | Nothing             | Never                    |
 
-The class is fixed when a process claims its address space. An address
-space without a process is User, so sys-io sets up every new executable
+The class is fixed when a process claims its address space. An address space
+without a process yet is User, so `sys-io` sets up every new executable
 image under the User floor, protected or not. Once the process exists its
-own class applies, also to the executable pages sys-io fills later.
+own class applies, also to the executable pages `sys-io` fills later.
 
 Two more limits matter:
 
@@ -65,8 +64,8 @@ Two more limits matter:
 
 ## How OOM killing works
 
-The allocator keeps the used-page count, the state (Idle, Killing or
-Latched), the System block and a generation counter in one atomic word, so
+The allocator keeps the used-page count, the state (Idle, Killing, or
+Latched), the System block, and a generation counter in one atomic word, so
 each charge checks the rules and updates the count in one compare-and-swap.
 The counter advances whenever killing starts or ends, so a waiter can tell
 whether the killing it waited for is over.
@@ -80,28 +79,29 @@ whether the killing it waited for is over.
 2. **Choose a victim.** A scheduler job picks the newest unprotected None
    process by kernel PID; when none is left, the newest unprotected
    Interactive process. Processes created but not yet started count.
-   Processes paused by a debugger are skipped. Processes already exiting,
-   or left without threads, count as memory about to come back.
+   Processes paused by a debugger are skipped. Processes already exiting, or
+   left without threads, count as memory about to come back.
 3. **Kill it.** The victim is killed through the normal kill path and its
-   memory returns when its exit completes ([kernel-mm.md](kernel-mm.md),
-   "Release at process exit"). A kill whose victim has a debugger-paused
-   thread still completes. One victim at a time: the next choice waits for
-   the previous victim's exit, even across recovery.
+   memory returns when its exit completes
+   ([kernel-mm.md](kernel-mm.md#release-at-process-exit)). A kill whose
+   victim has a debugger-paused thread still completes. One victim at a
+   time: the next choice waits for the previous victim's exit, even across
+   recovery.
 4. **Stop.** A release that reaches 768 pages ends killing: the state
-   returns to Idle, the System block clears and every blocked allocation
+   returns to Idle, the System block clears, and every blocked allocation
    retries. If nothing is left to kill with 512 to 767 pages free, killing
    ends in Latched: System allocations that fit proceed, User allocations
    fail, and a later charge below 512 starts killing again. If nothing is
    left to kill below 512 pages, the kernel prints every remaining process
    and aborts the guest.
 
-Floors and killing are armed just before sys-io starts. Before that every
+Floors and killing are armed just before `sys-io` starts. Before that every
 floor is zero and an allocation that cannot be satisfied fails with
 `E_OUT_OF_MEMORY`; the boot self-tests run in that state.
 
-Victims are ordered by kernel PID, a monotonic `u64` that never repeats.
-The public `i32` PID that userspace sees wraps to 4,096 and skips IDs still
-in use; the two are equal until the first wrap.
+Victims are ordered by kernel PID, a monotonic `u64` that never repeats. The
+public `i32` PID that userspace sees wraps to 4,096 and skips IDs still in
+use; the two are equal until the first wrap.
 
 ## What a process sees
 
@@ -111,21 +111,20 @@ in use; the two are equal until the first wrap.
   rollback returns `E_OUT_OF_MEMORY` at once. Large requests get no
   exemption from the floors.
 - A page fault on valid memory waits for memory and retries; it never
-  returns an error. In Latched, faults in unprotected processes keep
-  waiting until free memory recovers to 768 pages. Invalid faults stay
-  fatal.
-- An executable page that sys-io fills into a protected process retries
+  returns an error. In Latched, faults in unprotected processes keep waiting
+  until free memory recovers to 768 pages. Invalid faults stay fatal.
+- An executable page that `sys-io` fills into a protected process retries
   physical shortages until they clear; it never becomes a fatal pager error.
   A fill into an unprotected process that still fails after killing ends is
-  a fatal page fault for that process. When sys-io itself cannot allocate
+  a fatal page fault for that process. When `sys-io` itself cannot allocate
   the buffer for a one-page fill, it yields and retries later instead of
   failing the page.
-- A victim is terminated like any killed process; its parent sees the
-  killed status.
+- A victim is terminated like any killed process; its parent sees the killed
+  status.
 - Below 4 MiB free, spawns fail with `E_OUT_OF_MEMORY` and memfs mutations
   with `StorageFull`.
 - Error codes are unchanged: `E_OUT_OF_MEMORY` for an unsatisfied
-  allocation, quota or address-space limit, `E_INVALID_ARGUMENT` for bad
+  allocation, quota, or address-space limit, `E_INVALID_ARGUMENT` for bad
   arguments, `E_NOT_ALLOWED` for a missing capability, `E_ALREADY_IN_USE`
   for a second process on one address space. Kernel-heap exhaustion stays
   fatal.
@@ -150,7 +149,7 @@ OOM: no victims, stopping below 768 pages (600 free)
 
 Before an abort it prints `OOM: remaining processes, N free physical pages`,
 one `OOM: 'name' pid=.. kernel_pid=.. user_bytes=.. kernel_bytes=..` line
-per process (tracked virtual memory, not resident usage) and panics with
+per process (tracked virtual memory, not resident usage), and panics with
 `OOM: no eligible victims or pending reclamation below 512 free pages`.
 
 | Metric                    | Meaning                                     |
@@ -168,26 +167,33 @@ values. `fs.memory_refused` counts memfs refusals.
 Under `src/sys/kernel/src`: `mm/phys_blocks/policy.rs` holds the atomic word
 with its floors and transitions, `mm/allocation.rs` the refusal receipts and
 retry decisions, `uspace/oom.rs` and `uspace/oom/wait.rs` the scheduler
-jobs, victim choice and wait queues, and `init.rs` the arming point. sys-io's
-fill-buffer retry is in `src/sys/sys-io/src/runtime/fs/spawn/pager.rs`. The
-memory manager itself is described in [kernel-mm.md](kernel-mm.md).
+jobs, victim choice, and wait queues, and `init.rs` the arming point.
+`sys-io`'s fill-buffer retry is in
+`src/sys/sys-io/src/runtime/fs/spawn/pager.rs`. The memory manager itself is
+described in [kernel-mm.md](kernel-mm.md).
 
 ## Tests
 
-Every test runs inside Motor OS from `src/tests/full-test.sh`. Debug kernels
-run boot self-tests for the floors and transitions, the wait queues, victim
-cleanup, pager retry, class propagation and unarmed exhaustion. systest
-covers the error codes, release at exit, killing debugger-paused threads and
-memfs refusals. Pressure itself is exercised from the System console of
-`cross-test.sh` by `systest system-oom-tests`: spawn refusal, victim
-order, repeated recovery, a paused victim, Latched refusals and System
-progress, fault and syscall waits and their cancellation. `full-test.sh`
-also runs the cross runner's abort phase, which drains a separate disposable
-guest below 512 pages and requires the exact report and panic above.
+Every test runs inside Motor OS. Debug kernels (booted via
+`src/tests/full-test.sh --all-debug`) run boot self-tests for the floors and
+transitions, wait queues, victim cleanup, pager retry, class propagation,
+and unarmed exhaustion. `systest` covers the error codes, release at exit,
+killing debugger-paused threads, and memfs refusals. Pressure itself is
+exercised from the System console of `cross-test.sh` by
+`systest system-oom-tests`: spawn refusal, victim order, repeated recovery,
+a paused victim, Latched refusals and System progress, and fault and syscall
+waits with cancellation. Both `core-test.sh` and `full-test.sh` also run the
+cross runner's abort phase, which drains a separate disposable guest below
+512 pages and requires the exact report and panic above.
 
-Changes here are gated like other core work: `full-test.sh` three times in
-debug and three in release, including at least one `--cpus 1` run per
-build. The full gate includes native tests in both Motor roles.
+Per `AGENTS.md`, the core OS patch gate is `src/tests/core-test.sh` (three
+debug and three release runs), which includes the `src/sys` crate tests,
+`systest`, `cross_system_console` (`system-oom-tests`), and the OOM abort
+phase. For OOM changes, also verify single-CPU runs (e.g.,
+`MOTO_SMP=1 src/tests/core-test.sh` or `src/tests/full-test.sh --cpus 1`)
+and debug-kernel boot self-tests (`src/tests/full-test.sh --all-debug`).
+`src/tests/full-test.sh` adds the remaining userspace checks and native
+tests in both Motor roles.
 
 ### Reproducing the abort by hand
 
@@ -211,9 +217,9 @@ scp -F /dev/null -P 2222 -i /tmp/motor-oom-test.key -o IdentitiesOnly=yes \
   build/bin/release/systest motor@192.168.4.2:/none/tmp/oom-abort
 ```
 
-Verify the SSH host key as for an ordinary login. In the guest's System serial
-console run `chmod r-xr-xr-x /none/tmp/oom-abort`
-and then `/none/tmp/oom-abort system-oom-abort`. Expect the protected-process
+Verify the SSH host key as for an ordinary login. In the guest's System
+serial console run `chmod r-xr-xr-x /none/tmp/oom-abort` and then
+`/none/tmp/oom-abort system-oom-abort`. Expect the protected-process
 inventory, `oom-abort: READY`, the kernel's report and panic, and the VM
 exiting. The helper keeps its memory until the guest dies, so use only a
 disposable guest.

@@ -176,7 +176,7 @@ fn resolve_remote_commit(
         client.clone(),
         trust.clone(),
         staging.join("http"),
-        max_response_bytes,
+        Arc::new(std::sync::atomic::AtomicU64::new(max_response_bytes)),
         verbose,
     )
     .map_err(|error| Error::failure(format!("failed to start Git refresh transport: {error}")))?;

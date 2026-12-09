@@ -5,6 +5,7 @@ mod direct;
 mod http;
 mod materialize;
 mod refresh;
+mod submodule;
 
 pub(crate) use direct::{DirectCatalog, load_locked_sources, materialize_locked_sources};
 pub(crate) use refresh::{PatchRefresh, resolve_patch_refreshes};

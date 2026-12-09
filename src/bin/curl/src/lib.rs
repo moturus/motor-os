@@ -42,15 +42,6 @@ pub fn verbose(level: u8, message: &str) {
     }
 }
 
-#[cfg(target_os = "motor")]
-fn motor_getrandom(destination: &mut [u8]) -> Result<(), getrandom::Error> {
-    moto_rt::fill_random_bytes(destination);
-    Ok(())
-}
-
-#[cfg(target_os = "motor")]
-getrandom::register_custom_getrandom!(motor_getrandom);
-
 pub fn help() -> &'static str {
     "Usage: curl [OPTIONS] --url <HTTP(S)-URL>\n\
 \n\

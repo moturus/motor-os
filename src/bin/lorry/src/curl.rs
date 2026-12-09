@@ -1050,7 +1050,7 @@ fn nonce() -> Result<String> {
 
 #[cfg(target_os = "motor")]
 fn fill_random(bytes: &mut [u8]) -> Result<()> {
-    moto_rt::fill_random_bytes(bytes);
+    moto_sdk::rt::fill_random_bytes(bytes);
     Ok(())
 }
 

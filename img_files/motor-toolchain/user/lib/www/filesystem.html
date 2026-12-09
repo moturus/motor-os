@@ -401,7 +401,7 @@ a.card h3 { color: var(--accent); }
 filesystem served by sys-io, with three-role permissions on every entry, advisory locks,
 and no notion of users, links, or numeric Unix modes.</p>
 
-<h2>Motor OS filesystem</h2>
+<h2 id="motor-fs">Motor OS filesystem</h2>
 <ul>
   <li><strong>Journaling.</strong> Writes are batched into transactions, committed to an
   on-disk redo log, and then checkpointed into the main block area. The design assumes
@@ -433,9 +433,17 @@ with the permission model below showing through <code>Permissions</code>.</p>
 <p>sys-io mounts root from the first block device, then applies
 <code>/system/cfg/sys-fs.toml</code> in file order. The shipped file mounts memfs, an
 in-memory filesystem, over <code>/system/tmp</code>, <code>/user/tmp</code>, and
-<code>/none/tmp</code>, so every role's scratch directory is empty after each boot. Memfs
-capacity defaults to guest RAM less 16 MiB (at least 8 MiB), and writes return
-<code>StorageFull</code> when free memory runs low.</p>
+<code>/none/tmp</code>, so every role's scratch directory is empty after each boot;
+sys-io then publishes its DHCP snapshot under <code>/system/tmp</code>. Each mount root
+inherits its directory's image mode, and only System may change a mounted root's mode.
+Tests or data that need persistent Motor FS storage use <code>/user/test-tmp</code> or
+another disk-backed path instead.</p>
+<p>Memfs charges live data and metadata against each mount's configured capacity. With the
+default configuration, the cap is guest RAM rounded down to 16 MiB, minus 16 MiB, with an
+8 MiB minimum. Allocating requests return <code>StorageFull</code> below 4 MiB of actual
+free physical memory, after reclaiming unused cached blocks and checking again; reads,
+stat, list, sparse resize, and delete remain allowed. A large explicit capacity does not
+reserve RAM, and sparse logical length and holes do not consume data storage.</p>
 <p>Existing Motor OS filesystems on other MBR slots or virtio-block devices can be mounted
 at boot too:</p>
 <pre><code>[[mount]]
@@ -449,41 +457,51 @@ partition = 2         # MBR slot 1-4; omit for a disk holding one bare Motor OS 
 mount time. On the host, <code>imager mkfs</code> creates a bare filesystem image, and
 <code>imager mkdir</code> and <code>put</code> add a mount target and configuration to an image
 (see <a href="imager.html#create-a-data-filesystem">Imager</a>). A later mount may sit inside an earlier one, and mounted filesystems keep
-their stored permissions. Additional mounts share a cache budget equal to root's unless
-<code>cache_mb</code> sets one. sys-io reports a failed mount entry on the serial console
-and continues with the next entry. Any other error in the file, including TOML that does not
-parse, stops the boot, and so does a read-only root left without its writable
-<code>/system/logs</code> mount. GPT, hotplug, and mounting or unmounting at run time are not
-supported.</p>
-<p>With <code>read_only = true</code>, every modifying request on that mount fails with
-<code>PermissionDenied</code> for every role, System included; reads, execution, locks,
-and copies out still work. A <code>[root]</code> table with <code>read_only = true</code>
-makes root read-only; it requires a writable mount at <code>/system/logs</code>, where
-strobe rotates logs against that mount's capacity, and networking needs the writable
-<code>/system/tmp</code>. Opening a mount may first replay its journal; on a disk the VMM
-attaches read-only, the journal must be clean and the mount configured read-only. The
-launchers attach such disks with <code>--root-read-only</code> and
-<code>--extra-disk-ro</code> (see <a href="running.html">Running</a>).</p>
+their stored permissions. Additional Motor FS mounts share a cache budget equal to root's
+equally in whole 4 KiB blocks; a positive integer <code>cache_mb</code> overrides only that
+mount's share (at least 1 MiB) and may exceed the default budget. sys-io reports a failed
+mount entry on the serial console and continues with the next entry. Any other error in the
+file, including TOML that does not parse, stops the boot, and so does a read-only root left
+without its writable <code>/system/logs</code> mount. GPT, hotplug, and mounting or
+unmounting at run time are not supported.</p>
+<p>With <code>read_only = true</code>, every modifying request on that mount (including
+permission changes and either side of a rename) fails with <code>PermissionDenied</code>
+(<code>NotAllowed</code> natively) for every role, System included; reads, listing,
+execution, locks, and copies out still work. A <code>[root]</code> table with
+<code>read_only = true</code> makes root read-only; it requires a writable mount at
+<code>/system/logs</code>, where strobe rotates logs against that mount's capacity, and
+networking needs the writable <code>/system/tmp</code> for <code>sys-io/dhcp.toml</code>.
+On a read-only root, writes such as SSH key generation and editor configuration fail unless
+their destinations have writable mounts; DNS reads <code>sys-net.toml</code> and the DHCP
+snapshot without writing under <code>/system/cfg/libc</code>, so that directory may live on
+a read-only root. Opening a mount may first replay its journal on writable backing; on a
+disk the VMM attaches read-only, the journal must be clean and the mount configured
+read-only, and it never receives recovery writes. The launchers attach such disks with
+<code>--root-read-only</code> and <code>--extra-disk-ro</code> (see
+<a href="running.html">Running</a>).</p>
 <p>Copies between mounts work; renames between them fail with
 <code>CrossesDevices</code> (<code>EXDEV</code> in C), so <code>mv</code> across mounts
-fails too: copy, then delete. A mount root cannot be moved, deleted, or replaced.
-<code>findmnt</code> (or <code>df</code>) lists the mounts with their source
-(<code>virtio1p2</code>, <code>virtio1</code>, or <code>-</code> for memfs), state
+fails too: copy, then delete. A mount root cannot be moved, deleted, or replaced;
+<code>remove_dir_all("/none/tmp")</code> can empty the mount before failing to remove its
+root, so prefer a private subtree for temporary work. The native
+<code>FsClient::mounts()</code> API lists all mounts, configured paths, capacities, and
+sampled usage for every role. <code>findmnt</code> (or <code>df</code>) lists each mount's
+source (<code>virtio1p2</code>, <code>virtio1</code>, or <code>-</code> for memfs), state
 (<code>rw</code>, <code>ro</code>, or <code>quarantined</code>), and sampled usage. The
 <code>fs.capacity_bytes</code> and <code>fs.available_bytes</code> metrics cover root
-only.</p>
+only; memfs usage appears in the mount listing and the <code>fs.memfs.*</code> totals.</p>
 
-<h2>Image layout</h2>
+<h2 id="image-layout">Image layout</h2>
 <div class="table-wrap">
 <table>
   <tr><th>Directory</th><th>Purpose</th></tr>
   <tr><td><code>/system/services</code></td><td>sys-init, sys-tty, strobe, russhd, dns-resolver.</td></tr>
-  <tr><td><code>/system/cfg</code></td><td>Configuration: <code>sys-init.cfg</code>, <code>sys-net.toml</code>, <code>libc/</code> (hosts and other libc settings), <code>ssl/</code>.</td></tr>
+  <tr><td><code>/system/cfg</code></td><td>Configuration: <code>sys-init.cfg</code>, <code>sys-fs.toml</code>, <code>sys-net.toml</code>, <code>sys-tty.cfg</code>, <code>libc/</code> (hosts and other libc settings), <code>ssl/</code>.</td></tr>
   <tr><td><code>/system/logs</code></td><td>Service logs written by strobe. Interactive may read them; None cannot enter the directory.</td></tr>
   <tr><td><code>/system/tmp</code></td><td>System scratch. Interactive may traverse the directory and read sys-io's DHCP snapshot; None has no access.</td></tr>
-  <tr><td><code>/user/bin</code></td><td>User commands, including rush, sysbox and its wrappers, ripgrep, curl, red, rmux, kibim, httpd, and httpd-axum. Development commands live in <code>dev/</code>. Interactive may replace commands here.</td></tr>
-  <tr><td><code>/user/lib</code>, <code>/user/dev/lorry</code></td><td>Development-tool data and Lorry's Interactive repository and cache. None may read them.</td></tr>
-  <tr><td><code>/user/cfg</code></td><td>Interactive configuration, including <code>profile</code> and <code>sshd.toml</code>. None may traverse this directory and read explicitly shared configuration; private credentials remain closed.</td></tr>
+  <tr><td><code>/user/bin</code></td><td>User commands, including rush, sysbox and its wrappers, ripgrep, tar, zstd, curl, ssh, wg, installer, tree, red, rmux, kibim, httpd, and httpd-axum. Shipped images contain no <code>dev/</code> directory; the native toolchain installer adds development commands in <code>/user/bin/dev/</code>. Interactive may replace commands here.</td></tr>
+  <tr><td><code>/user/lib</code>, <code>/user/dev/lorry</code></td><td>Installed development-tool data (from the native toolchain archive) and Lorry's Interactive repository and cache. None may read them.</td></tr>
+  <tr><td><code>/user/cfg</code></td><td>Interactive configuration, including <code>profile</code>, <code>rush.toml</code>, and <code>sshd.toml</code>. None may traverse this directory and read explicitly shared configuration; private credentials remain closed.</td></tr>
   <tr><td><code>/user/tmp</code></td><td>Interactive scratch, closed to None.</td></tr>
   <tr><td><code>/none</code></td><td>The None role's home: <code>cfg</code> for configuration, <code>tmp</code> for scratch, and <code>dev</code> for sources and Lorry's None state. None may write anywhere under it.</td></tr>
 </table>
@@ -499,7 +517,8 @@ nothing. Each triplet is one of <code>rwx</code>, <code>rw-</code>, <code>r-x</c
   <li>On a directory, <code>x</code> controls listing, traversal, and lookup, and
   <code>w</code> controls creating, deleting, renaming, and changing the permissions
   of children. A non-writable file can therefore still be replaced when its parent
-  directory is writable.</li>
+  directory is writable, unless an <a href="#executable-files-in-use">executable lock</a>
+  applies.</li>
   <li>On a file, <code>x</code> is a hint enforced by the program loader, which refuses
   to run a file the caller's role cannot execute. It is enforced cooperatively: a process
   with <code>CAP_SPAWN</code> could build a child by hand from a readable file. The
@@ -527,20 +546,25 @@ for secrets and shared runtime-directory traversal. Smaller images omit trees; t
   <tr><td><code>/system/logs</code></td><td><code>rwxr-x---</code></td><td><code>rw-r-----</code></td><td><code>r-xr-----</code></td><td><code>r-xr-----</code></td></tr>
   <tr><td><code>/system/tmp</code></td><td><code>rwx------</code></td><td><code>rw-------</code></td><td><code>rwx------</code></td><td><code>r-x------</code></td></tr>
   <tr><td><code>/user/tmp</code></td><td><code>rwxrwx---</code></td><td><code>rw-rw----</code></td><td><code>rwxrwx---</code></td><td><code>r-xr-x---</code></td></tr>
-  <tr><td><code>/none/cfg</code>, <code>/none/tmp</code>, <code>/none/dev</code></td><td><code>rwxrwxrwx</code></td><td><code>rw-rw-rw-</code></td><td><code>rwxrwxrwx</code></td><td><code>r-xr-xr-x</code></td></tr>
-  <tr><td><code>/none</code></td><td><code>rwxrwxr-x</code></td><td><code>rw-rw-r--</code></td><td><code>rwxrwxr-x</code></td><td><code>r-xr-xr-x</code></td></tr>
+  <tr><td><code>/none</code></td><td><code>rwxrwxrwx</code></td><td><code>rw-rw-rw-</code></td><td><code>rwxrwxrwx</code></td><td><code>r-xr-xr-x</code></td></tr>
   <tr><td><code>/user</code>, <code>/user/bin</code>, <code>/user/dev/lorry</code></td><td><code>rwxrwxr-x</code></td><td><code>rw-rw-r--</code></td><td><code>rwxrwxr-x</code></td><td><code>r-xr-xr-x</code></td></tr>
-  <tr><td>Private descendants of <code>/user/cfg</code></td><td><code>rwxrwx---</code></td><td><code>rw-rw----</code></td><td><code>rwxrwx---</code></td><td><code>r-xr-x---</code></td></tr>
+  <tr><td><code>/user/cfg</code> descendants (default)</td><td><code>rwxrwx---</code></td><td><code>rw-rw----</code></td><td><code>rwxrwx---</code></td><td><code>r-xr-x---</code></td></tr>
+  <tr><td><code>/user/cfg/cargo</code></td><td><code>rwxrwxr-x</code></td><td><code>rw-rw----</code></td><td><code>rwxrwx---</code></td><td><code>r-xr-x---</code></td></tr>
+  <tr><td><code>/user/cfg/lorry.toml</code>, <code>rmux.toml</code>, <code>helix</code>, <code>cargo/config.toml</code></td><td><code>rwxrwxr-x</code></td><td><code>rwxrw-r--</code></td><td><code>rwxrwxr-x</code></td><td><code>r-xr-xr-x</code></td></tr>
 </table>
 </div>
 <p>An exact-entry rule gives the <code>/system/tmp</code> directory
 <code>rwxr-x---</code>, without changing the private modes of its scratch files.
 sys-io creates its subdirectory with that same mode and publishes
 <code>sys-io/dhcp.toml</code> as <code>rw-r-----</code>.</p>
-<p><code>/user/cfg</code> itself is <code>rwxrwxr-x</code>. None may read
-<code>profile</code>, <code>rush.toml</code>, <code>rmux.toml</code>,
-<code>lorry.toml</code>, <code>cargo/config.toml</code>, and the Helix configuration, whose data mode is
-<code>rwxrw-r--</code>. Private siblings retain their closed modes.</p>
+<p><code>/user/cfg</code> itself has an exact-entry mode of <code>rwxrwxr-x</code>.
+None may read <code>profile</code>, <code>rush.toml</code> (exact entries),
+<code>rmux.toml</code>, <code>lorry.toml</code>, <code>cargo/config.toml</code>, and the
+Helix configuration, whose data mode is <code>rwxrw-r--</code>. The
+<code>/user/cfg/cargo</code> directory grants None traversal (<code>rwxrwxr-x</code>) to
+reach <code>config.toml</code> while default files there (such as credentials) stay
+private (<code>rw-rw----</code>). Private siblings under <code>/user/cfg</code> retain
+their closed modes.</p>
 <p><code>/user/cfg/sshd.toml</code> is <code>rwxrw----</code>, allowing Interactive
 to edit its settings and host key. The TLS key <code>/system/cfg/ssl/ssl-key.pem</code>
 is <code>rw-r-----</code>. Both are invisible to None.
@@ -548,18 +572,24 @@ is <code>rw-r-----</code>. Both are invisible to None.
 are <code>rwxrw----</code>, the mode SFTP gives a new file, so that shipped and installed
 credentials match. With the initial modes, Interactive cannot create a new top-level directory or
 replace <code>/system</code>; it can install a newer toolchain under <code>/user/bin/dev</code>
-and <code>/user/lib</code>; only System can create or rotate files in <code>/system/logs</code>.</p>
+and <code>/user/lib</code>; only System can create or rotate files in <code>/system/logs</code>
+(and an image containing a script or ELF under <code>/system/logs</code> is rejected).</p>
 <p>The <a href="imager.html">imager</a> classifies each source file by its host execute bit (a host-executable file
 must be a <code>#!</code> script or an ELF executable, anything else is rejected), resolves
 every mode before it creates the image, rejects None write access anywhere under
 <code>/system</code> or <code>/user</code>, and creates non-writable files through a
 staging step so that a shipped ELF is never writable and executable at the same time
-during image construction,
-even during image construction. An image description that does not name a policy does
+during image construction. An image description that does not name a policy does
 not parse.</p>
 
 <h3>Files created at run time</h3>
 <ul>
+  <li>Each role has its own temporary directory: <code>/system/tmp</code>,
+  <code>/user/tmp</code>, and <code>/none/tmp</code>. When <code>rt.vdso</code> starts a
+  process without <code>TMPDIR</code>, the child gets its role's directory. A
+  <code>TMPDIR</code> set by the parent is kept even for a lower-role child; however,
+  because std passes the merged environment, a value equal to the parent's own counts as
+  inherited and a lower-role child gets its own directory instead.</li>
   <li>A new regular file starts <code>rw-</code> for its creator's role, <code>rwx</code>
   for higher roles, and <code>r--</code> for lower roles. A new directory starts
   <code>rwx</code> for the creator and higher roles and <code>r-x</code> for lower
@@ -572,11 +602,16 @@ not parse.</p>
   executable. Exact-permissions creation is also available.</li>
   <li>Every runtime permission change, including narrowing or an unchanged mode,
   requires the calling role's <code>w</code> on the entry's current parent and
-  <code>CAP_FS_WRITE</code>. Only System may change <code>/</code>. Entry-ID changes
-  need parent <code>w</code> but not <code>x</code>; pathname lookup still needs
-  <code>x</code>. A file's own <code>w</code> still permits editing its contents
-  under a protected parent: a file Interactive may write, in a directory whose
+  <code>CAP_FS_WRITE</code>. Only System may change <code>/</code> or a mounted root.
+  Entry-ID changes need parent <code>w</code> but not <code>x</code>; pathname lookup
+  still needs <code>x</code>. A file's own <code>w</code> still permits editing its
+  contents under a protected parent: a file Interactive may write, in a directory whose
   <code>w</code> it has dropped, can be edited but not chmodded.</li>
+  <li>Calling <code>create_dir_all</code> on an existing directory first asks the
+  filesystem to create it, which checks write access on its parent before detecting the
+  existing child. Tools whose target directory may be writable beneath a non-writable
+  parent check whether the directory exists before calling
+  <code>create_dir_all</code>.</li>
   <li>An SFTP upload onto an existing file replaces its contents in place and keeps
   its installed mode: OPEN's mode is a creation hint. An upload whose mode excludes
   a lower role that can currently read the file first takes that role's access
@@ -593,12 +628,14 @@ not parse.</p>
   <strong><code>r-x</code> is not a permanent seal:</strong> System can make a shipped
   ELF writable, and a lower role can make an <code>r-x</code> directory writable when
   its higher-role ceiling is <code>rwx</code> and its parent grants <code>w</code>.
-  None cannot chmod <code>/user/tmp</code> itself, but can chmod entries inside it.</li>
+  For example, None cannot chmod <code>/none</code> itself (its parent <code>/</code> is
+  <code>rwxr-xr-x</code>), but can chmod entries inside <code>/none</code> (other than
+  mounted roots) when their own modes allow the change.</li>
   <li>A role at <code>r--</code> or <code>---</code> still cannot widen itself. The std
   readonly round-trip (<code>rw-</code> &rarr; <code>r--</code> &rarr; <code>rw-</code>)
   therefore fails on its second step. Replacing such a file requires reading it,
-  writing a new file, and renaming it into place under a writable parent.
-  <code>std::fs::copy</code> means contents plus mode: the destination takes the
+  writing a new file, and renaming it into place under a writable parent.</li>
+  <li><code>std::fs::copy</code> transfers contents plus mode: the destination takes the
   source's permissions, so a copy needs the caller's <code>w</code> on the
   destination's parent even when the destination file is writable and already has
   that mode. Where the parent denies it, or the mode would exceed a higher role's
@@ -612,11 +649,23 @@ not parse.</p>
   <a href="commands.html">Commands</a>), not atomically.</li>
 </ul>
 
+<h3 id="executable-files-in-use">Executable files in use</h3>
+<p>Motor OS locks an executable while loading it and while any process uses it for demand
+paging. Writes, truncation, deletion, renaming, replacement by renaming another file onto
+it, permission changes (<code>chmod</code>), and <code>copy_file_range</code> into it fail
+with <code>E_NOT_ALLOWED</code>, even when file and directory permissions would otherwise
+allow the operation.</p>
+<p>The lock lasts until the last process using those mappings exits or is killed, and no
+longer blocks file operations once that exit is visible. A daemon can therefore keep its
+executable locked for its whole lifetime. Files smaller than 1 MiB are loaded completely
+during spawn and keep no executable lock after the child is created; the same holds for
+any larger image that the loader loads completely.</p>
+
 <p>For offline changes, see <a href="imager.html#change-guest-permissions">imager chmod</a>
 and <a href="imager.html#resize-the-data-partition">imager resize</a>. These host commands
 edit an image's permissions or copy it into an image with a different data-partition size.</p>
 
-<h2>Locks</h2>
+<h2 id="locks">Locks</h2>
 <p>Advisory file locks (<code>std::fs::File::lock</code>, <code>lock_shared</code>,
 <code>try_lock</code>, <code>unlock</code>) are served by a lock manager in sys-io,
 keyed by connection, with at most 64 queued waiters per connection. A lock is released

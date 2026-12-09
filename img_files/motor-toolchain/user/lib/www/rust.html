@@ -423,9 +423,18 @@ repository's <code>rust-toolchain.toml</code> selects the Motor OS toolchain (co
 into a project that lives elsewhere):</p>
 <pre><code>cargo build --release --target x86_64-unknown-motor</code></pre>
 <p>The binary goes into the VM with <code>scp</code> (see
-<a href="hello.html">Hello Motor OS</a>). On the development environment the same program can be
-built natively with <code>rustc</code> or with <a href="lorry.html">Lorry</a> (see
-<a href="hello-native.html">Hello Motor OS, natively</a>).</p>
+<a href="hello.html">Hello Motor OS</a>). Natively on Motor OS (with the
+<a href="toolchain.html#install-native">native toolchain</a> installed), the same program
+can be built with <code>rustc</code> or with <a href="lorry.html">Lorry</a> (see
+<a href="hello-native.html">Hello Motor OS, natively</a>). The native toolchain also provides
+<code>rustfmt</code>, <code>clippy-driver</code> (used by <code>lorry clippy</code>), and
+<code>rust-analyzer</code> with matching <code>rust-src</code> (see
+<a href="https://github.com/moturus/motor-os/blob/main/docs/build-rustc.md"><code>docs/build-rustc.md</code></a>).</p>
+<p>To opt out of unwinding, set <code>panic = "abort"</code> in a Cargo profile or pass
+<code>-C panic=abort</code> to <code>rustc</code>. Pure-Rust links stay independent of
+mlibc; a Rust program that intentionally links C opts into the C runtime with
+<code>-C link-self-contained=no -C default-linker-libraries=yes</code> (and adds
+<code>-C link-arg=-lc++</code> when linking C++).</p>
 
 <h2>What std supports</h2>
 <div class="table-wrap">
@@ -437,7 +446,7 @@ built natively with <code>rustc</code> or with <a href="lorry.html">Lorry</a> (s
   <tr><td><code>std::process</code></td><td><code>Command</code> with arguments, environment, and stdio piping; kill, wait, and try_wait; exit codes. No <code>fork</code>, no signals, no process groups.</td></tr>
   <tr><td><code>std::io</code></td><td>Stdio, pipes, <code>IsTerminal</code>; see <a href="terminals.html">Terminals</a> for what a terminal is.</td></tr>
   <tr><td><code>std::env</code>, <code>time</code>, <code>alloc</code></td><td>Arguments, environment, current directory, <code>current_exe</code>; system and monotonic time; the frusa allocator.</td></tr>
-  <tr><td><code>std::os::unix</code></td><td>Not available. Motor OS-specific extensions come from <code>moto-rt</code> and <code>moto-sys</code>.</td></tr>
+  <tr><td><code>std::os::unix</code></td><td>Not available. Motor OS-specific extensions come from <code>std::os::motor</code> (behind <code>#![feature(motor_ext)]</code>), <code>moto-rt</code>, <code>moto-sys</code>, and <code>moto-sdk</code>.</td></tr>
 </table>
 </div>
 
@@ -447,8 +456,8 @@ built natively with <code>rustc</code> or with <a href="lorry.html">Lorry</a> (s
   readiness interface. The runtime, async TCP and UDP, async child processes, and async
   stdio work; not every Tokio feature is ported.</li>
   <li><strong>hyper, axum, tower-http</strong>: httpd-axum serves this site with them.</li>
-  <li><strong>rustls with ring</strong>: TLS on both the client (curl, Gears) and server
-  (httpd, httpd-axum) side.</li>
+  <li><strong>rustls</strong> provides TLS. Curl uses the AWS-LC provider.
+  Gears, httpd, and httpd-axum use ring.</li>
   <li><strong>russh</strong> and russh-sftp: the SSH server and clients. The russh fork
   supports application-controlled receive windows on both the client and server,
   including cancellation-safe credit handoff for outgoing forwarding channels.</li>
@@ -460,8 +469,9 @@ built natively with <code>rustc</code> or with <a href="lorry.html">Lorry</a> (s
   <li><strong>ripgrep</strong>: a fork that ships as <code>rg</code>.</li>
 </ul>
 <p>The forks are ordinary Git dependencies, added to a program's <code>Cargo.toml</code>
-under <code>[patch.crates-io]</code> (or as a direct dependency, for russh and ctrlc), as
-the in-tree programs do:</p>
+under <code>[patch.crates-io]</code> (or as a direct dependency, as <code>russhd</code> does
+for <code>russh</code>; no in-tree crate depends on <code>ctrlc</code> directly, though the
+fork is available for external programs):</p>
 <div class="table-wrap">
 <table>
   <tr><th>Crate</th><th>Repository</th><th>Branch or tag</th></tr>
@@ -489,13 +499,17 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   <code>enable_ctrl_c_events()</code>. There is nothing to catch for termination; a killed
   process just stops.</li>
   <li><strong>No users.</strong> A process's authority is its capability word, and files
-  carry per-role permissions. A role can use <code>rw-</code> &rarr; <code>r-x</code>
-  &rarr; <code>rwx</code> when its higher-role ceiling allows it, but cannot widen
-  itself from <code>r--</code> or <code>---</code>. See
-  <a href="filesystem.html">Filesystem</a> for the transition and replacement rules. <code>~</code> is
-  not a home directory in the Unix sense; per-program configuration goes under
-  <code>/user/cfg</code>, and temporary files under <code>/user/tmp</code>
-  (<code>TMPDIR</code>). The root directory initially denies Interactive write access.</li>
+  carry per-role permissions. Writing files also requires <code>CAP_FS_WRITE</code>,
+  networking requires <code>CAP_NET</code>, and host/guest vsock requires
+  <code>CAP_VSOCK</code> (see <a href="capabilities.html">Capabilities</a>). A role can use
+  <code>rw-</code> &rarr; <code>r-x</code> &rarr; <code>rwx</code> when its higher-role
+  ceiling allows it, but cannot widen itself from <code>r--</code> or <code>---</code>. See
+  <a href="filesystem.html">Filesystem</a> for the transition and replacement rules.
+  <code>~</code> is not a home directory in the Unix sense; per-program configuration goes
+  under <code>/user/cfg</code>, and temporary files under <code>TMPDIR</code>, which Motor OS
+  sets by role (<code>/user/tmp</code> for Interactive, <code>/none/tmp</code> for None,
+  <code>/system/tmp</code> for System). The root directory initially denies Interactive write
+  access.</li>
   <li><strong>No pty.</strong> A terminal is a pipe whose far end behaves like one.
   <code>IsTerminal</code> works; raw mode is a property of the provider, not of the
   descriptor, and the terminal size arrives in the byte stream. Use crossterm, or read
@@ -510,19 +524,23 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   See <a href="memory.html">Memory</a>.</li>
   <li><strong>Motor OS-specific APIs.</strong> <code>moto-rt</code> exposes the runtime
   (process capabilities and roles, the Ctrl+C handler, the terminal descriptor, file
-  permission updates); <code>moto-sys</code> exposes the syscalls and shared pages
-  (free physical memory, per-process statistics, peer capabilities on a connection);
-  <code>moto-sdk</code> holds the IPC, native I/O, logging, and metrics libraries, and
-  re-exports the other two as <code>moto_sdk::rt</code> and <code>moto_sdk::sys</code>.
-  All three are on crates.io. Services in the tree use them; ordinary programs rarely
-  need to.</li>
+  permission updates); <code>moto-sys</code> (<code>0.4</code>) exposes the syscalls and
+  shared pages (free physical memory, per-process statistics, peer capabilities on a
+  connection); <code>moto-sdk</code> (<code>0.2</code>) holds the IPC, native I/O, logging,
+  and metrics libraries, and re-exports the other two as <code>moto_sdk::rt</code> and
+  <code>moto_sdk::sys</code>. All three are on crates.io; SDK consumers should use the
+  <code>moto_sdk::rt</code> and <code>moto_sdk::sys</code> re-exports rather than mixing
+  separate direct dependencies (C/C++ programs use the separate <code>moto-rt-cabi</code>
+  shim in the mlibc fork). See
+  <a href="https://github.com/moturus/motor-os/blob/main/docs/crates.md"><code>docs/crates.md</code></a>
+  for module layout and dependency rules.</li>
 </ul>
 
 <h2>C and C++</h2>
 <p>Rust is the preferred language on Motor OS, but C and C++ are fully supported: a C
 library, mlibc, sits on a C ABI shim over the same runtime, libc++ sits on top of it, and
-Clang/LLVM targets Motor OS directly, on the development environment and as a cross-compiler on
-Linux. See <a href="c-cpp.html">C/C++ on Motor OS</a>.</p>
+Clang/LLVM targets Motor OS directly, natively on Motor OS (via the native toolchain archive)
+and as a cross-compiler on Linux. See <a href="c-cpp.html">C/C++ on Motor OS</a>.</p>
 <nav class="pager">
 <a class="pager-prev" href="toolchain.html"><span>Previous</span>Toolchains</a>
 <a class="pager-next" href="c-cpp.html"><span>Next</span>C/C++ on Motor OS</a>

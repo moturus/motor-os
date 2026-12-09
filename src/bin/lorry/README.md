@@ -27,12 +27,13 @@ local Cargo cache instead (see [Cargo's cache](#cargos-cache)).
 None of these operations invokes Cargo. Tests use Cargo only as a
 compatibility oracle.
 
-Motor development images install Lorry, curl, the native toolchain, supported
-first-party source snapshots, and configurations for Interactive and None.
-They preseed dependencies for the staged system-library workspace. For other projects, run
+The standard Motor OS image ships `curl` and the system CA bundle; installing
+the native toolchain archive adds Lorry, the native compilers, and default
+configurations for Interactive and None. Published images carry no staged
+source workspaces or preseeded dependencies. For each project, run
 `lorry fetch` for source navigation, or `lorry vendor` (or
-`lorry vendor --accept-all`) with network access once for each project; build,
-run, test, and review then consume the verified local state offline.
+`lorry vendor --accept-all`) with network access once; build, run, test, and
+review then consume the verified local state offline.
 
 ## Package requirements
 
@@ -682,8 +683,12 @@ verified snapshot below:
 .lorry/vendor/git/<cargo-source-sha256>/source
 ```
 
-Submodules and symbolic links are rejected. Offline graph commands verify the
-materialized source and provenance before use.
+Internal file and directory links are copied into the snapshot. Lorry fetches
+direct HTTPS submodules at the commit recorded in the parent tree. A
+package-owned submodule follows its locked package's include or exclude rules.
+Repositories with submodules add a digest of the locked package selection to
+the snapshot directory name. Offline commands verify the snapshot and its
+provenance before use.
 
 Every networked `lorry vendor` checks mutable Git-patch selectors: default
 HEAD, branches, tags, and named `rev` references. Full or abbreviated

@@ -8,6 +8,7 @@ case "$profile:$#" in
     *) echo "usage: $0 debug|release" >&2; exit 2 ;;
 esac
 source "$ROOT/src/build-scripts/toolchain-overlays.sh"
+source "$ROOT/src/build-scripts/toolchain-check-paths.sh"
 source "$ROOT/src/build-scripts/toolchain-version.sh"
 toolchain_root="${MOTOR_TOOLCHAIN_SOURCE:-$ROOT/../motor-os-toolchain}"
 name="$(motor_toolchain_version "$ROOT")"
@@ -36,6 +37,13 @@ if [ -d "$toolchain_root" ]; then
 fi
 toolchain_collect_overlays "$ROOT" "$ROOT/build/bin/$profile" \
     "$original/images" "$ROOT/build/bin/$profile/imager" "$work/current"
+# HTML documentation edits do not require repackaging or rebuilding the
+# toolchain archive; keep the release's docs when present.
+if [ -d "$original/images/motor/user/lib/www" ] &&
+    [ ! -L "$original/images/motor/user/lib/www" ]; then
+    rm -rf "$work/current/motor/user/lib/www"
+    cp -a "$original/images/motor/user/lib/www" "$work/current/motor/user/lib/"
+fi
 
 digest() { sha256sum | cut -d ' ' -f 1; }
 
@@ -95,14 +103,15 @@ update_archive() {
             package_record="$original/motor-inputs-v1"
             install -m 644 "$next_record" "$package_record"
         fi
-    elif [ "$output_sum" = "$release_sum" ]; then
-        return 0
     fi
+    toolchain_check_host_paths "$original" "$ROOT" "$toolchain_root"
+    if [ "$current" = "$published" ] && [ "$output_sum" = "$release_sum" ]; then return 0; fi
     # Older outputs have no input record. Compare the whole package so a stale
     # installer or release-supplied program also triggers an update.
     if [ -n "$output_sum" ] && [ "$output_sum" != "$release_sum" ]; then
         mkdir "$work/previous"
-        if tar -xf "$output/$archive" -C "$work/previous"; then
+        if tar -xf "$output/$archive" -C "$work/previous" &&
+            toolchain_check_host_paths "$work/previous" "$ROOT" "$toolchain_root"; then
             if [ "$current" != "$published" ]; then
                 # Only use an earlier build's input proofs for the same release.
                 # A replacement under the same name must stand on its own.
@@ -132,15 +141,14 @@ update_archive() {
         return 1
     fi
     mkdir "$work/updated"
-    toolchain_package "$work/updated" "$name" "$original/images" "" "$package_record"
+    MOTOR_OS_DIR="${MOTOR_OS_DIR:-$ROOT}" toolchain_package "$work/updated" "$name" "$original/images" "" "$package_record"
     mv -f "$work/updated/$archive" "$output/$archive"
 }
 
 current="$(tree_digest "$work/current" "${MOTOR_TOOLCHAIN_OVERLAYS[@]}")"
 published="$(tree_digest "$original/images" "${MOTOR_TOOLCHAIN_OVERLAYS[@]}")"
-# Tie the output checksum to both inputs so replacing a release under the
-# same name invalidates the record. Check older outputs by content.
-inputs="$release_sum $current"
+# Recheck the output when the release, payloads or path checker changes.
+inputs="$release_sum $current $(digest < "$ROOT/src/build-scripts/toolchain-check-paths.sh")"
 if [ "$current" != "$published" ] && [ -s "$next_record" ]; then
     inputs+=" $(digest < "$next_record")"
 fi

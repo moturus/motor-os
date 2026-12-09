@@ -860,7 +860,7 @@ fn sync_directory(path: &Path, sync_file: &File) -> Result<()> {
     use std::os::fd::AsRawFd;
 
     require_real_directory(path, "repository durability directory")?;
-    moto_rt::fs::flush(sync_file.as_raw_fd()).map_err(|error| {
+    moto_sdk::rt::fs::flush(sync_file.as_raw_fd()).map_err(|error| {
         Error::failure(format!(
             "failed to persist repository directory `{}`: {error}",
             path.display()

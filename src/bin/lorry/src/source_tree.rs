@@ -635,7 +635,7 @@ fn path_executable(path: &Path, _metadata: &Metadata) -> Result<bool> {
             path.display()
         ))
     })?;
-    let attr = moto_rt::fs::stat(path).map_err(|error| {
+    let attr = moto_sdk::rt::fs::stat(path).map_err(|error| {
         Error::failure(format!(
             "failed to inspect Motor source permissions `{path}`: {error}"
         ))
@@ -659,7 +659,7 @@ fn file_executable(_file: &File, metadata: &Metadata) -> Result<bool> {
 #[cfg(target_os = "motor")]
 fn file_executable(file: &File, _metadata: &Metadata) -> Result<bool> {
     use std::os::fd::AsRawFd;
-    let attr = moto_rt::fs::get_file_attr(file.as_raw_fd()).map_err(|error| {
+    let attr = moto_sdk::rt::fs::get_file_attr(file.as_raw_fd()).map_err(|error| {
         Error::failure(format!(
             "failed to inspect open Motor source permissions: {error}"
         ))

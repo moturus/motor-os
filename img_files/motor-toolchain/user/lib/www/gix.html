@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="gix, the Git client on the Motor OS development environment: cloning, branches, commits, merging, pushing over SSH, configuration, recovery after an interrupted operation, and limits.">
+<meta name="description" content="gix, the Git client from the Motor OS native toolchain: cloning, branches, commits, pulling, rebasing, merging, pushing over HTTPS and SSH, configuration, recovery after an interrupted operation, and limits.">
 <meta name="theme-color" content="#0a0a0a">
 <title>gix: the Git client | Motor OS</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ffaf00'/%3E%3Cpath d='M7 25V7h4l5 9 5-9h4v18h-4V14.5l-5 8.5-5-8.5V25z' fill='%23121212'/%3E%3C/svg%3E">
@@ -397,7 +397,7 @@ a.card h3 { color: var(--accent); }
 <article class="content">
 <div class="eyebrow">Developing</div>
 <h1>gix: the Git client</h1>
-<p class="lead">The development environment comes with <code>gix</code>, a small Git client, at
+<p class="lead">The native toolchain archive installs <code>gix</code>, a small Git client, at
 <code>/user/bin/dev/gix</code>. It works with normal Git repositories: a worktree with a
 <code>.git</code> directory, full history and SHA-1 object names. Gix reads and writes the
 same files as Git does, so you can copy a repository between Motor OS and a machine that
@@ -408,7 +408,8 @@ is always called <code>gix</code>; there is no <code>git</code> alias.</p>
 
 <h2 id="start">Getting started</h2>
 <p>Gix has to know who you are before it can write a commit. Put your name and email into
-<code>~/.gitconfig</code>, or into the repository's <code>.git/config</code>:</p>
+<code>/user/cfg/gix.config</code> on Motor OS, <code>~/.gitconfig</code> on Linux, or the
+repository's <code>.git/config</code>:</p>
 <pre><code>[user]
     name = Your Name
     email = you@example.test</code></pre>
@@ -448,6 +449,7 @@ output, so <code>gix diff &gt; change.diff</code> produces an applicable patch.<
   <tr><td><code>init [DIR]</code></td><td>Create a new repository.</td></tr>
   <tr><td><code>clone URL [DIR]</code></td><td>Clone over HTTPS or SSH. DIR defaults to the repository name.</td></tr>
   <tr><td><code>fetch [REMOTE]</code></td><td>Download new commits and tags from a remote, <code>origin</code> by default. Your current branch and your files do not change.</td></tr>
+  <tr><td><code>pull [OPTIONS] [REMOTE [BRANCH]]</code></td><td>Fetch, then merge the remote branch into the current branch or rebase onto it.</td></tr>
   <tr><td><code>status</code></td><td>Show what has changed, and whether a merge or another operation is unfinished.</td></tr>
   <tr><td><code>log</code></td><td>Show the history of the current branch.</td></tr>
   <tr><td><code>diff [--staged] [--stat] [PATH…]</code></td><td>Show unstaged or staged changes as a patch. Use <code>--stat</code> for a per-file summary.</td></tr>
@@ -463,14 +465,15 @@ output, so <code>gix diff &gt; change.diff</code> produces an applicable patch.<
   <tr><td><code>switch BRANCH</code>, <code>checkout BRANCH</code></td><td>Move to another local branch.</td></tr>
   <tr><td><code>checkout [--track] -b NEW [START]</code></td><td>Create a branch and move to it.</td></tr>
   <tr><td><code>merge REV</code>, <code>merge --abort</code></td><td>Merge a commit into the current branch, or give up on a merge.</td></tr>
+  <tr><td><code>rebase --continue</code>, <code>rebase --skip</code>, <code>rebase --abort</code></td><td>Go on with a rebase that <code>pull --rebase</code> had to stop, or give it up.</td></tr>
   <tr><td><code>recover</code></td><td>Finish or undo an operation that was interrupted.</td></tr>
-  <tr><td><code>push [OPTIONS] REMOTE SOURCE:DESTINATION</code></td><td>Publish one branch or tag over SSH.</td></tr>
+  <tr><td><code>push [OPTIONS] REMOTE SOURCE:DESTINATION</code></td><td>Publish one branch or tag over HTTPS or SSH.</td></tr>
 </table>
 </div>
 <p>A few things work differently from Git:</p>
 <ul>
-  <li>There is no <code>pull</code>. Run <code>fetch</code>, then
-  <code>merge origin/BRANCH</code>.</li>
+  <li>A rebase starts only with <code>pull --rebase</code>. <code>rebase --continue</code> keeps
+  the message of the commit and does not open an editor.</li>
   <li>To stage a deleted file, delete it in the shell and then run <code>add</code> on its
   name.</li>
   <li><code>commit</code> refuses to make an empty commit, except to conclude a merge, and
@@ -603,12 +606,13 @@ is where the branch begins; it defaults to HEAD.</p>
 </ul>
 
 <h2 id="configuration">Configuration</h2>
-<p>Gix reads Git's configuration files in this order: the XDG Git configuration,
-<code>~/.gitconfig</code> and the files it includes, the repository's
-<code>.git/config</code>, and finally the <code>-c key=value</code> options on the command
-line. Run a command with <code>--config-paths</code> to see which files were read.
-<code>HOME</code> and <code>XDG_CONFIG_HOME</code> say where your own configuration
-lives.</p>
+<p>Gix reads configuration files in this order: the XDG Git configuration, the user configuration
+and its includes, the repository's <code>.git/config</code>, and finally the
+<code>-c key=value</code> options on the command line. The user configuration is
+<code>/user/cfg/gix.config</code> on Motor OS and <code>~/.gitconfig</code> on Linux. On Linux,
+<code>HOME</code> selects the home directory. <code>XDG_CONFIG_HOME</code> selects the XDG
+directory, defaulting to <code>~/.config</code>. Run a command with <code>--config-paths</code>
+to see which files were read.</p>
 <p>Some settings are fixed and no configuration can change them: the ones that concern the
 Motor OS filesystem, and the size limits listed below. Gix does not accept the
 <code>GIT_DIR</code>, <code>GIT_WORK_TREE</code> and <code>GIT_INDEX_FILE</code> environment
@@ -626,13 +630,22 @@ and <code>/usr/bin/less</code> on Linux). These helpers have fixed paths.
 
 <h2 id="remotes">Remotes</h2>
 <h3>HTTPS</h3>
-<p>You can clone and fetch over HTTPS without logging in. The server's certificate is
-always checked against the system's trusted certificates. If your server uses a private
-certificate authority, name it on the command line:</p>
+<p>You can clone, fetch and push over HTTPS. The server's certificate is always checked against
+the system's trusted certificates. If your server uses a private certificate authority, name it
+on the command line:</p>
 <pre><code>gix -c http.sslCAInfo=/path/to/ca.pem clone https://git.example.test/project.git</code></pre>
-<p>A repository's own configuration cannot replace the trusted certificates or turn the
-check off. HTTPS with a login, pushing over HTTPS, plain HTTP, and cloning from a local
-path do not work.</p>
+<p>A repository's own configuration cannot replace the trusted certificates or turn the check
+off. Plain HTTP and cloning from a local path do not work.</p>
+<p>When the server wants you to log in, gix asks on the terminal for your user name, and then
+for your password or token, which it does not show:</p>
+<pre><code>Username for 'https://github.com': you
+Password or token for 'https://you@github.com':</code></pre>
+<p>Gix asks every time a server wants a login, and it keeps nothing: it stores no credentials,
+reads none from files, and ignores credential helpers. URLs that contain a user name or password
+are refused. Servers such as GitHub want a personal access token instead of your password, and
+they want a login for every push, even to a public repository. Without a terminal, for example
+in a script, a command that needs a login fails. Ctrl+C at a question stops the command. Linux
+builds of gix never ask.</p>
 
 <h3>SSH</h3>
 <p>SSH addresses can be written as <code>ssh://git@host/path</code> or as
@@ -641,14 +654,116 @@ path do not work.</p>
 <code>/user/cfg/ssh/known_hosts</code> with the SSH tools. Gix never asks questions: if the
 key is missing or the host is unknown, the command fails.</p>
 
+<h3 id="pulling">Pulling</h3>
+<p><code>gix pull</code> fetches and then merges or rebases, like <code>git pull</code>. Without
+arguments it uses the upstream of the current branch: the remote branch that the current branch
+follows. A clone sets the upstream of its first branch, and
+<code>checkout -b NEW origin/BRANCH</code> sets it for a new branch. You can also name what to
+pull:</p>
+<pre><code>gix pull                # the upstream of the current branch
+gix pull origin main    # the branch main of the remote origin</code></pre>
+<p>REMOTE is the name of a configured remote. BRANCH is a branch or a tag on that remote. The
+fetch is the same as <code>gix fetch REMOTE</code>, so it updates all your
+<code>origin/…</code> branches. If the upstream is a local branch, as after
+<code>checkout --track -b NEW BRANCH</code>, nothing is fetched.</p>
+<p>Pull needs a clean repository. It prints <code>Already up to date.</code>, or
+<code>Updating OLD..NEW</code> and <code>Fast-forward</code>, when nothing has to be merged or
+rebased.</p>
+<p>If your branch and the remote branch both have new commits, they have diverged. As in Git,
+pull then stops unless you have said what to do:</p>
+<ul>
+  <li><code>gix pull --rebase</code> rebases. Set <code>pull.rebase = true</code> to rebase on
+  every pull, or <code>branch.NAME.rebase = true</code> for one branch.</li>
+  <li><code>gix pull --no-rebase</code> merges. Set <code>pull.rebase = false</code> to merge on
+  every pull.</li>
+  <li><code>gix pull --ff-only</code> stops. Set <code>pull.ff = only</code> to stop on every
+  pull.</li>
+</ul>
+<p>A merge follows the rules under <a href="#merging">Merging</a>, and pull prints
+<code>Merge made.</code> The merge commit gets the message Git gives it, such as
+<code>Merge branch 'main' of https://example.test/project</code>.</p>
+<p>A rebase replays your commits on top of the remote branch, oldest first. Each new commit
+keeps its author and message, and you become its committer. So a rebase needs your name and
+email, as a commit does. Pull prints
+<code>Successfully rebased and updated refs/heads/BRANCH.</code> Three kinds of commits are not
+replayed, as in Git:</p>
+<ul>
+  <li>A commit that makes the same change as a commit that only the remote branch has. Pull
+  prints <code>warning: skipped previously applied commit ID (SUBJECT)</code>. The changes are
+  compared as Git compares them: by the lines they remove and add and the three lines around
+  them, without whitespace and without line numbers. Such a commit stays out even if the remote
+  branch has undone the change since.</li>
+  <li>A commit that changes nothing once it is replayed, because the remote branch has its
+  changes in some other form. Pull prints
+  <code>dropping ID (SUBJECT) -- patch contents already upstream</code>.</li>
+  <li>A merge commit of your own. The commits that it merged are replayed, so your history
+  becomes one line.</li>
+</ul>
+<p>The remote branch may have been rewritten, for example by a forced push that replaced its
+last commit. Your branch then still has the commit that the remote branch dropped. As in Git,
+the rebase leaves that commit out. Gix knows that it was a commit of the remote branch from the
+reflog of <code>origin/BRANCH</code>, so this works only for commits that your repository has
+seen <code>origin/BRANCH</code> at. After such a rewrite the changes of your commits are not
+compared with those of the remote branch, in gix as in Git: every commit is replayed.</p>
+<p>If one of your commits conflicts with the remote branch, the rebase stops at that commit.
+<a href="#rebasing">Rebasing</a> says how to go on.</p>
+<p>Gix can only do this plain rebase. Pull stops on diverged branches when
+<code>pull.rebase</code> or <code>branch.NAME.rebase</code> is <code>merges</code> or
+<code>interactive</code>. Gix also cannot record a fast-forward as a merge commit, so pull stops
+when <code>pull.ff = false</code> asks for one and no rebase was asked for.</p>
+<p>When pull stops after the fetch, your <code>origin/…</code> branches are already updated.
+Fix the problem and pull again, or run <code>merge origin/BRANCH</code>.</p>
+
+<h3 id="rebasing">Rebasing</h3>
+<p>A rebase starts with <code>gix pull --rebase</code>. When one of your commits does not apply
+on the remote branch, the rebase stops and pull says which commit it was:</p>
+<pre><code>gix: could not apply 3256f45 (Fix the parser)</code></pre>
+<p>At that point:</p>
+<ul>
+  <li>The files that conflict have conflict markers, as after a merge. <code>gix status</code>
+  shows <code>operation rebase ready</code> and marks the files <code>UU</code>.</li>
+  <li>You are on the last of your commits that did apply. <code>gix branch</code> shows
+  <code>(no branch, rebasing BRANCH)</code>.</li>
+  <li>Your branch has not moved. It still has your commits as they were.</li>
+</ul>
+<p>Then do one of these:</p>
+<ul>
+  <li>Edit the files, run <code>gix add</code> on them, and run
+  <code>gix rebase --continue</code>. Gix commits your resolution with the author and message of
+  the commit that stopped the rebase, and replays the commits after it. If your resolution keeps
+  nothing of that commit, the commit is dropped.</li>
+  <li>Run <code>gix rebase --skip</code> to leave that commit out and replay the rest.</li>
+  <li>Run <code>gix rebase --abort</code> to return to your branch as it was.</li>
+</ul>
+<p>The rebase may stop again at a later commit. After the last commit, gix moves your branch to
+the new commits and prints <code>Successfully rebased and updated refs/heads/BRANCH.</code></p>
+<p><code>rebase --skip</code> and <code>rebase --abort</code> discard the conflict, everything
+staged, and the changes to the files that the rebase touched. They keep your unstaged changes to
+other files, and they keep untracked and ignored files. <code>rebase --continue</code> refuses
+while a tracked file has changes that are not staged.</p>
+<p>Gix can show a conflict only where both sides changed the text of the same file, as in a
+merge. For any other conflict, for example in a binary file or in a file that one side deleted,
+the rebase pauses before the commit instead. The files are then clean, and
+<code>gix status</code> shows <code>operation rebase paused</code>. Run
+<code>gix rebase --skip</code> to leave the commit out, or <code>gix rebase --abort</code>. Gix
+cannot apply such a commit; use Git for that rebase.</p>
+<p>While a rebase is stopped, <code>status</code>, <code>diff</code>, <code>log</code> and
+<code>branch</code> work, and <code>add</code> works while there is a conflict to resolve.
+Everything else that changes the repository refuses until the rebase has ended:
+<code>commit</code>, <code>restore</code>, <code>unstage</code>, <code>switch</code>,
+<code>checkout</code>, <code>merge</code>, <code>pull</code> and <code>fetch</code>.</p>
+<p>Git cannot continue a rebase that gix stopped, and gix cannot continue a rebase that Git
+stopped. End the rebase with the program that started it.</p>
+
 <h3 id="push">Pushing</h3>
-<p>Push goes over SSH only. You name the remote, by its configured name or by its SSH URL,
-and exactly one source and destination. If the remote has a <code>pushurl</code>, gix uses
-it. For example, to publish a branch from the HTTPS clone above:</p>
-<pre><code>gix -r project push --dry-run git@example.test:project.git HEAD:refs/heads/topic
-gix -r project push git@example.test:project.git HEAD:refs/heads/topic</code></pre>
-<p><code>--dry-run</code> contacts the server and checks that the push would be allowed,
-but changes nothing.</p>
+<p>Push works over HTTPS and SSH. You name the remote, by its configured name or by its URL, and
+exactly one source and destination. If the remote has a <code>pushurl</code>, gix uses it. For
+example, to publish a branch from the HTTPS clone above:</p>
+<pre><code>gix -r project push --dry-run origin HEAD:refs/heads/topic
+gix -r project push origin HEAD:refs/heads/topic</code></pre>
+<p>Naming an SSH address instead, such as <code>git@example.test:project.git</code>, pushes over
+SSH. <code>--dry-run</code> contacts the server and checks that the push would be allowed, but
+changes nothing. Over HTTPS, it asks for a login just like a push.</p>
 <p>The source is a local branch or tag, <code>HEAD</code>, or a full 40-character object
 ID. The destination is a full name under <code>refs/heads/</code> or
 <code>refs/tags/</code>, and a branch has to point to a commit.</p>
@@ -662,10 +777,9 @@ have the remote's commit, fetch first, or give a lease.</p>
 <p>Push has no default destination, cannot push several branches at once, cannot delete,
 and has no plain <code>--force</code>. It does not update your <code>origin/…</code>
 branches either; run <code>fetch</code> afterwards.</p>
-<p>Gix never repeats a network operation on its own. If a push ends with an unknown
-result, look at the branch on the server before you push again. If the server accepted the
-push, gix says so even when something goes wrong afterwards, for instance while cleaning
-up.</p>
+<p>Gix never sends an update twice. If a push ends with an unknown result, look at the branch on
+the server before you push again. If the server accepted the push, gix says so even when
+something goes wrong afterwards, for instance while cleaning up.</p>
 
 <h2 id="merging">Merging</h2>
 <p>Like <code>switch</code>, <code>merge</code> needs a clean repository: nothing staged
@@ -686,8 +800,8 @@ untracked and ignored files. <code>restore</code> and <code>unstage</code> do no
 while a merge is in progress.</p>
 
 <h2 id="recover">When something goes wrong</h2>
-<p>If a switch, a merge or an abort is interrupted, by an error or by Ctrl+C, the
-repository is left half-way. <code>gix status</code> tells you so but does not fix it, and
+<p>If a switch, a merge, an abort or a step of a rebase is interrupted, by an error or by Ctrl+C,
+the repository is left half-way. <code>gix status</code> tells you so but does not fix it, and
 gix refuses to change the repository any further. Fix whatever caused the problem (a full
 disk, for instance), then run <code>gix recover</code>.</p>
 <p><code>recover</code> normally puts the repository back the way it was before the
@@ -698,6 +812,14 @@ merge or abort it. When it has to put files back, it discards the same things as
 <code>merge --abort</code>. If <code>recover</code> itself fails, it keeps its record of
 the interrupted command, so you can run it again. A merge that is waiting for you to
 resolve conflicts is not a job for <code>recover</code>; commit it or abort it.</p>
+<p>A rebase is different, because it cannot go back to where a step began. <code>recover</code>
+finishes the step in the simplest way: it puts the files to the last commit that the rebase has
+replayed and leaves the rebase paused. <code>gix status</code> then shows
+<code>operation rebase paused</code>, and <code>gix rebase --continue</code> goes on. A conflict
+that the interrupted step was showing is shown again. If you would rather give up,
+<code>gix rebase --abort</code> works on an interrupted rebase too, without
+<code>recover</code>. A rebase that is stopped at a conflict is not a job for
+<code>recover</code>; use the three <code>rebase</code> commands.</p>
 <p>A few more things to know:</p>
 <ul>
   <li><code>recover</code> does not remove Git lock files (<code>*.lock</code>) left behind
@@ -722,8 +844,9 @@ resolve conflicts is not a job for <code>recover</code>; commit it or abort it.<
 <ul>
   <li>Bare repositories and linked worktrees are not supported. Gix will not commit to,
   merge in or push from a shallow, partial or sparse repository.</li>
-  <li>There is no rebase, stash, cherry-pick or amend, no annotated tags, no signing and no
-  LFS.</li>
+  <li>There is no rebase other than <code>pull --rebase</code>, and that one is plain: it is not
+  interactive, it does not keep merge commits, and it does not stash local changes. There is no
+  stash, cherry-pick or amend, no annotated tags, no signing and no LFS.</li>
   <li>File names have to be valid UTF-8 and valid Motor OS file names. Names and characters
   that Windows reserves are rejected as well.</li>
   <li>Motor OS has no symbolic links. A symbolic link in a repository is checked out as a
@@ -751,6 +874,8 @@ resolve conflicts is not a job for <code>recover</code>; commit it or abort it.<
   <tr><td>A loose reference file</td><td>8 MiB</td></tr>
   <tr><td>An HTTPS service advertisement, a push response over HTTPS or SSH, or an outgoing push pack</td><td>128 MiB each</td></tr>
   <tr><td>SSH session</td><td>8 MiB for the list of references, 64 KiB of error output, 30 seconds to connect, 300 seconds in total</td></tr>
+  <tr><td>HTTPS request</td><td>30 seconds to connect, 300 seconds in total, 30 seconds without data; the last includes the time a server spends checking a pushed pack</td></tr>
+  <tr><td>HTTPS login</td><td>256 bytes of user name, 4 KiB of password or token</td></tr>
   <tr><td>One push</td><td>65,536 objects, 65,536 commits, 131,072 parent links, and 65,536 changes between any two trees</td></tr>
 </table>
 </div>

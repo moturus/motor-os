@@ -130,7 +130,7 @@ pub(crate) fn path_identity(_path: &Path, metadata: &Metadata) -> Result<(u128, 
 #[cfg(target_os = "motor")]
 pub(crate) fn path_identity(path: &Path, _metadata: &Metadata) -> Result<(u128, u128)> {
     let path = utf8(path)?;
-    let attr = moto_rt::fs::stat(path).map_err(|error| {
+    let attr = moto_sdk::rt::fs::stat(path).map_err(|error| {
         Error::failure(format!(
             "failed to inspect Motor file identity `{path}`: {error}"
         ))
@@ -155,7 +155,7 @@ pub(crate) fn file_identity(_file: &File, metadata: &Metadata) -> Result<(u128, 
 #[cfg(target_os = "motor")]
 pub(crate) fn file_identity(file: &File, _metadata: &Metadata) -> Result<(u128, u128)> {
     use std::os::fd::AsRawFd;
-    let attr = moto_rt::fs::get_file_attr(file.as_raw_fd()).map_err(|error| {
+    let attr = moto_sdk::rt::fs::get_file_attr(file.as_raw_fd()).map_err(|error| {
         Error::failure(format!(
             "failed to inspect open Motor file identity: {error}"
         ))
@@ -184,7 +184,7 @@ pub(crate) fn set_file_mode(_file: &File, _path: &Path, executable: bool) -> Res
     #[cfg(target_os = "motor")]
     {
         use std::os::fd::AsRawFd;
-        let attr = moto_rt::fs::get_file_attr(_file.as_raw_fd())
+        let attr = moto_sdk::rt::fs::get_file_attr(_file.as_raw_fd())
             .map_err(|error| permission_error(_path, error))?;
         crate::motor_fs::source_mode(attr.entry_id, _path, executable)?;
     }
@@ -201,9 +201,11 @@ pub(crate) fn set_directory_private(_path: &Path) -> Result<()> {
     }
     #[cfg(target_os = "motor")]
     {
-        moto_rt::fs::set_perm(
+        moto_sdk::rt::fs::set_perm(
             utf8(_path)?,
-            moto_rt::fs::PERM_READ | moto_rt::fs::PERM_WRITE | moto_rt::fs::PERM_EXEC,
+            moto_sdk::rt::fs::PERM_READ
+                | moto_sdk::rt::fs::PERM_WRITE
+                | moto_sdk::rt::fs::PERM_EXEC,
         )
         .map_err(|error| permission_error(_path, error))?;
         crate::motor_fs::directory_mode(_path)?;

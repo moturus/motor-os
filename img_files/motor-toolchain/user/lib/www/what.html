@@ -401,12 +401,15 @@ a.card h3 { color: var(--accent); }
 targets virtualized workloads exclusively. It runs in x86-64 KVM virtual machines under
 QEMU, Cloud Hypervisor, and Firecracker.</p>
 
-<p><strong>In short:</strong> serving static HTTP and HTTPS works out of the box, SSH and
-SFTP work, Rust programs built on the standard library and on Tokio run, and the
-development environment can compile C, C++, and Rust programs natively. Motor OS is beta quality:
-under active development, hardened over weeks of systematic review in 2026 (the
-networking stack above all), and used to serve this website from inside Motor OS
-VMs.</p>
+<p><strong>In short:</strong> serving static HTTP and HTTPS works out of the box, SSH, SFTP,
+TCP port forwarding, WireGuard, and VirtIO-vsock work, Rust programs built on
+<code>std</code> and Tokio run, and installing the native toolchain archive onto the standard
+image adds native Rust, C, and C++ compilers, WebAssembly runtimes, QuickJS-NG, Helix, Lorry,
+<code>gix</code>, and <code>jj</code>. Motor OS is beta quality: started in 2021, hardened in
+2026 through months of systematic AI-assisted review (the networking stack in particular,
+which is considered production-ready within its supported feature set), exercised daily by
+the full test suite and soak runs, and used to serve this website from inside Motor OS VMs.
+There has been no independent security audit yet.</p>
 
 <h2>The shape of the system</h2>
 <p>Rust is the language of Motor OS. The kernel, the runtime, the services, and the
@@ -416,84 +419,139 @@ and Rust's standard library calls into it through the small <code>moto-rt</code>
 There is no C ABI at the system boundary and no dynamic linking; a C library exists for
 ported C and C++ code, and it sits on top of the same runtime.</p>
 
-<p>The kernel is small and lives in high memory. It manages address spaces, threads,
+<p>The kernel is small (~18k release runtime LoC of <code>no_std</code> Rust) and lives in
+high memory. It exposes four syscalls (<code>SYS_CPU</code>, <code>SYS_MEM</code>,
+<code>SYS_OBJ</code>, <code>SYS_RAY</code>) and manages address spaces, threads,
 scheduling, capabilities, and wait/wake objects. Everything that touches hardware or
-implements a service runs in userspace: <code>sys-io</code> owns the VirtIO block and
-network devices, the filesystem, and the TCP/IP stack; <code>sys-init</code> starts
-services; <code>sys-tty</code> drives the serial console; <code>strobe</code> collects
-logs and metrics; <code>dns-resolver</code> resolves names; <code>russhd</code> serves
-SSH. The <a href="architecture.html">Architecture</a> page describes each piece.</p>
+implements a service runs in userspace: <code>sys-io</code> owns the VirtIO block, network,
+and vsock devices, the journaling Motor FS (with multiple mounts) and in-memory
+<code>memfs</code>, and the TCP/IP stack; <code>sys-init</code> starts services;
+<code>sys-tty</code> drives the serial console; <code>strobe</code> collects logs and
+metrics; <code>dns-resolver</code> resolves names; <code>russhd</code> serves SSH. The
+<a href="architecture.html">Architecture</a> and <a href="capabilities.html">Capabilities</a>
+pages describe each piece.</p>
 
 <h2>What works</h2>
 
 <h3>Boot and kernel</h3>
 <ul>
-  <li>Boots via MBR (QEMU) or PVH (Cloud Hypervisor, Firecracker) in about 200 ms.</li>
-  <li>A high-memory microkernel with four syscalls, cooperative in-kernel scheduling
-  (the kernel never blocks, so it does not need to be preemptible), and preemptive
-  userspace scheduling with a 10 ms tick.</li>
+  <li>Boots in tens of milliseconds in release builds: ~15 ms on Firecracker (PVH),
+  ~35 ms on Cloud Hypervisor (PVH), and ~110 ms on QEMU (MBR).</li>
+  <li>A ~18k release runtime LoC <code>no_std</code> Rust microkernel with four syscalls,
+  cooperative in-kernel scheduling (the kernel never blocks, so it does not need to be
+  preemptible), and preemptive userspace scheduling with a 10 ms tick.</li>
   <li>SMP with per-CPU ready queues and work stealing, up to 16 vCPUs.</li>
-  <li>4 KiB pages, guarded lazily-allocated stacks, page faults handled in userspace
-  mappings, and physical memory-pressure reporting. Kernel OOM handling parks
-  allocating operations and kills eligible processes to reclaim memory
-  (see <a href="memory.html">Memory</a>).</li>
+  <li>4 KiB pages and 2 MiB huge pages for large heaps (&gt; 1 MiB); guarded lazily-allocated
+  stacks and optional guarded heaps (<code>F_GUARDED</code>); eager mappings by default with
+  kernel-handled lazy and pager faults on userspace mappings. The live free-page count is
+  published via <code>KernelStaticPage::free_pages</code> (no pressure flag and no
+  reservation-based admission control). Under pressure, kernel OOM handling parks allocating
+  operations and kills eligible processes to reclaim memory, preserving 512 KiB for System
+  and protected Interactive services and 2 MiB for User and unclaimed address spaces; paused
+  debuggees are skipped as ineligible (see <a href="memory.html">Memory</a>).</li>
+  <li>Capability-based security with an immutable <code>u64</code> capability word
+  (<code>CAP_NET</code>, <code>CAP_FS_WRITE</code>, <code>CAP_VSOCK</code>, and more) that a
+  process can only narrow for its children, three roles (<code>System</code>,
+  <code>Interactive</code>, <code>None</code>), and no <code>root</code> account (see
+  <a href="capabilities.html">Capabilities</a>).</li>
 </ul>
 
 <h3>I/O, in userspace</h3>
 <ul>
-  <li>VirtIO block and network drivers (modern VirtIO over PCI, MSI-X), with checksum
-  and TSO offload on transmit.</li>
-  <li>Motor OS filesystem, a journaling filesystem with per-role permissions and advisory file
-  locks (see <a href="filesystem.html">Filesystem</a>).</li>
-  <li>moto-netstack, the Motor OS networking stack: IPv4 and IPv6, DHCPv4, ARP and
-  neighbor discovery, TCP with CUBIC congestion control, SACK, RACK-TLP loss recovery,
+  <li>VirtIO block (multi-device), network, and vsock drivers (modern VirtIO over PCI,
+  MSI-X), with checksum and TSO offload on transmit.</li>
+  <li>Motor OS filesystem, a journaling filesystem with per-role permissions, advisory file
+  locks, executable-in-use locks, multiple VirtIO-blk static
+  <a href="filesystem.html#mounts">mounts</a>, and in-memory <code>memfs</code> for temporary
+  directories (see <a href="filesystem.html">Filesystem</a>).</li>
+  <li><code>moto-netstack</code>, the Motor OS networking stack, configured from one TOML
+  file (<code>/system/cfg/sys-net.toml</code>): IPv4 and IPv6, DHCPv4, ARP
+  and neighbor discovery, TCP with CUBIC congestion control, SACK, RACK-TLP loss recovery,
   timestamps and window scaling, SYN cookies, and rate limits; UDP; ICMP echo. Host-to-guest
-  TCP throughput is about 10 Gbps (see <a href="networking.html">Networking</a>).</li>
-  <li>A DNS resolver service with hosts-file, static and DHCP configuration, loopback DNS, UDP with TCP
-  fallback, and strict response validation (see <a href="dns.html">DNS resolver</a>).</li>
+  TCP throughput is about 10 Gbps under Cloud Hypervisor (see
+  <a href="networking.html">Networking</a>).</li>
+  <li><a href="wireguard.html">WireGuard</a> VPN tunnels (<code>wg</code>,
+  <code>wg-tool</code>) with IPv4/IPv6 support and detached daemons, plus VirtIO-vsock
+  host/guest streams gated by <code>CAP_VSOCK</code>.</li>
+  <li>A DNS resolver service with hosts-file, static and DHCP configuration, loopback DNS,
+  UDP with TCP fallback, and strict response validation (see <a href="dns.html">DNS
+  resolver</a>).</li>
 </ul>
 
-<h3>Userspace and Rust</h3>
+<h3>Userspace, Rust, C/C++, WebAssembly, and JavaScript</h3>
 <ul>
   <li>Multiple processes with preemption, threads, and thread-local storage.</li>
-  <li>Rust's standard library is ported: programs that use <code>std</code> and do not
-  depend, directly or indirectly, on Unix or Windows APIs cross-compile for
-  <code>x86_64-unknown-motor</code> and run (see <a href="rust.html">Rust on Motor OS</a>).</li>
-  <li>The Tokio runtime, and the Tokio and mio asynchronous TCP and UDP APIs, work,
-  including asynchronous child processes and stdio.</li>
-  <li>rustls (with ring), hyper, axum, and russh have been ported or work with small
-  patches; TLS serving and SSH serving are built on them.</li>
-  <li>A C library (mlibc) and a Clang/LLVM toolchain that targets Motor OS directly, so C
-  and C++ are supported as well; Lua ships on the development environment (see
-  <a href="c-cpp.html">C/C++ on Motor OS</a>).</li>
+  <li>Rust Tier-3 target <code>x86_64-unknown-motor</code> (current release Rust 1.99.1 /
+  <code>x86_64-unknown-motor-1.99.1-7</code>): programs using <code>std</code> without Unix
+  or Windows dependencies cross-compile and run (see <a href="rust.html">Rust on Motor
+  OS</a>).</li>
+  <li>The Tokio runtime, and the Tokio and <code>mio</code> asynchronous TCP and UDP APIs,
+  work, including asynchronous child processes and stdio.</li>
+  <li><code>rustls</code> (with <code>ring</code>), <code>hyper</code>, <code>axum</code>,
+  and <code>russh</code> work; TLS serving and SSH client/server tools are built on them.</li>
+  <li>A C library (<code>mlibc</code>) and a Clang/LLVM toolchain targeting Motor OS directly
+  for C and C++ (see <a href="c-cpp.html">C/C++ on Motor OS</a>).</li>
+  <li>WebAssembly via <a href="wasm.html">Wasmtime</a> (WASI p2 and p3), Javy, and Wasmi;
+  JavaScript via <a href="quickjs.html">QuickJS-NG</a> (<code>qjs</code>, <code>qjsc</code>,
+  and embeddable <code>libqjs.a</code>); and Lua — all installed by the native toolchain
+  archive.</li>
 </ul>
 
-<h3>Programs</h3>
+<h3>Standard-image programs (<code>/user/bin</code>)</h3>
 <ul>
   <li><a href="rush.html">rush</a>, a POSIX-style shell, on the serial console and over SSH.</li>
   <li><a href="rmux.html">rmux</a>, a tmux-like terminal multiplexer.</li>
-  <li>Two editors: <a href="editors.html">red</a>, which behaves like vi, and kibim, a small
-  and simple one.</li>
-  <li>An SSH server, russhd, with password and public-key authentication, interactive
-  shells, command execution, and SFTP.</li>
-  <li>Two static web servers with TLS: httpd, a small hand-written one, and httpd-axum,
-  built on axum and Tokio.</li>
-  <li>The usual commands: ls, cat, cp, mv, rm, find, wc, less, ps, top, free, ss, ping,
-  stats, and more (see <a href="commands.html">Commands</a>), plus ripgrep.</li>
+  <li>Two editors on the image: <a href="editors.html">red</a> (vi-like) and
+  <code>kibim</code> (a small kilo-style editor); <a href="editors.html">Helix</a>
+  (<code>hx</code>) is in the native toolchain.</li>
+  <li>SSH server (<code>russhd</code>) with password and public-key authentication,
+  interactive sessions, command execution, SFTP, and TCP port forwarding, plus the SSH client
+  suite (<code>ssh</code>, <code>scp</code>, <code>sftp</code>, <code>ssh-keygen</code>,
+  <code>ssh-copy-id</code>).</li>
+  <li><code>curl</code> for HTTPS downloads, <a href="wireguard.html">WireGuard</a>
+  (<code>wg</code>, <code>wg-tool</code>), and two static web servers with TLS:
+  <code>httpd</code> (small, hand-written) and <code>httpd-axum</code> (on <code>axum</code>
+  and Tokio).</li>
+  <li><a href="packaging.html">installer</a> for signed or unsigned Motor OS packages,
+  <code>tar</code> and <code>zstd</code>, and <code>rg</code> (ripgrep).</li>
+  <li>Core <code>sysbox</code> commands and utilities: <code>ls</code>, <code>cat</code>,
+  <code>cp</code>, <code>mv</code>, <code>rm</code>, <code>find</code>, <code>findmnt</code>,
+  <code>df</code>, <code>wc</code>, <code>less</code>, <code>ps</code>, <code>top</code>,
+  <code>free</code>, <code>kill</code>, <code>caps</code>, <code>chmod</code>,
+  <code>ss</code>, <code>ping</code>, <code>stats</code>, <code>timeout</code>,
+  <code>tree</code>, and more (see <a href="commands.html">Commands</a>).</li>
 </ul>
 
-<h3>The development environment</h3>
+<h3>Native toolchain archive (<code>/user/bin/dev</code>)</h3>
+<p>There is no separate developer image. Installing the native toolchain archive onto the
+standard image adds compilers, editors, VCS clients, and runtimes under
+<code>/user/bin/dev</code> and <code>/user/lib/</code>:</p>
 <ul>
-  <li>A native Clang/LLVM toolchain with mlibc, libc++, and compiler-rt, so
+  <li>Native <code>rustc</code>, <code>rust-analyzer</code>, <code>rustfmt</code>, and
+  <code>clippy-driver</code> with a full <code>x86_64-unknown-motor</code> sysroot and
+  <code>rust-src</code>.</li>
+  <li>Native Clang/LLVM (<code>cc</code>, <code>c++</code>, <code>ar</code>) with
+  <code>mlibc</code>, <code>libc++</code>, and <code>compiler-rt</code>, so
   <code>cc hello.c</code> works inside the VM.</li>
-  <li>A native rustc with a full Motor OS sysroot.</li>
-  <li>Lorry, a smaller, stricter Cargo replacement for security-sensitive environments: it
-  takes the same <code>Cargo.toml</code> and <code>Cargo.lock</code> and aims for byte-identical
-  binaries, but builds offline, with every dependency fetched once, checked, and approved
-  before it is built (see <a href="lorry.html">Lorry</a>).</li>
-  <li>curl for HTTPS downloads.</li>
-  <li>mdbg, a stack-dumping debugger. See
-  <a href="devtools.html">Development tools</a>.</li>
+  <li><a href="lorry.html">Lorry</a>, a smaller, stricter Cargo replacement for
+  security-sensitive builds: takes <code>Cargo.toml</code> and <code>Cargo.lock</code>
+  unchanged (including Cargo workspaces) and aims for byte-identical binaries, but builds
+  offline after dependencies, build scripts, and procedural macros are checked and approved.</li>
+  <li><a href="editors.html">Helix</a> (<code>hx</code>) with native
+  <code>rust-analyzer</code> LSP support and <code>rustfmt</code> formatting.</li>
+  <li>Version control: <a href="gix.html">gix</a> (Git client with HTTPS/SSH clone, fetch,
+  branching, merging, rebasing, and HTTPS/SSH push) and <a href="jujutsu.html">Jujutsu</a>
+  (<code>jj</code>).</li>
+  <li><a href="packaging.html">packager</a> for building and optionally signing Motor OS
+  packages.</li>
+  <li>Languages and runtimes: <a href="wasm.html">Wasmtime</a> (<code>wasmtime</code>,
+  <code>wasmtime-rt</code>), <code>javy</code>, <code>wasmi</code>,
+  <a href="quickjs.html">QuickJS-NG</a> (<code>qjs</code>, <code>qjsc</code>),
+  <code>rlc</code>, Lua, and <code>sed</code>.</li>
+  <li><code>mdbg</code>, a stack-dumping debugger, plus this documentation site
+  (<code>/user/lib/www/</code>) and the host <code>imager</code> binary
+  (<code>/user/lib/imager/imager</code>). See <a href="devtools.html">Development
+  tools</a>.</li>
 </ul>
 
 <nav class="pager">
