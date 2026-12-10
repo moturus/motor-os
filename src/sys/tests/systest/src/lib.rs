@@ -932,6 +932,135 @@ fn test_fp_env_across_blocking_syscall() {
     println!("test_fp_env_across_blocking_syscall PASS");
 }
 
+// A page fault or IRQ taken while RFLAGS.DF == 1 records DF=1 in tcb.rflags;
+// subsequent syscalls must restore the live RFLAGS saved on syscall entry (r11)
+// rather than stale tcb.rflags, and return all 7 SyscallResult registers intact.
+fn test_syscall_rflags_and_result_regs() {
+    use core::arch::asm;
+    use moto_sys::{SysCpu, SysMem, SysObj, sys_mem::PAGE_SIZE_SMALL};
+
+    const RFLAGS_CF: u64 = 1 << 0;
+    const RFLAGS_DF: u64 = 1 << 10;
+
+    let lazy_addr = SysMem::map(
+        SysHandle::SELF,
+        SysMem::F_READABLE | SysMem::F_WRITABLE | SysMem::F_LAZY,
+        u64::MAX,
+        u64::MAX,
+        PAGE_SIZE_SMALL,
+        2,
+    )
+    .unwrap();
+
+    // Fault in page 0 with CF=0, DF=1, then execute a fast syscall with CF=1, DF=0.
+    let mut fast_res = u64::MAX;
+    let mut flags_fast: u64;
+    unsafe {
+        asm!(
+            "clc",
+            "std",
+            "mov byte ptr [{page}], 0x5a",
+            "cld",
+            "stc",
+            "syscall",
+            "pushfq",
+            "pop {flags}",
+            "cld",
+            page = in(reg) lazy_addr,
+            flags = out(reg) flags_fast,
+            inout("rax") fast_res,
+            out("rcx") _,
+            out("r11") _,
+            out("rdi") _,
+            out("rsi") _,
+            out("rdx") _,
+            out("r10") _,
+            out("r8") _,
+            out("r9") _,
+        );
+    }
+    assert_eq!(unsafe { *(lazy_addr as *const u8) }, 0x5a);
+    assert_eq!(fast_res, moto_rt::E_NOT_IMPLEMENTED as u64);
+    assert_eq!(flags_fast & RFLAGS_DF, 0, "fast syscall leaked stale DF=1");
+    assert_eq!(
+        flags_fast & RFLAGS_CF,
+        RFLAGS_CF,
+        "fast syscall clobbered user RFLAGS"
+    );
+
+    // Fault in page 1 with CF=0, DF=1, then block in SysCpu::OP_WAIT (pause/resume).
+    let nr_ver = ((moto_sys::syscalls::SYS_CPU as u64) << 56)
+        | ((SysCpu::OP_WAIT as u64) << 48)
+        | ((SysCpu::F_TIMEOUT as u64) << 16)
+        | 1;
+    let deadline = (moto_rt::time::Instant::now() + Duration::from_millis(10)).as_u64();
+    let mut wait_res = nr_ver;
+    let mut flags_wait: u64;
+    unsafe {
+        asm!(
+            "clc",
+            "std",
+            "mov byte ptr [{page}], 0xa5",
+            "cld",
+            "stc",
+            "syscall",
+            "pushfq",
+            "pop {flags}",
+            "cld",
+            page = in(reg) lazy_addr + PAGE_SIZE_SMALL,
+            flags = out(reg) flags_wait,
+            inout("rax") wait_res,
+            inout("rdi") deadline => _,
+            inout("rsi") 0_u64 => _,
+            inout("rdx") 0_u64 => _,
+            inout("r10") 0_u64 => _,
+            inout("r8") 0_u64 => _,
+            inout("r9") 0_u64 => _,
+            out("rcx") _,
+            out("r11") _,
+        );
+    }
+    assert_eq!(
+        unsafe { *((lazy_addr + PAGE_SIZE_SMALL) as *const u8) },
+        0xa5
+    );
+    assert_eq!((wait_res & 0xffff) as u16, moto_rt::E_TIMED_OUT);
+    assert_eq!(
+        flags_wait & RFLAGS_DF,
+        0,
+        "blocking syscall leaked stale DF=1"
+    );
+    assert_eq!(
+        flags_wait & RFLAGS_CF,
+        RFLAGS_CF,
+        "blocking syscall clobbered user RFLAGS"
+    );
+
+    SysMem::unmap(SysHandle::SELF, 0, u64::MAX, lazy_addr).unwrap();
+
+    // Verify all 6 SyscallResult::data registers (rdi, rsi, rdx, r10, r8, r9) + rax.
+    let mut tx = [SysHandle::NONE; 6];
+    let mut rx = [SysHandle::NONE; 6];
+    for i in 0..6 {
+        let (h1, h2) = SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
+        tx[i] = h1;
+        rx[i] = h2;
+        SysCpu::wake(h1).unwrap();
+    }
+    let mut expected = rx;
+    expected.sort();
+    let mut woken = rx;
+    SysCpu::wait(&mut woken, SysHandle::NONE, SysHandle::NONE, None).unwrap();
+    woken.sort();
+    assert_eq!(woken, expected);
+    for i in 0..6 {
+        SysObj::put(tx[i]).unwrap();
+        SysObj::put(rx[i]).unwrap();
+    }
+
+    println!("test_syscall_rflags_and_result_regs PASS");
+}
+
 fn test_file_write() {
     const WRITTEN: &str = "Lorem Ipsum";
 
@@ -2032,6 +2161,7 @@ pub fn run() {
     test_concurrent_lazy_memory_map_write();
     bench_page_faults();
     test_fp_env_across_blocking_syscall();
+    test_syscall_rflags_and_result_regs();
     fs::run_tests();
     mounts::run_all_tests();
     virtio::run_tests();

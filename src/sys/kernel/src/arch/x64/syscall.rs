@@ -648,6 +648,12 @@ impl ThreadControlBlock {
     }
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<moto_sys::syscalls::SyscallResult>() == 56);
+    assert!(core::mem::offset_of!(moto_sys::syscalls::SyscallResult, result) == 0);
+    assert!(core::mem::offset_of!(moto_sys::syscalls::SyscallResult, data) == 8);
+};
+
 // Called by syscall_handler_asm.
 #[no_mangle]
 extern "C" fn syscall_handler_rust(
@@ -657,6 +663,7 @@ extern "C" fn syscall_handler_rust(
     arg3: u64,
     arg4: u64,
     arg5: u64,
+    out_result: *mut moto_sys::syscalls::SyscallResult,
 ) -> u64 {
     #[cfg(debug_assertions)]
     debug_assert!(super::is_kernel_rsp());
@@ -700,19 +707,8 @@ extern "C" fn syscall_handler_rust(
         .is_ok());
     tcb.set_fs();
 
-    let res: u64 = result.result;
-    unsafe {
-        asm!("nop",
-            in("rdi") result.data[0],
-            in("rsi") result.data[1],
-            in("rdx") result.data[2],
-            in("r10") result.data[3],
-            in("r8" ) result.data[4],
-            in("r9" ) result.data[5],
-            options(nostack)
-        )
-    };
-
+    let res = result.result;
+    unsafe { out_result.write(result) };
     res // rax
 }
 
@@ -790,6 +786,12 @@ unsafe extern "C" fn syscall_handler_asm() {
 
         push_preserved_registers!(),
 
+        // Reserve 16-byte-aligned stack space for SyscallResult ([rsp + 8..64])
+        // and pass its pointer as the 7th C argument at [rsp].
+        "sub rsp, 64",
+        "lea rax, [rsp + 8]",
+        "mov [rsp], rax",
+
         "mov rcx, r10", //    ; In our (and Linux) syscall ABI, the fourth argument is r10
         "sti",
         // ----------------------------------------------------------------
@@ -802,6 +804,15 @@ unsafe extern "C" fn syscall_handler_asm() {
         "je 2f", // Exit.
 
         "cli", // Disable interrupts; sysretq enables them.
+        "mov rax, [rsp + 8]",
+        "mov rdi, [rsp + 16]",
+        "mov rsi, [rsp + 24]",
+        "mov rdx, [rsp + 32]",
+        "mov r10, [rsp + 40]",
+        "mov r8, [rsp + 48]",
+        "mov r9, [rsp + 56]",
+        "add rsp, 64",
+
         pop_preserved_registers!(),
 
         "pop rcx", //         ; restore user RIP
@@ -831,7 +842,6 @@ unsafe extern "C" fn syscall_handler_asm() {
         mov gs:[56], rbx
         mov rbx, gs:[32]
         mov rsp, [rbx + 8]",  // Restore user RSP.
-    "mov r11, [rbx + 40]", // rflags
         "mov rbx, gs:[56]",
         // "fninit",
         "swapgs",

@@ -48,7 +48,7 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   4. On exit from that syscall and every subsequent context switch (`ThreadControlBlock::set_fs`), Ring 0 writes `current_cpu` (`4` bytes at offset `0x30`) through `self.user_tcb_kernel_addr` into whatever page table, kernel slab, kernel heap page, or process frame reallocated that physical page, then panics on thread exit in `do_drop_user_stack` (`self.unmap(user_stack.start).unwrap()`).
 - **Fix**: Add an internal segment policy bit `MappingOptions::USER_STACK` (stripped before hardware PTE translation), reject `USER_STACK` segments in user-facing `UserAddressSpace::unmap`, use an internal unmap helper in `do_drop_user_stack`, and hold an owning `SlabArc<Frame>` pin for the UTCB page in `Thread` until `Thread::cleanup`.
 
-#### K-2. [CRITICAL] `syscall_handler_asm` Clobbers Restored User `RFLAGS` (`r11`) With Stale `tcb.rflags` (`DF = 1` Corruption)
+#### K-2. [FIXED] [CRITICAL] `syscall_handler_asm` Clobbers Restored User `RFLAGS` (`r11`) With Stale `tcb.rflags` (`DF = 1` Corruption)
 - **Locations**: `src/sys/kernel/src/arch/x64/syscall.rs:468, 495, 703-716, 781-790, 808, 834`.
 - **Mechanism**:
   1. `preempt_current_thread_irq` (line 468) and `preempt_current_thread_pf` (line 495) save `irq_stack.flags` into `tcb.rflags` (`[tcb + 40]`). If preemption or a lazy page fault occurs mid-`std; rep movsb; cld` (e.g., backward `memmove`), `tcb.rflags` latches `RFLAGS.DF = 1`.
