@@ -136,7 +136,7 @@ impl Registration {
         state.queued |= events;
         let wake = if state.lifecycle == RegLifecycle::Active && !state.pending {
             state.pending = true;
-            queue.ready.lock().push_back(self.clone());
+            queue.ready.lock().push(self.clone());
             true
         } else {
             false
@@ -158,7 +158,7 @@ impl Registration {
         let wake = state.queued != 0 && !state.pending;
         if wake {
             state.pending = true;
-            queue.ready.lock().push_back(self.clone());
+            queue.ready.lock().push(self.clone());
         }
         drop(state);
         if wake {
@@ -180,10 +180,7 @@ impl Registration {
         if state.pending {
             state.pending = false;
             if let Some(queue) = self.queue.upgrade() {
-                queue
-                    .ready
-                    .lock()
-                    .retain(|queued| !Arc::ptr_eq(queued, self));
+                queue.ready.lock().remove(self);
             }
         }
         true
@@ -733,10 +730,43 @@ impl PollerSlot {
     }
 }
 
+struct ReadyQueue {
+    next_tick: u64,
+    entries: VecDeque<(u64, Arc<Registration>)>,
+}
+
+impl ReadyQueue {
+    fn new() -> Self {
+        Self {
+            next_tick: 0,
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, registration: Arc<Registration>) {
+        let tick = self.next_tick;
+        self.next_tick += 1;
+        self.entries.push_back((tick, registration));
+    }
+
+    fn remove(&mut self, target: &Arc<Registration>) {
+        self.entries
+            .retain(|(_, queued)| !Arc::ptr_eq(queued, target));
+    }
+
+    fn pop_before(&mut self, cutoff: &mut Option<u64>) -> Option<Arc<Registration>> {
+        let limit = *cutoff.get_or_insert(self.next_tick);
+        match self.entries.front() {
+            Some(&(tick, _)) if tick < limit => self.entries.pop_front().map(|(_, reg)| reg),
+            _ => None,
+        }
+    }
+}
+
 // Producers hold their source lock during delivery. Giving them only the
 // queue keeps final registry cleanup, which locks sources, out of that path.
 struct PollQueue {
-    ready: SpinLock<VecDeque<Arc<Registration>>>,
+    ready: SpinLock<ReadyQueue>,
     poller: PollerSlot,
 }
 
@@ -816,7 +846,7 @@ impl Registry {
         Arc::new(Self {
             id,
             queue: Arc::new(PollQueue {
-                ready: SpinLock::new(VecDeque::new()),
+                ready: SpinLock::new(ReadyQueue::new()),
                 poller: PollerSlot::new(),
             }),
             event_source: EventSourceManaged::new(moto_rt::poll::POLL_READABLE),
@@ -964,11 +994,13 @@ impl Registry {
 
     /// Drain one ready registration at a time without holding the queue lock
     /// while taking its state lock. Producers use the inverse-safe protocol:
-    /// state first, then queue.
+    /// state first, then queue. Stopping at `cutoff` prevents a registration
+    /// re-queued mid-pass from being emitted twice in one `poll_wait` batch.
     fn collect_events(&self, events_buf: &mut [Event]) -> usize {
+        let mut cutoff = None;
         let mut idx = 0;
         while idx < events_buf.len() {
-            let Some(registration) = self.queue.ready.lock().pop_front() else {
+            let Some(registration) = self.queue.ready.lock().pop_before(&mut cutoff) else {
                 break;
             };
             let mut state = registration.state.lock();
