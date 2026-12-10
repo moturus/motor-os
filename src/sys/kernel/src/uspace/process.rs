@@ -1136,6 +1136,7 @@ pub struct Thread {
     tcb: ThreadControlBlock,
     user_tcb_user_addr: u64, // *mut UserThreadControlBlock in the user address space.
     user_tcb_kernel_addr: u64, // *mut UserThreadControlBlock in the kernel address space.
+    user_tcb_page: Option<crate::mm::user::PinnedUserPage>,
 
     capabilities: AtomicU64,
 
@@ -1196,6 +1197,7 @@ impl Thread {
             tcb: ThreadControlBlock::new(),
             user_tcb_user_addr: 0,
             user_tcb_kernel_addr: 0,
+            user_tcb_page: None,
             this: Weak::default(),
             self_object: None,
             self_handle: SysHandle::NONE,
@@ -1525,12 +1527,16 @@ impl Thread {
             - (core::mem::size_of::<UserThreadControlBlock>() as u64))
             & !15; // Align on 16 bytes.
 
-        self.user_tcb_kernel_addr = self
+        let pinned = self
             .owner()
             .address_space
-            .virt_to_phys(self.user_tcb_user_addr)
-            .unwrap()
-            + crate::mm::PAGING_DIRECT_MAP_OFFSET;
+            .pin_user_page(
+                self.user_tcb_user_addr,
+                mm::MappingOptions::READABLE | mm::MappingOptions::WRITABLE,
+            )
+            .unwrap();
+        self.user_tcb_kernel_addr = pinned.kernel_addr();
+        self.user_tcb_page = Some(pinned);
 
         unsafe {
             let user_tcb = self.user_tcb_mut();
@@ -2217,25 +2223,19 @@ impl Thread {
                     thread_data.status = moto_sys::stats::ThreadStatus::Dead
                 }
             }
-        }
 
-        let name = {
-            if self.user_tcb_kernel_addr == 0 {
-                ""
-            } else {
+            if self.user_tcb_kernel_addr != 0 {
                 let utcb = unsafe {
-                    (self.user_tcb_kernel_addr as usize as *mut UserThreadControlBlock)
+                    (self.user_tcb_kernel_addr as usize as *const UserThreadControlBlock)
                         .as_ref()
                         .unwrap_unchecked()
                 };
-                utcb.get_thread_name()
+                let name_bytes = utcb.get_thread_name().as_bytes();
+                thread_data.name_len = name_bytes.len() as u8;
+                if !name_bytes.is_empty() {
+                    thread_data.name_bytes[0..name_bytes.len()].copy_from_slice(name_bytes);
+                }
             }
-        };
-        let name_bytes = name.as_bytes();
-
-        thread_data.name_len = name_bytes.len() as u8;
-        if !name_bytes.is_empty() {
-            thread_data.name_bytes[0..name_bytes.len()].copy_from_slice(name_bytes);
         }
 
         // See the WakeDiag doc: rates from two dumps taken seconds apart.
@@ -2461,9 +2461,15 @@ impl Thread {
     }
 
     fn cleanup(&self) {
+        let user_tcb_page = {
+            let (self_mut, _lock) = unsafe { self.get_mut() };
+            self_mut.user_tcb_kernel_addr = 0;
+            self_mut.user_tcb_page.take()
+        };
         self.owner()
             .address_space
             .drop_stacks(&self.user_stack, &self.kernel_stack_segment);
+        drop(user_tcb_page);
     }
 
     #[cfg(debug_assertions)]

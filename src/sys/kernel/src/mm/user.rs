@@ -365,7 +365,7 @@ impl UserAddressSpace {
             6,                                   /* #PF error code: user + write */
         ) {
             // The unmap takes the statistics back.
-            self.unmap(segment.start).unwrap();
+            self.unmap_user_stack(segment.start);
             return Err(err);
         }
 
@@ -397,7 +397,12 @@ impl UserAddressSpace {
     }
 
     fn do_drop_user_stack(&self, user_stack: super::MemorySegment) {
-        self.unmap(user_stack.start).unwrap(); // Stats are updated in unmap().
+        self.unmap_user_stack(user_stack.start);
+    }
+
+    fn unmap_user_stack(&self, addr: u64) {
+        let sz = self.inner.normal_memory.free_user_stack(addr).unwrap();
+        self.stats_user_sub(sz);
     }
 
     fn do_drop_kernel_stack(&self, kernel_stack: super::MemorySegment) {
@@ -750,7 +755,7 @@ impl UserAddressSpace {
         Ok(())
     }
 
-    fn pin_user_page(
+    pub(crate) fn pin_user_page(
         &self,
         addr: u64,
         access: MappingOptions,
@@ -1224,13 +1229,19 @@ pub fn sparse_lazy_self_test() {
     assert_eq!(table.virt_to_phys(lazy.start + PAGE_SIZE_SMALL), None);
 
     // A user stack: its top page is mapped at creation, its guards refuse
-    // faults, and an interior page is created on first touch.
+    // faults, an interior page is created on first touch, and user unmap
+    // refuses to tear it down.
     let stack = space.alloc_user_stack(14).unwrap();
     assert_eq!(stack.segment.size, 16 * PAGE_SIZE_SMALL);
     assert_eq!(descriptors(), descriptors_before + 4);
     assert_eq!(space.fix_pagefault(stack.segment.start, 6), refused);
     assert_eq!(space.fix_pagefault(stack.segment.end() - 1, 6), refused);
     assert_eq!(resident(), 4 * PAGE_SIZE_SMALL);
+    assert_eq!(
+        space.unmap(stack.segment.start),
+        Err(moto_rt::E_INVALID_ARGUMENT)
+    );
+    assert!(table.virt_to_phys(stack.stack_top() - 8).is_some());
     space
         .fix_pagefault(stack.segment.start + PAGE_SIZE_SMALL, 6)
         .unwrap();

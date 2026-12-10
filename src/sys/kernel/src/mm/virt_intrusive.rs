@@ -86,7 +86,8 @@ pub(super) fn page_mapping_options(
     idx: u64,
     num_pages: u64,
 ) -> MappingOptions {
-    let options = segment_options.difference(MappingOptions::HUGE_ELIGIBLE);
+    let options =
+        segment_options.difference(MappingOptions::HUGE_ELIGIBLE | MappingOptions::USER_STACK);
     if !options.contains(MappingOptions::GUARD) {
         options
     } else if idx == 0 || idx == num_pages - 1 {
@@ -667,6 +668,10 @@ impl VmemSegment {
         self.mapping_options.contains(MappingOptions::FILE_PAGED)
     }
 
+    pub(super) fn is_user_stack(&self) -> bool {
+        self.mapping_options.contains(MappingOptions::USER_STACK)
+    }
+
     // A sparse segment has descriptors only for the pages that got a frame.
     fn is_sparse(&self) -> bool {
         self.mapping_options
@@ -832,11 +837,11 @@ impl VmemSegment {
         // file-paged segment has no complete set of pages to share, a lazy
         // destination may have no pages at all, and a guarded destination
         // would get frames installed in its guards.
-        if (self.mapping_options | other.mapping_options)
-            .intersects(MappingOptions::HUGE_ELIGIBLE | MappingOptions::FILE_PAGED)
-            || other
-                .mapping_options
-                .intersects(MappingOptions::LAZY | MappingOptions::GUARD)
+        if (self.mapping_options | other.mapping_options).intersects(
+            MappingOptions::HUGE_ELIGIBLE | MappingOptions::FILE_PAGED | MappingOptions::USER_STACK,
+        ) || other
+            .mapping_options
+            .intersects(MappingOptions::LAZY | MappingOptions::GUARD)
         {
             return Err(moto_rt::E_INVALID_ARGUMENT.into());
         }

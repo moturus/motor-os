@@ -39,7 +39,7 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 
 ### 1.1 Kernel (`src/sys/kernel` & `src/sys/lib/moto-sys`)
 
-#### K-1. [CRITICAL] Unprivileged Userspace Can Unmap Live `UserStack`s -> Ring-0 Use-After-Free & Physical Frame Corruption
+#### K-1. [FIXED] [CRITICAL] Unprivileged Userspace Can Unmap Live `UserStack`s -> Ring-0 Use-After-Free & Physical Frame Corruption
 - **Locations**: `src/sys/kernel/src/mm/user.rs:346-373, 399-401, 590-604`; `src/sys/kernel/src/uspace/process.rs:1281-1296, 1523-1534, 1596-1601, 2226-2231`; `src/sys/kernel/src/arch/x64/syscall.rs:614-625, 701`.
 - **Mechanism**:
   1. `alloc_user_stack` creates user stacks in `normal_memory` with `READABLE | WRITABLE | USER_ACCESSIBLE | LAZY | GUARD` — indistinguishable from ordinary user mappings — and `UserAddressSpace::unmap` has no guard against unmapping a live stack.

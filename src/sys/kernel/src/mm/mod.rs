@@ -275,6 +275,9 @@ bitflags! {
         // A segment's creation policy: pages are installed on demand by the
         // executable pager (uspace::pager); absent pages have no descriptor.
         const FILE_PAGED      = 1024;
+        // A segment's creation policy: live thread user stack, unmapped only
+        // by kernel stack teardown and never via SysMem::unmap.
+        const USER_STACK      = 2048;
     }
 }
 
