@@ -476,13 +476,17 @@ fn child_wait(metrics: &Metrics, mode: &str) -> bool {
         Some(victim)
     };
     let mut small_victims = Vec::with_capacity(4);
+    let mut small_resident_pages = 0_u64;
     if mode.starts_with("system") {
         for _ in 0..4 {
             let space =
                 SysObj::create(SysHandle::NONE, 0, "address_space:debug_name=oom-small").unwrap();
-            small_victims
-                .push(SysObj::create(space, 0, "process:entry_point=4096;capabilities=0").unwrap());
+            let v = SysObj::create(space, 0, "process:entry_point=4096;capabilities=0").unwrap();
             SysObj::put(space).unwrap();
+            let v_pid = SysRay::process_pid(v).unwrap();
+            small_resident_pages +=
+                crate::kernel_metric("memory_resident", v_pid) / PAGE_SIZE_SMALL;
+            small_victims.push(v);
         }
     }
     let metric = if fault || mode == "system-fault" {
@@ -497,6 +501,7 @@ fn child_wait(metrics: &Metrics, mode: &str) -> bool {
     child.resources(); // Warm cleanup observation before pressure too.
     let mut pressure = Pressure::new();
     pressure.drain_to(if mode.starts_with("system") { 576 } else { 640 });
+    let free_before_go = moto_sys::free_pages();
     child.control().go.store(true, Ordering::Release);
     if let Some(driver) = &driver {
         driver.control().go.store(true, Ordering::Release);
@@ -576,14 +581,22 @@ fn child_wait(metrics: &Metrics, mode: &str) -> bool {
         SysObj::put(victim).unwrap();
     }
     if mode.starts_with("system") {
-        // Five kills in one run prove the small cleanups never reached recovery
-        // before selection of the large victim. Creation's global free-page delta
-        // also includes shared kernel allocator growth, not just victim memory.
+        // Per-victim resident accounting (unaffected by shared kernel allocator
+        // growth) proves reclaiming all four small victims stays below recovery,
+        // so the initial run must select the large victim as the fifth kill.
+        // Once the large victim crosses 768 free pages mid-teardown, the resumed
+        // 1,024-page System map runs concurrently with its remaining small-page
+        // releases and can dip free pages back below 512 (starting up to 3 extra
+        // zero-kill runs while pending_victim still holds the large victim).
+        assert!(
+            free_before_go + small_resident_pages < 768,
+            "small victims could reach recovery alone: free={free_before_go} small={small_resident_pages}"
+        );
         assert_eq!(metrics.read(metrics.kills, PID_SYSTEM), kills + 5);
-        assert_eq!(
-            metrics.read(metrics.runs, PID_SYSTEM),
-            runs + 1,
-            "the small cleanups must not reach recovery before the large victim"
+        let run_delta = metrics.read(metrics.runs, PID_SYSTEM) - runs;
+        assert!(
+            (1..=4).contains(&run_delta),
+            "unexpected OOM run count delta: {run_delta}"
         );
     }
     drop(child);
