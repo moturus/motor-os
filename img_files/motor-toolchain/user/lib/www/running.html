@@ -449,9 +449,14 @@ The scripts are:</p>
   <tr><td><code>create-tap.sh</code></td><td>Creates the <code>moto-tap</code> interface the VMs use
     (host side <code>192.168.4.1/24</code> and <code>2001:db8::1/64</code>), enables IPv4 forwarding,
     and adds an nftables masquerade rule so VMs can reach the Internet.
-    <code>src/build-motor-os.sh</code> performs the same steps (plain <code>make</code> does not),
-    so after running it the interface exists; run <code>create-tap.sh</code> after a host reboot,
-    because the settings do not survive one. Needs sudo.</td></tr>
+    Run this helper after a host reboot to restore these settings. It uses <code>sudo</code>
+    and stops at the first setup error. Both <code>./create-tap.sh</code> and
+    <code>sudo ./create-tap.sh</code> assign the tap to the invoking user.
+    <code>src/build-motor-os.sh</code> performs the same setup. Plain <code>make</code> skips it.
+    On kernels with the fix for CVE-2026-99281, an unprivileged VMM needs a tap with an
+    owner or group and must match each one that is set. QEMU reports
+    <code>Operation not permitted</code> if the kernel denies access. The build script
+    replaces a tap whose ownership prevents the current user from attaching.</td></tr>
   <tr><td><code>run-qemu.sh</code></td><td>Runs the image named by <code>MOTO_IMAGE</code> (default
     <code>motor-os.qcow2</code>) under QEMU with <code>-nographic</code>, so the serial console is
     your terminal. <code>MOTO_SMP</code> (default 4) and <code>MOTO_MEMORY_MIB</code> (default 1024)

@@ -410,6 +410,17 @@ settings do not survive a host reboot; restore them afterwards with
 `vm_images/release/create-tap.sh` (it uses `sudo`), or by re-running
 `src/build-motor-os.sh`.
 
+`create-tap.sh` assigns the tap to the invoking user even when run through
+`sudo`, and stops at the first setup error. On kernels with the fix for
+CVE-2026-99281, an unprivileged VMM needs a tap with an owner or group set.
+A configured owner must match the VMM's effective UID, and a configured group
+must be its effective group or one of its supplementary groups.
+If the tap is missing or its permissions deny access, QEMU stops with
+`could not configure /dev/net/tun (moto-tap): Operation not permitted` and
+Cloud Hypervisor with `Unable to configure tap interface`.
+`src/build-motor-os.sh` creates a missing tap and replaces one whose ownership
+prevents the current user from attaching.
+
 ## Building and testing the repository
 
 After the build, the root selector drives ordinary commands without a

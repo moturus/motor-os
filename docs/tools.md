@@ -36,11 +36,17 @@ toolchain archive onto the standard image to add `/user/bin/dev` and
 | `run-fc.sh`               | Boots a raw image under Firecracker (`firecracker`, 2 vCPUs/64 MiB) |
 | `ssh-into-motor-os-vm.sh` | Opens SSH to `motor@192.168.4.2:2222` using bundled `test.key`      |
 
-`create-tap.sh` enables IPv4 forwarding and installs an nftables masquerade
-rule so VMs can reach the Internet (needs `sudo`). `src/build-motor-os.sh`
-performs the same host networking setup (via `src/build-scripts/build-base.sh`),
-whereas plain `make` does not; re-run `create-tap.sh` after a host reboot
-because those settings do not persist.
+Run `create-tap.sh` after a host reboot to restore the tap, IPv4 forwarding,
+and the nftables masquerade rule that lets VMs reach the Internet. The helper
+uses `sudo` and stops at the first setup error. Both `./create-tap.sh` and
+`sudo ./create-tap.sh` assign the tap to the invoking user.
+
+`src/build-motor-os.sh` performs the same setup via
+`src/build-scripts/build-base.sh`. Plain `make` skips host networking setup.
+On kernels with the fix for CVE-2026-99281, an unprivileged VMM needs a tap
+with an owner or group and must match each one that is set. QEMU reports
+`Operation not permitted` if the kernel denies access. The build script
+replaces a tap whose ownership prevents the current user from attaching.
 
 `run-qemu.sh`, `run-qemu-echr.sh`, `run-chv.sh`, and `run-fc.sh` share one
 host-wide lock (`MOTO_QEMU_LOCK`, default `/tmp/motor-os-qemu.$(id -u).lock`)

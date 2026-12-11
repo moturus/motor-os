@@ -85,9 +85,23 @@ install_packages() {
 }
 
 # --- 2. host VM prerequisites (tap + kvm), but NOT running the VM -----------
+# With the fix for CVE-2026-99281, an unprivileged VMM must match each
+# configured UID and GID. At least one of them must be set.
+tap_allows_user() {
+	local owner group
+	owner="$(cat /sys/class/net/moto-tap/owner 2>/dev/null)" || return 1
+	group="$(cat /sys/class/net/moto-tap/group 2>/dev/null)" || return 1
+	if [ "$owner" = -1 ] && [ "$group" = -1 ]; then
+		return 1
+	fi
+	[ "$owner" = -1 ] || [ "$owner" = "$(id -u)" ] || return 1
+	[ "$group" = -1 ] || [[ " $(id -G) " == *" $group "* ]]
+}
+
 host_networking_ready() {
 	[ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null)" = "1" ] || return 1
 	ip -o link show dev moto-tap 2>/dev/null | grep -q '<[^>]*UP[,>]' || return 1
+	tap_allows_user || return 1
 	ip -o -4 addr show dev moto-tap 2>/dev/null |
 		awk '$4 == "192.168.4.1/24" { found = 1 } END { exit !found }' || return 1
 	ip -o -6 addr show dev moto-tap 2>/dev/null |
@@ -104,17 +118,16 @@ setup_host_networking() {
 		return
 	fi
 
-	# moto-tap network interface (create-tap.sh is not idempotent on its own).
+	# ip tuntap cannot change the ownership of an existing interface in place.
+	if ip link show moto-tap >/dev/null 2>&1 && ! tap_allows_user; then
+		log "replacing moto-tap so this user can attach to it"
+		sudo ip tuntap del mode tap moto-tap
+	fi
 	if ip link show moto-tap >/dev/null 2>&1; then
 		skip "moto-tap interface already exists"
 	else
 		log "creating the moto-tap interface"
-		local tap="$MOTOR/vm_images/release/create-tap.sh"
-		if [ -f "$tap" ]; then
-			sh "$tap"
-		else
-			sudo ip tuntap add mode tap moto-tap
-		fi
+		sudo ip tuntap add mode tap user "$(id -u)" moto-tap
 	fi
 	if ! ip -o -4 addr show dev moto-tap 2>/dev/null |
 			awk '$4 == "192.168.4.1/24" { found = 1 } END { exit !found }'; then

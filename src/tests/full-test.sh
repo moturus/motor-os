@@ -390,13 +390,46 @@ fail_test() {
   exit 1
 }
 
+# Use the same identity for the build functions and the standalone /bin/sh helper.
+mock_bin="$(mktemp -d)"
+trap 'rm -r -- "$mock_bin"' EXIT
+cat > "$mock_bin/id" <<'EOF'
+#!/bin/sh
+case "$1" in
+  -u) echo "$TAP_TEST_UID" ;;
+  -G) echo '1000 2042' ;;
+  *) exit 2 ;;
+esac
+EOF
+cat > "$mock_bin/sudo" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*"
+if [ "$*" = "${TAP_TEST_FAIL:-}" ]; then
+  echo "could not run $*" >&2
+  exit 17
+fi
+EOF
+chmod +x "$mock_bin/id" "$mock_bin/sudo"
+unset SUDO_UID TAP_TEST_FAIL
+export PATH="$mock_bin:$PATH" TAP_TEST_UID=1000
+uid="$TAP_TEST_UID"
+
+# Earlier setups created a fully configured tap with neither a user nor a group.
+tap=1
+tap_owner=-1
+tap_group=-1
+up=1
 ipv4=1
-ipv6=0
+ipv6=1
 sudo_calls=()
 
 cat() {
   if [ "$#" -eq 1 ] && [ "$1" = /proc/sys/net/ipv4/ip_forward ]; then
     printf '1\n'
+  elif [ "$#" -eq 1 ] && [ "$1" = /sys/class/net/moto-tap/owner ]; then
+    [ "$tap" -eq 1 ] && printf '%s\n' "$tap_owner"
+  elif [ "$#" -eq 1 ] && [ "$1" = /sys/class/net/moto-tap/group ]; then
+    [ "$tap" -eq 1 ] && printf '%s\n' "$tap_group"
   else
     command cat "$@"
   fi
@@ -405,10 +438,15 @@ cat() {
 ip() {
   case "$*" in
     '-o link show dev moto-tap')
-      printf '4: moto-tap: <BROADCAST,MULTICAST,UP> mtu 1500\n'
+      [ "$tap" -eq 1 ] || return 1
+      if [ "$up" -eq 1 ]; then
+        printf '4: moto-tap: <BROADCAST,MULTICAST,UP> mtu 1500\n'
+      else
+        printf '4: moto-tap: <BROADCAST,MULTICAST> mtu 1500\n'
+      fi
       ;;
     'link show moto-tap')
-      return 0
+      [ "$tap" -eq 1 ]
       ;;
     '-o -4 addr show dev moto-tap')
       if [ "$ipv4" -eq 1 ]; then
@@ -429,8 +467,20 @@ ip() {
 sudo() {
   sudo_calls+=("$*")
   case "$*" in
+    'ip tuntap del mode tap moto-tap')
+      tap=0 up=0 ipv4=0 ipv6=0
+      ;;
+    "ip tuntap add mode tap user $uid moto-tap")
+      tap=1 tap_owner="$uid" tap_group=-1
+      ;;
+    'ip addr add 192.168.4.1/24 dev moto-tap')
+      ipv4=1
+      ;;
     'ip -6 addr add 2001:db8::1/64 dev moto-tap')
       ipv6=1
+      ;;
+    'ip link set moto-tap up')
+      up=1
       ;;
     'sysctl -w net.ipv4.ip_forward=1')
       ;;
@@ -449,6 +499,16 @@ log() { :; }
 skip() { :; }
 
 if host_networking_ready; then
+  fail_test "a tap with neither owner nor group was accepted"
+fi
+
+setup_host_networking
+[ "$tap_owner" = "$uid" ] || fail_test "setup did not give the tap to this user"
+host_networking_ready || fail_test "the replaced tap was not accepted"
+
+ipv6=0
+sudo_calls=()
+if host_networking_ready; then
   fail_test "networking without the required IPv6 address was accepted"
 fi
 
@@ -458,15 +518,53 @@ host_networking_ready || fail_test "repaired networking was not accepted"
 
 ipv6_adds=0
 for call in "${sudo_calls[@]}"; do
-  if [ "$call" = 'ip -6 addr add 2001:db8::1/64 dev moto-tap' ]; then
-    ipv6_adds=$((ipv6_adds + 1))
-  fi
+  case "$call" in
+    'ip tuntap '*) fail_test "a tap that this user owns was replaced" ;;
+    'ip -6 addr add 2001:db8::1/64 dev moto-tap') ipv6_adds=$((ipv6_adds + 1)) ;;
+  esac
 done
 [ "$ipv6_adds" -eq 1 ] || fail_test "IPv6 address was added $ipv6_adds times"
 
 sudo_calls=()
 setup_host_networking
 [ "${#sudo_calls[@]}" -eq 0 ] || fail_test "ready networking was reconfigured"
+
+tap_group=42
+if host_networking_ready; then
+  fail_test "a matching owner bypassed the tap's group restriction"
+fi
+tap_group=2042
+host_networking_ready || fail_test "a tap matching both owner and group was rejected"
+tap_owner=1001
+if host_networking_ready; then
+  fail_test "a matching group bypassed the tap's owner restriction"
+fi
+tap_owner=-1
+host_networking_ready || fail_test "a tap shared through a supplementary group was rejected"
+ipv6=0
+setup_host_networking
+[ "$tap_owner" = -1 ] || fail_test "repair replaced a tap shared with this user's group"
+host_networking_ready || fail_test "setup did not repair the group-owned tap"
+
+create_tap="$ROOT_DIR/src/vm_scripts/create-tap.sh"
+tap_add="ip tuntap add mode tap user $uid moto-tap"
+create_calls="$(SUDO_UID=1001 "$create_tap")"
+[ "${create_calls%%$'\n'*}" = "$tap_add" ] ||
+  fail_test "create-tap.sh did not give the tap to this user"
+create_calls="$(TAP_TEST_UID=0 SUDO_UID="$uid" "$create_tap")"
+[ "${create_calls%%$'\n'*}" = "$tap_add" ] ||
+  fail_test "sudo create-tap.sh did not give the tap to the invoking user"
+create_calls="$(TAP_TEST_UID=0 "$create_tap")"
+[ "${create_calls%%$'\n'*}" = "ip tuntap add mode tap user 0 moto-tap" ] ||
+  fail_test "direct root invocation did not give the tap to root"
+
+for failed in "$tap_add" 'nft add table ip nat'; do
+  status=0
+  create_calls="$(TAP_TEST_FAIL="$failed" "$create_tap" 2>"$mock_bin/stderr")" || status=$?
+  [ "$status" -eq 17 ] || fail_test "create-tap.sh returned $status when '$failed' failed"
+  grep -Fxq "could not run $failed" "$mock_bin/stderr" || fail_test "missing error from '$failed'"
+  [ "${create_calls##*$'\n'}" = "$failed" ] || fail_test "create-tap.sh continued after '$failed' failed"
+done
 
 echo "test-build-base-networking PASS"
 
