@@ -91,17 +91,16 @@ pub fn clear_ac() {
 // sites): tlb::invalidate targets shootdowns by snapshotting the shadows,
 // so the shadow must over-approximate — claim the new table before it can
 // hold TLB entries. `mov cr3` is serializing, so the store is globally
-// visible before any post-switch instruction. An interrupt between the two
-// writes is harmless: no IRQ path installs page tables or resumes threads
-// (kernel code is never preempted), and the shootdown/evict handlers read
-// the real CR3, not the shadow.
-pub fn install_page_table(page_table: u64) {
+// visible before any post-switch instruction. If an IPI evicts the outgoing
+// table between these writes, evict_if_current preserves the incoming shadow.
+// Returns true when this call installs the table.
+pub fn install_page_table(page_table: u64) -> bool {
     let current: u64;
     unsafe {
         core::arch::asm!("mov {}, gs:[64]", out(reg) current, options(nostack));
     }
     if current == page_table {
-        return;
+        return false;
     }
     unsafe {
         core::arch::asm!(
@@ -111,6 +110,7 @@ pub fn install_page_table(page_table: u64) {
             options(nostack)
         );
     }
+    true
 }
 
 // GS-block addresses by CPU, for cross-CPU reads of the CR3 shadow
@@ -371,10 +371,9 @@ struct GS {
     scratch_1: u64, // offset 56
     // offset 64: shadow of this CPU's CR3 (W6b). Every CR3 write goes
     // through install_page_table()/install_kernel_page_table() or one of
-    // the few asm paths that update gs:[64] alongside `mov cr3`, so the
-    // shadow is always accurate. Lets kernel->user resume paths skip the
-    // CR3 load (= a full non-global TLB wipe) when the right table is
-    // already installed - the common lockstep case.
+    // the few asm paths that publish the incoming table before `mov cr3`.
+    // Kernel-to-user resumes can skip the CR3 load and TLB flush when
+    // the right table is already installed, the common lockstep case.
     current_cr3: u64,
     // offset 72: Arc::into_raw pointer to the thread that direct-switched
     // away on this CPU and still needs its park bookkeeping run (W7), 0

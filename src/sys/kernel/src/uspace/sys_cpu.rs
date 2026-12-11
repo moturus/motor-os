@@ -345,8 +345,9 @@ pub(super) fn sys_wait_impl(curr: &super::process::Thread, args: &SyscallArgs) -
             return process_wake_handles(curr, args, next_arg, wait_handles, &wakers, timed_out);
         }
     } else if wake_this_cpu {
-        crate::xray::stats::kernel_stats()
-            .adjust_metric(crate::xray::stats::MetricType::DirectSwitchMiss, 1);
+        let miss = crate::xray::stats::MetricType::DirectSwitchMiss;
+        crate::xray::stats::kernel_stats().adjust_metric(miss, 1);
+        curr.process_stats.adjust_metric(miss, 1);
     }
 
     // W5 fast path: wait is "at least a yield()" — but when wakes are

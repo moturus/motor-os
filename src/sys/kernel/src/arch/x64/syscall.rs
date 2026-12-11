@@ -164,10 +164,12 @@ pub struct ThreadControlBlock {
     in_syscall: AtomicBool,
     xsave: xsave::XSave,
 
-    // MXCSR (low 32 bits) + x87 control word (next 16), saved in pause()
-    // and restored in resume(): both are callee-saved in the SysV ABI, so
-    // user code legally assumes they survive a syscall wrapper, but the
-    // pause/resume path skips xsave/xrstor entirely (S10).
+    // MXCSR (low 32 bits) + x87 control word (next 16), saved in pause() /
+    // switch_to() and restored in resume() / switch_to(): both are
+    // callee-saved in the SysV ABI, so user code legally assumes they survive
+    // a syscall wrapper. Intra-process switches skip xsave/xrstor entirely
+    // (S10); cross-process switches reset caller-saved vector/x87 state via
+    // clear_fp_regs() before restoring fp_env.
     fp_env: AtomicU64,
 
     // The thread's user GS base while it is off the CPU: saved on the way
@@ -226,7 +228,7 @@ impl ThreadControlBlock {
                 "fldcw [{1}]",
                 in(reg) &mxcsr,
                 in(reg) &fcw,
-                options(nostack, preserves_flags)
+                options(nostack, readonly)
             );
         }
     }
@@ -438,8 +440,12 @@ impl ThreadControlBlock {
 
         // The thread continues its syscall and sysrets from it without any
         // CR3 switch (W6b) — install its page table now (no-op when it is
-        // already current, e.g. same-process lockstep on one CPU).
-        super::install_page_table(self.user_page_table);
+        // already current, e.g. same-process lockstep on one CPU). When CR3
+        // changes, scrub caller-saved vector/x87 state before restoring the
+        // thread's own MXCSR/FCW.
+        if super::install_page_table(self.user_page_table) {
+            clear_fp_regs();
+        }
         self.restore_fp_env();
         self.restore_user_gs_base();
 
@@ -614,7 +620,9 @@ impl ThreadControlBlock {
             next.validate_rsp();
             next.check_sti();
             debug_assert!(next.in_syscall.load(Ordering::Relaxed));
-            super::install_page_table(next.user_page_table);
+            if super::install_page_table(next.user_page_table) {
+                clear_fp_regs();
+            }
             next.restore_fp_env();
             next.restore_user_gs_base();
         }
@@ -675,6 +683,41 @@ impl ThreadControlBlock {
             TOCR_KILLED_OTHER => ThreadOffCpuReason::KilledOther,
             val => panic!("unknown Thread Off CPU Reason: 0x{:x}", val),
         }
+    }
+}
+
+#[repr(C, align(64))]
+struct InitXSave {
+    before_mxcsr: [u8; 24],
+    mxcsr: u32,
+    rest_of_legacy: [u8; 484],
+    header: [u64; 8],
+}
+
+// XRSTOR initializes components absent from XSTATE_BV. In standard format it
+// still loads MXCSR from the legacy area when SSE or AVX is requested.
+const INIT_XSAVE: InitXSave = InitXSave {
+    before_mxcsr: [0; 24],
+    mxcsr: 0x1f80,
+    rest_of_legacy: [0; 484],
+    header: [0; 8],
+};
+
+fn clear_fp_regs() {
+    use x86_64::registers::xcontrol::XCr0Flags;
+
+    // These are the three components enabled by kloader's enable_sse.
+    let mask = XCr0Flags::X87 | XCr0Flags::SSE | XCr0Flags::AVX;
+    let init: &'static InitXSave = &INIT_XSAVE;
+    unsafe {
+        asm!(
+            "xrstor [{}]",
+            in(reg) init,
+            in("eax") mask.bits() as u32,
+            in("edx") 0_u32,
+            clobber_abi("C"),
+            options(readonly, nostack)
+        );
     }
 }
 

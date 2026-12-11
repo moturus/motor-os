@@ -26,6 +26,7 @@ mod executable_memory;
 mod execute_permissions;
 mod file_append;
 mod file_locking;
+mod fp_regs;
 mod fs;
 mod fs_permissions;
 mod fsbench;
@@ -908,7 +909,7 @@ fn test_fp_env_across_blocking_syscall() {
 
     unsafe fn write_mxcsr(value: u32) {
         unsafe {
-            asm!("ldmxcsr [{value}]", value = in(reg) &value, options(nostack, preserves_flags));
+            asm!("ldmxcsr [{value}]", value = in(reg) &value, options(nostack, readonly));
         }
     }
 
@@ -964,19 +965,12 @@ fn test_syscall_rflags_and_result_regs() {
             "stc",
             "syscall",
             "pushfq",
-            "pop {flags}",
+            "pop r12",
             "cld",
             page = in(reg) lazy_addr,
-            flags = out(reg) flags_fast,
+            lateout("r12") flags_fast,
             inout("rax") fast_res,
-            out("rcx") _,
-            out("r11") _,
-            out("rdi") _,
-            out("rsi") _,
-            out("rdx") _,
-            out("r10") _,
-            out("r8") _,
-            out("r9") _,
+            clobber_abi("C"),
         );
     }
     assert_eq!(unsafe { *(lazy_addr as *const u8) }, 0x5a);
@@ -1005,10 +999,10 @@ fn test_syscall_rflags_and_result_regs() {
             "stc",
             "syscall",
             "pushfq",
-            "pop {flags}",
+            "pop r12",
             "cld",
             page = in(reg) lazy_addr + PAGE_SIZE_SMALL,
-            flags = out(reg) flags_wait,
+            lateout("r12") flags_wait,
             inout("rax") wait_res,
             inout("rdi") deadline => _,
             inout("rsi") 0_u64 => _,
@@ -1016,8 +1010,7 @@ fn test_syscall_rflags_and_result_regs() {
             inout("r10") 0_u64 => _,
             inout("r8") 0_u64 => _,
             inout("r9") 0_u64 => _,
-            out("rcx") _,
-            out("r11") _,
+            clobber_abi("C"),
         );
     }
     assert_eq!(
@@ -1159,8 +1152,7 @@ fn test_gsbase_and_smap_ac() {
             inout("r10") 0_u64 => _,
             inout("r8") 0_u64 => _,
             inout("r9") 0_u64 => _,
-            out("rcx") _,
-            out("r11") _,
+            clobber_abi("C"),
         );
     }
     assert_eq!(array_res & 0xffff, moto_rt::E_OK as u64);
@@ -1268,8 +1260,7 @@ fn test_gsbase_and_smap_ac() {
             inout("r10") 0_u64 => _,
             inout("r8") 0_u64 => _,
             inout("r9") 0_u64 => _,
-            out("rcx") _,
-            out("r11") _,
+            clobber_abi("C"),
         );
     }
     assert_eq!((timed_res & 0xffff) as u16, moto_rt::E_TIMED_OUT);
@@ -2426,6 +2417,7 @@ pub fn run() {
     test_concurrent_lazy_memory_map_write();
     bench_page_faults();
     test_fp_env_across_blocking_syscall();
+    fp_regs::test_fp_regs_scrubbed_across_processes();
     test_syscall_rflags_and_result_regs();
     test_gsbase_and_smap_ac();
     fs::run_tests();

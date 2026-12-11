@@ -96,6 +96,12 @@ impl Subcommand {
         self.stdin.flush().unwrap();
     }
 
+    pub fn fp_poison(&mut self, encoded_url: &str) {
+        use std::io::Write;
+        writeln!(self.stdin, "fp_poison {encoded_url}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
     /// Returns once the child is reading its commands.
     pub fn wait_ready(&mut self) {
         use std::io::{BufRead, BufReader, Write};
@@ -264,6 +270,10 @@ fn do_command(cmd: String) {
                 );
             }
             std::process::exit(0);
+        }
+        "fp_poison" => {
+            assert_eq!(2, words.len());
+            crate::fp_regs::run_child(words[1])
         }
         "stat_cwd" => {
             std::fs::metadata(".").unwrap();
