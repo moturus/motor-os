@@ -220,7 +220,8 @@ pub fn init() {
         idt.non_maskable_interrupt
             .set_handler_addr(x86_64::VirtAddr::new(
                 irq_handler_2 as *const () as usize as u64,
-            ));
+            ))
+            .set_stack_index(super::gdt::NMI_IST_INDEX);
         idt.breakpoint
             .set_handler_addr(x86_64::VirtAddr::new(
                 irq_handler_3 as *const () as usize as u64,
@@ -250,10 +251,10 @@ pub fn init() {
             .set_stack_index(super::gdt::FATAL_FAULT_IST_INDEX); // 10
 
         idt.segment_not_present
-            .set_handler_fn(segment_not_present)
+            .set_handler_fn(generic_handler2)
             .set_stack_index(super::gdt::FATAL_FAULT_IST_INDEX); // IRQ 11
         idt.stack_segment_fault
-            .set_handler_fn(stack_segment_fault)
+            .set_handler_fn(generic_handler2)
             .set_stack_index(super::gdt::FATAL_FAULT_IST_INDEX); // IRQ 12
         idt.general_protection_fault
             .set_handler_fn(gpf_handler)
@@ -268,7 +269,11 @@ pub fn init() {
     // 15 - reserved
     idt.x87_floating_point.set_handler_fn(fp_handler); // 16
     idt.alignment_check.set_handler_fn(generic_handler2); // 17
-    idt.machine_check.set_handler_fn(generic_handler3); // 18
+    unsafe {
+        idt.machine_check
+            .set_handler_fn(generic_handler3)
+            .set_stack_index(super::gdt::FATAL_FAULT_IST_INDEX); // 18
+    }
     idt.simd_floating_point.set_handler_fn(fp_handler); // 19
     idt.virtualization.set_handler_fn(generic_handler_2); // 20
                                                           // 21-28 - reserved
@@ -468,24 +473,6 @@ extern "x86-interrupt" fn generic_handler2(stack_frame: InterruptStackFrame, err
     }
 }
 
-extern "x86-interrupt" fn segment_not_present(stack_frame: InterruptStackFrame, error_code: u64) {
-    crate::write_serial!(
-        "EXCEPTION: SEGMENT NOT PRESENT: 0x{:x}\n{:#?}",
-        error_code,
-        stack_frame
-    );
-    kernel_exit();
-}
-
-extern "x86-interrupt" fn stack_segment_fault(stack_frame: InterruptStackFrame, error_code: u64) {
-    crate::write_serial!(
-        "EXCEPTION: STACK SEGMENT FAULT: 0x{:x}\n{:#?}",
-        error_code,
-        stack_frame
-    );
-    kernel_exit();
-}
-
 extern "x86-interrupt" fn generic_handler3(stack_frame: InterruptStackFrame) -> ! {
     crate::write_serial!("EXCEPTION: GENERIC3:\n{:#?}", stack_frame);
     kernel_exit();
@@ -567,18 +554,21 @@ pub extern "C" fn irq_handler_inner(rsp: u64, irq_num: u64) {
     // have kernel page table also in there.
 
     match irq_num as u8 {
+        0 | 1 | 4 | 5 | 7 => {
+            if uspace {
+                crate::write_serial!("\nIRQ{} in uspace.\n\n", irq_num);
+                kill_current_thread(super::syscall::TOCR_KILLED_GPF, 0); // does not return.
+            } else {
+                crate::write_serial!("\n\nIRQ{} in kernel\n\n", irq_num);
+                crate::arch::kernel_exit();
+            }
+        }
+        2 => {
+            crate::write_serial!("\n\nNMI on cpu {}\n\n", crate::arch::current_cpu());
+        }
         3 => {
             if uspace {
                 ThreadControlBlock::preempt_current_thread_irq(irq_stack); // noreturn
-            }
-        }
-        7 => {
-            if uspace {
-                crate::write_serial!("\nIRQ7 in uspace.\n\n");
-                kill_current_thread(super::syscall::TOCR_KILLED_GPF, 0); // does not return.
-            } else {
-                crate::write_serial!("\n\nIRQ7 in kernel\n\n");
-                crate::arch::kernel_exit();
             }
         }
         IRQ_SERIAL => {

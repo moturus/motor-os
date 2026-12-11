@@ -669,6 +669,13 @@ impl Process {
         thread_entry_point: u64,
         thread_arg: u64,
     ) -> Result<SysHandle, mm::AllocationFailure> {
+        const MAX_USER_STACK_SIZE: u64 = 1 << 30;
+        if !mm::virt::is_user(thread_entry_point)
+            || stack_size == 0
+            || stack_size > MAX_USER_STACK_SIZE
+        {
+            return Err(moto_rt::E_INVALID_ARGUMENT.into());
+        }
         let stack_size = mm::align_up(stack_size, mm::PAGE_SIZE_SMALL);
         let num_pages = stack_size >> crate::mm::PAGE_SIZE_SMALL_LOG2;
         if self.status() != ProcessStatus::Running {
@@ -1557,7 +1564,7 @@ impl Thread {
 
     // Never returns.
     pub fn kill(&self, _error: UserError) -> ! {
-        todo!()
+        self.die(ThreadKilledReason::SegFault)
     }
 
     fn post_kill(&self, reason: ThreadKilledReason) {
@@ -2377,11 +2384,11 @@ impl Thread {
         // Note: must be called only by the currently running thread.
         match why {
             ThreadKilledReason::SegFault => self.tcb.die(TOCR_KILLED_SF, 0),
-            ThreadKilledReason::ProcessExited => self.tcb.die(TOCR_KILLED_OTHER, 0),
-            ThreadKilledReason::ProcessKilled => self.tcb.die(TOCR_KILLED_OTHER, 0),
-            _ => {
-                panic!("Thread::die: unexpected reason: {:?}", why)
-            }
+            ThreadKilledReason::GPF
+            | ThreadKilledReason::PageFault
+            | ThreadKilledReason::ProcessExited
+            | ThreadKilledReason::ProcessKilled
+            | ThreadKilledReason::InternalError => self.tcb.die(TOCR_KILLED_OTHER, 0),
         }
     }
 
@@ -2672,7 +2679,7 @@ impl Thread {
                             *status = ThreadStatus::Killed(ThreadKilledReason::PageFault)
                         }
 
-                        ThreadStatus::Killed(ThreadKilledReason::ProcessKilled) => {}
+                        ThreadStatus::Killed(_) => {}
                         _ => panic!("Unexpected thread status {:?}", *status),
                     }
                 }
@@ -2698,10 +2705,14 @@ impl Thread {
                 {
                     let mut status = self.status.lock(line!());
                     log::debug!("Thread killed: {:?}", *status);
-                    if let ThreadStatus::Live(LiveThreadStatus::Syscall(_, _)) = *status {
-                        *status = ThreadStatus::Killed(ThreadKilledReason::SegFault);
-                    } else {
-                        panic!("KilledSf: unexpected thread status: {:?}", *status);
+                    match *status {
+                        ThreadStatus::Live(
+                            LiveThreadStatus::Running | LiveThreadStatus::Syscall(_, _),
+                        ) => {
+                            *status = ThreadStatus::Killed(ThreadKilledReason::SegFault);
+                        }
+                        ThreadStatus::Killed(_) => {}
+                        _ => panic!("KilledSf: unexpected thread status: {:?}", *status),
                     }
                 }
                 self.on_thread_exited();

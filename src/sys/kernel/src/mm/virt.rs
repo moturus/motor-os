@@ -95,7 +95,7 @@ pub fn is_kernel_ip(vmem_addr: u64) -> bool {
 }
 
 pub fn is_user(vmem_addr: u64) -> bool {
-    vmem_addr <= VMEM_USER_END
+    vmem_addr < VMEM_USER_END
         || (moto_sys::CUSTOM_USERSPACE_REGION_START..moto_sys::CUSTOM_USERSPACE_REGION_END)
             .contains(&vmem_addr)
 }
@@ -692,7 +692,9 @@ impl VmemRegion {
         // region is its error.
         if (vaddr_start & (PAGE_SIZE_SMALL - 1)) != 0
             || (vaddr_start < self.segment.start)
-            || ((vaddr_start + size) >= self.segment.end())
+            || vaddr_start
+                .checked_add(size)
+                .is_none_or(|end| end > self.segment.end())
         {
             log::debug!("allocate_user_fixed failed for addr 0x{vaddr_start:x}");
             return Err(moto_rt::E_INVALID_ARGUMENT.into());

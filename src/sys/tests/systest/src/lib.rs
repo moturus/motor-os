@@ -1317,6 +1317,55 @@ fn test_gsbase_and_smap_ac() {
     println!("test_gsbase_and_smap_ac PASS");
 }
 
+fn test_spawn_bounds_and_user_faults() {
+    extern "C" fn never_runs(_: u64) -> ! {
+        unreachable!()
+    }
+
+    let valid_fn = never_runs as *const () as usize as u64;
+    let valid_stack = 64 * 1024;
+
+    for bad_fn in [
+        0x8000_0000_0000_0000,
+        0xffff_8000_0000_0000,
+        moto_sys::USERSPACE_REGION_END,
+        moto_sys::CUSTOM_USERSPACE_REGION_END,
+        moto_sys::KernelStaticPage::VADDR,
+    ] {
+        assert_eq!(
+            moto_sys::SysCpu::spawn(SysHandle::SELF, valid_stack, bad_fn, 0),
+            Err(moto_rt::E_INVALID_ARGUMENT),
+            "bad thread_fn 0x{bad_fn:x} was not rejected"
+        );
+    }
+
+    for bad_stack in [
+        0,
+        (1 << 30) + 1,
+        (1_u64 << 63) + 4096,
+        u64::MAX - 100,
+        u64::MAX,
+    ] {
+        assert_eq!(
+            moto_sys::SysCpu::spawn(SysHandle::SELF, bad_stack, valid_fn, 0),
+            Err(moto_rt::E_INVALID_ARGUMENT),
+            "bad stack_size 0x{bad_stack:x} was not rejected"
+        );
+    }
+
+    // Memory accounting must remain intact after rejected spawns.
+    assert_eq!(std::thread::spawn(|| 42_u64).join().unwrap(), 42);
+
+    for kind in ["ss", "de", "db", "bad_syscall_rip", "utcb_guard"] {
+        let mut child = subcommand::spawn();
+        child.user_fault(kind);
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "user_fault {kind} survived: {status:?}");
+    }
+
+    println!("test_spawn_bounds_and_user_faults PASS");
+}
+
 fn test_file_write() {
     const WRITTEN: &str = "Lorem Ipsum";
 
@@ -2420,6 +2469,7 @@ pub fn run() {
     fp_regs::test_fp_regs_scrubbed_across_processes();
     test_syscall_rflags_and_result_regs();
     test_gsbase_and_smap_ac();
+    test_spawn_bounds_and_user_faults();
     fs::run_tests();
     mounts::run_all_tests();
     virtio::run_tests();

@@ -249,14 +249,20 @@ impl UserAddressSpace {
     }
 
     fn stats_user_add(&self, bytes: u64) -> Result<(), AllocationFailure> {
-        let new_total = bytes + self.total_usage.fetch_add(bytes, Ordering::AcqRel);
-        if new_total > self.max_memory.load(Ordering::Relaxed) {
+        let max = self.max_memory.load(Ordering::Relaxed);
+        if self
+            .total_usage
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                cur.checked_add(bytes).filter(|&total| total <= max)
+            })
+            .is_err()
+        {
             #[cfg(debug_assertions)]
             {
-                log::error!("user OOM: user usage {new_total} when allocating {bytes}",);
+                let cur = self.total_usage.load(Ordering::Relaxed);
+                log::error!("user OOM: user usage {cur} when allocating {bytes}");
                 crate::arch::log_backtrace("user OOM");
             }
-            self.total_usage.fetch_sub(bytes, Ordering::Relaxed);
             Err(moto_rt::E_OUT_OF_MEMORY.into())
         } else {
             Ok(())
@@ -273,11 +279,19 @@ impl UserAddressSpace {
             return Err(moto_rt::E_INVALID_ARGUMENT.into());
         }
         let bytes = num_pages << PAGE_SIZE_SMALL_LOG2;
-        let new_total = bytes + self.total_usage.fetch_add(bytes, Ordering::AcqRel);
-        if new_total > self.max_memory.load(Ordering::Relaxed) {
+        let max = self.max_memory.load(Ordering::Relaxed);
+        if self
+            .total_usage
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                cur.checked_add(bytes).filter(|&total| total <= max)
+            })
+            .is_err()
+        {
             #[cfg(debug_assertions)]
-            log::info!("user OOM: user usage {new_total} when allocating {bytes}");
-            self.total_usage.fetch_sub(bytes, Ordering::Relaxed);
+            {
+                let cur = self.total_usage.load(Ordering::Relaxed);
+                log::info!("user OOM: user usage {cur} when allocating {bytes}");
+            }
             Err(moto_rt::E_OUT_OF_MEMORY.into())
         } else {
             self.kernel_mem_stats.add(num_pages);

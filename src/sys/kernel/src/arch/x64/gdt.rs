@@ -11,6 +11,7 @@ use crate::mm::PAGE_SIZE_SMALL;
 use crate::util::StaticPerCpu;
 
 pub const DEFAULT_INTERRUPT_STACK: u16 = 0;
+pub const NMI_IST_INDEX: u16 = 0;
 pub const FATAL_FAULT_IST_INDEX: u16 = 1;
 pub const PAGE_FAULT_IST_INDEX: u16 = 2;
 pub const BREAKPOINT_IST_INDEX: u16 = 3;
@@ -33,6 +34,7 @@ fn new_tss() -> &'static TaskStateSegment {
 
     let mut tss = TaskStateSegment::new();
     tss.privilege_stack_table[DEFAULT_INTERRUPT_STACK as usize] = new_stack();
+    tss.interrupt_stack_table[NMI_IST_INDEX as usize] = new_stack();
     tss.interrupt_stack_table[FATAL_FAULT_IST_INDEX as usize] = new_stack();
     tss.interrupt_stack_table[PAGE_FAULT_IST_INDEX as usize] = new_stack();
     tss.interrupt_stack_table[BREAKPOINT_IST_INDEX as usize] = new_stack();

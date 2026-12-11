@@ -102,6 +102,17 @@ impl Subcommand {
         self.stdin.flush().unwrap();
     }
 
+    pub fn user_fault(&mut self, kind: &str) {
+        use std::io::{BufRead, BufReader, Write};
+        writeln!(self.stdin, "user_fault {kind}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        BufReader::new(self.inst.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "user_fault: armed");
+    }
+
     /// Returns once the child is reading its commands.
     pub fn wait_ready(&mut self) {
         use std::io::{BufRead, BufReader, Write};
@@ -274,6 +285,105 @@ fn do_command(cmd: String) {
         "fp_poison" => {
             assert_eq!(2, words.len());
             crate::fp_regs::run_child(words[1])
+        }
+        "user_fault" => {
+            use core::arch::asm;
+            use moto_sys::{SysCpu, SysHandle, SysMem, sys_mem::PAGE_SIZE_SMALL};
+            use std::io::Write;
+
+            assert_eq!(2, words.len());
+            let arm = || {
+                println!("user_fault: armed");
+                std::io::stdout().flush().unwrap();
+            };
+            match words[1] {
+                "ss" => unsafe {
+                    arm();
+                    asm!(
+                        "mov rcx, rsp",
+                        "mov rsp, {bad}",
+                        "mov rax, [rsp]",
+                        "mov rsp, rcx",
+                        bad = in(reg) 0x8000_0000_0000_0008_u64,
+                        out("rcx") _,
+                        out("rax") _,
+                    );
+                },
+                "de" => unsafe {
+                    arm();
+                    asm!(
+                        "xor edx, edx",
+                        "div rcx",
+                        inout("rax") 1_u64 => _,
+                        in("rcx") 0_u64,
+                        out("rdx") _,
+                    );
+                },
+                "db" => unsafe {
+                    arm();
+                    asm!(".byte 0xf1", options(nomem, nostack));
+                },
+                "bad_syscall_rip" => {
+                    assert_eq!(
+                        SysMem::map2(
+                            SysHandle::SELF,
+                            SysMem::F_SHARE_SELF | SysMem::F_READABLE | SysMem::F_EXECUTABLE,
+                            u64::MAX,
+                            moto_sys::USERSPACE_REGION_END,
+                            PAGE_SIZE_SMALL,
+                            1,
+                        ),
+                        Err(moto_rt::E_INVALID_ARGUMENT),
+                    );
+                    std::thread::spawn(move || {
+                        let page_vaddr = moto_sys::USERSPACE_REGION_END - PAGE_SIZE_SMALL;
+                        let (executable, writable) = SysMem::map2(
+                            SysHandle::SELF,
+                            SysMem::F_SHARE_SELF | SysMem::F_READABLE | SysMem::F_EXECUTABLE,
+                            u64::MAX,
+                            page_vaddr,
+                            PAGE_SIZE_SMALL,
+                            1,
+                        )
+                        .unwrap();
+                        assert_eq!(executable, page_vaddr);
+                        let nr_exit = ((moto_sys::syscalls::SYS_CPU as u64) << 56)
+                            | ((SysCpu::OP_EXIT_PROCESS as u64) << 48);
+                        unsafe {
+                            (writable as *mut u8)
+                                .add(PAGE_SIZE_SMALL as usize - 2)
+                                .write_volatile(0x0f);
+                            (writable as *mut u8)
+                                .add(PAGE_SIZE_SMALL as usize - 1)
+                                .write_volatile(0x05);
+                            SysMem::free(writable).unwrap();
+                            arm();
+                            asm!(
+                                "jmp r12",
+                                in("r12") executable + PAGE_SIZE_SMALL - 2,
+                                in("rax") nr_exit,
+                                in("rdi") 0_u64,
+                                in("rsi") 0_u64,
+                                in("rdx") 0_u64,
+                                in("r10") 0_u64,
+                                in("r8") 0_u64,
+                                in("r9") 0_u64,
+                                options(noreturn),
+                            );
+                        }
+                    });
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                "utcb_guard" => {
+                    arm();
+                    moto_sys::UserThreadControlBlock::get_mut().guard = 0;
+                    SysCpu::exit_process(0);
+                }
+                other => panic!("unknown user_fault kind: {other}"),
+            }
+            std::process::exit(0);
         }
         "stat_cwd" => {
             std::fs::metadata(".").unwrap();
