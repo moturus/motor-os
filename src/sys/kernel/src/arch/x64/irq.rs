@@ -85,6 +85,8 @@ pub struct IrqStack {
     pub ss: u64,
 }
 
+const _: () = assert!(core::mem::offset_of!(IrqStack, flags) == 144);
+
 // same as above, but already has "rax"
 macro_rules! push_irq_registers {
     () => {
@@ -107,6 +109,12 @@ macro_rules! push_irq_registers {
         push r15
 
         cld
+        test dword ptr [rsp + 144], 0x40000
+        jz 8f
+        pushfq
+        btr qword ptr [rsp], 18
+        popfq
+        8:
         "
     };
 }
@@ -383,7 +391,8 @@ pub fn x2apic() -> &'static mut x86::apic::x2apic::X2APIC {
 
 extern "x86-interrupt" fn generic_handler_2(stack_frame: InterruptStackFrame) {
     let uspace = stack_frame.code_segment & 0x3 == 3;
-    super::slow_swapgs();
+    super::clear_ac();
+    super::slow_swapgs(uspace);
 
     if uspace {
         super::serial::write_serial_!("\nGENERIC_2 exception in uspace.\n\n");
@@ -398,7 +407,8 @@ extern "x86-interrupt" fn generic_handler_2(stack_frame: InterruptStackFrame) {
 
 extern "x86-interrupt" fn fp_handler(stack_frame: InterruptStackFrame) {
     let uspace = stack_frame.code_segment & 0x3 == 3;
-    super::slow_swapgs();
+    super::clear_ac();
+    super::slow_swapgs(uspace);
 
     if uspace {
         super::serial::write_serial_!("\nFP exception in uspace.\n\n");
@@ -411,7 +421,8 @@ extern "x86-interrupt" fn fp_handler(stack_frame: InterruptStackFrame) {
 
 extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
     let uspace = stack_frame.code_segment & 0x3 == 3;
-    super::slow_swapgs();
+    super::clear_ac();
+    super::slow_swapgs(uspace);
 
     if uspace {
         crate::write_serial!("\nINVALID OPCODE in uspace.\n\n");
@@ -431,7 +442,8 @@ extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFram
 
 extern "x86-interrupt" fn generic_handler2(stack_frame: InterruptStackFrame, error_code: u64) {
     let uspace = stack_frame.code_segment & 0x3 == 3;
-    super::slow_swapgs();
+    super::clear_ac();
+    super::slow_swapgs(uspace);
 
     if uspace {
         crate::write_serial!(
@@ -481,7 +493,8 @@ extern "x86-interrupt" fn generic_handler3(stack_frame: InterruptStackFrame) -> 
 
 extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_code: u64) {
     let uspace = stack_frame.code_segment & 0x3 == 3;
-    super::slow_swapgs();
+    super::clear_ac();
+    super::slow_swapgs(uspace);
 
     if uspace {
         crate::write_serial!(
@@ -511,11 +524,12 @@ extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_co
 // External (asynchronous) interrupt vectors: device IRQs, the APIC timer and
 // the wakeup/TLB-shootdown IPIs. These are only ever delivered with IF=1, and
 // every kernel window that runs with the *user* GS active runs with IF=0
-// (FMASK masks IF at syscall entry, and all exit paths cli before restoring
-// the user GS via swapgs). So for these vectors CS.RPL == 3 <=> the user GS
-// is live, and the two rdmsr's of slow_swapgs() can be skipped. Synchronous
-// exceptions (#PF, #GP, #DB, #BP, NMI, ...) *can* hit the user-GS kernel
-// windows and must keep the paranoid slow_swapgs() entry.
+// (FMASK masks IF at syscall entry, all exit paths cli before restoring the
+// user GS via swapgs, and read_user_gs_base() swaps it in under cli). So for
+// these vectors CS.RPL == 3 <=> the user GS is live, and the two rdmsr's of
+// slow_swapgs() can be skipped. Synchronous exceptions (#PF, #GP, #DB, #BP,
+// NMI, ...) *can* hit the user-GS kernel windows and must keep the paranoid
+// slow_swapgs() entry.
 const fn is_external_irq(irq_num: u8) -> bool {
     matches!(
         irq_num,
@@ -535,16 +549,10 @@ pub extern "C" fn irq_handler_inner(rsp: u64, irq_num: u64) {
             false
         }
     } else {
-        super::slow_swapgs()
+        super::slow_swapgs(uspace)
     };
 
-    // Debug builds verify the invariant the external-IRQ fast path (and
-    // everything else here) relies on: the kernel GS must be live after the
-    // swap decision. Note that "uspace => swapgs needed" would be the wrong
-    // thing to assert: Motor runs userspace with GS_BASE == KERNEL_GSBASE
-    // (both hold the kernel per-CPU GS), so the fast path's swapgs pair is
-    // a balanced value-level no-op when interrupting userspace, and
-    // slow_swapgs() reports "no swap needed" even with CS.RPL == 3.
+    // Verify this CPU's kernel GS is active and SMAP AC is clear after entry.
     #[cfg(debug_assertions)]
     super::validate_kernel_gs();
 
@@ -729,7 +737,7 @@ pub extern "C" fn page_fault_handler_inner(rsp: u64) {
     let irq_stack = unsafe { (rsp as usize as *const IrqStack).as_ref().unwrap() };
     let uspace = (irq_stack.error_code & 4) != 0;
     let uspace_alternative = irq_stack.cs & 0x3 == 3;
-    super::slow_swapgs();
+    super::slow_swapgs(uspace_alternative);
 
     crate::xray::stats::kernel_stats().adjust_metric(MetricType::IrqPfFired, 1);
     crate::xray::stats::kernel_stats().adjust_metric(MetricType::IrqFired, 1);

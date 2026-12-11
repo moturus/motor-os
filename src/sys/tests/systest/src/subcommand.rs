@@ -90,6 +90,12 @@ impl Subcommand {
         self.stdin.flush().unwrap();
     }
 
+    pub fn gsbase_ac_fault(&mut self) {
+        use std::io::Write;
+        self.stdin.write_all(b"gsbase_ac_fault\n").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
     /// Returns once the child is reading its commands.
     pub fn wait_ready(&mut self) {
         use std::io::{BufRead, BufReader, Write};
@@ -214,6 +220,49 @@ fn do_command(cmd: String) {
                 f();
             }
             println!("exec_stack: still alive (NX not enforced)");
+            std::process::exit(0);
+        }
+        // A new process starts with GS_BASE 0, whatever its parent's is, and a
+        // fatal #UD under wrgsbase + RFLAGS.AC=1 must get it killed; if either
+        // fails, exit(0) so the parent's !success() assert fires.
+        "gsbase_ac_fault" => {
+            use core::arch::asm;
+            use moto_sys::{SysHandle, SysMem, sys_mem::PAGE_SIZE_SMALL};
+
+            let mut gs: u64;
+            unsafe {
+                asm!("rdgsbase {}", out(reg) gs, options(nomem, nostack, preserves_flags));
+            }
+            if gs != 0 {
+                eprintln!("gsbase_ac_fault: GS_BASE is 0x{gs:x} in a new process");
+                std::process::exit(0);
+            }
+
+            let fake_gs = SysMem::alloc(PAGE_SIZE_SMALL, 1).unwrap();
+            unsafe {
+                core::slice::from_raw_parts_mut(fake_gs as *mut u64, 512)
+                    .fill(0xdead_beef_dead_beef);
+                let lazy = SysMem::map(
+                    SysHandle::SELF,
+                    SysMem::F_READABLE | SysMem::F_WRITABLE | SysMem::F_LAZY,
+                    u64::MAX,
+                    u64::MAX,
+                    PAGE_SIZE_SMALL,
+                    1,
+                )
+                .unwrap();
+                asm!(
+                    "wrgsbase {fake_gs}",
+                    "pushfq",
+                    "bts qword ptr [rsp], 18",
+                    "popfq",
+                    "int 3",
+                    "mov qword ptr [{lazy}], 1",
+                    "ud2",
+                    fake_gs = in(reg) fake_gs,
+                    lazy = in(reg) lazy,
+                );
+            }
             std::process::exit(0);
         }
         "stat_cwd" => {

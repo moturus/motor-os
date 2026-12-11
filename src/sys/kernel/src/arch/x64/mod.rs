@@ -53,6 +53,33 @@ pub fn current_cpu() -> uCpus {
     GS::current_cpu()
 }
 
+pub const RFLAGS_DF: u64 = 1 << 10;
+pub const RFLAGS_NT: u64 = 1 << 14;
+pub const RFLAGS_AC: u64 = 1 << 18;
+
+#[inline(always)]
+pub fn read_rflags() -> u64 {
+    let rflags: u64;
+    unsafe {
+        core::arch::asm!(
+            "pushfq",
+            "pop {}",
+            out(reg) rflags,
+            options(nomem, preserves_flags)
+        );
+    }
+    rflags
+}
+
+#[inline(always)]
+pub fn clear_ac() {
+    if (read_rflags() & RFLAGS_AC) != 0 {
+        unsafe {
+            core::arch::asm!("pushfq", "btr qword ptr [rsp], 18", "popfq", options(nomem));
+        }
+    }
+}
+
 // Installs `page_table` (a physical L4 address) as this CPU's CR3 unless it
 // is already installed (per the gs:[64] shadow) — a CR3 write wipes all
 // non-global TLB translations, so redundant loads are worth skipping (the
@@ -108,6 +135,48 @@ pub fn install_kernel_page_table() {
         core::arch::asm!("mov {}, gs:[24]", out(reg) kpt, options(nostack));
     }
     install_page_table(kpt);
+}
+
+// The user GS base sits in KERNEL_GSBASE while the kernel runs. Every thread
+// has its own: it is read when a thread leaves the CPU and set when one takes
+// it. Userspace changes the base at will (wrgsbase), but every way off the
+// CPU reads it before the next thread is installed, so the gs:[88] shadow is
+// exact by then, and setting a base that is already there (the usual case)
+// costs no MSR access.
+//
+// The read swaps the user GS in for one rdgsbase, as rdmsr(KERNEL_GSBASE)
+// costs some 25 ns more per switch under KVM. Interrupts are off meanwhile,
+// as in every kernel window with the user GS active (see
+// irq::is_external_irq()).
+fn read_user_gs_base() -> u64 {
+    let base: u64;
+    unsafe {
+        core::arch::asm!(
+            "pushfq",
+            "cli",
+            "swapgs",
+            "rdgsbase {base}",
+            "swapgs",
+            "popfq",
+            "mov gs:[88], {base}",
+            base = out(reg) base,
+        );
+    }
+    base
+}
+
+fn set_user_gs_base(base: u64) {
+    let current: u64;
+    unsafe {
+        core::arch::asm!("mov {}, gs:[88]", out(reg) current, options(nostack));
+    }
+    debug_assert_eq!(current, rdmsr(GS::MSR_IA32_KERNEL_GSBASE));
+    if current != base {
+        unsafe {
+            core::arch::asm!("mov gs:[88], {}", in(reg) base, options(nostack));
+        }
+        wrmsr(GS::MSR_IA32_KERNEL_GSBASE, base);
+    }
 }
 
 // W7 direct switch: this CPU's handoff slots (gs:[72] and gs:[80], see the
@@ -317,6 +386,9 @@ struct GS {
     // offset 80: Arc::into_raw pointer to that switch's wakee, which
     // releases it on emergence; set and taken together with offset 72.
     direct_switch_next: u64,
+    // offset 88: shadow of KERNEL_GSBASE, the user GS base while the kernel
+    // runs (see read_user_gs_base()).
+    user_gs_base: u64,
 }
 
 impl GS {
@@ -390,14 +462,15 @@ impl GS {
         gs.current_cr3 = gs.kpt; // CR3 == KPT during init.
         gs.direct_switch_prev = 0;
         gs.direct_switch_next = 0;
-
-        wrmsr(Self::MSR_IA32_GS_BASE, gs_val); // Same as asm!("wrgsbase {gsval}").
-        wrmsr(Self::MSR_IA32_KERNEL_GSBASE, gs_val);
+        gs.user_gs_base = 0; // KERNEL_GSBASE, set below.
 
         GS_BLOCKS[this_cpu as usize].store(gs_val, core::sync::atomic::Ordering::Release);
 
+        wrmsr(Self::MSR_IA32_GS_BASE, gs_val); // Same as asm!("wrgsbase {gsval}").
+        wrmsr(Self::MSR_IA32_KERNEL_GSBASE, 0);
+
         debug_assert_eq!(rdmsr(Self::MSR_IA32_GS_BASE), gs_val);
-        debug_assert_eq!(rdmsr(Self::MSR_IA32_KERNEL_GSBASE), gs_val);
+        debug_assert_eq!(rdmsr(Self::MSR_IA32_KERNEL_GSBASE), 0);
 
         // #[cfg(debug_assertions)]
         // crate::raw_log!("CPU {}: GS 0x{:x}", this_cpu, gs_val);
@@ -405,19 +478,21 @@ impl GS {
         core::sync::atomic::fence(core::sync::atomic::Ordering::AcqRel);
     }
 
-    fn slow_swapgs() -> bool {
-        let gsval1 = rdmsr(Self::MSR_IA32_GS_BASE);
-        let gsval2 = rdmsr(Self::MSR_IA32_KERNEL_GSBASE);
-        if gsval1 != gsval2 {
+    fn slow_swapgs(uspace: bool) -> bool {
+        if uspace {
             unsafe { core::arch::asm!("swapgs", options(nomem, nostack)) }
-            #[cfg(debug_assertions)]
-            {
-                let gsval1 = rdmsr(Self::MSR_IA32_GS_BASE);
-                assert_eq!(gsval1, gsval2);
-            }
             true
         } else {
-            false
+            let kernel_gs =
+                GS_BLOCKS[apic_cpu_id_32() as usize].load(core::sync::atomic::Ordering::Acquire);
+            debug_assert_ne!(kernel_gs, 0);
+            if rdmsr(Self::MSR_IA32_GS_BASE) != kernel_gs {
+                unsafe { core::arch::asm!("swapgs", options(nomem, nostack)) }
+                debug_assert_eq!(rdmsr(Self::MSR_IA32_GS_BASE), kernel_gs);
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -481,19 +556,16 @@ impl GS {
     }
 }
 
-pub fn slow_swapgs() -> bool {
-    GS::slow_swapgs()
+pub fn slow_swapgs(uspace: bool) -> bool {
+    GS::slow_swapgs(uspace)
 }
 
-// Asserts that the kernel GS is live: GS.gs_val (gs:[8]) is the GS base
-// itself, so a self-referential read must match the MSR.
+// Asserts that this CPU's kernel GS is active and DF/NT/AC are clear.
 #[cfg(debug_assertions)]
 pub fn validate_kernel_gs() {
-    let gs_self: u64;
-    unsafe {
-        core::arch::asm!("mov {0}, gs:[8]", out(reg) gs_self, options(nostack));
-    }
-    assert_eq!(gs_self, rdmsr(GS::MSR_IA32_GS_BASE));
+    let expected = GS_BLOCKS[apic_cpu_id_32() as usize].load(core::sync::atomic::Ordering::Acquire);
+    assert_eq!(rdmsr(GS::MSR_IA32_GS_BASE), expected);
+    assert_eq!(read_rflags() & (RFLAGS_DF | RFLAGS_NT | RFLAGS_AC), 0);
 }
 
 #[cfg(debug_assertions)]

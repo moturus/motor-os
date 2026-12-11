@@ -95,14 +95,15 @@ pub fn init() {
 
     unsafe {
         asm!(
-            // IA32_FMASK: RFLAGS bits cleared on syscall entry. TF (bit 8),
-            // IF (bit 9), and AC (bit 18) — AC must be masked or a user
-            // thread could set it and enter the kernel with SMAP suppressed
-            // (interrupt gates don't clear AC either, but IRQ handlers
-            // dereference no user-controlled pointers; syscalls do).
+            // IA32_FMASK: RFLAGS bits cleared on syscall entry — TF (bit 8),
+            // IF (bit 9), DF (bit 10), IOPL (bits 12..13), NT (bit 14), and
+            // AC (bit 18). DF must be clear for kernel Rust/memcpy ABI, NT
+            // must be clear so a later Ring-0 iretq cannot #GP(0), and AC must
+            // be clear to keep SMAP active (IRQ/exception entry paths clear DF
+            // and AC explicitly, and hardware gates clear TF and NT).
             "
                 mov ecx, 0xc0000084
-                mov eax, 0x40300
+                mov eax, 0x47700
                 xor edx, edx
                 wrmsr
             ",
@@ -168,6 +169,10 @@ pub struct ThreadControlBlock {
     // user code legally assumes they survive a syscall wrapper, but the
     // pause/resume path skips xsave/xrstor entirely (S10).
     fp_env: AtomicU64,
+
+    // The thread's user GS base while it is off the CPU: saved on the way
+    // off, restored on the way back (see super::read_user_gs_base()).
+    user_gs_base: AtomicU64,
 }
 
 impl ThreadControlBlock {
@@ -187,6 +192,7 @@ impl ThreadControlBlock {
             irq_stack: IrqStack::default(),
             xsave: xsave::XSave::default(),
             fp_env: AtomicU64::new(0),
+            user_gs_base: AtomicU64::new(0),
         }
     }
 
@@ -223,6 +229,18 @@ impl ThreadControlBlock {
                 options(nostack, preserves_flags)
             );
         }
+    }
+
+    // See the user_gs_base field comment. Saved wherever a thread leaves the
+    // CPU (thread_off_cpu_reason(), switch_to()) and restored wherever one
+    // takes it, so no thread ever runs with another's base.
+    fn save_user_gs_base(&self) {
+        self.user_gs_base
+            .store(super::read_user_gs_base(), Ordering::Relaxed);
+    }
+
+    fn restore_user_gs_base(&self) {
+        super::set_user_gs_base(self.user_gs_base.load(Ordering::Relaxed));
     }
 
     pub fn init(
@@ -290,6 +308,7 @@ impl ThreadControlBlock {
         super::install_page_table(self.user_page_table);
         self.set_fs();
         self.xrstor();
+        self.restore_user_gs_base(); // Zero in a new thread.
 
         let mut ret: u64;
         let mut maybe_addr: u64;
@@ -422,6 +441,7 @@ impl ThreadControlBlock {
         // already current, e.g. same-process lockstep on one CPU).
         super::install_page_table(self.user_page_table);
         self.restore_fp_env();
+        self.restore_user_gs_base();
 
         // Note: we don't call self.set_fs() here because it is called
         // in syscall handler (after resume)
@@ -520,6 +540,7 @@ impl ThreadControlBlock {
         super::install_page_table(self.user_page_table);
         self.set_fs();
         self.xrstor();
+        self.restore_user_gs_base();
 
         let mut ret: u64;
         let mut maybe_addr: u64;
@@ -583,6 +604,8 @@ impl ThreadControlBlock {
         self.owner()
             .trace("tcb::switch_to", next as usize as u64, 0);
         self.save_fp_env();
+        // No thread_off_cpu_reason() on this way off the CPU.
+        self.save_user_gs_base();
         // ...and resume() for next. End this borrow before switching.
         {
             let next = unsafe { next.as_ref() }.unwrap();
@@ -593,6 +616,7 @@ impl ThreadControlBlock {
             debug_assert!(next.in_syscall.load(Ordering::Relaxed));
             super::install_page_table(next.user_page_table);
             next.restore_fp_env();
+            next.restore_user_gs_base();
         }
 
         crate::util::full_fence();
@@ -625,6 +649,12 @@ impl ThreadControlBlock {
     }
 
     fn thread_off_cpu_reason(&self, tocr: u64, addr: u64) -> ThreadOffCpuReason {
+        assert_eq!(
+            super::read_rflags() & (super::RFLAGS_DF | super::RFLAGS_NT | super::RFLAGS_AC),
+            0
+        );
+        // Every way back to the scheduler loop's stack comes through here.
+        self.save_user_gs_base();
         self.owner().process_stats.stop_cpu_usage_uspace();
 
         match tocr {

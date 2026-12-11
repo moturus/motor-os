@@ -1061,6 +1061,271 @@ fn test_syscall_rflags_and_result_regs() {
     println!("test_syscall_rflags_and_result_regs PASS");
 }
 
+// A thread's user GS_BASE starts at 0 (never the kernel GS pointer or another
+// thread's base) and stays its own across int3, #PF, blocking and swap waits
+// and moves between CPUs. Ring-3 wrgsbase + RFLAGS.{DF,NT,AC}=1 must not
+// corrupt Ring-0 GS/memcpy/iretq or leave DF/NT/AC set in the scheduler.
+fn test_gsbase_and_smap_ac() {
+    use core::arch::asm;
+    use moto_sys::{SysCpu, SysMem, SysObj, sys_mem::PAGE_SIZE_SMALL};
+
+    fn read_gsbase() -> u64 {
+        let mut gs: u64;
+        unsafe {
+            asm!("rdgsbase {}", out(reg) gs, options(nomem, nostack, preserves_flags));
+        }
+        gs
+    }
+
+    unsafe fn write_gsbase(gs: u64) {
+        unsafe {
+            asm!("wrgsbase {}", in(reg) gs, options(nomem, nostack, preserves_flags));
+        }
+    }
+
+    assert_eq!(read_gsbase(), 0, "initial GS_BASE leaked a non-zero value");
+
+    let fake_gs = SysMem::alloc(PAGE_SIZE_SMALL, 1).unwrap();
+    unsafe {
+        core::slice::from_raw_parts_mut(fake_gs as *mut u64, 512).fill(0xdead_beef_dead_beef);
+    }
+    let lazy_addr = SysMem::map(
+        SysHandle::SELF,
+        SysMem::F_READABLE | SysMem::F_WRITABLE | SysMem::F_LAZY,
+        u64::MAX,
+        u64::MAX,
+        PAGE_SIZE_SMALL,
+        1,
+    )
+    .unwrap();
+
+    // Exercise wrgsbase(fake_gs) + RFLAGS.AC=1 across int3, lazy #PF, and blocking wait.
+    unsafe {
+        write_gsbase(fake_gs);
+        asm!(
+            "pushfq",
+            "bts qword ptr [rsp], 18",
+            "popfq",
+            "int 3",
+            "mov qword ptr [{lazy}], 0x1234",
+            "pushfq",
+            "btr qword ptr [rsp], 18",
+            "popfq",
+            lazy = in(reg) lazy_addr,
+        );
+    }
+    assert_eq!(unsafe { *(lazy_addr as *const u64) }, 0x1234);
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(read_gsbase(), fake_gs, "GS_BASE lost to int3, #PF or wait");
+
+    // Exercise DF=1 + NT=1 + AC=1 across a copy_from_user/copy_to_user syscall
+    // (>6 woken handles uses F_HANDLE_ARRAY user copies) and a blocking wait
+    // paired with a same-CPU iretq resume.
+    const SENTINEL: u64 = 0xfeed_face_cafe_beef;
+    let mut tx = [SysHandle::NONE; 7];
+    let mut rx = [SysHandle::NONE; 7];
+    for i in 0..7 {
+        let (h1, h2) = SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
+        tx[i] = h1;
+        rx[i] = h2;
+        SysCpu::wake(h1).unwrap();
+    }
+    let mut handles_buf = [SENTINEL; 9];
+    for i in 0..7 {
+        handles_buf[i + 1] = rx[i].as_u64();
+    }
+    let nr_array_wait = ((moto_sys::syscalls::SYS_CPU as u64) << 56)
+        | ((SysCpu::OP_WAIT as u64) << 48)
+        | (((SysCpu::F_HANDLE_ARRAY | SysCpu::F_DONTBLOCK) as u64) << 16)
+        | 1;
+    let mut array_res = nr_array_wait;
+    unsafe {
+        asm!(
+            "std",
+            "pushfq",
+            "bts qword ptr [rsp], 14",
+            "bts qword ptr [rsp], 18",
+            "popfq",
+            "syscall",
+            "cld",
+            "pushfq",
+            "btr qword ptr [rsp], 14",
+            "btr qword ptr [rsp], 18",
+            "popfq",
+            inout("rax") array_res,
+            inout("rdi") handles_buf.as_mut_ptr().add(1) as usize as u64 => _,
+            inout("rsi") 7_u64 => _,
+            inout("rdx") 0_u64 => _,
+            inout("r10") 0_u64 => _,
+            inout("r8") 0_u64 => _,
+            inout("r9") 0_u64 => _,
+            out("rcx") _,
+            out("r11") _,
+        );
+    }
+    assert_eq!(array_res & 0xffff, moto_rt::E_OK as u64);
+    assert_ne!(
+        array_res & moto_sys::syscalls::SyscallResult::F_HANDLE_ARRAY,
+        0
+    );
+    assert_eq!(
+        handles_buf[0], SENTINEL,
+        "DF=1 corrupted memory below buffer"
+    );
+    assert_eq!(
+        handles_buf[8], SENTINEL,
+        "DF=1 corrupted memory above buffer"
+    );
+    let mut expected_rx: [u64; 7] = core::array::from_fn(|i| rx[i].as_u64());
+    expected_rx.sort();
+    let mut actual_rx: [u64; 7] = core::array::from_fn(|i| handles_buf[i + 1]);
+    actual_rx.sort();
+    assert_eq!(actual_rx, expected_rx);
+    for i in 0..7 {
+        SysObj::put(tx[i]).unwrap();
+        SysObj::put(rx[i]).unwrap();
+    }
+
+    // Blocking syscall with DF=1, NT=1, AC=1 while a peer thread on the same CPU
+    // resumes from int3/lazy-#PF via Ring-0 iretq (which #GP(0)s if NT=1 leaked).
+    // The peer keeps a GS_BASE of its own on that CPU.
+    let shared_cpu = (moto_sys::num_cpus() > 1).then_some(1);
+    let main_thread = moto_sys::current_thread();
+    let peer_thread = Arc::new(AtomicU64::new(0));
+    let stop_iret = Arc::new(AtomicBool::new(false));
+    let stop_swap = Arc::new(AtomicBool::new(false));
+    let peer = {
+        let (peer_thread, stop_iret, stop_swap) =
+            (peer_thread.clone(), stop_iret.clone(), stop_swap.clone());
+        std::thread::spawn(move || {
+            swap_cancel::move_to_cpu(shared_cpu);
+            let lazy = SysMem::map(
+                SysHandle::SELF,
+                SysMem::F_READABLE | SysMem::F_WRITABLE | SysMem::F_LAZY,
+                u64::MAX,
+                u64::MAX,
+                PAGE_SIZE_SMALL,
+                8,
+            )
+            .unwrap();
+            let mut base = lazy;
+            unsafe { write_gsbase(base) };
+            // From here to stop_iret only int3, #PF and ticks take this thread
+            // off the CPU, so every one of its resumes is an iretq.
+            peer_thread.store(moto_sys::current_thread().as_u64(), Ordering::Release);
+            let mut page = 0;
+            while !stop_iret.load(Ordering::Relaxed) {
+                unsafe {
+                    if page < 8 {
+                        ((lazy + page * PAGE_SIZE_SMALL) as *mut u64).write_volatile(page);
+                        page += 1;
+                    }
+                    asm!("int 3", options(nomem, nostack));
+                }
+            }
+            assert_eq!(read_gsbase(), base, "the peer's GS_BASE changed");
+            // Swap waits: a base written just before one is saved by the
+            // direct switch itself.
+            while !stop_swap.load(Ordering::Acquire) {
+                base += 8;
+                unsafe { write_gsbase(base) };
+                SysCpu::wait(&mut [], main_thread, SysHandle::NONE, None).unwrap();
+                assert_eq!(read_gsbase(), base, "the peer's GS_BASE changed");
+            }
+            SysMem::unmap(SysHandle::SELF, 0, u64::MAX, lazy).unwrap();
+        })
+    };
+    // Affinity applies at the next reschedule: block only once both threads
+    // are on the shared CPU and the peer is in its int3 loop.
+    swap_cancel::move_to_cpu(shared_cpu);
+    while peer_thread.load(Ordering::Acquire) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let peer_thread = SysHandle::from_u64(peer_thread.load(Ordering::Acquire));
+    let nr_timed_wait = ((moto_sys::syscalls::SYS_CPU as u64) << 56)
+        | ((SysCpu::OP_WAIT as u64) << 48)
+        | ((SysCpu::F_TIMEOUT as u64) << 16)
+        | 1;
+    let deadline = (moto_rt::time::Instant::now() + Duration::from_millis(10)).as_u64();
+    let mut timed_res = nr_timed_wait;
+    unsafe {
+        asm!(
+            "std",
+            "pushfq",
+            "bts qword ptr [rsp], 14",
+            "bts qword ptr [rsp], 18",
+            "popfq",
+            "syscall",
+            "cld",
+            "pushfq",
+            "btr qword ptr [rsp], 14",
+            "btr qword ptr [rsp], 18",
+            "popfq",
+            inout("rax") timed_res,
+            inout("rdi") deadline => _,
+            inout("rsi") 0_u64 => _,
+            inout("rdx") 0_u64 => _,
+            inout("r10") 0_u64 => _,
+            inout("r8") 0_u64 => _,
+            inout("r9") 0_u64 => _,
+            out("rcx") _,
+            out("r11") _,
+        );
+    }
+    assert_eq!((timed_res & 0xffff) as u16, moto_rt::E_TIMED_OUT);
+    assert_eq!(read_gsbase(), fake_gs, "GS_BASE lost beside the peer");
+
+    // A swap wait hands the CPU straight to the other thread once that one is
+    // parked (a direct switch); each must come back to its own GS_BASE.
+    let direct_switches = kernel_metric("direct_switch", moto_sdk::stats::provider::KERNEL);
+    stop_iret.store(true, Ordering::Release);
+    for _ in 0..100 {
+        SysCpu::wait(&mut [], peer_thread, SysHandle::NONE, None).unwrap();
+        assert_eq!(read_gsbase(), fake_gs, "GS_BASE lost to a swap wait");
+    }
+    stop_swap.store(true, Ordering::Release);
+    let _ = SysCpu::wake(peer_thread); // The peer may have seen the flag and exited.
+    peer.join().unwrap();
+    assert!(
+        kernel_metric("direct_switch", moto_sdk::stats::provider::KERNEL) > direct_switches,
+        "the swap waits never switched directly"
+    );
+
+    // The base follows the thread to every CPU it may be pinned to (only the
+    // I/O manager may pin to CPU 0). It also stays behind in each CPU's
+    // KERNEL_GSBASE, for the threads and the child below to find if the
+    // kernel lets them.
+    for cpu in 1..moto_sys::num_cpus() {
+        swap_cancel::move_to_cpu(Some(cpu));
+        assert_eq!(read_gsbase(), fake_gs, "GS_BASE lost moving to CPU {cpu}");
+    }
+    swap_cancel::move_to_cpu(None);
+
+    // A new thread starts at 0, although each of these leaves its base behind
+    // on the CPU where the next one starts: the first idle one from CPU 0 on.
+    for _ in 0..8 {
+        std::thread::spawn(move || {
+            assert_eq!(read_gsbase(), 0, "a new thread's GS_BASE is not 0");
+            unsafe { write_gsbase(fake_gs) };
+        })
+        .join()
+        .unwrap();
+    }
+
+    // So does a child process, whatever this thread's base is, and a fatal
+    // #UD with wrgsbase(fake_gs) + RFLAGS.AC=1 terminates it cleanly.
+    let mut child = subcommand::spawn();
+    child.gsbase_ac_fault();
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(read_gsbase(), fake_gs, "GS_BASE lost while a child ran");
+
+    unsafe { write_gsbase(0) };
+    SysMem::unmap(SysHandle::SELF, 0, u64::MAX, lazy_addr).unwrap();
+    SysMem::free(fake_gs).unwrap();
+
+    println!("test_gsbase_and_smap_ac PASS");
+}
+
 fn test_file_write() {
     const WRITTEN: &str = "Lorem Ipsum";
 
@@ -2162,6 +2427,7 @@ pub fn run() {
     bench_page_faults();
     test_fp_env_across_blocking_syscall();
     test_syscall_rflags_and_result_regs();
+    test_gsbase_and_smap_ac();
     fs::run_tests();
     mounts::run_all_tests();
     virtio::run_tests();
