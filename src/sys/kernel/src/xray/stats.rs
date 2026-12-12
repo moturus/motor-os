@@ -511,16 +511,31 @@ pub struct KProcessStats {
 
 impl Drop for KProcessStats {
     fn drop(&mut self) {
-        if let Some(parent) = self.parent.as_ref() {
-            parent.remove_child(self);
-        } else {
-            panic!("impossible");
+        // into_inner consumes our reference even if another owner remains.
+        // Dropping the Err of try_unwrap could race that owner's last drop
+        // and recurse into this destructor on the same kernel stack.
+        let mut parent = self.unlink();
+        let mut unwound = 0;
+        while let Some(mut ancestor) = parent.and_then(Arc::into_inner) {
+            parent = ancestor.unlink();
+            unwound += 1;
         }
-        SYSTEM_STATS.remove_child(self);
+        if unwound >= 16 {
+            crate::mm::kheap::reclaim();
+        }
     }
 }
 
 impl KProcessStats {
+    fn unlink(&mut self) -> Option<Arc<Self>> {
+        let parent = self.parent.take()?;
+        parent.remove_child(self);
+        if self.user_pid.as_u64() > PID_KERNEL {
+            SYSTEM_STATS.remove_child(self);
+        }
+        Some(parent)
+    }
+
     /// Global process-stat entries in kernel-PID order. The callback and all
     /// Arc drops run outside the map lock; no list snapshot is allocated.
     pub(crate) fn for_each_process(mut func: impl FnMut(Arc<Self>)) {
