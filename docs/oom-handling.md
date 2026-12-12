@@ -94,8 +94,9 @@ whether the killing it waited for is over.
    retries. If nothing is left to kill with 512 to 767 pages free, killing
    ends in Latched: System allocations that fit proceed, User allocations
    fail, and a later charge below 512 starts killing again. If nothing is
-   left to kill below 512 pages, the kernel prints every remaining process
-   and aborts the guest.
+   left to kill below 512 pages, the kernel reclaims unused kernel-heap
+   slabs and, if still below 512 pages, prints every remaining process and
+   aborts the guest.
 
 Floors and killing are armed just before `sys-io` starts. Before that every
 floor is zero and an allocation that cannot be satisfied fails with
@@ -125,6 +126,12 @@ use; the two are equal until the first wrap.
   status.
 - Below 4 MiB free, spawns fail with `E_OUT_OF_MEMORY` and memfs mutations
   with `StorageFull`.
+- Each process has 65,536 handle slots. Duplicates count separately, and
+  a thread needs two slots. An IPC pair reserves both endpoints before
+  installing either one. A full table returns `E_OUT_OF_MEMORY` without
+  waiting for physical memory. User-class handle allocation checks for
+  pressure below 576 free pages, leaving one 64-page heap batch above the
+  512-page floor. The allocator enforces the floor on each refill.
 - Error codes are unchanged: `E_OUT_OF_MEMORY` for an unsatisfied
   allocation, quota, or address-space limit, `E_INVALID_ARGUMENT` for bad
   arguments, `E_NOT_ALLOWED` for a missing capability, `E_ALREADY_IN_USE`

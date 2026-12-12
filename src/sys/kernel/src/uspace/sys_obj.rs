@@ -1,30 +1,30 @@
 //! This module handles SysObj syscalls. For SysObject, go to sysobject.rs.
-use super::oom::wait::Retry;
+use super::oom::wait::{HandleOp, Retry};
 use crate::mm::user_copy::UserCopyError;
-use crate::mm::{AllocationFailure, PageType};
+use crate::mm::{AllocationClass, AllocationFailure, PageType};
 
 use super::syscall::*;
 use super::SysObject;
-use alloc::string::String;
 use alloc::sync::Arc;
 use moto_sys::ErrorCode;
 use moto_sys::*;
 use syscalls::SyscallResult;
 
-fn get_url(
+fn get_url<'a>(
     owner: &super::process::Process,
     bytes_addr: u64,
     bytes_len: u64,
-) -> Result<String, UserCopyError> {
+    buf: &'a mut [u8],
+) -> Result<&'a str, UserCopyError> {
     if bytes_len > crate::config::MAX_URL_SIZE {
         return Err(moto_rt::E_INVALID_ARGUMENT.into());
     }
 
-    let bytes = owner
+    let bytes = &mut buf[..bytes_len as usize];
+    owner
         .address_space()
-        .read_from_user(bytes_addr, bytes_len)?;
-    let url = core::str::from_utf8(bytes.as_slice()).map_err(|_| moto_rt::E_INVALID_ARGUMENT)?;
-    Ok(alloc::borrow::ToOwned::to_owned(url))
+        .read_from_user_into(bytes_addr, bytes)?;
+    core::str::from_utf8(bytes).map_err(|_| moto_rt::E_INVALID_ARGUMENT.into())
 }
 
 fn sys_handle_create(
@@ -43,19 +43,14 @@ fn sys_handle_create(
                     return Err(moto_rt::E_NOT_ALLOWED.into());
                 }
 
-                if !suffix.starts_with("debug_name=") {
-                    log::debug!("SysHandle::create: bad url: '{url}'");
-                    return Err(moto_rt::E_INVALID_ARGUMENT.into());
-                }
-
-                let debug_name = if let Some((_, s)) = suffix.split_once('=') {
-                    s
-                } else {
+                let Some(debug_name) = suffix.strip_prefix("debug_name=") else {
                     log::debug!("SysHandle::create: bad url: '{url}'");
                     return Err(moto_rt::E_INVALID_ARGUMENT.into());
                 };
 
-                retry.check(crate::mm::AllocationClass::User)?;
+                let owner = thread.owner();
+                let permit = owner.reserve_handle()?;
+                retry.check_kheap(AllocationClass::User, HandleOp::AddressSpace)?;
                 let address_space = crate::mm::user::UserAddressSpace::new()?;
                 let sys_object = SysObject::new_owned(
                     Arc::new(moto_sys::url_decode(debug_name)),
@@ -63,22 +58,12 @@ fn sys_handle_create(
                     alloc::sync::Weak::new(),
                 );
                 log::debug!("created {url}");
-                return Ok((thread.owner().add_object(sys_object), 0));
+                return Ok((permit.add(sys_object), 0));
             }
             "process" => {
-                match super::process::Process::new_child(
-                    thread,
-                    parent,
-                    &moto_sys::url_decode(suffix),
-                ) {
-                    Ok((object, requester)) => {
+                match super::process::Process::new_child(thread, parent, suffix) {
+                    Ok((handle, delegated)) => {
                         log::debug!("created {url}");
-                        let handle = thread.owner().add_object(object.clone());
-                        // A delegated child: the requester (its parent) gets
-                        // a handle of its own, returned second; the
-                        // builder's is for cleanup until the parent is told.
-                        let delegated =
-                            requester.map_or(0, |requester| requester.add_object(object).as_u64());
                         return Ok((handle, delegated));
                     }
                     Err(err) => {
@@ -120,7 +105,7 @@ fn sys_handle_shared(
     for entry in args.split(';') {
         if let Some((prefix, suffix)) = entry.split_once('=') {
             match prefix {
-                "url" => url = Some(moto_sys::url_decode(suffix)),
+                "url" => url = Some(suffix),
                 "address" => {
                     if let Ok(num) = suffix.parse::<u64>() {
                         address = Some(num);
@@ -164,17 +149,19 @@ fn sys_handle_shared(
     };
 
     let owner = thread.owner();
-    match op {
-        SysObj::OP_CREATE => {
-            let (obj, wake_count) =
-                super::shared::create(owner.clone(), url, address, page_type, page_num)?;
-            Ok(owner.add_object_at(obj, wake_count))
-        }
-        SysObj::OP_GET => {
-            let obj = super::shared::get(retry, owner.clone(), url, address, page_type, page_num)?;
-            Ok(owner.add_object(obj))
-        }
-        _ => unreachable!(),
+    let operation = if op == SysObj::OP_CREATE {
+        HandleOp::Listen
+    } else {
+        HandleOp::Connect
+    };
+    let permit = owner.prepare_handle(retry, operation)?;
+    let url = moto_sys::url_decode(url);
+    if op == SysObj::OP_CREATE {
+        let (obj, wake_count) = super::shared::create(&owner, url, address, page_type, page_num)?;
+        Ok(permit.add_at(obj, wake_count))
+    } else {
+        let obj = super::shared::get(retry, owner.clone(), url, address, page_type, page_num)?;
+        Ok(permit.add(obj))
     }
 }
 
@@ -194,15 +181,18 @@ fn sys_handle_get(
             }
         }
         "main_thread" => {
-            if let Some(process) = super::sysobject::object_from_handle::<super::process::Process>(
-                &thread.owner(),
-                parent,
-            ) {
+            let owner = thread.owner();
+            if let Some(process) =
+                super::sysobject::object_from_handle::<super::process::Process>(&owner, parent)
+            {
                 match process.main_thread() {
                     None => Err(moto_rt::E_INVALID_ARGUMENT.into()),
                     Some(mt) => match mt.self_object() {
                         None => Err(moto_rt::E_INVALID_ARGUMENT.into()),
-                        Some(obj) => Ok(thread.owner().add_object(obj)),
+                        Some(obj) => {
+                            let permit = owner.prepare_handle(retry, HandleOp::Existing)?;
+                            Ok(permit.add(obj))
+                        }
                     },
                 }
             } else {
@@ -218,7 +208,9 @@ fn sys_handle_get(
                             return Err(moto_rt::E_INVALID_ARGUMENT.into());
                         }
                         if let Ok(irq) = suffix.parse::<u8>() {
-                            let res = crate::sched::get_irq_wait_handle(&thread.owner(), irq)?;
+                            let owner = thread.owner();
+                            let res = crate::sched::get_irq_wait_handle(&owner, irq)?;
+                            let permit = owner.prepare_handle(retry, HandleOp::Existing)?;
 
                             #[cfg(debug_assertions)]
                             log::trace!(
@@ -226,7 +218,7 @@ fn sys_handle_get(
                                 irq,
                                 thread.debug_name()
                             );
-                            return Ok(thread.owner().add_object(res));
+                            return Ok(permit.add(res));
                         }
                     }
                     "shared" => {
@@ -236,11 +228,13 @@ fn sys_handle_get(
                         if parent != SysHandle::KERNEL {
                             return Err(moto_rt::E_INVALID_ARGUMENT.into());
                         }
-                        let res = super::serial_console::get_for_process(&thread.owner(), suffix)?;
+                        let owner = thread.owner();
+                        let permit = owner.prepare_handle(retry, HandleOp::Existing)?;
+                        let res = super::serial_console::get_for_process(&owner, suffix)?;
 
                         #[cfg(debug_assertions)]
                         log::trace!("Delegated serial console to {}", thread.debug_name());
-                        return Ok(thread.owner().add_object(res));
+                        return Ok(permit.add(res));
                     }
                     _ => {}
                 }
@@ -398,81 +392,53 @@ fn try_sys_obj(
     let parent = SysHandle::from_u64(args.args[0]);
 
     match args.operation {
-        SysObj::OP_CREATE => {
+        SysObj::OP_CREATE | SysObj::OP_GET => {
             if args.version > 0 {
                 return Ok(ResultBuilder::version_too_high());
             }
 
-            if args.flags != 0 {
+            let wake_peer = args.operation == SysObj::OP_GET && args.flags == SysObj::F_WAKE_PEER;
+            if args.flags != 0 && !wake_peer {
                 return Ok(ResultBuilder::invalid_argument());
             }
 
-            let url = match get_url(thread.owner().as_ref(), args.args[1], args.args[2]) {
+            let mut buf = [0; crate::config::MAX_URL_SIZE as usize];
+            let owner = thread.owner();
+            let url = match get_url(&owner, args.args[1], args.args[2], &mut buf) {
                 Ok(url) => url,
-                Err(err) => {
-                    log::debug!("SysHandle::GET: failed to parse URL");
-                    return Ok(err.into_syscall_result(thread.owner().address_space()));
-                }
+                Err(err) => return Ok(err.into_syscall_result(owner.address_space())),
             };
 
-            if url == "ipc_pair" {
-                match super::shared::create_ipc_pair(
-                    thread,
-                    parent,
-                    SysHandle::from_u64(args.args[3]),
-                ) {
-                    Ok((h1, h2)) => return Ok(ResultBuilder::ok_2(h1.as_u64(), h2.as_u64())),
-                    Err(err) => return Ok(ResultBuilder::result(err)),
-                }
+            if args.operation == SysObj::OP_CREATE {
+                let (handle, extra) = if url == "ipc_pair" {
+                    let (h1, h2) = super::shared::create_ipc_pair(
+                        retry,
+                        thread,
+                        parent,
+                        SysHandle::from_u64(args.args[3]),
+                    )?;
+                    (h1, h2.as_u64())
+                } else {
+                    sys_handle_create(retry, thread, parent, url)?
+                };
+                return Ok(ResultBuilder::ok_2(handle.as_u64(), extra));
             }
 
-            match sys_handle_create(retry, thread, parent, &url) {
-                Ok((handle, extra)) => Ok(ResultBuilder::ok_2(handle.as_u64(), extra)),
-                Err(err) => Err(err),
-            }
-        }
-        SysObj::OP_GET => {
-            if args.version > 0 {
-                return Ok(ResultBuilder::version_too_high());
-            }
-
-            let mut flags = args.flags;
-            let wake_peer = flags & SysObj::F_WAKE_PEER != 0;
-            if wake_peer {
-                flags ^= SysObj::F_WAKE_PEER;
-            }
-
-            if flags != 0 {
+            let handle = sys_handle_get(retry, thread, parent, url)?;
+            // A silent client still consumes a listener. Always notify
+            // shared servers so they can authenticate it and refill.
+            if (wake_peer || url.starts_with("shared:"))
+                && super::sys_cpu::do_wake(thread, handle, SysHandle::NONE, false).is_err()
+            {
+                log::warn!(
+                    "{}: failed to wake peer for url '{}'",
+                    thread.debug_name(),
+                    url
+                );
+                sys_handle_put(thread, SysHandle::SELF, handle, 0).unwrap();
                 return Ok(ResultBuilder::invalid_argument());
             }
-
-            let url = match get_url(thread.owner().as_ref(), args.args[1], args.args[2]) {
-                Ok(url) => url,
-                Err(err) => {
-                    log::debug!("SysHandle::GET: failed to parse URL");
-                    return Ok(err.into_syscall_result(thread.owner().address_space()));
-                }
-            };
-
-            match sys_handle_get(retry, thread, parent, &url) {
-                Ok(handle) => {
-                    // A silent client still consumes a listener. Always notify
-                    // shared servers so they can authenticate it and refill.
-                    if (wake_peer || url.starts_with("shared:"))
-                        && super::sys_cpu::do_wake(thread, handle, SysHandle::NONE, false).is_err()
-                    {
-                        log::warn!(
-                            "{}: failed to wake peer for url '{}'",
-                            thread.debug_name(),
-                            url
-                        );
-                        sys_handle_put(thread, SysHandle::SELF, handle, 0).unwrap();
-                        return Ok(ResultBuilder::invalid_argument());
-                    }
-                    Ok(ResultBuilder::ok_1(handle.as_u64()))
-                }
-                Err(err) => Err(err),
-            }
+            Ok(ResultBuilder::ok_1(handle.as_u64()))
         }
         SysObj::OP_PUT => {
             if args.version > 0 {
@@ -508,9 +474,12 @@ fn try_sys_obj(
             // (WaitObject::wake_count), so waiters on the two handles
             // cannot consume each other's pending wakes.
             let handle = SysHandle::from_u64(args.args[0]);
-            match thread.owner().dup_object(&handle) {
-                Some(dup) => Ok(ResultBuilder::ok_1(dup.as_u64())),
-                None => Ok(ResultBuilder::bad_handle(handle)),
+            match thread.owner().dup_object(retry, &handle) {
+                Ok(dup) => Ok(ResultBuilder::ok_1(dup.as_u64())),
+                Err(AllocationFailure::Code(moto_rt::E_BAD_HANDLE)) => {
+                    Ok(ResultBuilder::bad_handle(handle))
+                }
+                Err(err) => Err(err),
             }
         }
 

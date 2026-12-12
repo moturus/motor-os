@@ -338,7 +338,11 @@ fn run(_: Weak<Thread>, generation: u64) {
         finish(generation, false);
         return;
     }
-    let (snapshot, free) = phys::oom_snapshot();
+    let (mut snapshot, mut free) = phys::oom_snapshot();
+    if snapshot.killing() && snapshot.generation() == generation && free < 512 {
+        crate::mm::kheap::reclaim();
+        (snapshot, free) = phys::oom_snapshot();
+    }
     if snapshot.killing() && snapshot.generation() == generation {
         if free >= 512 {
             if phys::latch_oom(generation) {
@@ -346,6 +350,7 @@ fn run(_: Weak<Thread>, generation: u64) {
             }
         } else {
             report();
+            crate::mm::kheap::reclaim();
             // Reporting may span recovery or a rise to 512 in this same run.
             let (snapshot, free) = phys::oom_snapshot();
             if snapshot.killing() && snapshot.generation() == generation && free < 512 {

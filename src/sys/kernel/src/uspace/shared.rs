@@ -11,6 +11,7 @@ use alloc::{
 };
 use moto_sys::{ErrorCode, SysHandle};
 
+use super::oom::wait::{HandleOp, Retry};
 use super::{sysobject::SysObject, Process};
 
 // A SysObject shared between different userspace processes.
@@ -151,7 +152,7 @@ pub(super) fn init() {
 /// before publication, which is where the creator's handle must start: a
 /// peer can connect and wake the listener before that handle exists.
 pub(super) fn create(
-    owner: Arc<Process>,
+    owner: &Arc<Process>,
     url: String,
     owner_addr: u64,
     page_type: PageType,
@@ -163,7 +164,7 @@ pub(super) fn create(
     }
 
     let url = Arc::new(url);
-    let process_owner = Arc::downgrade(&owner);
+    let process_owner = Arc::downgrade(owner);
     let mut listeners = LISTENERS.lock(line!());
     let service = listeners.entry(url.clone()).or_insert_with(|| Service {
         owner: process_owner.clone(),
@@ -196,7 +197,7 @@ pub(super) fn create(
         sharee: SpinLock::new(Weak::default()),
     });
 
-    let sharer = SysObject::new_owned(url.clone(), self_.clone(), Arc::downgrade(&owner));
+    let sharer = SysObject::new_owned(url.clone(), self_.clone(), Arc::downgrade(owner));
     // Safe because we just constructed self_ and all references to it are here.
     unsafe {
         let ptr = Arc::as_ptr(&self_) as usize as *mut Shared;
@@ -210,7 +211,7 @@ pub(super) fn create(
 }
 
 pub(super) fn get(
-    retry: &super::oom::wait::Retry,
+    retry: &Retry,
     requestor: Arc<Process>,
     url: String,
     requestor_addr: u64,
@@ -392,10 +393,11 @@ pub(super) fn on_drop(maybe_shared: &SysObject) {
 }
 
 pub(super) fn create_ipc_pair(
+    retry: &Retry,
     requesting_thread: &super::process::Thread,
     process1_handle: SysHandle,
     process2_handle: SysHandle,
-) -> Result<(SysHandle, SysHandle), ErrorCode> {
+) -> Result<(SysHandle, SysHandle), crate::mm::AllocationFailure> {
     let requestor = requesting_thread.owner();
 
     fn process_from_handle(
@@ -413,6 +415,19 @@ pub(super) fn create_ipc_pair(
 
     let process1 = process_from_handle(&requestor, process1_handle)?;
     let process2 = process_from_handle(&requestor, process2_handle)?;
+    let permit1 = process1.reserve_handle()?;
+    let permit2 = process2.reserve_handle()?;
+    // The stricter class covers both tables and the shared allocation.
+    use crate::mm::AllocationClass;
+    let class = if [&requestor, &process1, &process2]
+        .iter()
+        .any(|p| p.address_space().allocation_class() == AllocationClass::User)
+    {
+        AllocationClass::User
+    } else {
+        AllocationClass::System
+    };
+    retry.check_kheap(class, HandleOp::IpcPair)?;
 
     let url = IPC_PAIR_URL.clone();
     let mut shared = Arc::new(Shared {
@@ -443,5 +458,5 @@ pub(super) fn create_ipc_pair(
         obj2.id()
     );
 
-    Ok((process1.add_object(obj1), process2.add_object(obj2)))
+    Ok((permit1.add(obj1), permit2.add(obj2)))
 }

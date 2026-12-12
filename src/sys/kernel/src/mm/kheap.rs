@@ -1,7 +1,6 @@
 use core::{alloc::Layout, cell::Cell, sync::atomic::*};
 
-use super::PAGE_SIZE_SMALL;
-use super::PAGE_SIZE_SMALL_LOG2;
+use super::{AllocationClass, AllocationFailure, PAGE_SIZE_SMALL, PAGE_SIZE_SMALL_LOG2};
 
 // The fallback allocator.
 pub(super) struct RawAllocator {
@@ -61,15 +60,23 @@ unsafe impl core::alloc::GlobalAlloc for RawAllocator {
         }
 
         let size = super::align_up(layout.size() as u64, PAGE_SIZE_SMALL);
-        if let Ok(segment) = super::virt::vmem_allocate_pages(
+        let heap = cpu_heap().map(|(heap, _)| heap);
+        let class = heap.map_or(AllocationClass::Kernel, |heap| heap.refill_class.get());
+        match super::virt::vmem_allocate_pages(
             super::virt::VmemKind::KernelHeap,
             size >> PAGE_SIZE_SMALL_LOG2,
-            super::AllocationClass::Kernel,
+            class,
         ) {
-            self.allocated.fetch_add(size, Ordering::Relaxed);
-            segment.start as usize as *mut u8
-        } else {
-            core::ptr::null_mut()
+            Ok(segment) => {
+                self.allocated.fetch_add(size, Ordering::Relaxed);
+                segment.start as usize as *mut u8
+            }
+            Err(err) => {
+                if class != AllocationClass::Kernel {
+                    heap.unwrap().refill_error.set(Some(err));
+                }
+                core::ptr::null_mut()
+            }
         }
     }
 
@@ -113,6 +120,9 @@ struct CpuHeap {
     cache: frusa::Cache4K,
     heads: [Cell<*mut u8>; CLASSES],
     lens: [Cell<u32>; CLASSES],
+    // Only a fallible refill may change the backend's allocation class.
+    refill_class: Cell<AllocationClass>,
+    refill_error: Cell<Option<AllocationFailure>>,
 }
 
 struct CpuHeaps([CpuHeap; crate::config::MAX_CPUS as usize]);
@@ -126,6 +136,8 @@ static CPU_HEAPS: CpuHeaps = CpuHeaps(
             cache: frusa::Cache4K::new(),
             heads: [const { Cell::new(core::ptr::null_mut()) }; CLASSES],
             lens: [const { Cell::new(0) }; CLASSES],
+            refill_class: Cell::new(AllocationClass::Kernel),
+            refill_error: Cell::new(None),
         }
     }; crate::config::MAX_CPUS as usize],
 );
@@ -152,6 +164,49 @@ fn class_of(layout: &Layout) -> Option<usize> {
 /// Slots a CPU keeps per class: at most 64, and at most 16 KiB.
 fn magazine_limit(class: usize) -> u32 {
     ((16 * 1024) >> (class + 4)).min(64)
+}
+
+impl CpuHeap {
+    unsafe fn push(&self, class: usize, ptr: *mut u8) {
+        *(ptr as *mut *mut u8) = self.heads[class].replace(ptr);
+        self.lens[class].set(self.lens[class].get() + 1);
+    }
+}
+
+/// Make slots available for an infallible operation on this CPU. No other
+/// context can consume the slots before the caller returns or parks. Charge
+/// every refill, including FRUSA's index and metadata, to the recipient.
+pub(crate) fn prepare(
+    recipient: AllocationClass,
+    slots: &[(usize, u32)],
+) -> Result<(), AllocationFailure> {
+    let (heap, cpu) = cpu_heap().unwrap();
+    for &(size, count) in slots {
+        debug_assert!(size.is_power_of_two() && (16..=4096).contains(&size));
+        let class = size.ilog2() as usize - 4;
+        debug_assert!(count <= magazine_limit(class));
+        if heap.lens[class].get() >= count {
+            continue;
+        }
+        let layout = Layout::from_size_align(size, size).unwrap();
+        heap.cache.set_shard(cpu);
+        heap.refill_class.set(recipient);
+        while heap.lens[class].get() < count {
+            // Bypass the magazine itself. A partial refill remains available
+            // to later allocations, including when this attempt must unwind.
+            let ptr = unsafe { FRUSA.alloc_cached(&heap.cache, layout) };
+            if ptr.is_null() {
+                heap.refill_class.set(AllocationClass::Kernel);
+                return Err(heap
+                    .refill_error
+                    .take()
+                    .unwrap_or(moto_rt::E_OUT_OF_MEMORY.into()));
+            }
+            unsafe { heap.push(class, ptr) };
+        }
+        heap.refill_class.set(AllocationClass::Kernel);
+    }
+    Ok(())
 }
 
 struct KernelHeap;
@@ -181,11 +236,8 @@ unsafe impl core::alloc::GlobalAlloc for KernelHeap {
             return FRUSA.dealloc(ptr, layout);
         };
         if let Some(class) = class_of(&layout) {
-            let len = heap.lens[class].get();
-            if len < magazine_limit(class) {
-                *(ptr as *mut *mut u8) = heap.heads[class].get();
-                heap.heads[class].set(ptr);
-                heap.lens[class].set(len + 1);
+            if heap.lens[class].get() < magazine_limit(class) {
+                heap.push(class, ptr);
                 return;
             }
         }

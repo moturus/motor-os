@@ -252,6 +252,49 @@ fn test_handle_dup() {
     moto_sys::SysCpu::wake(h1).unwrap();
     wait(h2, Some(5000)).expect("wake lost after dup put");
 
+    // Per-process handle cap (65,536): filling remaining slots fails with
+    // E_OUT_OF_MEMORY without masking bad handles, and put frees a slot.
+    let mut dups = Vec::with_capacity(65_536);
+    loop {
+        match SysObj::dup(h2) {
+            Ok(d) => {
+                dups.push(d);
+                assert!(
+                    dups.len() < 65_536,
+                    "per-process handle cap did not trigger"
+                );
+            }
+            Err(err) => {
+                assert_eq!(err, moto_rt::E_OUT_OF_MEMORY);
+                break;
+            }
+        }
+    }
+    assert!(
+        dups.len() > 65_000,
+        "unexpectedly low handle cap: {}",
+        dups.len()
+    );
+    assert_eq!(SysObj::dup(SysHandle::NONE), Err(moto_rt::E_BAD_HANDLE));
+    assert_eq!(
+        SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0),
+        Err(moto_rt::E_OUT_OF_MEMORY)
+    );
+    assert_eq!(
+        SysObj::create(
+            SysHandle::SELF,
+            0,
+            "shared:url=handle-cap-test;address=0;page_type=small;page_num=1"
+        ),
+        Err(moto_rt::E_OUT_OF_MEMORY)
+    );
+    SysObj::put(dups.pop().unwrap()).unwrap();
+    let reopened = SysObj::dup(h2).unwrap();
+    SysObj::put(reopened).unwrap();
+    for d in dups {
+        SysObj::put(d).unwrap();
+    }
+
     SysObj::put(h1).unwrap();
     SysObj::put(h2).unwrap();
     println!("test_handle_dup PASS");

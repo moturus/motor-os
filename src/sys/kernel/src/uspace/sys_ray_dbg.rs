@@ -5,7 +5,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use alloc::sync::{Arc, Weak};
 use moto_sys::{syscalls::SyscallResult, ErrorCode, SysHandle, SysRay};
 
+use crate::mm::AllocationFailure;
 use crate::uspace::{
+    oom::wait::{HandleOp, Retry},
     syscall::{ResultBuilder, SyscallArgs},
     Process, SysObject,
 };
@@ -19,16 +21,19 @@ pub struct DebugSession {
 }
 
 impl DebugSession {
-    pub fn new_session(
+    fn new_session(
+        retry: &Retry,
         debugger: Arc<Process>,
         debuggee: Arc<Process>,
-    ) -> Result<SysHandle, ErrorCode> {
+    ) -> Result<SysHandle, AllocationFailure> {
+        let permit;
         let session = {
             let mut ss = debuggee.debug_session.lock(line!());
             if ss.as_ref().is_some_and(|w| w.strong_count() > 0) {
-                return Err(moto_rt::E_ALREADY_IN_USE);
+                return Err(moto_rt::E_ALREADY_IN_USE.into());
             }
 
+            permit = debugger.prepare_handle(retry, HandleOp::NamedObject)?;
             let session = Arc::new(Self {
                 debugger_kernel_pid: debugger.kernel_pid(),
                 debuggee: Arc::downgrade(&debuggee),
@@ -46,7 +51,7 @@ impl DebugSession {
 
         let sys_object = SysObject::new_owned(Arc::new(desc), session, Arc::downgrade(&debugger));
 
-        Ok(debugger.add_object(sys_object))
+        Ok(permit.add(sys_object))
     }
 
     pub(super) fn claim_detach(&self) -> bool {
@@ -108,27 +113,41 @@ fn sys_dbg_attach(thread: &crate::uspace::process::Thread, args: &SyscallArgs) -
         return ResultBuilder::invalid_argument();
     }
 
+    let mut retry = Retry::default();
+    loop {
+        match try_attach(&retry, thread.owner(), args.args[0]) {
+            Ok(handle) => return ResultBuilder::ok_1(handle.into()),
+            Err(failure) => {
+                if let Err(err) = retry.after_failure(thread, failure) {
+                    return ResultBuilder::result(err);
+                }
+            }
+        }
+    }
+}
+
+fn try_attach(
+    retry: &Retry,
+    debugger: Arc<Process>,
+    pid: u64,
+) -> Result<SysHandle, AllocationFailure> {
     use moto_sys::caps::{ProcessRole, CAP_IO_MANAGER, CAP_LOG, CAP_SYS};
-    let debugger = thread.owner();
     let debugger_caps = debugger.capabilities();
     if ProcessRole::from_caps(debugger_caps) == ProcessRole::None {
-        return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+        return Err(moto_rt::E_NOT_ALLOWED.into());
     }
 
-    let pid = args.args[0];
     if pid < 2 {
         // Cannot debug system processes.
-        return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+        return Err(moto_rt::E_NOT_ALLOWED.into());
     }
 
-    let Some(debuggee) = Process::from_pid(pid) else {
-        return ResultBuilder::result(moto_rt::E_NOT_FOUND);
-    };
+    let debuggee = Process::from_pid(pid).ok_or(moto_rt::E_NOT_FOUND)?;
 
     // Cannot debug self or ancestors, e.g. because of stdio dependencies.
     let debuggee_kpid = debuggee.kernel_pid();
     if debugger.kernel_pid() == debuggee_kpid {
-        return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+        return Err(moto_rt::E_NOT_ALLOWED.into());
     }
     let mut stats = debugger.stats().parent();
     while let Some(parent) = stats {
@@ -138,7 +157,7 @@ fn sys_dbg_attach(thread: &crate::uspace::process::Thread, args: &SyscallArgs) -
                 "sys_dbg_attach: not allowed: parent: {}, target: {pid}",
                 parent.pid().as_u64()
             );
-            return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+            return Err(moto_rt::E_NOT_ALLOWED.into());
         }
         stats = parent.parent();
     }
@@ -148,13 +167,10 @@ fn sys_dbg_attach(thread: &crate::uspace::process::Thread, args: &SyscallArgs) -
         || ((target_caps & (CAP_SYS | CAP_IO_MANAGER) == 0)
             && ((target_caps & !CAP_LOG) & !debugger_caps == 0));
     if !allowed {
-        return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+        return Err(moto_rt::E_NOT_ALLOWED.into());
     }
 
-    match DebugSession::new_session(debugger, debuggee) {
-        Ok(handle) => ResultBuilder::ok_1(handle.into()),
-        Err(err) => ResultBuilder::result(err),
-    }
+    DebugSession::new_session(retry, debugger, debuggee)
 }
 
 fn get_session(

@@ -245,14 +245,23 @@ class a magazine of freed slots, a LIFO linked through the slots' first
 words with the free-list limit of §2, popped and pushed with plain loads and
 stores. Until CPU identity is valid (`mm::cpu_initialized`, the condition
 the physical allocator's per-CPU cursors also use), the shared path serves,
-so nothing runs at boot. The stage is 192 bytes of static data per CPU; what
-all CPUs hold together is bounded by the CPU count, and no CPU exits, so
+so nothing runs at boot. The stage uses 256 bytes of static data per CPU.
+The CPU count bounds what the stages hold together. No CPU exits, so
 nothing needs flushing. `realloc` keeps the same-class shortcut.
 
-`kheap::reclaim()` has one caller, the reclaim syscall behind `sysbox free
-reclaim` (plain `sysbox free` only queries memory totals); there is no
-periodic reclaim and no pressure hook. It leaves what the stages hold, since
-listed and magazine slots are marked in use and owned blocks are skipped.
+Before publishing handles, the kernel can fill these magazines while the
+syscall can still return an allocation error. The physical allocator charges
+each refill, including index and metadata growth, to the recipient's class.
+Any slots filled before a refusal remain available within the usual magazine
+limits. The slot counts in `uspace/oom/wait.rs` depend on the object and
+B-tree node layouts of the selected toolchain.
+
+`kheap::reclaim()` is called by the reclaim syscall behind `sysbox free
+reclaim` (plain `sysbox free` only queries memory totals), when tearing down
+large handle tables or deep dead process-stats chains, and by the OOM worker
+before failing below 512 free pages; there is no periodic reclaim. It leaves
+what the stages hold, since listed and magazine slots are marked in use and
+owned blocks are skipped.
 `heap_stats()` reads the backend's page counter. The kernel's hot paths are
 allocation-free by design; the per-call heap user is the timed wait, which
 builds a `BTreeMap` node and a `BTreeSet` per timer, and everything else
