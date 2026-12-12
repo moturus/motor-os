@@ -1088,8 +1088,67 @@ fn test_close_registry_during_dup_and_add() {
     moto_rt::fs::close(source).unwrap();
 }
 
+/// A single `poll::wait` call must never emit more than one `Event` per
+/// registration, even when a concurrent producer re-queues an already-popped
+/// registration while `collect_events` is still draining the ready queue.
+fn test_no_duplicate_registration_in_single_poll() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let registry = poll::new().unwrap();
+    let wakers = [
+        poll::new().unwrap(),
+        poll::new().unwrap(),
+        poll::new().unwrap(),
+        poll::new().unwrap(),
+    ];
+    for (i, &waker) in wakers.iter().enumerate() {
+        poll::add(registry, waker, 100 + i as u64, poll::POLL_READABLE).unwrap();
+    }
+
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let producer = scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                for &waker in &wakers {
+                    poll::wake(waker).unwrap();
+                }
+            }
+        });
+
+        let mut events = [poll::Event::default(); 16];
+        for _ in 0..500 {
+            let deadline = moto_rt::time::Instant::now() + Duration::from_secs(5);
+            let n =
+                poll::wait(registry, events.as_mut_ptr(), events.len(), Some(deadline)).unwrap();
+            assert!(
+                (1..=wakers.len()).contains(&n),
+                "unexpected event count: {n}"
+            );
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    assert_ne!(
+                        events[i].token, events[j].token,
+                        "duplicate token {} in one poll::wait batch",
+                        events[i].token
+                    );
+                }
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        producer.join().unwrap();
+    });
+
+    for waker in wakers {
+        moto_rt::fs::close(waker).unwrap();
+    }
+    moto_rt::fs::close(registry).unwrap();
+    println!("-- test_no_duplicate_registration_in_single_poll PASS");
+}
+
 pub fn run_all_tests() {
     test_multi_poller();
+    test_no_duplicate_registration_in_single_poll();
     test_refused_connect_reports_writable();
     test_mio_accept_pump_progress();
     test_deregister_retires_closed_events();

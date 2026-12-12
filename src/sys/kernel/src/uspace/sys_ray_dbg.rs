@@ -1,8 +1,8 @@
 //! Implementation of SysRay::dbg_* set of syscalls.
 
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use moto_sys::{syscalls::SyscallResult, ErrorCode, SysHandle, SysRay};
 
 use crate::uspace::{
@@ -10,23 +10,12 @@ use crate::uspace::{
     Process, SysObject,
 };
 
-/// Debuggee::debug_session will point at DebugSession; Debugger will have a wait object
-/// pointing at SysObject with owner pointing at DebugSession.
+/// Debuggee::debug_session holds a Weak<DebugSession>; Debugger holds a
+/// WaitObject pointing at a SysObject whose owner is the Arc<DebugSession>.
 pub struct DebugSession {
-    id: u64, // Used for logging.
-    debugger: Arc<Process>,
-    debuggee: Arc<Process>,
-}
-
-impl core::fmt::Debug for DebugSession {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_fmt(format_args!(
-            "DebugSession: {}:{}->{}",
-            self.id,
-            self.debugger.pid().as_u64(),
-            self.debuggee.pid().as_u64()
-        ))
-    }
+    debugger_kernel_pid: u64,
+    debuggee: Weak<Process>,
+    detached: AtomicBool,
 }
 
 impl DebugSession {
@@ -36,32 +25,75 @@ impl DebugSession {
     ) -> Result<SysHandle, ErrorCode> {
         let session = {
             let mut ss = debuggee.debug_session.lock(line!());
-            if ss.is_some() {
+            if ss.as_ref().is_some_and(|w| w.strong_count() > 0) {
                 return Err(moto_rt::E_ALREADY_IN_USE);
             }
 
-            static NEXT_DEBUG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
             let session = Arc::new(Self {
-                id: NEXT_DEBUG_SESSION_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
-                debugger: debugger.clone(),
-                debuggee: debuggee.clone(),
+                debugger_kernel_pid: debugger.kernel_pid(),
+                debuggee: Arc::downgrade(&debuggee),
+                detached: AtomicBool::new(false),
             });
-            *ss = Some(session.clone());
+            *ss = Some(Arc::downgrade(&session));
             session
         };
-        log::info!("New debug session {session:?}");
-
-        let sys_object = SysObject::new_owned(
-            Arc::new(alloc::format!(
-                "debug session {} -> {}",
-                debugger.pid().as_u64(),
-                debuggee.pid().as_u64()
-            )),
-            session,
-            Arc::downgrade(&debugger),
+        let desc = alloc::format!(
+            "debug session {} -> {}",
+            debugger.pid().as_u64(),
+            debuggee.pid().as_u64()
         );
+        log::debug!("New {desc}");
+
+        let sys_object = SysObject::new_owned(Arc::new(desc), session, Arc::downgrade(&debugger));
 
         Ok(debugger.add_object(sys_object))
+    }
+
+    pub(super) fn claim_detach(&self) -> bool {
+        !self.detached.swap(true, Ordering::AcqRel)
+    }
+
+    pub(super) fn is_detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
+
+    pub(super) fn finish_detach(&self) {
+        if let Some(debuggee) = self.debuggee.upgrade() {
+            let mut slot = debuggee.debug_session.lock(line!());
+            if slot
+                .as_ref()
+                .is_some_and(|w| core::ptr::eq(w.as_ptr(), self))
+            {
+                debuggee.dbg_on_detach();
+                *slot = None;
+            }
+        }
+    }
+
+    fn with_active_debuggee<R>(
+        &self,
+        f: impl FnOnce(&Process) -> Result<R, ErrorCode>,
+    ) -> Result<R, ErrorCode> {
+        let Some(debuggee) = self.debuggee.upgrade() else {
+            return Err(moto_rt::E_NOT_READY);
+        };
+        let slot = debuggee.debug_session.lock(line!());
+        if self.is_detached()
+            || !slot
+                .as_ref()
+                .is_some_and(|w| core::ptr::eq(w.as_ptr(), self))
+        {
+            return Err(moto_rt::E_BAD_HANDLE);
+        }
+        f(&debuggee)
+    }
+}
+
+pub(super) fn on_drop(sys_object: &SysObject) {
+    if let Some(session) = sys_object.owner().downcast_ref::<DebugSession>() {
+        if session.claim_detach() {
+            session.finish_detach();
+        }
     }
 }
 
@@ -76,8 +108,10 @@ fn sys_dbg_attach(thread: &crate::uspace::process::Thread, args: &SyscallArgs) -
         return ResultBuilder::invalid_argument();
     }
 
-    use moto_sys::caps::ProcessRole;
-    if ProcessRole::from_caps(thread.capabilities()) == ProcessRole::None {
+    use moto_sys::caps::{ProcessRole, CAP_IO_MANAGER, CAP_LOG, CAP_SYS};
+    let debugger = thread.owner();
+    let debugger_caps = debugger.capabilities();
+    if ProcessRole::from_caps(debugger_caps) == ProcessRole::None {
         return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
     }
 
@@ -87,10 +121,18 @@ fn sys_dbg_attach(thread: &crate::uspace::process::Thread, args: &SyscallArgs) -
         return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
     }
 
-    // Cannot debug self, or ancestors, e.g. because of stdio dependencies.
-    let mut stats = crate::xray::stats::stats_from_pid(thread.owner().pid().as_u64());
+    let Some(debuggee) = Process::from_pid(pid) else {
+        return ResultBuilder::result(moto_rt::E_NOT_FOUND);
+    };
+
+    // Cannot debug self or ancestors, e.g. because of stdio dependencies.
+    let debuggee_kpid = debuggee.kernel_pid();
+    if debugger.kernel_pid() == debuggee_kpid {
+        return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+    }
+    let mut stats = debugger.stats().parent();
     while let Some(parent) = stats {
-        if parent.pid().as_u64() == pid {
+        if parent.kernel_pid() == debuggee_kpid {
             #[cfg(debug_assertions)]
             log::info!(
                 "sys_dbg_attach: not allowed: parent: {}, target: {pid}",
@@ -101,13 +143,15 @@ fn sys_dbg_attach(thread: &crate::uspace::process::Thread, args: &SyscallArgs) -
         stats = parent.parent();
     }
 
-    let debuggee = if let Some(p) = Process::from_pid(pid) {
-        p
-    } else {
-        return ResultBuilder::result(moto_rt::E_NOT_FOUND);
-    };
+    let target_caps = debuggee.capabilities();
+    let allowed = (debugger_caps & CAP_SYS != 0)
+        || ((target_caps & (CAP_SYS | CAP_IO_MANAGER) == 0)
+            && ((target_caps & !CAP_LOG) & !debugger_caps == 0));
+    if !allowed {
+        return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+    }
 
-    match DebugSession::new_session(thread.owner(), debuggee) {
+    match DebugSession::new_session(debugger, debuggee) {
         Ok(handle) => ResultBuilder::ok_1(handle.into()),
         Err(err) => ResultBuilder::result(err),
     }
@@ -117,15 +161,16 @@ fn get_session(
     debugger: &super::process::Process,
     debug_handle: SysHandle,
 ) -> Result<Arc<DebugSession>, ErrorCode> {
-    let session = if let Some(obj) =
+    let Some(session) =
         super::sysobject::object_from_handle::<DebugSession>(debugger, debug_handle)
-    {
-        obj
-    } else {
+    else {
         return Err(moto_rt::E_BAD_HANDLE);
     };
+    if session.is_detached() {
+        return Err(moto_rt::E_BAD_HANDLE);
+    }
 
-    assert_eq!(debugger.pid(), session.debugger.pid());
+    assert_eq!(debugger.kernel_pid(), session.debugger_kernel_pid);
 
     Ok(session)
 }
@@ -150,7 +195,7 @@ fn sys_dbg_pause_process(
         Err(err) => return ResultBuilder::result(err),
     };
 
-    match session.debuggee.dbg_pause() {
+    match session.with_active_debuggee(Process::dbg_pause) {
         Ok(()) => ResultBuilder::ok(),
         Err(err) => ResultBuilder::result(err),
     }
@@ -175,6 +220,9 @@ fn sys_dbg_list_threads(
         Ok(s) => s,
         Err(err) => return ResultBuilder::result(err),
     };
+    let Some(debuggee) = session.debuggee.upgrade() else {
+        return ResultBuilder::ok_1(0);
+    };
 
     let start_tid = super::process::ThreadId::from_u64(args.args[1]);
     let buf_start = args.args[2];
@@ -182,7 +230,7 @@ fn sys_dbg_list_threads(
 
     let mut tids = [0_u64; 32];
     let sz = tids.len().min(buf_len as usize);
-    let copied_tids = session.debuggee.list_tids(&start_tid, &mut tids[0..sz]);
+    let copied_tids = debuggee.list_tids(&start_tid, &mut tids[0..sz]);
 
     #[allow(clippy::needless_range_loop)]
     for idx in 0..copied_tids {
@@ -222,16 +270,17 @@ fn sys_dbg_get_thread_data(
     }
 
     let dbg_handle = SysHandle::from_u64(args.args[0]);
-    let debuggee = {
-        if dbg_handle == SysHandle::SELF {
-            debugger.clone()
-        } else {
-            let session = match get_session(&debugger, dbg_handle) {
-                Ok(s) => s,
-                Err(err) => return ResultBuilder::result(err),
-            };
-            session.debuggee.clone()
-        }
+    let debuggee = if dbg_handle == SysHandle::SELF {
+        debugger.clone()
+    } else {
+        let session = match get_session(&debugger, dbg_handle) {
+            Ok(s) => s,
+            Err(err) => return ResultBuilder::result(err),
+        };
+        let Some(debuggee) = session.debuggee.upgrade() else {
+            return ResultBuilder::result(moto_rt::E_NOT_FOUND);
+        };
+        debuggee
     };
 
     let tid = args.args[1];
@@ -272,7 +321,7 @@ fn sys_dbg_resume_process(
         Err(err) => return ResultBuilder::result(err),
     };
 
-    match session.debuggee.dbg_resume() {
+    match session.with_active_debuggee(Process::dbg_resume) {
         Ok(()) => ResultBuilder::ok(),
         Err(err) => ResultBuilder::result(err),
     }
@@ -298,12 +347,8 @@ fn sys_dbg_resume_thread(
         Err(err) => return ResultBuilder::result(err),
     };
 
-    let tid = args.args[1];
-
-    match session
-        .debuggee
-        .dbg_resume_thread(super::process::ThreadId::from_u64(tid))
-    {
+    let tid = super::process::ThreadId::from_u64(args.args[1]);
+    match session.with_active_debuggee(|p| p.dbg_resume_thread(tid)) {
         Ok(()) => ResultBuilder::ok(),
         Err(err) => ResultBuilder::result(err),
     }
@@ -321,15 +366,10 @@ fn sys_dbg_detach(debugger: Arc<super::process::Process>, args: &SyscallArgs) ->
     }
 
     let dbg_handle = SysHandle::from_u64(args.args[0]);
-    let session = match get_session(&debugger, dbg_handle) {
-        Ok(s) => s,
-        Err(err) => return ResultBuilder::result(err),
-    };
-
-    *session.debuggee.debug_session.lock(line!()) = None;
-    session.debugger.put_object(&dbg_handle).unwrap();
-
-    ResultBuilder::ok()
+    match debugger.detach_debug_session(&dbg_handle) {
+        Ok(()) => ResultBuilder::ok(),
+        Err(err) => ResultBuilder::result(err),
+    }
 }
 
 fn sys_dbg_get_mem(debugger: Arc<super::process::Process>, args: &SyscallArgs) -> SyscallResult {
@@ -348,26 +388,35 @@ fn sys_dbg_get_mem(debugger: Arc<super::process::Process>, args: &SyscallArgs) -
         Ok(s) => s,
         Err(err) => return ResultBuilder::result(err),
     };
+    let Some(debuggee) = session.debuggee.upgrade() else {
+        return ResultBuilder::invalid_argument();
+    };
 
     let start_addr = args.args[1];
     let buf_addr = args.args[2];
     let buf_len = args.args[3];
 
-    // Read bytes from the debuggee memory.
-    let bytes = match session
-        .debuggee
-        .address_space()
-        .read_from_user(start_addr, buf_len)
-    {
-        Ok(v) => v,
-        Err(err) => return ResultBuilder::result(err.into()),
-    };
-
-    // Write bytes to the debugger memory.
-    match debugger.address_space().copy_to_user(&bytes, buf_addr) {
-        Ok(_) => ResultBuilder::ok_1(bytes.len() as u64),
-        Err(err) => err.into_syscall_result(debugger.address_space()),
+    if buf_len == 0 {
+        return ResultBuilder::ok_1(0);
     }
+    if buf_len > SysRay::MAX_DBG_MEM_LEN as u64 {
+        return ResultBuilder::invalid_argument();
+    }
+
+    let n = buf_len as usize;
+    let mut chunk = [0_u8; SysRay::MAX_DBG_MEM_LEN];
+    if let Err(err) = debuggee
+        .address_space()
+        .read_from_user_into(start_addr, &mut chunk[..n])
+    {
+        return ResultBuilder::result(err.into());
+    }
+    let debugger_space = debugger.address_space();
+    if let Err(err) = debugger_space.copy_to_user(&chunk[..n], buf_addr) {
+        return err.into_syscall_result(debugger_space);
+    }
+
+    ResultBuilder::ok_1(buf_len)
 }
 
 pub fn sys_ray_dbg_impl(

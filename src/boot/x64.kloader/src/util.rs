@@ -12,6 +12,7 @@ pub fn write_to_port(port: u16, value: u8) {
 
 pub fn enable_sse() {
     use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+    use x86_64::registers::xcontrol::{XCr0, XCr0Flags};
 
     unsafe {
         core::arch::asm!("fninit");
@@ -27,28 +28,9 @@ pub fn enable_sse() {
     cr4.insert(Cr4Flags::OSXSAVE); // Enable modern xsave/xrstor.
     unsafe { Cr4::write(cr4) };
 
-    // Enable AVX, see https://wiki.osdev.org/SSE.
-    unsafe {
-        core::arch::asm!(
-            "
-                push rax
-                push rcx
-                push rdx
-
-                xor rcx, rcx
-                xgetbv    // Load XCR0 register
-                or eax, 7 // Set AVX, SSE, X87 bits
-                xsetbv    // Save back to XCR0
-
-                pop rdx
-                pop rcx
-                pop rax
-            ",
-            out("rax") _,
-            out("rcx") _,
-            out("rdx") _,
-        );
-    }
+    // Enable exactly the user state the kernel handles on context switches.
+    let user_state = XCr0Flags::X87 | XCr0Flags::SSE | XCr0Flags::AVX;
+    unsafe { XCr0::write_raw(user_state.bits()) };
 }
 
 pub fn vmm_exit() -> ! {

@@ -1,5 +1,5 @@
 use moto_sys::caps::*;
-use moto_sys::stats::ProcessInfoV1;
+use moto_sys::stats::ProcessInfoV2;
 use moto_sys::syscalls::{SYS_RAY, SyscallResult, do_syscall};
 use moto_sys::{ProcessStaticPage, SysRay};
 
@@ -67,21 +67,6 @@ pub fn cmdline(expected: Option<&[u8]>) {
     println!("kernel command-line query PASS");
 }
 
-// The debugger can read a sibling's immutable process page without stopping
-// it. Run this check over SSH, since sys-tty cannot be a debugger's ancestor.
-fn capabilities(pid: u64) -> u64 {
-    let debug = SysRay::dbg_attach(pid).unwrap();
-    let mut bytes = [0; 8];
-    let result = SysRay::dbg_get_mem(
-        debug,
-        ProcessStaticPage::VADDR + core::mem::offset_of!(ProcessStaticPage, capabilities) as u64,
-        &mut bytes,
-    );
-    SysRay::dbg_detach(debug).unwrap();
-    assert_eq!(result, Ok(bytes.len()));
-    u64::from_ne_bytes(bytes)
-}
-
 pub fn console(system_tty: bool) {
     cmdline_denied(ProcessRole::Interactive);
     let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -96,8 +81,8 @@ pub fn console(system_tty: bool) {
         ProcessRole::Interactive
     };
     let role_cap = if system_tty { CAP_SYS } else { CAP_INTERACTIVE };
-    let mut processes = [ProcessInfoV1::default(); 128];
-    let count = ProcessInfoV1::list(0, &mut processes).unwrap();
+    let mut processes = [ProcessInfoV2::default(); 128];
+    let count = ProcessInfoV2::list(0, &mut processes).unwrap();
     assert!(count < processes.len());
     let processes = &processes[..count];
     let active = |name| {
@@ -114,8 +99,12 @@ pub fn console(system_tty: bool) {
         })
         .unwrap();
     let expected_shell = role_cap | CAP_SPAWN | CAP_LOG | CAP_SPAWN_DETACHED | PARENT_OWNED_CAPS;
-    assert_eq!(capabilities(tty.pid), expected_shell | CAP_IO_MANAGER);
-    assert_eq!(capabilities(shell.pid), expected_shell);
+    assert_eq!(tty.capabilities, expected_shell | CAP_IO_MANAGER);
+    assert_eq!(shell.capabilities, expected_shell);
+    assert_eq!(SysRay::dbg_attach(tty.pid), Err(moto_rt::E_NOT_ALLOWED));
+    if system_tty {
+        assert_eq!(SysRay::dbg_attach(shell.pid), Err(moto_rt::E_NOT_ALLOWED));
+    }
     assert_eq!(tty.process_role, role as u8);
     assert_eq!(shell.process_role, role as u8);
     for (name, expected) in [

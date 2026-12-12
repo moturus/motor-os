@@ -95,7 +95,7 @@ pub fn is_kernel_ip(vmem_addr: u64) -> bool {
 }
 
 pub fn is_user(vmem_addr: u64) -> bool {
-    vmem_addr <= VMEM_USER_END
+    vmem_addr < VMEM_USER_END
         || (moto_sys::CUSTOM_USERSPACE_REGION_START..moto_sys::CUSTOM_USERSPACE_REGION_END)
             .contains(&vmem_addr)
 }
@@ -278,6 +278,9 @@ pub(crate) fn self_test() {
     assert_eq!(page_mapping_options(guarded, 0, 4), MappingOptions::empty());
     assert_eq!(page_mapping_options(guarded, 3, 4), MappingOptions::empty());
     assert_eq!(page_mapping_options(guarded, 1, 4), rw);
+    let stack = rw | MappingOptions::GUARD | MappingOptions::LAZY | MappingOptions::USER_STACK;
+    assert_eq!(page_mapping_options(stack, 0, 4), MappingOptions::empty());
+    assert_eq!(page_mapping_options(stack, 2, 4), rw);
     assert_eq!(
         page_mapping_options(rw | MappingOptions::LAZY, 2, 4),
         rw | MappingOptions::LAZY
@@ -367,18 +370,39 @@ impl VmemRegion {
         self.free_locked(&mut segments, addr)
     }
 
+    pub(super) fn free_user_stack(&self, addr: u64) -> Result<u64, moto_sys::ErrorCode> {
+        if !self.segment.contains(addr) {
+            return Err(moto_rt::E_INVALID_ARGUMENT);
+        }
+
+        let mut segments = self.used_segments.lock(line!());
+        self.free_matching_locked(&mut segments, addr, true)
+    }
+
     fn free_locked(
         &self,
         segments: &mut SegmentMap,
         addr: u64,
     ) -> Result<u64, moto_sys::ErrorCode> {
-        if let Some(deleted) = segments.remove(addr) {
-            let sz = VmemSegment::unmap(deleted); // Consumes deleted.
-            self.stats_sub(sz);
-            Ok(sz)
-        } else {
-            Err(moto_rt::E_INVALID_ARGUMENT)
+        self.free_matching_locked(segments, addr, false)
+    }
+
+    fn free_matching_locked(
+        &self,
+        segments: &mut SegmentMap,
+        addr: u64,
+        user_stack: bool,
+    ) -> Result<u64, moto_sys::ErrorCode> {
+        if !segments
+            .get(&addr)
+            .is_some_and(|seg| seg.is_user_stack() == user_stack)
+        {
+            return Err(moto_rt::E_INVALID_ARGUMENT);
         }
+        let deleted = segments.remove(addr).unwrap();
+        let sz = VmemSegment::unmap(deleted); // Consumes deleted.
+        self.stats_sub(sz);
+        Ok(sz)
     }
 
     /// Frees the segments starting at `starts`, which must all exist, with
@@ -668,7 +692,9 @@ impl VmemRegion {
         // region is its error.
         if (vaddr_start & (PAGE_SIZE_SMALL - 1)) != 0
             || (vaddr_start < self.segment.start)
-            || ((vaddr_start + size) >= self.segment.end())
+            || vaddr_start
+                .checked_add(size)
+                .is_none_or(|end| end > self.segment.end())
         {
             log::debug!("allocate_user_fixed failed for addr 0x{vaddr_start:x}");
             return Err(moto_rt::E_INVALID_ARGUMENT.into());
@@ -1228,7 +1254,8 @@ impl UserAddressSpaceBase {
                     | MappingOptions::WRITABLE
                     | MappingOptions::USER_ACCESSIBLE
                     | MappingOptions::LAZY
-                    | MappingOptions::GUARD,
+                    | MappingOptions::GUARD
+                    | MappingOptions::USER_STACK,
             ),
             VmemKind::Unmapped => self
                 .normal_memory

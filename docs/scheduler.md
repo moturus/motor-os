@@ -218,7 +218,7 @@ difference ([profiling](recipes/profiling.md)).
 | `wait_fast_path`               | Waits that returned at once                              |
 | `wait_paused`                  | Waits that gave up the CPU                               |
 | `direct_switch`                | Swap waits that switched to their target directly        |
-| `direct_switch_miss`           | Swap waits that could not                                |
+| `direct_switch_miss`           | Swap waits that missed, system-wide and per caller PID   |
 | `sched.poll_hit`               | Idle spins that found work                               |
 | `sched.poll_miss`              | Idle spins that ended in a halt                          |
 | `sched.ipi_elided`             | Work given to a spinning CPU without an interrupt        |

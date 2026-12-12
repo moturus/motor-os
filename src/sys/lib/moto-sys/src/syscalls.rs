@@ -212,8 +212,8 @@ fn raw_syscall(
             inout("r10") val3,
             inout("r8" ) val4,
             inout("r9" ) val5,
-            lateout("rcx") _,
-            lateout("r11") _,
+            // A blocking syscall can also clobber the caller-saved FP registers.
+            clobber_abi("C"),
         )
     };
 

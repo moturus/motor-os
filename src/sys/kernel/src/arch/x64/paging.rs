@@ -645,11 +645,7 @@ pub fn kernel_pt_phys() -> u64 {
 
 // See tlb::evict_user_page_table(). Called on every CPU (IRQ context on
 // remotes, directly on the broadcaster): if this CPU still runs on the
-// dying user page table, switch to the kernel one. Reads the real CR3 (not
-// the gs:[64] shadow) so an interrupted install_page_table() mid-sequence
-// cannot confuse it; the shadow is updated together with CR3 here, which is
-// safe because eviction only targets tables of fully-dead processes — no
-// concurrent install can be targeting the same table.
+// dying user page table, switch to the kernel one before acknowledging.
 pub fn evict_if_current(page_table: u64) {
     let mut current: u64;
     unsafe {
@@ -659,12 +655,17 @@ pub fn evict_if_current(page_table: u64) {
         return;
     }
     let kpt = kernel_pt_phys();
-    // Shadow before CR3, as everywhere (see install_page_table).
+    // An IPI between install_page_table's two writes sees the outgoing CR3
+    // and the incoming shadow. Preserve that shadow for the interrupted
+    // install. Only a shadow still naming the dead table needs replacing.
     unsafe {
         asm!(
-            "mov gs:[64], {0}",
-            "mov cr3, {0}",
-            in(reg) kpt,
+            "cmp qword ptr gs:[64], {old}",
+            "jne 2f",
+            "mov gs:[64], {kpt}",
+            "2: mov cr3, {kpt}",
+            old = in(reg) page_table,
+            kpt = in(reg) kpt,
             options(nostack)
         );
     }

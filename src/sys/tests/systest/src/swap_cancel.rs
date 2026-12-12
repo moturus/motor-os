@@ -42,7 +42,7 @@ fn handoff(peer: SysHandle, swap: bool) {
 /// Affinity applies at the thread's next reschedule. Threads still on
 /// different CPUs run the handoff loop side by side: every swap finds its
 /// target running and every wait returns at once, so nothing direct-switches.
-fn move_to_cpu(cpu: Option<u32>) {
+pub(crate) fn move_to_cpu(cpu: Option<u32>) {
     SysCpu::affine_to_cpu(cpu).unwrap();
     while cpu.is_some_and(|cpu| moto_sys::current_cpu() != cpu) {
         std::thread::sleep(Duration::from_millis(1));

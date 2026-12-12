@@ -85,6 +85,8 @@ pub struct IrqStack {
     pub ss: u64,
 }
 
+const _: () = assert!(core::mem::offset_of!(IrqStack, flags) == 144);
+
 // same as above, but already has "rax"
 macro_rules! push_irq_registers {
     () => {
@@ -107,6 +109,12 @@ macro_rules! push_irq_registers {
         push r15
 
         cld
+        test dword ptr [rsp + 144], 0x40000
+        jz 8f
+        pushfq
+        btr qword ptr [rsp], 18
+        popfq
+        8:
         "
     };
 }
@@ -212,7 +220,8 @@ pub fn init() {
         idt.non_maskable_interrupt
             .set_handler_addr(x86_64::VirtAddr::new(
                 irq_handler_2 as *const () as usize as u64,
-            ));
+            ))
+            .set_stack_index(super::gdt::NMI_IST_INDEX);
         idt.breakpoint
             .set_handler_addr(x86_64::VirtAddr::new(
                 irq_handler_3 as *const () as usize as u64,
@@ -242,10 +251,10 @@ pub fn init() {
             .set_stack_index(super::gdt::FATAL_FAULT_IST_INDEX); // 10
 
         idt.segment_not_present
-            .set_handler_fn(segment_not_present)
+            .set_handler_fn(generic_handler2)
             .set_stack_index(super::gdt::FATAL_FAULT_IST_INDEX); // IRQ 11
         idt.stack_segment_fault
-            .set_handler_fn(stack_segment_fault)
+            .set_handler_fn(generic_handler2)
             .set_stack_index(super::gdt::FATAL_FAULT_IST_INDEX); // IRQ 12
         idt.general_protection_fault
             .set_handler_fn(gpf_handler)
@@ -260,7 +269,11 @@ pub fn init() {
     // 15 - reserved
     idt.x87_floating_point.set_handler_fn(fp_handler); // 16
     idt.alignment_check.set_handler_fn(generic_handler2); // 17
-    idt.machine_check.set_handler_fn(generic_handler3); // 18
+    unsafe {
+        idt.machine_check
+            .set_handler_fn(generic_handler3)
+            .set_stack_index(super::gdt::FATAL_FAULT_IST_INDEX); // 18
+    }
     idt.simd_floating_point.set_handler_fn(fp_handler); // 19
     idt.virtualization.set_handler_fn(generic_handler_2); // 20
                                                           // 21-28 - reserved
@@ -383,7 +396,8 @@ pub fn x2apic() -> &'static mut x86::apic::x2apic::X2APIC {
 
 extern "x86-interrupt" fn generic_handler_2(stack_frame: InterruptStackFrame) {
     let uspace = stack_frame.code_segment & 0x3 == 3;
-    super::slow_swapgs();
+    super::clear_ac();
+    super::slow_swapgs(uspace);
 
     if uspace {
         super::serial::write_serial_!("\nGENERIC_2 exception in uspace.\n\n");
@@ -398,7 +412,8 @@ extern "x86-interrupt" fn generic_handler_2(stack_frame: InterruptStackFrame) {
 
 extern "x86-interrupt" fn fp_handler(stack_frame: InterruptStackFrame) {
     let uspace = stack_frame.code_segment & 0x3 == 3;
-    super::slow_swapgs();
+    super::clear_ac();
+    super::slow_swapgs(uspace);
 
     if uspace {
         super::serial::write_serial_!("\nFP exception in uspace.\n\n");
@@ -411,7 +426,8 @@ extern "x86-interrupt" fn fp_handler(stack_frame: InterruptStackFrame) {
 
 extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
     let uspace = stack_frame.code_segment & 0x3 == 3;
-    super::slow_swapgs();
+    super::clear_ac();
+    super::slow_swapgs(uspace);
 
     if uspace {
         crate::write_serial!("\nINVALID OPCODE in uspace.\n\n");
@@ -431,7 +447,8 @@ extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFram
 
 extern "x86-interrupt" fn generic_handler2(stack_frame: InterruptStackFrame, error_code: u64) {
     let uspace = stack_frame.code_segment & 0x3 == 3;
-    super::slow_swapgs();
+    super::clear_ac();
+    super::slow_swapgs(uspace);
 
     if uspace {
         crate::write_serial!(
@@ -456,24 +473,6 @@ extern "x86-interrupt" fn generic_handler2(stack_frame: InterruptStackFrame, err
     }
 }
 
-extern "x86-interrupt" fn segment_not_present(stack_frame: InterruptStackFrame, error_code: u64) {
-    crate::write_serial!(
-        "EXCEPTION: SEGMENT NOT PRESENT: 0x{:x}\n{:#?}",
-        error_code,
-        stack_frame
-    );
-    kernel_exit();
-}
-
-extern "x86-interrupt" fn stack_segment_fault(stack_frame: InterruptStackFrame, error_code: u64) {
-    crate::write_serial!(
-        "EXCEPTION: STACK SEGMENT FAULT: 0x{:x}\n{:#?}",
-        error_code,
-        stack_frame
-    );
-    kernel_exit();
-}
-
 extern "x86-interrupt" fn generic_handler3(stack_frame: InterruptStackFrame) -> ! {
     crate::write_serial!("EXCEPTION: GENERIC3:\n{:#?}", stack_frame);
     kernel_exit();
@@ -481,7 +480,8 @@ extern "x86-interrupt" fn generic_handler3(stack_frame: InterruptStackFrame) -> 
 
 extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_code: u64) {
     let uspace = stack_frame.code_segment & 0x3 == 3;
-    super::slow_swapgs();
+    super::clear_ac();
+    super::slow_swapgs(uspace);
 
     if uspace {
         crate::write_serial!(
@@ -511,11 +511,12 @@ extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_co
 // External (asynchronous) interrupt vectors: device IRQs, the APIC timer and
 // the wakeup/TLB-shootdown IPIs. These are only ever delivered with IF=1, and
 // every kernel window that runs with the *user* GS active runs with IF=0
-// (FMASK masks IF at syscall entry, and all exit paths cli before restoring
-// the user GS via swapgs). So for these vectors CS.RPL == 3 <=> the user GS
-// is live, and the two rdmsr's of slow_swapgs() can be skipped. Synchronous
-// exceptions (#PF, #GP, #DB, #BP, NMI, ...) *can* hit the user-GS kernel
-// windows and must keep the paranoid slow_swapgs() entry.
+// (FMASK masks IF at syscall entry, all exit paths cli before restoring the
+// user GS via swapgs, and read_user_gs_base() swaps it in under cli). So for
+// these vectors CS.RPL == 3 <=> the user GS is live, and the two rdmsr's of
+// slow_swapgs() can be skipped. Synchronous exceptions (#PF, #GP, #DB, #BP,
+// NMI, ...) *can* hit the user-GS kernel windows and must keep the paranoid
+// slow_swapgs() entry.
 const fn is_external_irq(irq_num: u8) -> bool {
     matches!(
         irq_num,
@@ -535,16 +536,10 @@ pub extern "C" fn irq_handler_inner(rsp: u64, irq_num: u64) {
             false
         }
     } else {
-        super::slow_swapgs()
+        super::slow_swapgs(uspace)
     };
 
-    // Debug builds verify the invariant the external-IRQ fast path (and
-    // everything else here) relies on: the kernel GS must be live after the
-    // swap decision. Note that "uspace => swapgs needed" would be the wrong
-    // thing to assert: Motor runs userspace with GS_BASE == KERNEL_GSBASE
-    // (both hold the kernel per-CPU GS), so the fast path's swapgs pair is
-    // a balanced value-level no-op when interrupting userspace, and
-    // slow_swapgs() reports "no swap needed" even with CS.RPL == 3.
+    // Verify this CPU's kernel GS is active and SMAP AC is clear after entry.
     #[cfg(debug_assertions)]
     super::validate_kernel_gs();
 
@@ -559,18 +554,21 @@ pub extern "C" fn irq_handler_inner(rsp: u64, irq_num: u64) {
     // have kernel page table also in there.
 
     match irq_num as u8 {
+        0 | 1 | 4 | 5 | 7 => {
+            if uspace {
+                crate::write_serial!("\nIRQ{} in uspace.\n\n", irq_num);
+                kill_current_thread(super::syscall::TOCR_KILLED_GPF, 0); // does not return.
+            } else {
+                crate::write_serial!("\n\nIRQ{} in kernel\n\n", irq_num);
+                crate::arch::kernel_exit();
+            }
+        }
+        2 => {
+            crate::write_serial!("\n\nNMI on cpu {}\n\n", crate::arch::current_cpu());
+        }
         3 => {
             if uspace {
                 ThreadControlBlock::preempt_current_thread_irq(irq_stack); // noreturn
-            }
-        }
-        7 => {
-            if uspace {
-                crate::write_serial!("\nIRQ7 in uspace.\n\n");
-                kill_current_thread(super::syscall::TOCR_KILLED_GPF, 0); // does not return.
-            } else {
-                crate::write_serial!("\n\nIRQ7 in kernel\n\n");
-                crate::arch::kernel_exit();
             }
         }
         IRQ_SERIAL => {
@@ -729,7 +727,7 @@ pub extern "C" fn page_fault_handler_inner(rsp: u64) {
     let irq_stack = unsafe { (rsp as usize as *const IrqStack).as_ref().unwrap() };
     let uspace = (irq_stack.error_code & 4) != 0;
     let uspace_alternative = irq_stack.cs & 0x3 == 3;
-    super::slow_swapgs();
+    super::slow_swapgs(uspace_alternative);
 
     crate::xray::stats::kernel_stats().adjust_metric(MetricType::IrqPfFired, 1);
     crate::xray::stats::kernel_stats().adjust_metric(MetricType::IrqFired, 1);

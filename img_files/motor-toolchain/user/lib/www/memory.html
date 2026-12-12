@@ -471,11 +471,12 @@ resources before waiting, and valid lazy and pager faults can wait for recovery.
 <p>The OOM worker selects the newest eligible None process first, then Interactive
 processes. Protected processes are never chosen as victims. Paused debuggees are not
 protected (they keep the User-class 2 MiB floor, and a kill already in progress still
-completes), but they are skipped during victim selection while paused. Reclamation uses
-normal exit cleanup. At 3 MiB free, the run ends and allocation gates reopen. If no victim
-remains between 2 and 3 MiB, System-class allocations that fit proceed while User-class
-allocations fail. Below 2 MiB, with no eligible victim or pending reclamation, the kernel
-reports remaining processes and aborts. Kernel-heap exhaustion also remains fatal.</p>
+completes): they are skipped while any unpaused victim remains, and chosen (None before
+Interactive) only when no unpaused victim remains. Reclamation uses normal exit
+cleanup. At 3 MiB free, the run ends and allocation gates reopen. If no victim remains
+between 2 and 3 MiB, System-class allocations that fit proceed while User-class allocations
+fail. Below 2 MiB, with no eligible victim or pending reclamation, the kernel reports
+remaining processes and aborts. Kernel-heap exhaustion also remains fatal.</p>
 <p>See <a href="https://github.com/moturus/motor-os/blob/main/docs/oom-handling.md"><code>docs/oom-handling.md</code></a>
 for allocation floors and gates, victim selection, wait behavior, log diagnostics, and
 metrics.</p>

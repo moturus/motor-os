@@ -489,9 +489,11 @@ not bundled in Motor OS images or the native toolchain archive.</p>
 <h2>mdbg</h2>
 <p><code>mdbg print-stacks PID</code> pauses a process through the kernel's debug interface
 and prints the stack of every thread as raw addresses, to be symbolized on the host with
-<code>addr2line</code>. It is not a breakpoint or source-level debugger; it is the tool for
-finding out where a hung process is. See <a href="diagnostics.html">Logs and
-diagnostics</a>.</p>
+<code>addr2line</code>. It cannot attach to PID <code>&lt; 2</code>, itself, ancestors, or
+(without <code>CAP_SYS</code>) processes holding <code>CAP_SYS</code>,
+<code>CAP_IO_MANAGER</code>, or capabilities other than <code>CAP_LOG</code> outside its own
+mask. It is not a breakpoint or source-level debugger; it is the tool for finding out where a
+hung process is. See <a href="diagnostics.html">Logs and diagnostics</a>.</p>
 
 <h2>Test suites</h2>
 <p>None of the test binaries below ship in published images or in the native toolchain archive.

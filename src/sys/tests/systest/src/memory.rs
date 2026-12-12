@@ -159,10 +159,67 @@ pub(crate) fn test_map_error_codes() {
     println!("test_map_error_codes PASS");
 }
 
+/// Userspace must not be able to unmap a live thread's user stack (self or
+/// sibling): the kernel pins the UTCB page on that stack for kernel->user
+/// transitions and unmaps the segment only during thread teardown.
+fn test_user_stack_unmap_refused() {
+    use moto_sys::{SysHandle, UserThreadControlBlock};
+    use std::sync::{Arc, Barrier};
+
+    const STACK_PAGES: usize = 14; // +2 guard pages = 16-page power-of-two segment.
+    let barrier = Arc::new(Barrier::new(2));
+    let worker_barrier = barrier.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+
+    let worker = std::thread::Builder::new()
+        .stack_size(STACK_PAGES * PAGE_SIZE_SMALL as usize)
+        .spawn(move || {
+            let utcb_addr = UserThreadControlBlock::get() as *const _ as u64;
+            let top_page = utcb_addr & !(PAGE_SIZE_SMALL - 1);
+            let stack_start = top_page - (STACK_PAGES as u64) * PAGE_SIZE_SMALL;
+            unsafe { ((stack_start + PAGE_SIZE_SMALL) as *mut u64).write_volatile(0x55aa) };
+
+            // Self-unmap of the running thread's stack must be refused.
+            assert_eq!(
+                SysMem::unmap(SysHandle::SELF, 0, u64::MAX, stack_start),
+                Err(moto_rt::E_INVALID_ARGUMENT)
+            );
+            assert_eq!(
+                SysMem::unmap(SysHandle::SELF, 0, u64::MAX, top_page),
+                Err(moto_rt::E_INVALID_ARGUMENT)
+            );
+
+            tx.send(stack_start).unwrap();
+            worker_barrier.wait();
+            assert_ne!(UserThreadControlBlock::this_thread_tid(), 0);
+        })
+        .unwrap();
+
+    let worker_stack_start = rx.recv().unwrap();
+    // Sibling unmap of a parked/running thread's stack must also be refused.
+    assert_eq!(
+        SysMem::unmap(SysHandle::SELF, 0, u64::MAX, worker_stack_start),
+        Err(moto_rt::E_INVALID_ARGUMENT)
+    );
+    barrier.wait();
+    worker.join().unwrap();
+
+    // Main thread's default stack (254 pages + 2 guards = 256-page segment).
+    let main_utcb = UserThreadControlBlock::get() as *const _ as u64;
+    let main_stack_start = (main_utcb & !(PAGE_SIZE_SMALL - 1)) - 254 * PAGE_SIZE_SMALL;
+    assert_eq!(
+        SysMem::unmap(SysHandle::SELF, 0, u64::MAX, main_stack_start),
+        Err(moto_rt::E_INVALID_ARGUMENT)
+    );
+
+    println!("test_user_stack_unmap_refused PASS");
+}
+
 pub fn run_all_tests() {
     test_mapping_boundaries();
     test_frame_churn();
     test_map_error_codes();
+    test_user_stack_unmap_refused();
 }
 /// Concurrent alloc/touch/free churn: several threads drive the kernel frame
 /// slab across the full<->partial boundary at once. Regression for

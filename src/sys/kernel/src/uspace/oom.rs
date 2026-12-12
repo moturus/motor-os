@@ -48,17 +48,18 @@ pub(super) fn classify(
     {
         return Disposition::Exiting;
     }
-    if paused || status == ProcessStatus::PausedDebuggee {
-        return Disposition::Ineligible;
-    }
-    if !matches!(status, ProcessStatus::Created | ProcessStatus::Running)
-        || class == AllocationClass::System
+    let is_paused = paused || status == ProcessStatus::PausedDebuggee;
+    if !matches!(
+        status,
+        ProcessStatus::Created | ProcessStatus::Running | ProcessStatus::PausedDebuggee
+    ) || class == AllocationClass::System
     {
         return Disposition::Ineligible;
     }
+    let tier = if is_paused { 2 } else { 0 };
     match role {
-        ProcessRole::None => Disposition::Eligible(0),
-        ProcessRole::Interactive => Disposition::Eligible(1),
+        ProcessRole::None => Disposition::Eligible(tier),
+        ProcessRole::Interactive => Disposition::Eligible(tier + 1),
         ProcessRole::System => Disposition::Ineligible,
     }
 }
@@ -260,7 +261,7 @@ pub(super) fn on_process_exited(pid: u64) {
     }
 }
 
-fn select() -> (Option<Arc<Process>>, bool) {
+fn select() -> (Option<(Arc<Process>, u8)>, bool) {
     let mut best: Option<Arc<Process>> = None;
     let mut best_role = u8::MAX;
     let mut exiting = false;
@@ -281,7 +282,7 @@ fn select() -> (Option<Arc<Process>>, bool) {
             Disposition::Ineligible => {}
         }
     });
-    (best, exiting)
+    (best.map(|p| (p, best_role)), exiting)
 }
 
 fn run(_: Weak<Thread>, generation: u64) {
@@ -305,8 +306,8 @@ fn run(_: Weak<Thread>, generation: u64) {
             return;
         }
     }
-    if let Some(victim) = victim {
-        if !matches!(victim.oom_disposition(), Disposition::Eligible(_)) {
+    if let Some((victim, tier)) = victim {
+        if victim.oom_disposition() != Disposition::Eligible(tier) {
             finish(generation, false);
             return;
         }
@@ -413,6 +414,14 @@ pub(crate) fn test() {
     );
     assert_eq!(
         classify(None, PausedDebuggee, true, false, Some(10), Some(3)),
+        Eligible(2)
+    );
+    assert_eq!(
+        classify(Interactive, PausedDebuggee, true, false, Some(10), Some(3)),
+        Eligible(3)
+    );
+    assert_eq!(
+        classify(Interactive, PausedDebuggee, true, false, Some(2), Some(1)),
         Ineligible
     );
     assert_eq!(
@@ -440,6 +449,8 @@ pub(crate) fn test() {
         Ineligible
     );
     assert!(preferred(0, 10, 1, u64::MAX));
+    assert!(preferred(1, 10, 2, u64::MAX));
+    assert!(preferred(2, 10, 3, u64::MAX));
     assert!(!preferred(1, u64::MAX, 0, 10));
     assert!(preferred(0, crate::xray::stats::PID_MAX + 1, 0, 10));
 
