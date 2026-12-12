@@ -1022,8 +1022,12 @@ pub fn make_pair_with_page_count(
     )?;
 
     let (h1, h2) = SysObj::create_ipc_pair(process_1, process_2, 0).inspect_err(|_| {
-        SysMem::unmap(remote_process, 0, u64::MAX, remote).unwrap();
         SysMem::unmap(SysHandle::SELF, 0, u64::MAX, local).unwrap();
+        // Pair creation can wait for memory. The remote process may have
+        // exited and unmapped its end while the caller was waiting.
+        if let Err(err) = SysMem::unmap(remote_process, 0, u64::MAX, remote) {
+            assert!(remote_process != SysHandle::SELF && err == moto_rt::E_INVALID_ARGUMENT);
+        }
     })?;
 
     if process_1 == SysHandle::SELF {
