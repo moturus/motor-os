@@ -1,7 +1,11 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 
-use moto_sys::caps::{CAP_INTERACTIVE, CAP_SPAWN, CAP_SYS, MOTOR_OS_CAPS_ENV_KEY, ProcessRole};
+use moto_sys::caps::{
+    CAP_FS_WRITE, CAP_INTERACTIVE, CAP_LOG, CAP_NET, CAP_SPAWN, CAP_SYS, MOTOR_OS_CAPS_ENV_KEY,
+    ProcessRole,
+};
+use moto_sys::stats::ProcessInfoV2;
 use moto_sys::{ProcessStaticPage, SysCpu, SysRay};
 
 fn command(mode: &str) -> Command {
@@ -73,6 +77,19 @@ pub fn run_child(args: &[String]) {
             drop(child.stdin.take());
             assert_eq!(Some(0), child.wait().unwrap().code());
         }
+        "debug-subset" => {
+            let own = ProcessStaticPage::get().capabilities;
+            assert_eq!(ProcessRole::Interactive, ProcessRole::from_caps(own));
+            let allowed_pid: u64 = args[3].parse().unwrap();
+            if allowed_pid != 0 {
+                assert_eq!(own & CAP_LOG, 0);
+                let session = SysRay::dbg_attach(allowed_pid).unwrap();
+                SysRay::dbg_detach(session).unwrap();
+            }
+            for pid in args[4..].iter().map(|pid| pid.parse::<u64>().unwrap()) {
+                assert_eq!(SysRay::dbg_attach(pid), Err(moto_rt::E_NOT_ALLOWED));
+            }
+        }
         mode => panic!("unknown process permissions child: {mode}"),
     }
 }
@@ -120,7 +137,58 @@ pub fn test_debug_attach_permissions() {
         assert_eq!(Some(0), status.code());
         assert!(sibling.try_wait().unwrap().is_none());
     }
-    // Interactive debuggers retain their existing authority.
+    // Interactive debuggers cannot attach to CAP_SYS, CAP_IO_MANAGER, or
+    // targets holding non-CAP_LOG capabilities outside the debugger's mask.
+    let mut processes = [ProcessInfoV2::default(); 128];
+    let count = ProcessInfoV2::list(0, &mut processes).unwrap();
+    let find_service = |name: &str| {
+        *processes[..count]
+            .iter()
+            .find(|p| p.active != 0 && p.debug_name() == name)
+            .unwrap_or_else(|| panic!("missing service {name}"))
+    };
+    for name in ["/system/services/strobe", "/system/services/sys-tty"] {
+        let svc = find_service(name);
+        assert_eq!(SysRay::dbg_attach(svc.pid), Err(moto_rt::E_NOT_ALLOWED));
+    }
+
+    let dns = find_service("/system/services/dns-resolver");
+    assert_ne!(dns.capabilities & CAP_LOG, 0);
+    assert_ne!(dns.capabilities & CAP_NET, 0);
+
+    let net_interactive = CAP_INTERACTIVE | CAP_SPAWN | CAP_NET;
+    let broader_interactive = net_interactive | CAP_FS_WRITE;
+    assert_eq!(own & broader_interactive, broader_interactive);
+    let mut broader_sibling = command("idle")
+        .env(MOTOR_OS_CAPS_ENV_KEY, format!("0x{broader_interactive:x}"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let narrow = CAP_INTERACTIVE | CAP_SPAWN;
+    assert!(
+        command("debug-subset")
+            .args(["0", &broader_sibling.id().to_string(), &dns.pid.to_string()])
+            .env(MOTOR_OS_CAPS_ENV_KEY, format!("0x{narrow:x}"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Without CAP_LOG or CAP_FS_WRITE, net_interactive is denied broader_sibling
+    // (CAP_FS_WRITE) yet allowed dns-resolver (only extra bit is CAP_LOG).
+    assert!(
+        command("debug-subset")
+            .args([&dns.pid.to_string(), &broader_sibling.id().to_string()])
+            .env(MOTOR_OS_CAPS_ENV_KEY, format!("0x{net_interactive:x}"))
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    drop(broader_sibling.stdin.take());
+    assert_eq!(Some(0), broader_sibling.wait().unwrap().code());
+
+    // Interactive debuggers retain their existing authority over subset targets.
     let session = SysRay::dbg_attach(u64::from(sibling.id())).unwrap();
     SysRay::dbg_detach(session).unwrap();
     drop(sibling.stdin.take());

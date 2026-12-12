@@ -79,8 +79,10 @@ whether the killing it waited for is over.
 2. **Choose a victim.** A scheduler job picks the newest unprotected None
    process by kernel PID; when none is left, the newest unprotected
    Interactive process. Processes created but not yet started count.
-   Processes paused by a debugger are skipped. Processes already exiting, or
-   left without threads, count as memory about to come back.
+   Processes paused by a debugger are skipped while any unpaused victim
+   remains, and are chosen (None before Interactive, newest first) only when
+   no unpaused victim remains. Processes already exiting, or left
+   without threads, count as memory about to come back.
 3. **Kill it.** The victim is killed through the normal kill path and its
    memory returns when its exit completes
    ([kernel-mm.md](kernel-mm.md#release-at-process-exit)). A kill whose

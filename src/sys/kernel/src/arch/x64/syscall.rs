@@ -2,6 +2,7 @@ use crate::uspace::process::Thread;
 use crate::uspace::process::ThreadOffCpuReason;
 use core::arch::asm;
 use core::arch::naked_asm;
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[macro_export]
@@ -142,27 +143,29 @@ pub fn init() {
     };
 }
 
-// TCB: a pointer to TCB lives in GS[32] on amd64.
+#[derive(Default)]
+struct PreemptionState {
+    pf_addr: Option<u64>,
+    irq_stack: IrqStack,
+    xsave: xsave::XSave,
+}
+
+// GS[32] points here. Assembly accesses the first seven aligned words at
+// fixed offsets. The TCB stays shared across entry, interrupts and syscalls.
 #[repr(C, align(8))]
 pub struct ThreadControlBlock {
-    rip: u64,                 // [ 0] user instruction pointer
-    user_rsp: u64,            // [ 8] user stack pointer
+    rip: AtomicU64,           // [ 0] user instruction pointer
+    user_rsp: AtomicU64,      // [ 8] user stack pointer
     user_page_table: u64,     // [16] user page table (L4 address)
     syscall_stack_start: u64, // [24]
-    syscall_rsp: u64,         // [32] stack pointer for the in-kernel part of syscalls
-    rflags: u64,              // [40] rflags
-    user_rbp: u64,            // [48] user rbp; used for remote debugging.
+    syscall_rsp: AtomicU64,   // [32] stack pointer for the in-kernel part of syscalls
+    rflags: AtomicU64,        // [40] rflags
+    user_rbp: AtomicU64,      // [48] user rbp; used for remote debugging.
 
-    pf_addr: Option<u64>,
-
-    irq_stack: IrqStack,
-
-    // crate::uspace::process::Thread that owns this TCB.
-    // As struct Thread is !Unpin and owns this TCB, this is safe.
+    // The enclosing Thread lives in a stable Arc allocation.
     owner: *const Thread,
 
     in_syscall: AtomicBool,
-    xsave: xsave::XSave,
 
     // MXCSR (low 32 bits) + x87 control word (next 16), saved in pause() /
     // switch_to() and restored in resume() / switch_to(): both are
@@ -175,26 +178,38 @@ pub struct ThreadControlBlock {
     // The thread's user GS base while it is off the CPU: saved on the way
     // off, restored on the way back (see super::read_user_gs_base()).
     user_gs_base: AtomicU64,
+
+    // Only the CPU saving, handling or restoring this thread's context
+    // accesses this state. Remote observers use the atomic registers above.
+    preemption: UnsafeCell<PreemptionState>,
 }
 
 impl ThreadControlBlock {
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Self {
+    pub fn new(
+        owner: *const Thread,
+        rip: u64,
+        rsp: u64,
+        syscall_stack_start: u64,
+        user_page_table: u64,
+        capabilities: u64,
+    ) -> Self {
+        let mut rflags = 0b1_000_000_010;
+        if capabilities & CAP_IO_MANAGER != 0 {
+            rflags |= 3 << 12; // IOPL
+        }
         Self {
-            user_rsp: 0,
-            rip: 0,
-            user_page_table: 0,
-            owner: core::ptr::null(),
-            syscall_stack_start: 0,
-            syscall_rsp: 0,
-            rflags: 0b1_000_000_010, // Parity + interrupt.
-            user_rbp: 0,
-            pf_addr: None,
+            rip: AtomicU64::new(rip),
+            user_rsp: AtomicU64::new(rsp),
+            user_page_table,
+            syscall_stack_start,
+            syscall_rsp: AtomicU64::new(0),
+            rflags: AtomicU64::new(rflags),
+            user_rbp: AtomicU64::new(0),
+            owner,
             in_syscall: AtomicBool::new(false),
-            irq_stack: IrqStack::default(),
-            xsave: xsave::XSave::default(),
             fp_env: AtomicU64::new(0),
             user_gs_base: AtomicU64::new(0),
+            preemption: UnsafeCell::new(PreemptionState::default()),
         }
     }
 
@@ -245,41 +260,25 @@ impl ThreadControlBlock {
         super::set_user_gs_base(self.user_gs_base.load(Ordering::Relaxed));
     }
 
-    pub fn init(
-        &mut self,
-        owner: *const Thread,
-        rip: u64,
-        rsp: u64,
-        syscall_stack_start: u64,
-        upt: u64,
-    ) {
-        assert!(self.owner.is_null());
-        self.owner = owner;
-        self.rip = rip;
-        self.user_rsp = rsp;
-        self.syscall_stack_start = syscall_stack_start;
-        self.user_page_table = upt;
-
-        if self.owner().capabilities() & moto_sys::caps::CAP_IO_MANAGER != 0 {
-            self.rflags |= 3 << 12; // IOPL
-        }
-    }
-
     fn owner(&self) -> &Thread {
         unsafe { self.owner.as_ref().unwrap() }
     }
 
     pub fn rip(&self) -> u64 {
-        self.rip
+        self.rip.load(Ordering::Relaxed)
+    }
+
+    fn syscall_rsp(&self) -> u64 {
+        self.syscall_rsp.load(Ordering::Relaxed)
     }
 
     // Checks that IF flag is set.
     pub fn check_sti(&self) {
-        assert_ne!(0, self.rflags & (1 << 9));
+        assert_ne!(0, self.rflags.load(Ordering::Relaxed) & (1 << 9));
     }
 
     pub fn rbp(&self) -> u64 {
-        self.user_rbp
+        self.user_rbp.load(Ordering::Relaxed)
     }
 
     fn to_addr(&self) -> u64 {
@@ -287,16 +286,12 @@ impl ThreadControlBlock {
     }
 
     pub fn pf_addr_error_code(&self) -> Option<(u64, u64)> {
-        self.pf_addr
-            .map(|pf_addr| (pf_addr, self.irq_stack.error_code))
+        // The descheduling CPU reads this before publishing a resume.
+        let state = unsafe { &*self.preemption.get() };
+        state.pf_addr.map(|addr| (addr, state.irq_stack.error_code))
     }
 
-    unsafe fn from_addr(addr: u64) -> &'static mut Self {
-        let ptr = addr as usize as *mut ThreadControlBlock;
-        ptr.as_mut().unwrap()
-    }
-
-    pub fn spawn_usermode_thread(&mut self, arg: u64) -> ThreadOffCpuReason {
+    pub fn spawn_usermode_thread(&self, arg: u64) -> ThreadOffCpuReason {
         crate::sched::ensure_preemption_timer();
         self.owner().process_stats.start_cpu_usage_uspace();
 
@@ -333,11 +328,10 @@ impl ThreadControlBlock {
         crate::util::full_fence(); // The kernel does a #PF without this.
                                    // W7: the thread that went off-CPU may not be `self` — a direct
                                    // switch chain can leave a different thread's TOCR in this frame.
-        let off_tcb =
-            unsafe { (super::GS::current_tcb() as usize as *const Self).as_ref() }.unwrap();
+        let off_tcb = unsafe { Self::current_tcb() };
         off_tcb
             .owner()
-            .trace("spawn_usermode_thread back", off_tcb.syscall_rsp, 0);
+            .trace("spawn_usermode_thread back", off_tcb.syscall_rsp(), 0);
         off_tcb.thread_off_cpu_reason(ret, maybe_addr)
     }
 
@@ -385,7 +379,7 @@ impl ThreadControlBlock {
             asm!("
                 mov r11, [rax]
             ",
-            in("rax") self.syscall_rsp + (8 * 6),
+            in("rax") self.syscall_rsp() + (8 * 6),
             out("r11") rip
             );
 
@@ -402,7 +396,7 @@ impl ThreadControlBlock {
                 log::error!("invalid rsp fixed by flushing KPT");
             } else {
                 self.owner()
-                    .trace("validate_rsp failed", self.syscall_rsp, 0);
+                    .trace("validate_rsp failed", self.syscall_rsp(), 0);
                 crate::xray::tracing::dump();
                 crate::arch::arch_write_serial!("\nFATAL ERROR: validate_rsp\n");
                 crate::arch::kernel_exit();
@@ -415,7 +409,7 @@ impl ThreadControlBlock {
         self.owner().process_stats.stop_cpu_usage_kernel();
         self.owner().process_stats.start_cpu_usage_uspace(); // see tocr re: why
         debug_assert!(self.in_syscall.load(Ordering::Relaxed));
-        self.owner().trace("pause", self.syscall_rsp, 0);
+        self.owner().trace("pause", self.syscall_rsp(), 0);
         self.save_fp_env();
         crate::util::full_fence();
         self.validate_gs();
@@ -432,7 +426,7 @@ impl ThreadControlBlock {
     pub fn resume(&self) -> ThreadOffCpuReason {
         self.owner().process_stats.start_cpu_usage_kernel();
         crate::sched::ensure_preemption_timer();
-        self.owner().trace("tcb::resume", self.syscall_rsp, 0);
+        self.owner().trace("tcb::resume", self.syscall_rsp(), 0);
         self.validate_rsp();
         self.check_sti();
 
@@ -467,8 +461,7 @@ impl ThreadControlBlock {
         crate::util::full_fence();
         // W7: see spawn_usermode_thread — the off-CPU thread is gs:[32]'s
         // owner, not necessarily `self`.
-        let off_tcb =
-            unsafe { (super::GS::current_tcb() as usize as *const Self).as_ref() }.unwrap();
+        let off_tcb = unsafe { Self::current_tcb() };
         off_tcb.owner().trace("tcb::resume ret", ret, maybe_addr);
         off_tcb.thread_off_cpu_reason(ret, maybe_addr)
     }
@@ -489,42 +482,34 @@ impl ThreadControlBlock {
             this_tcb
                 .owner()
                 .trace("tcb::preempt_current_thread_irq", 0, 0);
-            this_tcb.user_rsp = irq_stack.rsp; //irq_stack as *const _ as usize as u64;
-            this_tcb.rip = irq_stack.rip;
-            this_tcb.rflags = irq_stack.flags;
-            this_tcb.user_rbp = irq_stack.rbp;
-            this_tcb.irq_stack = *irq_stack;
-            this_tcb.pf_addr = None;
-            this_tcb.xsave();
+            this_tcb.save_preemption(irq_stack, None);
         }
         crate::util::full_fence();
         preempt_current_thread_asm()
     }
 
-    pub fn xsave(&mut self) {
-        self.xsave.save();
+    fn save_preemption(&self, irq_stack: &IrqStack, pf_addr: Option<u64>) {
+        self.user_rsp.store(irq_stack.rsp, Ordering::Relaxed);
+        self.rip.store(irq_stack.rip, Ordering::Relaxed);
+        self.rflags.store(irq_stack.flags, Ordering::Relaxed);
+        self.user_rbp.store(irq_stack.rbp, Ordering::Relaxed);
+        // Only the interrupted CPU saves this thread. A fault can interrupt
+        // a vector instruction, so it needs the same full save as a tick.
+        let state = unsafe { &mut *self.preemption.get() };
+        state.irq_stack = *irq_stack;
+        state.pf_addr = pf_addr;
+        state.xsave.save();
     }
 
-    pub fn xrstor(&self) {
-        self.xsave.load();
+    fn xrstor(&self) {
+        // The scheduler has claimed the thread for this CPU.
+        unsafe { (*self.preemption.get()).xsave.load() }
     }
 
     // Called from IRQ.
     #[inline(never)]
     pub fn preempt_current_thread_pf(irq_stack: &IrqStack, pf_addr: u64) -> ! {
-        unsafe {
-            let this_tcb = Self::current_tcb();
-            this_tcb.user_rsp = irq_stack.rsp; //irq_stack as *const _ as usize as u64;
-            this_tcb.rip = irq_stack.rip;
-            this_tcb.rflags = irq_stack.flags;
-            this_tcb.user_rbp = irq_stack.rbp;
-            this_tcb.irq_stack = *irq_stack;
-            this_tcb.pf_addr = Some(pf_addr);
-            // Save SSE/AVX state: resume_preempted_thread() unconditionally does
-            // xrstor(), and the interrupted instruction may hold live data in
-            // vector registers (e.g. a vectorized memset faulting in a lazy page).
-            this_tcb.xsave();
-        }
+        unsafe { Self::current_tcb() }.save_preemption(irq_stack, Some(pf_addr));
         crate::util::full_fence();
         preempt_current_thread_asm()
     }
@@ -534,14 +519,12 @@ impl ThreadControlBlock {
         self.owner().process_stats.start_cpu_usage_uspace();
         self.owner().trace("tcb::resume_preempted_thread", 0, 0);
         self.check_sti();
-        unsafe {
-            // Must clear to clear pf_addr.
-            let self_mut = (self as *const Self as usize as *mut Self)
-                .as_mut()
-                .unwrap();
-            self_mut.pf_addr = None;
-        }
-        let stack_addr = &self.irq_stack as *const _ as usize as u64;
+        // This CPU owns the saved context until the thread resumes.
+        let state = self.preemption.get();
+        let stack_addr = unsafe {
+            (*state).pf_addr = None;
+            core::ptr::addr_of!((*state).irq_stack) as u64
+        };
 
         super::install_page_table(self.user_page_table);
         self.set_fs();
@@ -565,16 +548,15 @@ impl ThreadControlBlock {
         crate::util::full_fence();
         // W7: see spawn_usermode_thread — the off-CPU thread is gs:[32]'s
         // owner, not necessarily `self`.
-        let off_tcb =
-            unsafe { (super::GS::current_tcb() as usize as *const Self).as_ref() }.unwrap();
+        let off_tcb = unsafe { Self::current_tcb() };
         off_tcb
             .owner()
             .trace("tcb::resume_preempted_thread ret", ret, maybe_addr);
         off_tcb.thread_off_cpu_reason(ret, maybe_addr)
     }
 
-    unsafe fn current_tcb() -> &'static mut Self {
-        Self::from_addr(super::GS::current_tcb())
+    unsafe fn current_tcb() -> &'static Self {
+        (super::GS::current_tcb() as *const Self).as_ref().unwrap()
     }
 
     // W7: the thread whose kernel context this CPU last saved. After a
@@ -583,10 +565,7 @@ impl ThreadControlBlock {
     // off-CPU — with direct switches (switch_to) it may not be the thread
     // the frame resumed.
     pub fn off_cpu_thread() -> alloc::sync::Weak<Thread> {
-        unsafe { (super::GS::current_tcb() as usize as *const Self).as_ref() }
-            .unwrap()
-            .owner()
-            .get_weak()
+        unsafe { Self::current_tcb() }.owner().get_weak()
     }
 
     // W7: direct switch — save this thread's kernel context exactly like
@@ -645,12 +624,7 @@ impl ThreadControlBlock {
 
     fn set_fs(&self) {
         unsafe {
-            let cpu = crate::arch::current_cpu();
-            self.owner().set_last_cpu(cpu);
-            self.owner()
-                .user_tcb_mut()
-                .current_cpu
-                .store(cpu as u32, Ordering::Relaxed);
+            self.owner().set_user_cpu(crate::arch::current_cpu());
             let fsbase = self.owner().user_tcb_user_addr();
             asm!("wrfsbase {}", in(reg) fsbase, options(nostack, preserves_flags));
         }
@@ -671,7 +645,7 @@ impl ThreadControlBlock {
                 // If the timer fires when the CPU is running a userspace thread,
                 // it is preempted and ends up here. A page fault is not a tick:
                 // the armed deadline stays, and still ends the thread's slice.
-                if self.pf_addr.is_none() {
+                if self.pf_addr_error_code().is_none() {
                     crate::sched::on_timer_irq();
                 }
                 ThreadOffCpuReason::Preempted
@@ -757,7 +731,7 @@ extern "C" fn syscall_handler_rust(
 
     let mut args = SyscallArgs::new(nr_ver, arg0, arg1, arg2, arg3, arg4, arg5);
 
-    let tcb = unsafe { ThreadControlBlock::from_addr(super::GS::current_tcb()) };
+    let tcb = unsafe { ThreadControlBlock::current_tcb() };
     assert!(tcb
         .in_syscall
         .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)

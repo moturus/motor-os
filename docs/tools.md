@@ -315,9 +315,12 @@ flags and contracts:
 - `/user/bin/dev/mdbg print-stacks $PID` (installed by the native toolchain;
   find `$PID` with `ps`) extracts stack traces for all threads in the target
   process. `mdbg` cannot attach to kernel/system processes (PID `< 2`), itself,
-  or ancestors of the caller (such as `sys-io`, `sys-init`, `sys-tty`, or
-  `russhd` from an SSH session). Stack traces are raw addresses; symbolize them
-  on the host with `addr2line` against the unstripped binary, for example:
+  ancestors of the caller (such as `sys-io`, `sys-init`, `sys-tty`, or `russhd`
+  from an SSH session), or—without `CAP_SYS`—processes holding `CAP_SYS`,
+  `CAP_IO_MANAGER`, or capabilities (other than `CAP_LOG`) that `mdbg` does not
+  hold; `None`-role callers cannot attach at all. Stack traces are raw
+  addresses; symbolize them on the host with `addr2line` against the unstripped
+  binary, for example:
   `build/obj/[debug|release]/dns-resolver/x86_64-unknown-motor/[debug|release]/dns-resolver`.
   Frames inside the VDSO are marked (`-- rt.vdso`) and symbolize with
   `addr2line` against

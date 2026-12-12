@@ -57,10 +57,14 @@ impl SysRay {
     pub const F_DBG_LIST_THREADS: u32 = 5;
     /// Get thread data.
     pub const F_DBG_GET_THREAD_DATA: u32 = 6;
-    /// Get process memory.
+    /// Get process memory (at most [`Self::MAX_DBG_MEM_LEN`] bytes per call).
     pub const F_DBG_GET_MEM: u32 = 7;
-    /// Detach the debugger. Note that just putting the handle is not enough.
+    /// Detach the debugger and resume the target; closing the last debug handle
+    /// or exiting also detaches automatically.
     pub const F_DBG_DETACH: u32 = 8;
+    /// Maximum bytes transferred by a single [`Self::F_DBG_GET_MEM`] /
+    /// [`Self::dbg_get_mem`] call.
+    pub const MAX_DBG_MEM_LEN: usize = 1024;
 
     /// Used internally by the kernel and sys-tty.
     pub const CONSOLE_SHARED_BUF_SZ: usize = crate::kernel_log::KERNEL_LOG_RING_SIZE;
@@ -364,8 +368,9 @@ impl SysRay {
         }
     }
 
-    /// Copy userspace memory of the debugged process into buf,
-    /// starting at start_addr address. Returns the number of bytes copied.
+    /// Copy userspace memory of the debugged process into `buf`, starting at
+    /// `start_addr` (at most [`Self::MAX_DBG_MEM_LEN`] bytes per call; larger
+    /// buffers return `E_INVALID_ARGUMENT`). Returns the number of bytes copied.
     #[cfg(feature = "userspace")]
     pub fn dbg_get_mem(
         dbg_handle: SysHandle,

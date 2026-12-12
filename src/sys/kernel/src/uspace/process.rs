@@ -168,9 +168,9 @@ pub struct Process {
 
     stats: Arc<KProcessStats>,
 
-    // If this is a debuggEE, debug_session below will contain the session
-    // object.
-    pub(super) debug_session: SpinLock<Option<Arc<DebugSession>>>,
+    // If this is a debuggEE, debug_session below will reference the active
+    // session without pinning either process across handle close.
+    pub(super) debug_session: SpinLock<Option<Weak<DebugSession>>>,
 
     // Set to true when self.status == PausedDebuggee. This duplicates
     // the state, but helps with:
@@ -289,6 +289,7 @@ impl Process {
                 user_stack,
                 kernel_stack,
                 self_mut.entry_point,
+                0,
             );
             self_mut.threads.insert(thread.tid, thread.clone());
             self_mut.main_thread = Some(thread.clone());
@@ -431,6 +432,10 @@ impl Process {
         self.stats.kernel_pid()
     }
 
+    pub(super) fn stats(&self) -> &Arc<KProcessStats> {
+        &self.stats
+    }
+
     /// The parent while it lives: for a delegated child, its requester.
     pub fn parent(&self) -> Option<Arc<Process>> {
         self.stats
@@ -519,11 +524,34 @@ impl Process {
         Ok(())
     }
 
+    pub(super) fn detach_debug_session(&self, handle: &SysHandle) -> Result<(), ErrorCode> {
+        let removed = {
+            let mut objects = self.wait_objects.lock(line!());
+            let ok = objects
+                .get(handle)
+                .and_then(|o| o.sys_object.owner().downcast_ref::<DebugSession>())
+                .is_some_and(DebugSession::claim_detach);
+            if !ok {
+                return Err(moto_rt::E_BAD_HANDLE);
+            }
+            objects.remove(handle).unwrap()
+        };
+        removed
+            .sys_object
+            .owner()
+            .downcast_ref::<DebugSession>()
+            .unwrap()
+            .finish_detach();
+        Self::release_object(removed);
+        Ok(())
+    }
+
     fn release_object(obj: WaitObject) {
         if obj.sys_object.remove_process_handle() {
             // A process handle, not an incidental kernel Arc, owns a
-            // shared endpoint's lifetime.
+            // shared endpoint's and debug session's lifetime.
             super::shared::on_drop(&obj.sys_object);
+            super::sys_ray_dbg::on_drop(&obj.sys_object);
         }
         drop(obj);
     }
@@ -584,6 +612,19 @@ impl Process {
         };
 
         thread.resume_debuggee()
+    }
+
+    pub(super) fn dbg_on_detach(&self) {
+        let mut status_lock = self.status.lock(line!());
+        if *status_lock == ProcessStatus::PausedDebuggee {
+            assert!(self.paused_debuggee.swap(false, Ordering::SeqCst));
+            *status_lock = ProcessStatus::Running;
+        }
+        if status_lock.is_alive() {
+            for thread in self.threads.values() {
+                let _ = thread.resume_debuggee();
+            }
+        }
     }
 
     pub(super) fn process_wake(&self, handle: &SysHandle) {
@@ -659,7 +700,7 @@ impl Process {
     }
 
     pub fn start(&self) {
-        self.main_thread.as_ref().unwrap().post_start(0);
+        self.main_thread.as_ref().unwrap().post_start();
     }
 
     pub(super) fn spawn_thread(
@@ -678,7 +719,10 @@ impl Process {
         }
         let stack_size = mm::align_up(stack_size, mm::PAGE_SIZE_SMALL);
         let num_pages = stack_size >> crate::mm::PAGE_SIZE_SMALL_LOG2;
-        if self.status() != ProcessStatus::Running {
+        if !matches!(
+            self.status(),
+            ProcessStatus::Running | ProcessStatus::PausedDebuggee
+        ) {
             return Err(moto_rt::E_INTERNAL_ERROR.into());
         }
         self.address_space
@@ -697,7 +741,10 @@ impl Process {
         };
 
         let process_status = self.status.lock(line!());
-        if *process_status != ProcessStatus::Running {
+        if !matches!(
+            *process_status,
+            ProcessStatus::Running | ProcessStatus::PausedDebuggee
+        ) {
             log::debug!("bad process status: {:?}", *process_status);
             drop(process_status);
             self.address_space.drop_stacks(&stack, &Some(kernel_stack));
@@ -711,6 +758,7 @@ impl Process {
             stack,
             kernel_stack,
             thread_entry_point,
+            thread_arg,
         );
         // Safe under process_status; create the mutable reference only after
         // Thread::new has finished using its Arc<Process>.
@@ -724,7 +772,7 @@ impl Process {
             thread.debug_name(),
             thread_handle.as_u64()
         );
-        thread.post_start(thread_arg);
+        thread.post_start();
         Ok(thread_handle)
     }
 
@@ -814,7 +862,7 @@ impl Process {
         ((self as *const Self as *mut Self).as_mut().unwrap(), lock)
     }
 
-    fn on_thread_starting(&self, _thread: &Thread) -> bool {
+    fn on_thread_starting(&self, thread: &Thread) -> StartAction {
         let mut status = self.status.lock(line!());
         match *status {
             ProcessStatus::Created => {
@@ -822,7 +870,7 @@ impl Process {
                 if self.pid() != SYS_IO_PID && crate::mm::phys::low_memory() {
                     // The starting thread takes the normal exit path below.
                     *status = ProcessStatus::Exiting(u64::MAX);
-                    return false;
+                    return StartAction::Kill;
                 }
                 log::debug!(
                     "started process {}: '{}'",
@@ -830,10 +878,21 @@ impl Process {
                     self.debug_name() // This is process debug name, does not acquire a lock.
                 );
                 *status = ProcessStatus::Running;
-                true
+                StartAction::EnterUserspace
             }
-            ProcessStatus::Exiting(_) => false,
-            ProcessStatus::Running => true,
+            ProcessStatus::Exiting(_) => StartAction::Kill,
+            ProcessStatus::Running => StartAction::EnterUserspace,
+            ProcessStatus::PausedDebuggee => {
+                let mut t_status = thread.status.lock(line!());
+                match *t_status {
+                    ThreadStatus::Live(LiveThreadStatus::Running) => {
+                        *t_status = ThreadStatus::PausedDebuggee(LiveThreadStatus::FirstEntry);
+                        StartAction::Paused
+                    }
+                    ThreadStatus::Killed(_) => StartAction::Kill,
+                    _ => panic!("unexpected thread status: {:?}", *t_status),
+                }
+            }
             _ => panic!("unexpected process status: {:?}", *status),
         }
     }
@@ -944,15 +1003,12 @@ impl Process {
             // Queue executable retirements before exit becomes visible.
             super::pager::retire_space(&self.address_space);
 
-            // Close existing IPC endpoints before completion becomes visible
-            // to waiters or status queries; services may run cleanup later.
+            // Close existing IPC endpoints and debug sessions before completion
+            // becomes visible to waiters or status queries.
             let objects = core::mem::take(&mut *self.wait_objects.lock(line!()));
-            for object in objects.values() {
-                if object.sys_object.remove_process_handle() {
-                    super::shared::on_drop(&object.sys_object);
-                }
+            for (_, object) in objects {
+                Self::release_object(object);
             }
-            drop(objects);
 
             // The process's memory goes back now, not with the last handle
             // to it: a handle that outlives the process must neither keep
@@ -1036,7 +1092,8 @@ impl Process {
 // Runnable -> Running
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub enum LiveThreadStatus {
-    Running, // Running in userspace.
+    FirstEntry, // Initialized in do_start, not yet entered userspace.
+    Running,    // Running in userspace.
     Preempted,
 
     // Numbers in statuses below represent the current syscall number/operation.
@@ -1108,12 +1165,18 @@ pub struct WakeDiag {
 // Note: Thread is never moved, but we don't use Pin<> because
 //       we use Arc and Weak, and Pin interaction with Arc and Weak
 //       is underdeveloped: see e.g. PinWeak.
+enum StartAction {
+    EnterUserspace,
+    Paused,
+    Kill,
+}
+
 pub struct Thread {
     // Read-only fields:
     tid: ThreadId, // Used in SysObject (waiting threads). Must be globally unique.
     owner: Weak<Process>,
     this: Weak<Self>,
-    thread_entry_point: u64,
+    thread_arg: u64,
     user_stack: crate::mm::user::UserStack,
 
     // Self object, points at self. Can be used to wake this thread either locally
@@ -1142,10 +1205,11 @@ pub struct Thread {
     status: SpinLock<ThreadStatus>,
     tcb: ThreadControlBlock,
     user_tcb_user_addr: u64, // *mut UserThreadControlBlock in the user address space.
-    user_tcb_kernel_addr: u64, // *mut UserThreadControlBlock in the kernel address space.
-    user_tcb_page: Option<crate::mm::user::PinnedUserPage>,
+    user_tcb_kernel_addr: AtomicU64, // *mut UserThreadControlBlock in the kernel address space.
+    // Set once at start and taken at cleanup, both under the status lock.
+    user_tcb_page: core::cell::Cell<Option<crate::mm::user::PinnedUserPage>>,
 
-    capabilities: AtomicU64,
+    capabilities: u64,
 
     timer_id: AtomicU64,
     timer_cpu: AtomicU32,
@@ -1198,14 +1262,25 @@ impl Thread {
         user_stack: crate::mm::user::UserStack,
         kernel_stack: mm::MemorySegment,
         thread_entry_point: u64,
+        thread_arg: u64,
     ) -> Arc<Self> {
-        let self_ = Arc::new(Self {
+        let user_tcb_user_addr =
+            (user_stack.stack_top() - core::mem::size_of::<UserThreadControlBlock>() as u64) & !15;
+        let capabilities = owner.capabilities();
+        let self_ = Arc::new_cyclic(|this| Self {
             tid: ThreadId::new(),
-            tcb: ThreadControlBlock::new(),
-            user_tcb_user_addr: 0,
-            user_tcb_kernel_addr: 0,
-            user_tcb_page: None,
-            this: Weak::default(),
+            tcb: ThreadControlBlock::new(
+                this.as_ptr(),
+                thread_entry_point,
+                user_tcb_user_addr - 8, // SysV function entry requires rsp % 16 == 8.
+                kernel_stack.end() - mm::PAGE_SIZE_SMALL,
+                owner.address_space.user_page_table(),
+                capabilities,
+            ),
+            user_tcb_user_addr,
+            user_tcb_kernel_addr: AtomicU64::new(0),
+            user_tcb_page: core::cell::Cell::new(None),
+            this: this.clone(),
             self_object: None,
             self_handle: SysHandle::NONE,
             join_object: None,
@@ -1217,9 +1292,9 @@ impl Thread {
             diag: WakeDiag::default(),
             owner: Arc::downgrade(&owner),
             start_posted: AtomicBool::new(false),
-            thread_entry_point,
+            thread_arg,
             user_stack,
-            capabilities: AtomicU64::new(0),
+            capabilities,
             kernel_stack_segment: Some(kernel_stack),
             status: SpinLock::new(ThreadStatus::Created),
             timer_id: AtomicU64::new(0),
@@ -1236,7 +1311,6 @@ impl Thread {
         unsafe {
             log::debug!("new thread {}", self_.debug_name());
             let (self_mut, _lock) = self_.get_mut();
-            self_mut.this = Arc::downgrade(&self_);
             let self_object = SysObject::new_owned(
                 Arc::new(alloc::format!(
                     "thread:{}:{}",
@@ -1283,26 +1357,21 @@ impl Thread {
         self.user_tcb_user_addr
     }
 
+    // The page remains pinned while the thread is running or status is locked.
+    fn user_tcb(&self) -> *mut UserThreadControlBlock {
+        self.user_tcb_kernel_addr.load(Ordering::Relaxed) as *mut UserThreadControlBlock
+    }
+
     /// # Safety
-    ///
-    /// Assumes that self is not running in the userspace.
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn user_tcb_mut(&self) -> &mut UserThreadControlBlock {
-        debug_assert_ne!(0, self.user_tcb_kernel_addr);
-        (self.user_tcb_kernel_addr as usize as *mut UserThreadControlBlock)
-            .as_mut()
-            .unwrap_unchecked()
+    /// The caller must own the running thread with its user TCB initialized.
+    pub unsafe fn set_user_cpu(&self, cpu: uCpus) {
+        (*self.user_tcb())
+            .current_cpu
+            .store(cpu as u32, Ordering::Relaxed);
     }
 
     fn check_user_tcb_guard(&self) -> Result<(), ()> {
-        debug_assert_ne!(0, self.user_tcb_kernel_addr);
-        let utcb = unsafe {
-            (self.user_tcb_kernel_addr as usize as *const UserThreadControlBlock)
-                .as_ref()
-                .unwrap_unchecked()
-        };
-
-        if utcb.guard == Self::USER_TCB_GUARD {
+        if unsafe { (*self.user_tcb()).guard } == Self::USER_TCB_GUARD {
             Ok(())
         } else {
             log::info!(
@@ -1385,7 +1454,7 @@ impl Thread {
     }
 
     pub fn capabilities(&self) -> u64 {
-        self.capabilities.load(Ordering::Relaxed)
+        self.capabilities
     }
 
     pub fn owner(&self) -> Arc<Process> {
@@ -1401,10 +1470,9 @@ impl Thread {
         }
     }
 
-    // Called from TCB::set_fs(), the choke point of every kernel->user
-    // transition (spawn, preempt-resume, syscall exit incl. wait-resume).
-    pub fn set_last_cpu(&self, cpu: uCpus) {
-        self.last_cpu.store(cpu as u32, Ordering::Relaxed);
+    // Publish under the status lock so post_kill can poke the right CPU.
+    fn record_cpu(&self) {
+        self.last_cpu.store(current_cpu() as u32, Ordering::Relaxed);
     }
 
     pub fn trace(&self, event: &'static str, arg1: u64, arg2: u64) {
@@ -1412,11 +1480,26 @@ impl Thread {
     }
 
     fn pause_debuggee_in_syscall(&self) {
-        self.tcb.pause();
-        let status = self.status.lock(line!());
-        if let ThreadStatus::Killed(reason) = *status {
-            drop(status);
-            self.die(reason);
+        loop {
+            self.tcb.pause();
+            let mut status = self.status.lock(line!());
+            match *status {
+                ThreadStatus::Killed(reason) => {
+                    drop(status);
+                    self.die(reason);
+                }
+                ThreadStatus::Live(live) => {
+                    // Detach can queue a resume just before a new debugger pauses us.
+                    if !self.owner().paused_debuggee.load(Ordering::Acquire) {
+                        if live == LiveThreadStatus::Running {
+                            self.record_cpu();
+                        }
+                        return;
+                    }
+                    *status = ThreadStatus::PausingDebuggee(live);
+                }
+                _ => panic!("unexpected thread status {:?}", *status),
+            }
         }
     }
 
@@ -1425,20 +1508,13 @@ impl Thread {
         match *status {
             ThreadStatus::Live(_) => Err(moto_rt::E_ALREADY_IN_USE),
             ThreadStatus::PausedDebuggee(live_thread_status) => match live_thread_status {
-                LiveThreadStatus::Running => {
-                    // Paused in on_syscall_exit().
-                    *status = ThreadStatus::Live(LiveThreadStatus::Running);
-                    self.post_wake_locked(false);
-                    Ok(())
-                }
-                LiveThreadStatus::Preempted => {
-                    // Paused in resume_in_userspace() or on_thread_preempted().
-                    *status = ThreadStatus::Live(LiveThreadStatus::Preempted);
+                LiveThreadStatus::FirstEntry | LiveThreadStatus::Preempted => {
+                    *status = ThreadStatus::Live(live_thread_status);
                     self.post_resume_in_userspace(false);
                     Ok(())
                 }
-                LiveThreadStatus::Syscall(_, _) => {
-                    // Paused in on_syscall_enter().
+                LiveThreadStatus::Running | LiveThreadStatus::Syscall(_, _) => {
+                    // Paused on syscall exit or entry.
                     *status = ThreadStatus::Live(live_thread_status);
                     self.post_wake_locked(false);
                     Ok(())
@@ -1495,6 +1571,7 @@ impl Thread {
                         *status = ThreadStatus::PausingDebuggee(LiveThreadStatus::Running);
                         pause_debuggee = true;
                     } else {
+                        self.record_cpu();
                         *status = ThreadStatus::Live(LiveThreadStatus::Running);
                     }
                 }
@@ -1529,11 +1606,7 @@ impl Thread {
         self.affined_to.load(Ordering::Relaxed) as uCpus
     }
 
-    fn init_user_tcb(&mut self) {
-        self.user_tcb_user_addr = (self.user_stack.stack_top()
-            - (core::mem::size_of::<UserThreadControlBlock>() as u64))
-            & !15; // Align on 16 bytes.
-
+    fn init_user_tcb(&self) {
         let pinned = self
             .owner()
             .address_space
@@ -1542,11 +1615,12 @@ impl Thread {
                 mm::MappingOptions::READABLE | mm::MappingOptions::WRITABLE,
             )
             .unwrap();
-        self.user_tcb_kernel_addr = pinned.kernel_addr();
-        self.user_tcb_page = Some(pinned);
+        self.user_tcb_kernel_addr
+            .store(pinned.kernel_addr(), Ordering::Relaxed);
+        self.user_tcb_page.set(Some(pinned));
 
         unsafe {
-            let user_tcb = self.user_tcb_mut();
+            let user_tcb = &mut *self.user_tcb();
             user_tcb.guard = Self::USER_TCB_GUARD;
             user_tcb.kernel_version = 2; // v2: added libc_tcb.
             user_tcb.user_version = 0;
@@ -1591,7 +1665,9 @@ impl Thread {
                         LiveThreadStatus::Running | LiveThreadStatus::Syscall(_, _) => {
                             self.post_wake_locked(false);
                         }
-                        LiveThreadStatus::Preempted => post_exited = true,
+                        LiveThreadStatus::Preempted | LiveThreadStatus::FirstEntry => {
+                            post_exited = true
+                        }
                         LiveThreadStatus::Runnable(_, _) | LiveThreadStatus::InWait(_, _) => {
                             unreachable!()
                         }
@@ -1603,15 +1679,11 @@ impl Thread {
                         // With IRQ fast-return, a busy thread on a CPU with an
                         // empty run queue never re-enters the kernel on its
                         // own; poke its CPU so the next tick preempts it and
-                        // the kill is processed. The CPU read is best-effort:
-                        // a Running thread stays on its CPU until it passes
-                        // through the scheduler, which would see Killed.
-                        let utcb = unsafe {
-                            (self.user_tcb_kernel_addr as usize as *const UserThreadControlBlock)
-                                .as_ref()
-                                .unwrap_unchecked()
-                        };
-                        crate::sched::poke_cpu(utcb.current_cpu.load(Ordering::Relaxed));
+                        // the kill is processed. last_cpu is published under
+                        // this status lock alongside Live(Running).
+                        if let Some(cpu) = self.last_cpu() {
+                            crate::sched::poke_cpu(cpu as u32);
+                        }
                     }
                     LiveThreadStatus::Runnable(_, _) | LiveThreadStatus::Syscall(_, _) => {
                         *status = ThreadStatus::Killed(reason);
@@ -1620,7 +1692,7 @@ impl Thread {
                         *status = ThreadStatus::Killed(reason);
                         self.post_wake_locked(false);
                     }
-                    LiveThreadStatus::Preempted => {
+                    LiveThreadStatus::Preempted | LiveThreadStatus::FirstEntry => {
                         *status = ThreadStatus::Killed(reason);
                         post_exited = true;
                     }
@@ -1661,7 +1733,7 @@ impl Thread {
         true
     }
 
-    fn post_start(&self, arg: u64) {
+    fn post_start(&self) {
         // Under the status lock when a wake of a Created thread gets here;
         // see kill_if_never_woken(). The first wake posts the start; a later
         // one before the thread runs is a pending wake, as for a running
@@ -1675,24 +1747,21 @@ impl Thread {
         self.wakes_taken
             .store(self.wakes_queued.load(Ordering::Relaxed), Ordering::Relaxed);
 
-        let mut job = crate::sched::Job::new(Self::job_fn_start, self.get_weak(), 0, uCpus::MAX);
-        job.arg = arg;
-        crate::sched::post(job);
+        crate::sched::post(crate::sched::Job::new(
+            Self::job_fn_start,
+            self.get_weak(),
+            self.thread_arg,
+            uCpus::MAX,
+        ));
     }
 
     pub fn status(&self) -> ThreadStatus {
         *self.status.lock(line!())
     }
 
-    // We use trampoline to start threads because Thread::start() is called
-    // with the owner process locked, and we want to have it unlocked.
-    //fn start_trampoline(thread: u64, arg: u64) {
-    //    let self_ = thread as usize as *const Thread;
     fn do_start(&self, arg: u64) {
         let cpu_usage_scope = self.process_stats.cpu_usage_scope_kernel();
-
         self.trace("thread do_start", arg, 0);
-        let entry_point = self.thread_entry_point;
 
         // A start queued by a wake can outlive its process: a kill of this
         // still Created thread finished its exit, the process is gone, and
@@ -1701,89 +1770,42 @@ impl Thread {
             assert_matches!(self.status(), ThreadStatus::Killed(_));
             return;
         };
-        let start = 0; // process.as_ref().uspace_base;
-
-        let mut error = None;
+        let process_status = process.status();
         {
-            let (_process_mut, process_status) = unsafe { process.get_mut() };
-            match *process_status {
-                ProcessStatus::Created | ProcessStatus::Running => {}
-                _ => {
-                    error = Some(moto_rt::E_INTERNAL_ERROR);
-                    log::debug!("bad process status: {:?}", *process_status);
-                }
+            let mut status = self.status.lock(line!());
+            if *status != ThreadStatus::Created {
+                // Killed before it ran: post_kill has finished its exit.
+                assert_matches!(*status, ThreadStatus::Killed(_));
+                return;
             }
-        }
-
-        if let Some(err) = error {
-            {
-                let mut status = self.status.lock(line!());
-                if *status != ThreadStatus::Created {
-                    // Killed before it ran: post_kill has finished its exit.
-                    assert_matches!(*status, ThreadStatus::Killed(_));
-                    return;
-                }
-                *status = ThreadStatus::Error(err);
-            }
-            self.on_thread_exited();
-            return;
-        }
-
-        {
-            let tcb = {
-                let (self_mut, mut thread_status_lock) = unsafe { self.get_mut() };
-                if *thread_status_lock != ThreadStatus::Created {
-                    // Killed before it ran: post_kill has finished its exit.
-                    assert_matches!(*thread_status_lock, ThreadStatus::Killed(_));
-                    return;
-                }
-                let self_ptr = self_mut as *const Thread;
-
-                // Allocated in Thread::new.
-                let kernel_stack_start =
-                    self_mut.kernel_stack_segment.unwrap().end() - mm::PAGE_SIZE_SMALL;
-
-                self_mut
-                    .capabilities
-                    .store(process.capabilities(), Ordering::Relaxed);
-
-                let upt = process.address_space.user_page_table();
-
-                self_mut.init_user_tcb();
-
-                let tcb = &mut self_mut.tcb;
-                tcb.init(
-                    self_ptr,
-                    start + entry_point,
-                    // User stack starts after user_tcb.
-                    // TODO: userspace with sse enabled uses movaps, which does #GPF(0)
-                    //       if the argument is not aligned on 16 bytes. But for some reason
-                    //       the rust compiler does "push %rbp" and then calls moveaps with
-                    //       %rsp, so %rsp must be 8-byte aligned but not 16-byte aligned.
-                    (self_mut.user_tcb_user_addr & !15) - 8, // Make sure user %rsp is 0x****8.
-                    kernel_stack_start,
-                    upt,
-                );
-
-                *thread_status_lock = ThreadStatus::Live(LiveThreadStatus::Running);
-                tcb
-            };
-
-            if !process.on_thread_starting(self) {
-                // The process is dying.
-                {
-                    *self.status.lock(line!()) =
-                        ThreadStatus::Killed(ThreadKilledReason::ProcessKilled);
-                }
+            if !process_status.is_alive() {
+                log::debug!("bad process status: {:?}", process_status);
+                *status = ThreadStatus::Error(moto_rt::E_INTERNAL_ERROR);
+                drop(status);
                 self.on_thread_exited();
                 return;
             }
-            core::mem::drop(cpu_usage_scope);
-            self.trace("will spawn usermode", 0, 0);
-            let tocr = tcb.spawn_usermode_thread(arg);
-            Self::off_cpu_current().on_thread_descheduled(tocr);
-            self.trace("back from spawn usermode", 0, 0);
+
+            self.init_user_tcb();
+            self.record_cpu();
+            *status = ThreadStatus::Live(LiveThreadStatus::Running);
         }
+
+        match process.on_thread_starting(self) {
+            StartAction::Kill => {
+                *self.status.lock(line!()) =
+                    ThreadStatus::Killed(ThreadKilledReason::ProcessKilled);
+                self.on_thread_exited();
+                return;
+            }
+            StartAction::Paused => return,
+            StartAction::EnterUserspace => {}
+        }
+        drop(cpu_usage_scope);
+        self.trace("will spawn usermode", 0, 0);
+        let tocr = self.tcb.spawn_usermode_thread(arg);
+        Self::off_cpu_current().on_thread_descheduled(tocr);
+        self.trace("back from spawn usermode", 0, 0);
     }
 
     fn clear_wait_objects_on_wake(&self) {
@@ -2068,27 +2090,31 @@ impl Thread {
 
     fn resume_in_userspace(&self) {
         self.trace("thread::resume_in_userspace", 0, 0);
-        let resume = {
+        let first_entry = {
             let mut status = self.status.lock(line!());
             match *status {
-                ThreadStatus::Live(LiveThreadStatus::Preempted) => {
+                ThreadStatus::Live(
+                    live @ (LiveThreadStatus::FirstEntry | LiveThreadStatus::Preempted),
+                ) => {
                     if self.owner().paused_debuggee.load(Ordering::Relaxed) {
-                        *status = ThreadStatus::PausedDebuggee(LiveThreadStatus::Preempted);
-                        false
-                    } else {
-                        *status = ThreadStatus::Live(LiveThreadStatus::Running);
-                        true
+                        *status = ThreadStatus::PausedDebuggee(live);
+                        return;
                     }
+                    self.record_cpu();
+                    *status = ThreadStatus::Live(LiveThreadStatus::Running);
+                    live == LiveThreadStatus::FirstEntry
                 }
-                ThreadStatus::Killed(_) => false,
+                ThreadStatus::Killed(_) => return,
                 _ => panic!("Unexpected thread status {:?}.", *status),
             }
         };
 
-        if resume {
-            let tocr = self.tcb.resume_preempted_thread();
-            Self::off_cpu_current().on_thread_descheduled(tocr);
-        }
+        let tocr = if first_entry {
+            self.tcb.spawn_usermode_thread(self.thread_arg)
+        } else {
+            self.tcb.resume_preempted_thread()
+        };
+        Self::off_cpu_current().on_thread_descheduled(tocr);
     }
 
     pub fn post_wake(&self, this_cpu: bool) {
@@ -2102,7 +2128,7 @@ impl Thread {
                 self.post_resume(this_cpu, true);
             }
             ThreadStatus::Created => {
-                self.post_start(0);
+                self.post_start();
             }
             _ => {
                 self.diag.w_run.fetch_add(1, Ordering::Relaxed);
@@ -2125,7 +2151,7 @@ impl Thread {
                 Some(self.clone())
             }
             ThreadStatus::Created => {
-                self.post_start(0);
+                self.post_start();
                 None
             }
             _ => {
@@ -2175,7 +2201,7 @@ impl Thread {
             LiveThreadStatus::Running => {
                 thread_data.status = moto_sys::stats::ThreadStatus::LiveRunning
             }
-            LiveThreadStatus::Preempted => {
+            LiveThreadStatus::Preempted | LiveThreadStatus::FirstEntry => {
                 thread_data.status = moto_sys::stats::ThreadStatus::LivePreempted;
                 thread_data.ip = self.tcb.rip();
                 thread_data.rbp = self.tcb.rbp();
@@ -2231,12 +2257,7 @@ impl Thread {
                 }
             }
 
-            if self.user_tcb_kernel_addr != 0 {
-                let utcb = unsafe {
-                    (self.user_tcb_kernel_addr as usize as *const UserThreadControlBlock)
-                        .as_ref()
-                        .unwrap_unchecked()
-                };
+            if let Some(utcb) = unsafe { self.user_tcb().as_ref() } {
                 let name_bytes = utcb.get_thread_name().as_bytes();
                 thread_data.name_len = name_bytes.len() as u8;
                 if !name_bytes.is_empty() {
@@ -2469,9 +2490,9 @@ impl Thread {
 
     fn cleanup(&self) {
         let user_tcb_page = {
-            let (self_mut, _lock) = unsafe { self.get_mut() };
-            self_mut.user_tcb_kernel_addr = 0;
-            self_mut.user_tcb_page.take()
+            let _status = self.status.lock(line!());
+            self.user_tcb_kernel_addr.store(0, Ordering::Relaxed);
+            self.user_tcb_page.take()
         };
         self.owner()
             .address_space

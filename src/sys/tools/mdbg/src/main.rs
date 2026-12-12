@@ -201,23 +201,23 @@ fn cmd_print_stacks(pid: u64) -> Result<(), moto_rt::ErrorCode> {
 
     let dbg_handle = match SysRay::dbg_attach(pid) {
         Ok(handle) => handle,
-        Err(err) => {
-            match err {
-                moto_rt::E_NOT_FOUND => {
-                    eprintln!("Process with pid {pid} not found.");
-                    std::process::exit(1)
-                }
-                moto_rt::E_NOT_ALLOWED => {
-                    eprintln!("Debugging process {pid} '{proc_name}' is not allowed.");
-                    eprintln!("In general, it is not allowed to debug system processes, ancestors, and self.");
-                    std::process::exit(1)
-                }
-                _ => {
-                    eprintln!("dbg_attach({pid}) failed with {err:?}");
-                    std::process::exit(1)
-                }
+        Err(err) => match err {
+            moto_rt::E_NOT_FOUND => {
+                eprintln!("Process with pid {pid} not found.");
+                std::process::exit(1)
             }
-        }
+            moto_rt::E_NOT_ALLOWED => {
+                eprintln!("Debugging process {pid} '{proc_name}' is not allowed.");
+                eprintln!(
+                        "Cannot debug PID < 2, self, ancestors, or (without CAP_SYS) targets holding CAP_SYS, CAP_IO_MANAGER, or non-CAP_LOG capabilities outside the caller's mask."
+                    );
+                std::process::exit(1)
+            }
+            _ => {
+                eprintln!("dbg_attach({pid}) failed with {err:?}");
+                std::process::exit(1)
+            }
+        },
     };
 
     // This flags the debuggee as paused, and all debuggee threads

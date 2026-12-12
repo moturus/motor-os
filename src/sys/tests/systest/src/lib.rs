@@ -2298,7 +2298,7 @@ pub fn run() {
         spawn_wait_kill::run_interrupt_child();
     }
     if debugger::is_child(&args) {
-        debugger::run_child(&args[2]);
+        debugger::run_child(&args);
     }
     if spawn_wait_kill::is_empty_args_child(&args) {
         spawn_wait_kill::run_empty_args_child(&args);
@@ -2535,6 +2535,7 @@ pub fn run() {
     process_permissions::test_pid_kill_permissions();
     process_permissions::test_debug_attach_permissions();
     debugger::test_kill_paused();
+    debugger::test_session_safety();
     spawn_wait_kill::test_shared_listener_restart();
     spawn_wait_kill::test_first_calls_at_once();
     ipc_service::run_tests();

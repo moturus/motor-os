@@ -276,6 +276,14 @@ struct Child {
 
 impl Child {
     fn new(mode: &str, system: bool) -> Self {
+        Self::with_caps(
+            mode,
+            if system { "0x5" } else { "0" },
+            if system { 2 } else { 0 },
+        )
+    }
+
+    fn with_caps(mode: &str, caps: &str, expected_role: u8) -> Self {
         let child = moto_rt::process::spawn(moto_rt::process::SpawnArgs {
             program: std::env::current_exe()
                 .unwrap()
@@ -283,10 +291,7 @@ impl Child {
                 .unwrap()
                 .to_owned(),
             args: vec!["oom-child".into(), mode.into()],
-            env: vec![(
-                moto_sys::caps::MOTOR_OS_CAPS_ENV_KEY.into(),
-                if system { "0x5" } else { "0" }.into(),
-            )],
+            env: vec![(moto_sys::caps::MOTOR_OS_CAPS_ENV_KEY.into(), caps.into())],
             cwd: None,
             stdin: moto_rt::process::STDIO_MAKE_PIPE,
             stdout: moto_rt::process::STDIO_NULL,
@@ -331,7 +336,7 @@ impl Child {
             Ok(1)
         );
         assert_eq!(info[0].pid, child.pid);
-        assert_eq!(info[0].process_role, if system { 2 } else { 0 });
+        assert_eq!(info[0].process_role, expected_role);
         child
     }
 
@@ -413,6 +418,19 @@ pub fn run_child(mode: &str) -> ! {
             0,
             lazy + PAGE_SIZE_SMALL,
         );
+    } else if let Some(rest) = mode.strip_prefix("pause:") {
+        let (pid, tid) = rest.split_once(':').unwrap();
+        let dbg = SysRay::dbg_attach(pid.parse().unwrap()).unwrap();
+        SysRay::dbg_pause_process(dbg).unwrap();
+        let peer_tid: u64 = tid.parse().unwrap();
+        while SysRay::dbg_get_thread_data_v1(dbg, peer_tid)
+            .unwrap()
+            .paused_debuggee
+            == 0
+        {
+            SysCpu::sched_yield();
+        }
+        ready();
     } else if mode.starts_with("fault") {
         ready();
         for page in 0..256 {
@@ -625,36 +643,85 @@ fn child_wait(metrics: &Metrics, mode: &str) -> bool {
 }
 
 fn paused_victim(metrics: &Metrics) {
-    let child = Child::new("paused", false);
-    let debug = SysRay::dbg_attach(child.pid).unwrap();
-    map(child.handle, 8192).unwrap();
+    let wait_paused = |dbg, tid| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while SysRay::dbg_get_thread_data_v1(dbg, tid)
+            .unwrap()
+            .paused_debuggee
+            == 0
+        {
+            assert!(Instant::now() < deadline, "OOM victim did not pause");
+            SysCpu::sched_yield();
+        }
+    };
+
+    // Deterministic two-deep pause chain: `newer` pauses and verifies `older`,
+    // then the parent pauses and verifies `newer`.
+    let older = Child::with_caps("paused", "0x44", 1);
+    map(older.handle, 8192).unwrap();
+    let older_tid = older.control().ready.load(Ordering::Acquire);
+
+    let newer = Child::with_caps(&format!("pause:{}:{older_tid}", older.pid), "0x44", 1);
+    map(newer.handle, 8192).unwrap();
+    let dbg_newer = SysRay::dbg_attach(newer.pid).unwrap();
+    SysRay::dbg_pause_process(dbg_newer).unwrap();
+    wait_paused(dbg_newer, newer.control().ready.load(Ordering::Acquire));
+
+    let unpaused_space = SysObj::create(
+        SysHandle::NONE,
+        0,
+        "address_space:debug_name=oom-unpaused-interactive",
+    )
+    .unwrap();
+    let unpaused = SysObj::create(
+        unpaused_space,
+        0,
+        "process:entry_point=4096;capabilities=64",
+    )
+    .unwrap();
+    map(unpaused, 8192).unwrap();
+    SysObj::put(unpaused_space).unwrap();
+
     let target = SysObj::create(SysHandle::NONE, 0, "address_space:debug_name=oom-paused").unwrap();
-    SysRay::dbg_pause_process(debug).unwrap();
-    let tid = child.control().ready.load(Ordering::Acquire);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while SysRay::dbg_get_thread_data_v1(debug, tid)
-        .unwrap()
-        .paused_debuggee
-        == 0
-    {
-        assert!(Instant::now() < deadline, "OOM victim did not pause");
-        SysCpu::sched_yield();
-    }
-    // Make the process eligible again, leaving its thread paused. OOM must
-    // complete the kill without relying on the debugger to resume the thread.
-    SysRay::dbg_resume_process(debug).unwrap();
     let kills = metrics.read(metrics.kills, PID_SYSTEM);
-    let mut pressure = Pressure::new();
-    pressure.drain_to(640);
-    let addr = map(target, 256).unwrap();
-    crate::raw_spawn::wait_exit(child.handle, "OOM paused victim cleanup");
-    assert_eq!(metrics.read(metrics.kills, PID_SYSTEM), kills + 1);
-    assert_eq!(crate::kernel_metric("pages_user", child.pid), 0);
-    drop(pressure);
-    SysMem::unmap(target, 0, u64::MAX, addr).unwrap();
+    {
+        // 1. Unpaused Interactive is killed ahead of paused victims.
+        let mut pressure = Pressure::new();
+        pressure.drain_to(640);
+        let addr = map(target, 256).unwrap();
+        crate::raw_spawn::wait_exit(unpaused, "OOM unpaused victim before paused");
+        assert!(SysRay::process_status(older.handle).unwrap().is_none());
+        assert!(SysRay::process_status(newer.handle).unwrap().is_none());
+        assert_eq!(metrics.read(metrics.kills, PID_SYSTEM), kills + 1);
+        SysMem::unmap(target, 0, u64::MAX, addr).unwrap();
+    }
+    SysObj::put(unpaused).unwrap();
+
+    {
+        // 2. With no unpaused victims left, OOM kills the newer paused victim
+        //    (without debugger resume), which auto-detaches and resumes `older`.
+        let mut pressure = Pressure::new();
+        pressure.drain_to(640);
+        let addr = map(target, 256).unwrap();
+        crate::raw_spawn::wait_exit(newer.handle, "OOM paused victim cleanup");
+        assert_eq!(metrics.read(metrics.kills, PID_SYSTEM), kills + 2);
+        assert_eq!(crate::kernel_metric("pages_user", newer.pid), 0);
+        assert!(SysRay::process_status(older.handle).unwrap().is_none());
+        SysMem::unmap(target, 0, u64::MAX, addr).unwrap();
+    }
+
+    let probe = SysRay::dbg_attach(older.pid).unwrap();
+    assert_eq!(
+        SysRay::dbg_get_thread_data_v1(probe, older_tid)
+            .unwrap()
+            .paused_debuggee,
+        0
+    );
+    SysRay::dbg_detach(probe).unwrap();
+    SysRay::dbg_detach(dbg_newer).unwrap();
     SysObj::put(target).unwrap();
-    SysRay::dbg_detach(debug).unwrap();
-    drop(child);
+    drop(newer);
+    drop(older);
     println!("oom: debugger-paused victim reclamation PASS");
 }
 

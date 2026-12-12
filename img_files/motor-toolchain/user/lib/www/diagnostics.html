@@ -483,9 +483,13 @@ device I/O, channels). See <a href="profiling.html">Profiling</a> for examples u
 <code>/user/bin/dev/mdbg</code> from the
 <a href="toolchain.html#install-native">native toolchain archive</a>) pauses the process
 through the kernel's debug interface, walks each thread's stack, and prints raw addresses,
-marking frames that are inside the runtime. Symbolize them on the host with
-<code>addr2line</code> against the unstripped binary from the build tree, for example
-<code>build/obj/debug/sys-io/x86_64-unknown-motor/debug/sys-io</code>, and against
+marking frames that are inside the runtime. Attach is refused for PID <code>&lt; 2</code>,
+<code>mdbg</code> itself, ancestors of the caller, <code>None</code>-role callers, and
+(without <code>CAP_SYS</code>) targets holding <code>CAP_SYS</code>,
+<code>CAP_IO_MANAGER</code>, or capabilities other than <code>CAP_LOG</code> outside
+<code>mdbg</code>'s mask. Symbolize addresses on the host with <code>addr2line</code> against
+the unstripped binary from the build tree, for example
+<code>build/obj/debug/dns-resolver/x86_64-unknown-motor/debug/dns-resolver</code>, and against
 <code>build/obj/debug/vdso/x86_64-unknown-motor/debug/rt</code> for runtime frames. This is
 the first thing to reach for when a process hangs: it distinguishes a lost wakeup from a
 deadlock in a minute. When a program cannot be reached over SSH, drive <code>mdbg</code>
