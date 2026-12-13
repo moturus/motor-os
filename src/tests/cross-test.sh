@@ -5074,10 +5074,6 @@ cross_fresh_boot() {
   [ -z "$(vm_ssh 'ls /none/tmp')" ] || cross_fail 'fresh memfs is not empty'
   vm_ssh '[ ! -e /none/tmp/.shadowed-by-memfs ]'
   cross_upload_programs
-  # This allocation check requires a fresh boot, before other tests fragment
-  # the physical block pool; the rest of systest runs in its native harness.
-  vm_ssh "$TEST_BIN/systest mem-placement" | tee "$RUN_DIR/memory-placement.log"
-  grep -qx 'mem_blocks: placement PASS' "$RUN_DIR/memory-placement.log"
   if [ "$BUILD" = release ]; then
     vm_ssh "MOTOR_OS_CAPS=0x3ec $TEST_BIN/systest kernel-log-boot"
   fi

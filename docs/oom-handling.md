@@ -183,8 +183,9 @@ described in [kernel-mm.md](kernel-mm.md).
 
 ## Tests
 
-Every test runs inside Motor OS. Debug kernels (booted via
-`src/tests/full-test.sh --all-debug`) run boot self-tests for the floors and
+Every test runs inside Motor OS. Debug kernels (booted by
+`src/tests/full-test.sh` and `src/tests/core-test.sh` without `--release`,
+and by `full-test.sh --all-debug`) run boot self-tests for the floors and
 transitions, wait queues, victim cleanup, pager retry, class propagation,
 and unarmed exhaustion. `systest` covers the error codes, release at exit,
 killing debugger-paused threads, and memfs refusals. Pressure itself is

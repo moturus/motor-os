@@ -3,11 +3,7 @@ pub fn run_tests() {
     test_block_features();
     test_vsock_discovery_features();
     test_vsock_wire();
-    if crate::is_none_role() {
-        println!("SKIP virtio descriptor DMA tests: requires Interactive or System");
-        return;
-    }
-    virtio_async::test_descriptor_waiters();
+    // The queue tests that need DMA addresses run in sys-io's self-tests.
     for kind in ["block", "network"] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("test-virtio-premature-drop")
@@ -22,16 +18,6 @@ pub fn run_tests() {
             "unexpected premature-drop failure: {stderr}"
         );
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("test-virtio-rx-pool-drop")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("virtio completion dropped while the device still owns its DMA buffers"),
-        "unexpected RX-pool-drop failure: {stderr}"
-    );
     for (case, message) in [
         ("get-buffer-size", "virtio header buffer too small"),
         ("read-header-size", "virtio header buffer too small"),
@@ -86,12 +72,6 @@ pub fn run_tests() {
             "unexpected ordered-completion failure: {stderr}"
         );
     }
-    let none_status = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("test-virtio-descriptors")
-        .env(moto_sys::caps::MOTOR_OS_CAPS_ENV_KEY, "0")
-        .status()
-        .unwrap();
-    assert!(none_status.success(), "{none_status:?}");
     println!("virtio descriptor tests PASS");
 }
 

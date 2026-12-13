@@ -367,52 +367,62 @@ fn test_kill_waits_past_unrelated_wakes() {
     println!("{what} PASS");
 }
 
-/// Keep both threads and the sleeping target on one CPU. The sibling is
-/// runnable before kill queues the target's exit, so it can terminate the
-/// caller while its kernel stack is parked in kill.
+/// The threads and the sleeping targets share one CPU. The sibling is
+/// runnable before a kill queues its target's exit, so it can terminate the
+/// caller while its kernel stack is parked in kill. Nothing holds a kill open,
+/// though: a tick at the wrong moment moves the sibling behind that exit, and
+/// the kill is over when the sibling runs. The caller kills one target after
+/// another until the sibling finds it parked.
 fn exit_during_kill() -> ! {
+    use moto_sys::syscalls::{SYS_CPU, do_syscall};
     use std::io::Read;
     use std::process::{Command, Stdio};
 
     let cpu = (moto_sys::num_cpus() > 1).then_some(1);
     crate::swap_cancel::move_to_cpu(cpu);
-    let mut target = Command::new(std::env::current_exe().unwrap())
-        .arg(KILL_TARGET)
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut ready = [0; 6];
-    target
-        .stdout
-        .take()
-        .unwrap()
-        .read_exact(&mut ready)
-        .unwrap();
-    assert_eq!(&ready, b"ready\n");
-
     let tid = moto_sys::UserThreadControlBlock::this_thread_tid();
-    let barrier = std::sync::Barrier::new(2);
+    let deadline = Instant::now() + Duration::from_secs(5);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             crate::swap_cancel::move_to_cpu(cpu);
-            barrier.wait();
-            let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 let caller = SysRay::dbg_get_thread_data_v1(SysHandle::SELF, tid).unwrap();
                 if matches!(caller.status, moto_sys::stats::ThreadStatus::LiveInWait)
-                    && caller.syscall_num == moto_sys::syscalls::SYS_CPU
+                    && caller.syscall_num == SYS_CPU
                     && caller.syscall_op == SysCpu::OP_KILL
                 {
-                    SysCpu::exit_process(0);
+                    // SysCpu::exit_process(0), through code that every pass
+                    // runs: the kill would be over before the pager brought
+                    // in code that has not run yet.
+                    let exit =
+                        (u64::from(SYS_CPU) << 56) | (u64::from(SysCpu::OP_EXIT_PROCESS) << 48);
+                    do_syscall(exit, 0, 0, 0, 0, 0, 0);
                 }
                 assert!(Instant::now() < deadline, "caller never parked in kill");
                 SysCpu::sched_yield();
             }
         });
-        barrier.wait();
-        target.kill().unwrap();
-        let _ = target.wait();
-        panic!("kill returned before the caller was cancelled");
+        while Instant::now() < deadline {
+            let mut target = Command::new(std::env::current_exe().unwrap())
+                .arg(KILL_TARGET)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut ready = [0; 6];
+            target
+                .stdout
+                .take()
+                .unwrap()
+                .read_exact(&mut ready)
+                .unwrap();
+            assert_eq!(&ready, b"ready\n");
+            // A wake still pending from the work above would keep the
+            // caller runnable in kill, not parked: a wait takes it.
+            SysCpu::sched_yield();
+            target.kill().unwrap();
+            let _ = target.wait();
+        }
+        panic!("every kill returned before the caller was cancelled");
     })
 }
 

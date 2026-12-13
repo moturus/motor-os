@@ -116,6 +116,8 @@ full_prepare() {
   local targets=(images raw.img systest crossterm-smoke wg-self-test rnetbench)
   local crate
   make -C "$ROOT_DIR" -j"$(nproc)" BUILD="$BUILD" "${targets[@]}"
+  # full_debug_boot boots the debug base image.
+  [ "$TEST_BUILD" != debug ] || make -C "$ROOT_DIR" -j"$(nproc)" BUILD=debug base.img
   # Native development tools are distributed as release builds. Test harnesses
   # still use the gate's selected debug or release profile on both machines.
   if [ "$VMM" != fc ]; then
@@ -164,6 +166,27 @@ host_resolution_oracles() (
     cmp "$directory/expected.lock" "$directory/root/Cargo.lock"
   done
 )
+
+# Boots the debug base image: only a debug sys-io runs its self-tests, at
+# every boot, and a failed one stops the VM. Their summary is an INFO line. It
+# is in the kernel log file, or on the console if sys-io logged it before
+# sys-tty took the kernel log over; SSH can be ready before it is there.
+full_debug_boot() {
+  local log deadline summary='sys-io self-test: [1-9][0-9]* run, 0 failed$'
+  BUILD=debug copy_test_image "$ROOT_DIR/vm_images/debug/motor-os-base.img" debug-base
+  boot_test_image debug-base
+  wait_vm_ssh
+  log="$RUN_DIR/debug-base.kernel.log"
+  deadline=$((SECONDS + 30))
+  # A debug guest's commands log to stderr.
+  until vm_ssh 'cat /system/logs/kernel.log' > "$log" 2>/dev/null &&
+    grep -aEo "$summary" "$log" || tr -d '\r' < "$CONSOLE_LOG" | grep -aEo "$summary"; do
+    vm_alive && [ "$SECONDS" -lt "$deadline" ] ||
+      cross_fail "no passing sys-io self-test summary; see $CONSOLE_LOG and $log"
+    sleep 1
+  done
+  shutdown_test_image
+}
 
 full_install_toolchain() {
   local package="motor-toolchain-$1" archive
@@ -362,6 +385,7 @@ full_main() {
   "$ROOT_DIR/src/tests/full-native-test.sh" "${NATIVE_ARGS[@]}"
   cross_options "${PROFILE_ARGS[@]}" --vmm "$VMM" --cpus "$CPUS" --memory "$MEMORY_MIB"
   cross_setup
+  [ "$TEST_BUILD" != debug ] || full_debug_boot
   if [ "$VMM" = fc ]; then
     FULL_IMAGE="$CROSS_IMAGE"
     echo 'SKIP Firecracker: toolchain archive installation'

@@ -145,20 +145,10 @@ pub fn run_child(args: &[String]) -> ! {
         Some("digest") => println!("{}", image_digest()),
         Some("bss-relocations") => {
             let base: usize = args[3].parse().unwrap();
-            let expected = if crate::is_none_role() {
-                moto_rt::E_NOT_ALLOWED
-            } else {
-                moto_rt::E_INVALID_ARGUMENT
-            };
-            assert_eq!(
-                moto_sys::SysMem::virt_to_phys((base + 4096) as u64),
-                Err(expected)
-            );
             // Fault the upper half first, so read-ahead cannot hide a
             // missing relocation on either side of the page boundary.
             unsafe {
                 assert_eq!(((base + 4096) as *const u32).read_volatile(), 0x11223344);
-                assert_eq!(moto_sys::SysMem::virt_to_phys(base as u64), Err(expected));
                 assert_eq!(((base + 4092) as *const u32).read_volatile(), 0x55667788);
                 assert_eq!(((base + 8208) as *const u64).read_volatile(), 0xabcdef);
                 let bytes = core::slice::from_raw_parts_mut(base as *mut u8, 4 * 4096);
@@ -173,30 +163,37 @@ pub fn run_child(args: &[String]) -> ! {
             println!("bss-relocations-ok");
         }
         Some("syscall-buffer" | "syscall-zero") => {
-            let address = if args[2] == "syscall-zero" {
+            let (base, pages) = if args[2] == "syscall-zero" {
                 // This image's first read-only segment starts at zero; its
                 // first four bytes are the ASCII ELF magic. Use the raw API
                 // because a Rust reference must be non-null, even if mapped.
-                0
+                (0, 1)
             } else {
-                let base = PROBE.as_ptr() as u64;
-                (0..PROBE_PAGES)
-                    .map(|idx| base + idx as u64 * 4096)
-                    .find(|addr| moto_sys::SysMem::virt_to_phys(*addr).is_err())
-                    .expect("an untouched page of the probe table")
+                (PROBE.as_ptr() as u64, PROBE_PAGES as u64)
             };
-            assert!(moto_sys::SysMem::virt_to_phys(address).is_err());
-            let result = moto_sys::syscalls::do_syscall(
-                ((moto_sys::syscalls::SYS_RAY as u64) << 56) | ((SysRay::OP_LOG as u64) << 48),
-                address,
-                4,
-                0,
-                0,
-                0,
-                0,
-            );
-            assert!(result.is_ok(), "{result:?}");
-            assert!(moto_sys::SysMem::virt_to_phys(address).is_ok());
+            // This process may not read its translations: the kernel's count
+            // of absent syscall pages tells when a logged page was untouched.
+            let misses = || {
+                crate::memory::kernel_metric_at(
+                    "mem.file_paged_syscall_misses",
+                    moto_sys::stats::PID_KERNEL,
+                )
+            };
+            let untouched = (0..pages).any(|idx| {
+                let before = misses();
+                let result = moto_sys::syscalls::do_syscall(
+                    ((moto_sys::syscalls::SYS_RAY as u64) << 56) | ((SysRay::OP_LOG as u64) << 48),
+                    base + idx * 4096,
+                    4,
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+                assert!(result.is_ok(), "{result:?}");
+                misses() > before
+            });
+            assert!(untouched, "no untouched page to log from");
             println!("syscall-buffer-ok");
         }
         Some("hold") => {
@@ -1022,7 +1019,7 @@ fn run_tests() {
     test_killed_child_unlocks(&dir);
     test_kill_during_startup(&dir);
     test_exit_while_faulting(&dir);
-    if crate::has_cap_log() && !crate::is_none_role() {
+    if crate::has_cap_log() {
         test_syscall_buffer("syscall-buffer");
         test_syscall_buffer("syscall-zero");
     }

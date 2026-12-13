@@ -1,13 +1,11 @@
-//! Physical placement and churn over the kernel's block allocator: fresh
-//! eager allocations pack into few 2 MiB blocks, and mixed-size churn across
-//! threads never aliases live pages.
+//! Sizing, zeroing, sharing and churn over the kernel's block allocator:
+//! mixed-size churn across threads never aliases live pages. Physical
+//! placement is checked by sys-io's self-tests, which may read translations.
 
 use moto_sys::SysMem;
 use moto_sys::sys_mem::PAGE_SIZE_SMALL;
 use std::collections::VecDeque;
 use std::sync::mpsc;
-
-const BLOCK_SHIFT: u64 = 21;
 
 struct Mapping {
     addr: u64,
@@ -39,61 +37,11 @@ impl Mapping {
             assert_eq!((first, last), (seed ^ page, !(seed ^ page)));
         }
     }
-
-    fn blocks(&self, out: &mut Vec<u64>) {
-        for page in 0..self.pages {
-            let phys = SysMem::virt_to_phys(self.addr + page * PAGE_SIZE_SMALL).unwrap();
-            out.push(phys >> BLOCK_SHIFT);
-        }
-    }
 }
 
 impl Drop for Mapping {
     fn drop(&mut self) {
         SysMem::free(self.addr).unwrap();
-    }
-}
-
-// Eight 1 MiB pieces: ideal packing needs four blocks. The allocator drains
-// every split block that boot left partially free before splitting a whole
-// one, so each split block present at the start may take a piece; how many
-// there are depends on the guest size and the boot, so the count comes from
-// the kernel's own metric (a split block that is already full only loosens
-// the bound). Each CPU adds the block its cursor was filling plus one more
-// when a piece straddles two fresh blocks. The budget is asserted only on a
-// fresh boot (the focused subcommand); the full suite reports placement.
-const IDEAL_BLOCKS: usize = 4;
-
-fn placement(assert_budget: bool) {
-    let split_at_start = BlockMetrics::read().split as usize;
-    let mut blocks = Vec::with_capacity(8 * 256);
-    let pieces: [Mapping; 8] = core::array::from_fn(|_| Mapping::alloc(256));
-    for (idx, piece) in pieces.iter().enumerate() {
-        piece.fill(0x5eed_0000 + idx as u64);
-    }
-    for (idx, piece) in pieces.iter().enumerate() {
-        piece.verify(0x5eed_0000 + idx as u64);
-        if !crate::is_none_role() {
-            piece.blocks(&mut blocks);
-        }
-    }
-    if crate::is_none_role() {
-        assert!(!assert_budget);
-        return;
-    }
-    blocks.sort_unstable();
-    blocks.dedup();
-    let budget = IDEAL_BLOCKS + split_at_start + 2 * moto_sys::num_cpus() as usize;
-    println!(
-        "mem_blocks: 8 MiB of fresh pages in {} distinct 2 MiB blocks (budget {budget}: {split_at_start} split at start)",
-        blocks.len()
-    );
-    if assert_budget {
-        assert!(
-            blocks.len() <= budget,
-            "placement spread over {} blocks, budget {budget}",
-            blocks.len()
-        );
     }
 }
 
@@ -325,36 +273,11 @@ impl Drop for Handle {
     }
 }
 
-// Physical pages of a mapping, and how many of them sit in whole 2 MiB
-// runs that are physically contiguous and aligned: those can be huge.
-fn physical_runs(mapping: &Mapping) -> (Vec<u64>, u64) {
-    if crate::is_none_role() {
-        return (Vec::new(), 0);
-    }
-    let mut phys = Vec::with_capacity(mapping.pages as usize);
-    for page in 0..mapping.pages {
-        phys.push(SysMem::virt_to_phys(mapping.addr + page * PAGE_SIZE_SMALL).unwrap());
-    }
-    let mut runs = 0;
-    for chunk in phys.as_chunks::<512>().0 {
-        if chunk[0] % MID == 0
-            && chunk
-                .iter()
-                .enumerate()
-                .all(|(i, p)| *p == chunk[0] + i as u64 * PAGE_SIZE_SMALL)
-        {
-            runs += 1;
-        }
-    }
-    (phys, runs)
-}
-
 // Eager heap sizes through map2: the sizing table's returned sizes, 2 MiB
 // alignment for requests above 1 MiB, every page mapped and touched, and the
 // huge event counters moving by at least the candidate count (other
-// processes may add to them). Huge success is reported, never required.
-fn sizes() -> u64 {
-    let mut huge_runs = 0;
+// processes may add to them). Huge success is never required.
+fn sizes() {
     for (pages, mapped, candidates) in [
         (16, 16, 0),
         (256, 256, 0),
@@ -383,11 +306,6 @@ fn sizes() -> u64 {
         }
         mapping.fill(0xc0de + pages);
         mapping.verify(0xc0de + pages);
-        let (phys, runs) = physical_runs(&mapping);
-        if !crate::is_none_role() {
-            assert_eq!(phys.len() as u64, pages);
-        }
-        huge_runs += runs;
         let after = BlockMetrics::read();
         let events = (after.huge_mapped - before.huge_mapped)
             + (after.huge_fallbacks - before.huge_fallbacks);
@@ -395,12 +313,7 @@ fn sizes() -> u64 {
             events >= candidates,
             "{pages} pages: {events} huge events, {candidates} candidates"
         );
-        assert!(
-            runs <= candidates,
-            "{pages} pages: {runs} huge runs without candidates"
-        );
     }
-    huge_runs
 }
 
 // Frames come back zeroed: a dirtied 2 MiB mapping freed and reallocated
@@ -408,20 +321,13 @@ fn sizes() -> u64 {
 fn reuse_is_zeroed() {
     let first = Mapping::alloc(512);
     first.fill(0xdead_beef);
-    let (phys_first, _) = physical_runs(&first);
     drop(first);
     let second = Mapping::alloc(512);
-    let (phys_second, _) = physical_runs(&second);
     for page in 0..512 {
         let base = (second.addr + page * PAGE_SIZE_SMALL) as *const u64;
         let (lo, hi) = unsafe { (base.read_volatile(), base.add(511).read_volatile()) };
         assert_eq!((lo, hi), (0, 0), "reused page {page} not zeroed");
     }
-    let reused = phys_first
-        .iter()
-        .filter(|p| phys_second.contains(p))
-        .count();
-    println!("mem_blocks: reallocation reused {reused} of 512 physical pages, all zero");
 }
 
 // Sharing is refused for an eligible source whatever its backing, subranges
@@ -463,34 +369,25 @@ fn sharing() {
 // falls back. Larger guests only report.
 pub fn huge_sizes_subcommand() {
     let before = BlockMetrics::read();
-    let runs = sizes();
+    sizes();
     reuse_is_zeroed();
     let after = BlockMetrics::read();
     let small_guest = moto_sys::stats::MemoryStats::get().unwrap().available <= 128 << 20;
     println!(
-        "mem_blocks: {} huge runs, {} huge pages mapped, {} fallbacks, small guest: {small_guest}",
-        runs,
+        "mem_blocks: {} huge pages mapped, {} fallbacks, small guest: {small_guest}",
         after.huge_mapped - before.huge_mapped,
         after.huge_fallbacks - before.huge_fallbacks
     );
     if small_guest {
         assert_eq!(after.huge_mapped, before.huge_mapped);
         assert!(after.huge_fallbacks >= before.huge_fallbacks + 9);
-        assert_eq!(runs, 0);
     }
     println!("mem_blocks: huge sizes PASS");
 }
 
-pub fn placement_subcommand() {
-    placement(true);
-    println!("mem_blocks: placement PASS");
-}
-
 pub fn run_all_tests() {
-    placement(false);
     metrics();
-    let runs = sizes();
-    println!("mem_blocks: {runs} huge runs in the sizing table");
+    sizes();
     reuse_is_zeroed();
     sharing();
     churn();

@@ -138,6 +138,11 @@ pub fn test_pid_kill_permissions() {
     assert_eq!(ProcessRole::Interactive, ProcessRole::from_caps(own));
     SysMem::reclaim(SysHandle::KERNEL).unwrap();
     assert_eq!(raw_panic_notify(), moto_rt::E_NOT_ALLOWED);
+    // Interactive may not translate even a page of its own.
+    assert_eq!(
+        SysMem::virt_to_phys(&raw const own as u64),
+        Err(moto_rt::E_NOT_ALLOWED)
+    );
 
     let mut processes = [ProcessInfoV2::default(); 128];
     let count = ProcessInfoV2::list(0, &mut processes).unwrap();

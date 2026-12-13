@@ -460,14 +460,17 @@ is asking. <code>CAP_SYS</code> means <strong>System</strong>; otherwise
 logging, spawning, or shutdown authority. The roles and the per-role file permissions are
 described under <a href="processes.html">Processes and roles</a> and
 <a href="filesystem.html">Filesystem</a>.</p>
-<p>Roles also govern <code>kill PID</code> (<code>SysCpu::kill_pid</code>),
-<code>SysMem::virt_to_phys</code>, and <code>free reclaim</code>: no process may kill itself,
-an ancestor, a higher-role process, a <code>CAP_IO_MANAGER</code> holder, or a boot/system
-service (<code>sys-io</code>, <code>sys-init</code>, and the services <code>sys-init</code>
-starts); a None-role caller may kill only its own strict descendants and cannot call
-<code>virt_to_phys</code> or <code>free reclaim</code>. Handle-based termination
-(<code>Child::kill</code>, Ctrl+C, and <code>sys-io</code> peer kills) also protects
-<code>CAP_SYS</code> processes from callers without <code>CAP_SYS</code>.</p>
+<p>Roles also govern <code>kill PID</code> (<code>SysCpu::kill_pid</code>) and
+<code>free reclaim</code>: no process may kill itself, an ancestor, a higher-role process, a
+<code>CAP_IO_MANAGER</code> holder, or a boot/system service (<code>sys-io</code>,
+<code>sys-init</code>, and the services <code>sys-init</code> starts); a None-role caller
+may kill only its own strict descendants and cannot call <code>free reclaim</code>.
+Handle-based termination (<code>Child::kill</code>, Ctrl+C, and <code>sys-io</code> peer
+kills) also protects <code>CAP_SYS</code> processes from callers without
+<code>CAP_SYS</code>.</p>
+<p><code>SysMem::virt_to_phys</code> answers only a caller with <code>CAP_SYS</code> or
+<code>CAP_IO_MANAGER</code>, and only for its own user addresses: physical addresses are
+for device drivers.</p>
 
 <h2 id="granting">Granting capabilities to a child</h2>
 <p>The kernel checks the requested mask when it creates the child:</p>

@@ -137,14 +137,18 @@ role selects the corresponding filesystem permission set; it is not supplied by
 the client. See [process roles](process-roles.md) for the design and
 [filesystem permissions](fs-permissions.md) for the image policy.
 
-Roles also govern `kill PID` (`SysCpu::kill_pid`), `SysMem::virt_to_phys`, and
-`free reclaim` (`SysMem::reclaim`). No process may kill itself, an ancestor, a
-higher-role process, a `CAP_IO_MANAGER` holder, or a boot/system service
+Roles also govern `kill PID` (`SysCpu::kill_pid`) and `free reclaim`
+(`SysMem::reclaim`). No process may kill itself, an ancestor, a higher-role
+process, a `CAP_IO_MANAGER` holder, or a boot/system service
 (`AllocationClass::System`, including `sys-io`, `sys-init`, and the services
 `sys-init` starts); `None`-role callers may kill only their own strict
-descendants, and are denied `virt_to_phys` and `reclaim`. Handle-based
-termination (`Child::kill`, Ctrl+C, and `sys-io` peer kills) additionally
-protects `CAP_SYS` processes from callers without `CAP_SYS`.
+descendants, and are denied `reclaim`. Handle-based termination
+(`Child::kill`, Ctrl+C, and `sys-io` peer kills) additionally protects
+`CAP_SYS` processes from callers without `CAP_SYS`.
+
+`SysMem::virt_to_phys` answers only a caller with `CAP_SYS` or
+`CAP_IO_MANAGER`, and only for its own user addresses: physical addresses are
+for device drivers.
 
 ## Child capability grants
 

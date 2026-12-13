@@ -116,11 +116,6 @@ pub(crate) fn has_interactive() -> bool {
     moto_sys::ProcessStaticPage::get().capabilities & moto_sys::caps::CAP_INTERACTIVE != 0
 }
 
-pub(crate) fn is_none_role() -> bool {
-    moto_sys::caps::ProcessRole::from_caps(moto_sys::ProcessStaticPage::get().capabilities)
-        == moto_sys::caps::ProcessRole::None
-}
-
 pub(crate) fn set_directory_access(
     path: &std::path::Path,
     access: moto_sdk::io::fs::AccessPermissions,
@@ -1946,10 +1941,6 @@ pub fn run() {
         virtio_async::test_premature_completion_drop(args[2] == "block");
         return;
     }
-    if args.get(1).map(String::as_str) == Some("test-virtio-rx-pool-drop") {
-        virtio_async::test_premature_rx_pool_drop();
-        return;
-    }
     if args.len() == 3 && args[1] == "test-virtio-header-layout" {
         virtio_async::test_header_layout_rejection(&args[2]);
         return;
@@ -1964,10 +1955,6 @@ pub fn run() {
     }
     if args.len() == 2 && args[1] == "checked-copy-in-tests" {
         checked_copy_in::run_all_tests();
-        return;
-    }
-    if args.len() == 2 && args[1] == "mem-placement" {
-        mem_blocks::placement_subcommand();
         return;
     }
     if args.len() == 2 && args[1] == "mem-huge-sizes" {

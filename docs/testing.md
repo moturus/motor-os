@@ -48,6 +48,10 @@ combined with `--release`.
   tests in debug (`cargo test`, `lorry test`). `--release` runs native tests in
   release (`cargo test --release`, `lorry test --release`) and adds the
   QuickJS Test262 run, which is release-only.
+- Without `--release`, the gate also builds the debug base image and boots it
+  once: a debug kernel and a debug `sys-io` run their self-tests at boot (see
+  `--all-debug` below), and the gate fails unless `sys-io` logged its passing
+  summary.
 - Under `--vmm qemu`, `cross-test.sh` skips System-console checks
   (`cross_system_console`), victimless System OOM abort (`cross_oom_abort`),
   System read-only root and bare-root checks (`cross_block_mounts`), and the
@@ -102,6 +106,17 @@ paths, so the kernel log of a debug boot has warnings and errors between the
 start line and that summary. The panic that stops the VM names the failed
 tests.
 
+The same run includes the tests that need page translations
+(`src/sys/sys-io/src/tests/`), the virtio queue fixtures among them:
+`SysMem::virt_to_phys` needs `CAP_SYS` or `CAP_IO_MANAGER`, which plain
+`systest` does not have. One of them, the physical placement budget, holds
+only on a quiet system and runs first, before `sys-io` starts its runtime
+(about 15 ms). It logs the block count it found, which reaches the serial
+console only: the kernel log file opens later. `full-test.sh` and
+`core-test.sh` otherwise boot the release image, so each builds the debug
+base image and boots it once for these tests, unless it is run with
+`--release`.
+
 On a disposable writable debug image, the System console runs
 `systest live-filesystem-tests`. It checks queued executable mutations and
 overlapping pager fills, including mapping retirement, on both `motor-fs` at
@@ -131,6 +146,8 @@ It uses the release image and Cloud Hypervisor, like the default
   `src/bin/packager --no-default-features --lib` (no Lorry on Linux);
 - boots the base image, and installs the toolchain into a copy of the standard
   image (no installer checks);
+- without `--release`, also builds the debug base image and boots it once, as
+  `full-test.sh` does;
 - runs the fresh-boot checks, then the whole `systest` sequence, then
   `mio-test` and `tokio-tests`, all as Interactive (`mio-test` and
   `tokio-tests` are built on the host in the native-test profile);

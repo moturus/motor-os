@@ -578,8 +578,10 @@ virtual memory.
 
 ## Validation
 
-Kernel self-tests run in debug boots on Motor OS (for example via
-`src/tests/full-test.sh --all-debug`):
+Kernel self-tests run in debug boots on Motor OS (`src/tests/full-test.sh`
+and `src/tests/core-test.sh` boot the debug base image, unless run with
+`--release`, and `src/tests/full-test.sh --all-debug` boots only debug
+images):
 
 - **Scratch-pool tests** run with independent descriptors, counters, and
   list words (link reads and writes are factored so tests use an array of
@@ -618,15 +620,20 @@ Kernel self-tests run in debug boots on Motor OS (for example via
 Userspace `systest` covers the allocator and virtual memory paths on Motor
 OS:
 
-- `mem_blocks.rs`: `systest mem-placement` (run on a fresh boot by
-  `cross-test.sh` and `core-test.sh`) checks that eight fresh 1 MiB pieces
-  pack within `4 + split_at_start + 2 * CPUs` blocks. Plain `systest`
-  reports placement and tests metrics bounds, the sizing table through
-  `map2`, huge reuse and zeroing, sharing refusals and supported sharing
-  shapes, and mixed-size churn across threads with readback through every
-  constituent page. `systest mem-huge-sizes` is available to verify forced
-  huge-page fallback on a guest with at most 128 MiB of RAM (not currently
-  invoked by the automated runners).
+- `mem_blocks.rs`: plain `systest` tests metrics bounds, the sizing table
+  through `map2`, huge reuse and zeroing, sharing refusals and supported
+  sharing shapes, and mixed-size churn across threads with readback through
+  every constituent page. `systest mem-huge-sizes` is available to verify
+  forced huge-page fallback on a guest with at most 128 MiB of RAM (not
+  currently invoked by the automated runners).
+- Plain `systest` cannot read page translations (`SysMem::virt_to_phys` needs
+  `CAP_SYS` or `CAP_IO_MANAGER`), so the checks that need them are sys-io
+  self-tests (`src/sys/sys-io/src/tests/`), which run in debug boots only:
+  eight fresh 1 MiB pieces pack within `4 + split_at_start + 2 * CPUs` blocks
+  (checked first, before sys-io starts anything else), guard pages never
+  translate and lazy pages only once touched, both views of self-shared
+  executable memory are one frame, a refused copy leaves a lazy page absent,
+  and kernel addresses are refused.
 - MMIO tests run from the System console fixture with `CAP_IO_MANAGER`: a
   mapping outside RAM is queried, freed, and faulted on; RAM, wrapped, and
   unaligned ranges are refused with rollback checked; an MMIO page is

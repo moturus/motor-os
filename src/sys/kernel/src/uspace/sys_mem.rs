@@ -430,7 +430,8 @@ fn sys_mem_query(
         return ResultBuilder::invalid_argument();
     }
 
-    if curr_thread.capabilities() & (moto_sys::caps::CAP_SYS | moto_sys::caps::CAP_INTERACTIVE) == 0
+    // Only a device driver needs a physical address.
+    if curr_thread.capabilities() & (moto_sys::caps::CAP_SYS | moto_sys::caps::CAP_IO_MANAGER) == 0
     {
         return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
     }
@@ -559,7 +560,8 @@ fn try_sys_mem(
             ))
         }
         SysMem::OP_QUERY => {
-            if args.args[5] != 0 {
+            // A caller translates only its own addresses.
+            if address_space_handle != SysHandle::SELF || args.args[5] != 0 {
                 return Ok(ResultBuilder::invalid_argument());
             }
             Ok(sys_mem_query(
