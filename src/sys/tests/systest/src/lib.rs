@@ -117,6 +117,11 @@ pub(crate) fn has_interactive() -> bool {
     moto_sys::ProcessStaticPage::get().capabilities & moto_sys::caps::CAP_INTERACTIVE != 0
 }
 
+pub(crate) fn is_none_role() -> bool {
+    moto_sys::caps::ProcessRole::from_caps(moto_sys::ProcessStaticPage::get().capabilities)
+        == moto_sys::caps::ProcessRole::None
+}
+
 pub(crate) fn set_directory_access(
     path: &std::path::Path,
     access: moto_sdk::io::fs::AccessPermissions,

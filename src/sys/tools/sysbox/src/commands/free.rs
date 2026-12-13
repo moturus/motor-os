@@ -41,7 +41,14 @@ pub fn do_command(args: &[String]) {
         }
     }
     if reclaim {
-        moto_sys::SysMem::reclaim(moto_sys::syscalls::SysHandle::KERNEL).unwrap();
+        if let Err(err) = moto_sys::SysMem::reclaim(moto_sys::syscalls::SysHandle::KERNEL) {
+            let reason = match err {
+                moto_rt::E_NOT_ALLOWED => "operation not permitted".to_string(),
+                _ => moto_rt::Error::from(err).to_string(),
+            };
+            eprintln!("free: reclaim: {reason}");
+            std::process::exit(1);
+        }
     }
 
     // Read memory via the unified stats collector (kernel provider) instead of a

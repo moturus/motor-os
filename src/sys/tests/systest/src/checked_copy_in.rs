@@ -29,7 +29,7 @@ pub fn bad_wait_array_child(case: usize) -> ! {
     std::thread::spawn(move || {
         let ram = SysMem::alloc(PAGE_SIZE_SMALL, 1).unwrap();
         let (addr, count) = match case {
-            0 => ((1 << 46) + SysMem::virt_to_phys(ram).unwrap(), 1),
+            0 => ((1 << 46) + SysMem::virt_to_phys(ram).unwrap_or(0), 1),
             1 => (ram | (1 << 48), 1),
             2 => (ram | (1 << 63), 1),
             3 => (u64::MAX - 3, 1),
@@ -192,7 +192,15 @@ pub fn run_all_tests() {
         (lazy.0 as *mut u64).write(bad_handle);
     }
     assert_copied(lazy.0, bad_handle);
-    assert_eq!(SysMem::virt_to_phys(lazy.0 + PAGE_SIZE_SMALL), Err(invalid));
+    let unmapped_err = if crate::is_none_role() {
+        moto_rt::E_NOT_ALLOWED
+    } else {
+        invalid
+    };
+    assert_eq!(
+        SysMem::virt_to_phys(lazy.0 + PAGE_SIZE_SMALL),
+        Err(unmapped_err)
+    );
     let absent = lazy.0 + PAGE_SIZE_SMALL;
     // Anonymous lazy pages are ordinary copy errors, never pager retries.
     assert_eq!(write_usage(absent).error_code(), invalid);
@@ -203,7 +211,7 @@ pub fn run_all_tests() {
         do_syscall(get_object, SysHandle::SELF.as_u64(), absent, 1, 0, 0, 0).error_code(),
         invalid
     );
-    assert_eq!(SysMem::virt_to_phys(absent), Err(invalid));
+    assert_eq!(SysMem::virt_to_phys(absent), Err(unmapped_err));
     println!("checked_copy_in PASS");
     test_copy_out_permissions();
     test_bad_wait_arrays();

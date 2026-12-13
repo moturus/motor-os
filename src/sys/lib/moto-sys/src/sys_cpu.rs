@@ -123,8 +123,10 @@ impl SysCpu {
         }
     }
 
-    /// Kill a process by its PID. Killing a system process
-    /// or an ancestor is not allowed.
+    /// Kill a process by its PID. Refuses killing oneself, an ancestor, a
+    /// higher-role process, an `AllocationClass::System` service, or a
+    /// `CAP_IO_MANAGER` holder; `None`-role callers may kill only strict
+    /// descendants.
     #[cfg(feature = "userspace")]
     pub fn kill_pid(target: u64) -> Result<(), ErrorCode> {
         let result = do_syscall(

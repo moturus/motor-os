@@ -257,7 +257,8 @@ limits. The slot counts in `uspace/oom/wait.rs` depend on the object and
 B-tree node layouts of the selected toolchain.
 
 `kheap::reclaim()` is called by the reclaim syscall behind `sysbox free
-reclaim` (plain `sysbox free` only queries memory totals), when tearing down
+reclaim` (restricted to Interactive and System callers; plain `sysbox free`
+only queries memory totals), when tearing down
 large handle tables or deep dead process-stats chains, and by the OOM worker
 before failing below 512 free pages; there is no periodic reclaim. It leaves
 what the stages hold, since listed and magazine slots are marked in use and

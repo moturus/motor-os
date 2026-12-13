@@ -537,7 +537,8 @@ are <code>docs/process-roles.md</code> and
 <p>Threads are kernel objects created with a syscall; the runtime implements
 <code>std::thread</code>, thread-local storage, and futex-based synchronization on top.
 A parent can kill its child (<code>Child::kill</code>) and wait for it; there is no
-signal to catch, so a killed process simply stops. Ctrl+C from a terminal terminates a
+signal to catch, so a killed process simply stops. <code>kill PID</code> terminates by PID
+under the role, service, and ancestry rules in <a href="capabilities.html#roles">Capabilities</a>. Ctrl+C from a terminal terminates a
 process with status 130 unless it registered a handler; see
 <a href="terminals.html">Terminals</a>. Exit codes are reported to the parent as on other
 systems, and <code>rush</code> treats 130 as an interrupt.</p>

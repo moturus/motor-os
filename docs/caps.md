@@ -32,8 +32,8 @@ Combine capabilities with bitwise OR (`|`).
 
 | Capability           | Bit | Mask    | Authority                                               |
 | -------------------- | --- | ------- | ------------------------------------------------------- |
-| `CAP_SYS`            | 0   | `0x01`  | System role, kill protection, broad spawn grants.       |
-| `CAP_IO_MANAGER`     | 1   | `0x02`  | MMIO, serial console (COM1), strobe `kernel` log tag.   |
+| `CAP_SYS`            | 0   | `0x01`  | System role, handle/PID kill protection, broad spawn grants. |
+| `CAP_IO_MANAGER`     | 1   | `0x02`  | MMIO, serial console (COM1), strobe `kernel` log tag, PID-kill protection. |
 | `CAP_SPAWN`          | 2   | `0x04`  | Spawn child processes (`CMD_SPAWN` and kernel checks).  |
 | `CAP_LOG`            | 3   | `0x08`  | Submit records to kernel log and strobe's log channel.  |
 | `CAP_SHUTDOWN`       | 4   | `0x10`  | Shut down the system.                                   |
@@ -136,6 +136,15 @@ client's IPC connection and uses the derived role for permission checks. The
 role selects the corresponding filesystem permission set; it is not supplied by
 the client. See [process roles](process-roles.md) for the design and
 [filesystem permissions](fs-permissions.md) for the image policy.
+
+Roles also govern `kill PID` (`SysCpu::kill_pid`), `SysMem::virt_to_phys`, and
+`free reclaim` (`SysMem::reclaim`). No process may kill itself, an ancestor, a
+higher-role process, a `CAP_IO_MANAGER` holder, or a boot/system service
+(`AllocationClass::System`, including `sys-io`, `sys-init`, and the services
+`sys-init` starts); `None`-role callers may kill only their own strict
+descendants, and are denied `virt_to_phys` and `reclaim`. Handle-based
+termination (`Child::kill`, Ctrl+C, and `sys-io` peer kills) additionally
+protects `CAP_SYS` processes from callers without `CAP_SYS`.
 
 ## Child capability grants
 

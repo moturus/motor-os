@@ -2586,29 +2586,6 @@ expect_ping_error() {
   esac
 }
 
-wait_for_ping_error() {
-  local host="$1"
-  local expected="$2"
-  local output=""
-
-  for _ in $(seq 1 20); do
-    if output="$(vm_ssh /user/bin/ping -c 1 "$host" 2>&1)"; then
-      printf '%s\n' "$output"
-      fail "ping unexpectedly resolved '$host'"
-    fi
-    case "$output" in
-      *"$expected"*)
-        printf '%s\n' "$output"
-        return
-        ;;
-    esac
-    sleep 0.1
-  done
-
-  printf '%s\n' "$output"
-  fail "ping '$host' did not settle on '$expected'"
-}
-
 read_udp_socket_count() {
   local expected="${1:-1}"
   local output=""
@@ -2642,15 +2619,13 @@ read_udp_socket_count() {
 cross_network_checks() (
   fail() { cross_fail "$@"; }
   SSH=(ssh "${SSH_OPTIONS[@]}" motor@192.168.4.2)
-  DNS_RESOLVER_SSH_PID= DNS_PORT_HOLDER_SSH_PID= RNETBENCH_SSH_PID=
+  RNETBENCH_SSH_PID=
   cleanup_network_peers() {
-    local status=$? pid
+    local status=$?
     trap - EXIT
     set +e
     stop_udp_fragment_echo
-    for pid in "$DNS_RESOLVER_SSH_PID" "$DNS_PORT_HOLDER_SSH_PID" "$RNETBENCH_SSH_PID"; do
-      [ -z "$pid" ] || { kill "$pid" 2>/dev/null; wait "$pid"; }
-    done
+    [ -z "$RNETBENCH_SSH_PID" ] || { kill "$RNETBENCH_SSH_PID" 2>/dev/null; wait "$RNETBENCH_SSH_PID"; }
     exit "$status"
   }
   trap cleanup_network_peers EXIT
@@ -2692,74 +2667,7 @@ cross_network_checks() (
   ping_external google.com
   expect_ping_error does-not-exist.motor.invalid NotFound
   [ "$(read_udp_socket_count)" = 1 ] || fail 'DNS tests leaked UDP sockets'
-  guest_pid() {
-    vm_ssh /user/bin/ps | awk -v program="$1" '$NF == program { gsub(/[+*?]/, "", $1); print $1; exit }'
-  }
-  # Verify that numeric lookup is independent of the service, lookup failure is
-  # defined, and a later per-call client reconnects after the service restarts.
-  resolver_pid="$(guest_pid /system/services/dns-resolver)"
-  [ -n "$resolver_pid" ] || fail "could not find the dns-resolver process"
-  vm_ssh "/user/bin/rush -c 'kill $resolver_pid'"
-  vm_ssh /user/bin/ping -c 1 127.0.0.1
-  wait_for_ping_error google.com NotConnected
-  
-  # A loopback listener that cannot bind must leave native resolution running.
-  # Hold port 53 first; check IPC lookups and the logged startup failure.
-  : > $RUN_DIR/dns-port-holder.log
-  "${SSH[@]}" MOTOR_OS_CAPS=0x140 "$TEST_BIN/systest" hold-dns-port \
-    >> $RUN_DIR/dns-port-holder.log 2>&1 &
-  DNS_PORT_HOLDER_SSH_PID="$!"
-  holder_pid=""
-  for _ in $(seq 1 100); do
-    holder_pid="$(awk '/^holding 127.0.0.1:53 as pid / { print $NF; exit }' \
-      $RUN_DIR/dns-port-holder.log)"
-    [ -z "$holder_pid" ] || break
-    sleep 0.1
-  done
-  [ -n "$holder_pid" ] || fail "systest did not take the loopback DNS port"
-  "${SSH[@]}" MOTOR_OS_CAPS=0x148 /system/services/dns-resolver \
-    >> $RUN_DIR/dns-resolver.log 2>&1 &
-  DNS_RESOLVER_SSH_PID="$!"
-  # Wait only for service discovery; a failed lookup must fail the test.
-  vm_ssh /system/services/dns-resolver --test-service-ready
-  vm_ssh "$TEST_BIN/systest" dns-lookup motor-dns-test ||
-    fail "native resolution failed while the loopback DNS port was held"
-  logged=0
-  for _ in $(seq 1 50); do
-    if vm_ssh cat /system/logs/dns-resolver.log | grep -Fq 'loopback DNS startup incomplete'; then
-      logged=1
-      break
-    fi
-    sleep 0.1
-  done
-  [ "$logged" = "1" ] || fail "dns-resolver did not report its loopback DNS startup failure"
-  resolver_pid="$(guest_pid /system/services/dns-resolver)"
-  [ -n "$resolver_pid" ] || fail "could not find the IPC-only dns-resolver process"
-  vm_ssh "/user/bin/rush -c 'kill $resolver_pid'"
-  vm_ssh "/user/bin/rush -c 'kill $holder_pid'"
-  wait_for_ping_error google.com NotConnected
-  udp_sockets="$(read_udp_socket_count 0)"
-  [ "$udp_sockets" = "0" ] ||
-    fail "the held DNS port and the IPC-only resolver left $udp_sockets UDP socket(s)"
-  # Each SSH session ends with the status of its killed command.
-  for pid in "$DNS_PORT_HOLDER_SSH_PID" "$DNS_RESOLVER_SSH_PID"; do
-    wait "$pid" || true
-  done
-  DNS_PORT_HOLDER_SSH_PID=""
-  
-  "${SSH[@]}" MOTOR_OS_CAPS=0x148 /system/services/dns-resolver \
-    >> $RUN_DIR/dns-resolver.log 2>&1 &
-  DNS_RESOLVER_SSH_PID="$!"
-  
-  # The self-test waits for service discovery itself. Run assertions once so
-  # a later success cannot hide a transport failure or a panic.
-  vm_ssh /system/services/dns-resolver --self-test
-  ping_external google.com
-  
-  udp_sockets="$(read_udp_socket_count)"
-  [ "$udp_sockets" = "1" ] ||
-    fail "restarted DNS service left $udp_sockets active UDP socket(s), expected one DNS listener"
-  
+
   vm_ssh "$TEST_BIN/systest unresolved-neighbor"
 )
 

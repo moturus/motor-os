@@ -426,8 +426,8 @@ files. For tighter sandboxes (such as no network or no filesystem writes), set
 <div class="table-wrap">
 <table>
   <tr><th>Capability</th><th>Bit</th><th>Mask</th><th>What it allows</th></tr>
-  <tr><td><code>CAP_SYS</code></td><td>0</td><td><code>0x01</code></td><td>The System role: protection from being killed by ordinary userspace processes, and broad authority to grant capabilities to children.</td></tr>
-  <tr><td><code>CAP_IO_MANAGER</code></td><td>1</td><td><code>0x02</code></td><td>IO-manager operations: mapping device memory (MMIO), accessing the serial console, and submitting raw kernel log records to strobe. Held by sys-io and sys-tty.</td></tr>
+  <tr><td><code>CAP_SYS</code></td><td>0</td><td><code>0x01</code></td><td>The System role: protection from handle and PID kills by non-System processes, and broad authority to grant capabilities to children.</td></tr>
+  <tr><td><code>CAP_IO_MANAGER</code></td><td>1</td><td><code>0x02</code></td><td>IO-manager operations: mapping device memory (MMIO), accessing the serial console, submitting raw kernel log records to strobe, and protection from <code>kill PID</code>. Held by sys-io and sys-tty.</td></tr>
   <tr><td><code>CAP_SPAWN</code></td><td>2</td><td><code>0x04</code></td><td>Creating processes. Checked by sys-io on delegated spawns (<code>CMD_SPAWN</code>) and by the kernel in <code>Process::new_child</code> and direct <code>address_space:</code> creation.</td></tr>
   <tr><td><code>CAP_LOG</code></td><td>3</td><td><code>0x08</code></td><td>Writing records to the kernel log and to strobe, the logging service.</td></tr>
   <tr><td><code>CAP_SHUTDOWN</code></td><td>4</td><td><code>0x10</code></td><td>Shutting the system down.</td></tr>
@@ -460,6 +460,14 @@ is asking. <code>CAP_SYS</code> means <strong>System</strong>; otherwise
 logging, spawning, or shutdown authority. The roles and the per-role file permissions are
 described under <a href="processes.html">Processes and roles</a> and
 <a href="filesystem.html">Filesystem</a>.</p>
+<p>Roles also govern <code>kill PID</code> (<code>SysCpu::kill_pid</code>),
+<code>SysMem::virt_to_phys</code>, and <code>free reclaim</code>: no process may kill itself,
+an ancestor, a higher-role process, a <code>CAP_IO_MANAGER</code> holder, or a boot/system
+service (<code>sys-io</code>, <code>sys-init</code>, and the services <code>sys-init</code>
+starts); a None-role caller may kill only its own strict descendants and cannot call
+<code>virt_to_phys</code> or <code>free reclaim</code>. Handle-based termination
+(<code>Child::kill</code>, Ctrl+C, and <code>sys-io</code> peer kills) also protects
+<code>CAP_SYS</code> processes from callers without <code>CAP_SYS</code>.</p>
 
 <h2 id="granting">Granting capabilities to a child</h2>
 <p>The kernel checks the requested mask when it creates the child:</p>

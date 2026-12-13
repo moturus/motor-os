@@ -852,7 +852,7 @@ impl Process {
         Ok(thread_handle)
     }
 
-    pub(super) fn kill(&self, target: SysHandle) -> Result<(), ErrorCode> {
+    pub(super) fn kill(&self, target: SysHandle) -> Result<WaitObject, ErrorCode> {
         let target_obj = if let Some(obj) = self.get_object(&target) {
             obj
         } else {
@@ -866,6 +866,11 @@ impl Process {
             log::info!("victim 0x{:x} not process", target.as_u64());
             return Err(moto_rt::E_NOT_FOUND);
         };
+        if target.capabilities() & moto_sys::caps::CAP_SYS != 0
+            && self.capabilities() & moto_sys::caps::CAP_SYS == 0
+        {
+            return Err(moto_rt::E_NOT_ALLOWED);
+        }
 
         log::debug!("killing {}", target.debug_name());
 
@@ -889,7 +894,7 @@ impl Process {
             }
         }
 
-        Ok(())
+        Ok(target_obj)
     }
 
     pub(super) fn die(&self) {
@@ -1304,6 +1309,10 @@ pub struct Thread {
     // wait: steady-state waits register handles without allocating (S13).
     sys_wait_objects: SpinLock<Vec<WaitObject>>,
 
+    // A kill keeps its target across unrelated wakes, even if another thread
+    // closes the handle. Only the caller and, after it exits, cleanup touch it.
+    kill_target: core::cell::Cell<Option<Arc<SysObject>>>,
+
     // The handle list of a sys_wait() too long for the syscall's inline
     // buffer. It lives here, not on the syscall stack, because a killed
     // thread's stack is discarded without running Rust destructors. Kept
@@ -1386,6 +1395,7 @@ impl Thread {
             timer_id: AtomicU64::new(0),
             timer_cpu: AtomicU32::new(u32::MAX),
             sys_wait_objects: SpinLock::new(Vec::new()),
+            kill_target: core::cell::Cell::new(None),
             wait_handle_spill: core::cell::UnsafeCell::new(Vec::new()),
             timed_out: AtomicBool::new(false),
             wakers: SpinLock::new(WakerVec::new(SysHandle::NONE)),
@@ -1519,6 +1529,24 @@ impl Thread {
         if waker != SysHandle::NONE {
             self.wakers.lock(line!()).push(waker);
         }
+    }
+
+    pub(super) fn wait_for_exit(&self, handle: SysHandle, mut target: Arc<SysObject>) {
+        if target.done() {
+            return;
+        }
+        let wakes_taken = self.wakes_taken.load(Ordering::Relaxed);
+        target.add_waiting_thread(self, handle);
+        // Recheck after registration so an exit racing the registration is seen.
+        while !target.done() {
+            // A killed caller's stack is discarded without running destructors.
+            self.kill_target.set(Some(target));
+            let _ = self.wait();
+            target = self.kill_target.take().unwrap();
+        }
+        target.remove_waiting_thread(self);
+        // Leave thread wakes pending for the caller's next userspace wait.
+        self.wakes_taken.store(wakes_taken, Ordering::Relaxed);
     }
 
     #[allow(clippy::mut_from_ref)]
@@ -2575,6 +2603,9 @@ impl Thread {
     }
 
     fn cleanup(&self) {
+        if let Some(target) = self.kill_target.take() {
+            target.remove_waiting_thread(self);
+        }
         let user_tcb_page = {
             let _status = self.status.lock(line!());
             self.user_tcb_kernel_addr.store(0, Ordering::Relaxed);

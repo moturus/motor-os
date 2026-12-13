@@ -6,7 +6,13 @@ use moto_sys::caps::{
     ProcessRole,
 };
 use moto_sys::stats::ProcessInfoV2;
-use moto_sys::{ProcessStaticPage, SysCpu, SysRay};
+use moto_sys::syscalls::{SYS_RAY, do_syscall};
+use moto_sys::{KernelStaticPage, ProcessStaticPage, SysCpu, SysHandle, SysMem, SysRay};
+
+fn raw_panic_notify() -> moto_rt::ErrorCode {
+    let nr = (u64::from(SYS_RAY) << 56) | (u64::from(SysRay::OP_SYS_PANIC_NOTIFY) << 48);
+    do_syscall(nr, 0, 0, 0, 0, 0, 0).error_code()
+}
 
 fn command(mode: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -43,6 +49,15 @@ pub fn run_child(args: &[String]) {
         }
         "kill" => {
             assert_none_role();
+            assert_eq!(
+                SysMem::reclaim(SysHandle::KERNEL),
+                Err(moto_rt::E_NOT_ALLOWED)
+            );
+            assert_eq!(
+                SysMem::virt_to_phys(KernelStaticPage::VADDR),
+                Err(moto_rt::E_NOT_ALLOWED)
+            );
+            assert_eq!(raw_panic_notify(), moto_rt::E_NOT_ALLOWED);
             // Self, parent, and sibling are all outside our descendant tree.
             for pid in std::iter::once(moto_sys::current_pid())
                 .chain(args[3..].iter().map(|pid| pid.parse::<u64>().unwrap()))
@@ -61,6 +76,18 @@ pub fn run_child(args: &[String]) {
             assert_ne!(0, stdout.read_line(&mut pid).unwrap());
             SysCpu::kill_pid(pid.trim().parse().unwrap()).unwrap();
             assert_eq!(Some(0), branch.wait().unwrap().code());
+        }
+        "kill-interactive" => {
+            let own = ProcessStaticPage::get().capabilities;
+            assert_eq!(own, CAP_INTERACTIVE);
+            assert_eq!(
+                SysCpu::kill_pid(moto_sys::current_pid()),
+                Err(moto_rt::E_NOT_ALLOWED)
+            );
+            let parent_pid: u64 = args[3].parse().unwrap();
+            assert_eq!(SysCpu::kill_pid(parent_pid), Err(moto_rt::E_NOT_ALLOWED));
+            let sibling_pid: u64 = args[4].parse().unwrap();
+            SysCpu::kill_pid(sibling_pid).unwrap();
         }
         "debug" => {
             assert_none_role();
@@ -95,11 +122,45 @@ pub fn run_child(args: &[String]) {
 }
 
 pub fn test_pid_kill_permissions() {
+    assert_eq!(
+        SysCpu::kill_pid(moto_sys::current_pid()),
+        Err(moto_rt::E_NOT_ALLOWED)
+    );
     if !crate::has_interactive() {
+        assert_eq!(
+            SysMem::reclaim(SysHandle::KERNEL),
+            Err(moto_rt::E_NOT_ALLOWED)
+        );
+        assert_eq!(raw_panic_notify(), moto_rt::E_NOT_ALLOWED);
         return;
     }
     let own = ProcessStaticPage::get().capabilities;
     assert_eq!(ProcessRole::Interactive, ProcessRole::from_caps(own));
+    SysMem::reclaim(SysHandle::KERNEL).unwrap();
+    assert_eq!(raw_panic_notify(), moto_rt::E_NOT_ALLOWED);
+
+    let mut processes = [ProcessInfoV2::default(); 128];
+    let count = ProcessInfoV2::list(0, &mut processes).unwrap();
+    for (name, required) in [
+        ("/system/services/strobe", true),
+        ("/system/services/sys-tty", true),
+        ("/system/services/russhd", true),
+        ("/system/services/dns-resolver", false),
+    ] {
+        if let Some(svc) = processes[..count]
+            .iter()
+            .find(|p| p.active != 0 && p.debug_name().starts_with(name))
+        {
+            assert_eq!(
+                SysCpu::kill_pid(svc.pid),
+                Err(moto_rt::E_NOT_ALLOWED),
+                "{name}"
+            );
+        } else {
+            assert!(!required, "missing service {name}");
+        }
+    }
+
     let mut sibling = idle_child();
     for caps in [CAP_SPAWN, own & !(CAP_SYS | CAP_INTERACTIVE)] {
         let status = command("kill")
@@ -113,7 +174,18 @@ pub fn test_pid_kill_permissions() {
         assert_eq!(Some(0), status.code());
         assert!(sibling.try_wait().unwrap().is_none());
     }
-    SysCpu::kill_pid(u64::from(sibling.id())).unwrap();
+
+    // Operational capabilities (CAP_LOG, CAP_SPAWN_DETACHED, CAP_NET, CAP_FS_WRITE)
+    // do not restrict Interactive sibling kill_pid, while ancestors remain protected.
+    let status = command("kill-interactive")
+        .args([
+            moto_sys::current_pid().to_string(),
+            sibling.id().to_string(),
+        ])
+        .env(MOTOR_OS_CAPS_ENV_KEY, format!("0x{CAP_INTERACTIVE:x}"))
+        .status()
+        .unwrap();
+    assert_eq!(Some(0), status.code());
     assert_eq!(Some(-1), sibling.wait().unwrap().code());
     println!("test_pid_kill_permissions PASS");
 }

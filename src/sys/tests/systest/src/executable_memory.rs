@@ -16,9 +16,10 @@ pub fn run_child(mode: &str) {
     .unwrap();
     assert_ne!(executable, writable);
     assert_eq!(
-        SysMem::virt_to_phys(executable).unwrap(),
-        SysMem::virt_to_phys(writable).unwrap()
+        SysMem::virt_to_phys(executable),
+        Err(moto_rt::E_NOT_ALLOWED)
     );
+    assert_eq!(SysMem::virt_to_phys(writable), Err(moto_rt::E_NOT_ALLOWED));
     unsafe {
         for (offset, byte) in CODE.iter().enumerate() {
             (writable as *mut u8).add(offset).write_volatile(*byte);
@@ -34,15 +35,12 @@ pub fn run_child(mode: &str) {
         "execute" => {
             // Drop the writable alias before entering the generated code.
             SysMem::free(writable).unwrap();
-            assert_eq!(
-                SysMem::virt_to_phys(writable),
-                Err(moto_rt::E_INVALID_ARGUMENT)
-            );
+            assert_eq!(SysMem::virt_to_phys(writable), Err(moto_rt::E_NOT_ALLOWED));
             assert_eq!(execute(executable), 42);
             SysMem::free(executable).unwrap();
             assert_eq!(
                 SysMem::virt_to_phys(executable),
-                Err(moto_rt::E_INVALID_ARGUMENT)
+                Err(moto_rt::E_NOT_ALLOWED)
             );
         }
         "write-rx" => unsafe {
@@ -68,6 +66,42 @@ pub fn run_child(mode: &str) {
 }
 
 pub fn run_all_tests() {
+    if !crate::is_none_role() {
+        let (executable, writable) = SysMem::map2(
+            SysHandle::SELF,
+            SysMem::F_SHARE_SELF | SysMem::F_READABLE | SysMem::F_EXECUTABLE,
+            u64::MAX,
+            u64::MAX,
+            PAGE_SIZE_SMALL,
+            1,
+        )
+        .unwrap();
+        assert_ne!(executable, writable);
+        assert_eq!(
+            SysMem::virt_to_phys(executable).unwrap(),
+            SysMem::virt_to_phys(writable).unwrap()
+        );
+        SysMem::free(writable).unwrap();
+        assert_eq!(
+            SysMem::virt_to_phys(writable),
+            Err(moto_rt::E_INVALID_ARGUMENT)
+        );
+        SysMem::free(executable).unwrap();
+        assert_eq!(
+            SysMem::virt_to_phys(executable),
+            Err(moto_rt::E_INVALID_ARGUMENT)
+        );
+        for kernel_addr in [
+            moto_sys::KernelStaticPage::VADDR,
+            moto_sys::ProcessStaticPage::VADDR,
+            1_u64 << 46,
+        ] {
+            assert_eq!(
+                SysMem::virt_to_phys(kernel_addr),
+                Err(moto_rt::E_INVALID_ARGUMENT)
+            );
+        }
+    }
     for (mode, expected) in [
         ("execute", 0),
         ("write-rx", -1),

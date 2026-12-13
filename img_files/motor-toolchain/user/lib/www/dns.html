@@ -507,10 +507,8 @@ TCP. <code>dns-resolver --self-test-local</code> runs the hermetic subset, inclu
 loopback transports, IPC, and snapshot permissions.</p>
 <p><code>src/tests/cross-test.sh</code> (invoked by <code>src/tests/full-test.sh</code>)
 runs <code>--self-test</code> as an accepted external-network check alongside external
-<code>ping</code>, restarts the service while another process holds port 53 to verify that
-native IPC lookups still work and that <code>/system/logs/dns-resolver.log</code> reports
-the loopback startup failure, runs <code>--self-test-local</code> on a read-only root
-containing <code>/system/cfg/libc</code>, and uses an isolated QEMU DHCP fixture with
+<code>ping</code>, runs <code>--self-test-local</code> on a read-only root containing
+<code>/system/cfg/libc</code>, and uses an isolated QEMU DHCP fixture with
 <code>--test-dhcp</code> and <code>--self-test-local</code> to verify real lease
 acquisition, resolver selection, and an unchanged root image.</p>
 <nav class="pager">

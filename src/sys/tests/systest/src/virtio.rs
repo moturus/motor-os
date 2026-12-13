@@ -1,9 +1,13 @@
 pub fn run_tests() {
-    virtio_async::test_descriptor_waiters();
     test_virtio_cap_metadata();
     test_block_features();
     test_vsock_discovery_features();
     test_vsock_wire();
+    if crate::is_none_role() {
+        println!("SKIP virtio descriptor DMA tests: requires Interactive or System");
+        return;
+    }
+    virtio_async::test_descriptor_waiters();
     for kind in ["block", "network"] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("test-virtio-premature-drop")
@@ -82,6 +86,12 @@ pub fn run_tests() {
             "unexpected ordered-completion failure: {stderr}"
         );
     }
+    let none_status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("test-virtio-descriptors")
+        .env(moto_sys::caps::MOTOR_OS_CAPS_ENV_KEY, "0")
+        .status()
+        .unwrap();
+    assert!(none_status.success(), "{none_status:?}");
     println!("virtio descriptor tests PASS");
 }
 

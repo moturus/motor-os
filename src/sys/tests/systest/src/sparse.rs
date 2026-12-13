@@ -449,6 +449,7 @@ pub fn run_exit_child() -> ! {
 /// a plain heap request.
 fn test_guarded_maps() {
     const PAGES: u64 = 257; // A plain heap would round this to 512 pages.
+    let can_query = !crate::is_none_role();
     let present = |addr: u64| SysMem::virt_to_phys(addr).is_ok();
     for (pages, lazy) in [(1, false), (1, true), (PAGES, false), (PAGES, true)] {
         let (start, size) = map_guarded(pages, lazy).unwrap();
@@ -456,17 +457,27 @@ fn test_guarded_maps() {
         let (lower, upper) = (start, start + size - PAGE_SIZE_SMALL);
         let ends = [lower + PAGE_SIZE_SMALL, upper - PAGE_SIZE_SMALL];
         let interior = if pages == 1 { &ends[..1] } else { &ends[..] };
-        assert!(!present(lower));
-        assert!(!present(upper));
+        if can_query {
+            assert!(!present(lower));
+            assert!(!present(upper));
+        }
         for addr in interior {
-            assert_eq!(present(*addr), !lazy, "{pages} pages, lazy {lazy}");
+            if can_query {
+                assert_eq!(present(*addr), !lazy, "{pages} pages, lazy {lazy}");
+            }
             assert_eq!(unsafe { (*addr as *const u64).read_volatile() }, 0);
             touch(*addr);
             assert_eq!(unsafe { (*addr as *const u64).read_volatile() }, *addr);
-            assert!(present(*addr));
+            if can_query {
+                assert!(present(*addr));
+            } else {
+                assert_eq!(SysMem::virt_to_phys(*addr), Err(moto_rt::E_NOT_ALLOWED));
+            }
         }
-        assert!(!present(lower));
-        assert!(!present(upper));
+        if can_query {
+            assert!(!present(lower));
+            assert!(!present(upper));
+        }
         SysMem::free(start).unwrap();
     }
 
@@ -516,7 +527,7 @@ fn test_guarded_maps() {
     let (start, size) = map_guarded(4, false).unwrap();
     let interior = start + PAGE_SIZE_SMALL;
     touch(interior);
-    let phys = SysMem::virt_to_phys(interior).unwrap();
+    let phys = can_query.then(|| SysMem::virt_to_phys(interior).unwrap());
     let source = SysMem::alloc(PAGE_SIZE_SMALL, 6).unwrap();
     let url = |addr: u64| {
         format!(
@@ -529,9 +540,11 @@ fn test_guarded_maps() {
         SysObj::get(SysHandle::SELF, 0, &url(source)),
         Err(moto_rt::E_INVALID_ARGUMENT)
     );
-    assert!(!present(start));
-    assert!(!present(start + size - PAGE_SIZE_SMALL));
-    assert_eq!(SysMem::virt_to_phys(interior), Ok(phys));
+    if let Some(phys) = phys {
+        assert!(!present(start));
+        assert!(!present(start + size - PAGE_SIZE_SMALL));
+        assert_eq!(SysMem::virt_to_phys(interior), Ok(phys));
+    }
     assert_eq!(
         unsafe { (interior as *const u64).read_volatile() },
         interior

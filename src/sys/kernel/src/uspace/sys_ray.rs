@@ -304,6 +304,17 @@ pub(super) fn sys_ray_impl(thread: &super::process::Thread, args: &SyscallArgs) 
         }
 
         SysRay::OP_SYS_PANIC_NOTIFY => {
+            if args.version > 0 {
+                return ResultBuilder::version_too_high();
+            }
+            if args.flags != 0 || args.args != [0; 6] {
+                return ResultBuilder::invalid_argument();
+            }
+            if thread.capabilities() & (moto_sys::caps::CAP_SYS | moto_sys::caps::CAP_IO_MANAGER)
+                == 0
+            {
+                return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+            }
             super::serial_console::sys_panic_notify();
             ResultBuilder::ok()
         }

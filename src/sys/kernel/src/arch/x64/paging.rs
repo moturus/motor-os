@@ -261,36 +261,28 @@ impl PageTableImpl {
         let idx_l4 = PageTableImpl::idx_l4(virt_addr);
         let pte_l4 = self.table_l4.get(idx_l4);
 
-        if pte_l4.is_empty() || !pte_l4.is_present() {
+        if !pte_l4.is_present() {
             return None;
         }
 
         let table_l3 = HwPageTable::from_pte(pte_l4);
         let idx_l3 = PageTableImpl::idx_l3(virt_addr);
         let pte_l3 = table_l3.get(idx_l3);
-        if pte_l3.is_empty() || !pte_l4.is_present() {
+        if !pte_l3.is_present() {
             return None;
         }
         if pte_l3.is_huge_page() {
-            if pte_l3.is_present() {
-                return Some(pte_l3.get_addr() + (virt_addr & (PAGE_SIZE_LARGE - 1)));
-            } else {
-                return None;
-            }
+            return Some(pte_l3.get_addr() + (virt_addr & (PAGE_SIZE_LARGE - 1)));
         }
 
         let table_l2 = HwPageTable::from_pte(pte_l3);
         let idx_l2 = PageTableImpl::idx_l2(virt_addr);
         let pte_l2 = table_l2.get(idx_l2);
-        if pte_l2.is_empty() || !pte_l4.is_present() {
+        if !pte_l2.is_present() {
             return None;
         }
         if pte_l2.is_huge_page() {
-            if pte_l2.is_present() {
-                return Some(pte_l2.get_addr() + (virt_addr & (PAGE_SIZE_MID - 1)));
-            } else {
-                return None;
-            }
+            return Some(pte_l2.get_addr() + (virt_addr & (PAGE_SIZE_MID - 1)));
         }
 
         let table_l1 = HwPageTable::from_pte(pte_l2);
@@ -535,28 +527,28 @@ impl PageTableImpl {
         let idx_l4 = PageTableImpl::idx_l4(virt_addr);
         let pte_l4 = self.table_l4.get(idx_l4);
 
-        if pte_l4.is_empty() || !pte_l4.is_present() {
+        if !pte_l4.is_present() {
             return false;
         }
 
         let table_l3 = HwPageTable::from_pte(pte_l4);
         let idx_l3 = PageTableImpl::idx_l3(virt_addr);
         let pte_l3 = table_l3.get(idx_l3);
-        if pte_l3.is_empty() || !pte_l4.is_present() {
+        if !pte_l3.is_present() {
             return false;
         }
         if pte_l3.is_huge_page() {
-            return pte_l3.is_present();
+            return true;
         }
 
         let table_l2 = HwPageTable::from_pte(pte_l3);
         let idx_l2 = PageTableImpl::idx_l2(virt_addr);
         let pte_l2 = table_l2.get(idx_l2);
-        if pte_l2.is_empty() || !pte_l4.is_present() {
+        if !pte_l2.is_present() {
             return false;
         }
         if pte_l2.is_huge_page() {
-            return pte_l2.is_present();
+            return true;
         }
 
         let table_l1 = HwPageTable::from_pte(pte_l2);

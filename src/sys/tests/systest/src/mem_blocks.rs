@@ -73,7 +73,13 @@ fn placement(assert_budget: bool) {
     }
     for (idx, piece) in pieces.iter().enumerate() {
         piece.verify(0x5eed_0000 + idx as u64);
-        piece.blocks(&mut blocks);
+        if !crate::is_none_role() {
+            piece.blocks(&mut blocks);
+        }
+    }
+    if crate::is_none_role() {
+        assert!(!assert_budget);
+        return;
     }
     blocks.sort_unstable();
     blocks.dedup();
@@ -322,6 +328,9 @@ impl Drop for Handle {
 // Physical pages of a mapping, and how many of them sit in whole 2 MiB
 // runs that are physically contiguous and aligned: those can be huge.
 fn physical_runs(mapping: &Mapping) -> (Vec<u64>, u64) {
+    if crate::is_none_role() {
+        return (Vec::new(), 0);
+    }
     let mut phys = Vec::with_capacity(mapping.pages as usize);
     for page in 0..mapping.pages {
         phys.push(SysMem::virt_to_phys(mapping.addr + page * PAGE_SIZE_SMALL).unwrap());
@@ -375,7 +384,9 @@ fn sizes() -> u64 {
         mapping.fill(0xc0de + pages);
         mapping.verify(0xc0de + pages);
         let (phys, runs) = physical_runs(&mapping);
-        assert_eq!(phys.len() as u64, pages);
+        if !crate::is_none_role() {
+            assert_eq!(phys.len() as u64, pages);
+        }
         huge_runs += runs;
         let after = BlockMetrics::read();
         let events = (after.huge_mapped - before.huge_mapped)

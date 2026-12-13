@@ -503,15 +503,24 @@ fn sys_kill_impl(killer: &super::process::Thread, args: &SyscallArgs) -> Syscall
     if args.version > 0 {
         return ResultBuilder::version_too_high();
     }
+    if args.args[1..] != [0; 5] {
+        return ResultBuilder::invalid_argument();
+    }
     let target = SysHandle::from_u64(args.args[0]);
 
     if args.flags == SysCpu::F_KILL_PEER {
-        if (killer.capabilities() & moto_sys::caps::CAP_IO_MANAGER) == 0 {
+        let killer_caps = killer.capabilities();
+        if (killer_caps & moto_sys::caps::CAP_IO_MANAGER) == 0 {
             // This is used by sys-io.
             return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
         }
         if let Some(obj) = killer.owner().get_object(&target) {
             if let Some(victim) = super::shared::peer_owner(killer.owner().pid(), &obj.sys_object) {
+                if victim.capabilities() & moto_sys::caps::CAP_SYS != 0
+                    && killer_caps & moto_sys::caps::CAP_SYS == 0
+                {
+                    return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+                }
                 log::info!(
                     "{} killing remote {}",
                     killer.debug_name(),
@@ -525,40 +534,56 @@ fn sys_kill_impl(killer: &super::process::Thread, args: &SyscallArgs) -> Syscall
     }
 
     if args.flags == SysCpu::F_KILL_PID {
+        use moto_sys::caps::{ProcessRole, CAP_IO_MANAGER};
         let target_pid = args.args[0];
-        if let Some(target_stats) = crate::xray::stats::stats_from_pid(target_pid) {
-            use moto_sys::caps::ProcessRole;
-            if ProcessRole::from_caps(killer.capabilities()) == ProcessRole::None {
-                // Start at the parent: self is not a descendant.
-                let mut ancestor = target_stats.parent();
-                loop {
-                    let Some(parent) = ancestor else {
-                        return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
-                    };
-                    if parent.pid() == killer.owner().pid() {
-                        break;
-                    }
-                    ancestor = parent.parent();
-                }
-            }
-            if let Some(target) = target_stats.owner.upgrade() {
-                if target.capabilities() & moto_sys::caps::CAP_SYS != 0 {
-                    return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
-                } else {
-                    log::debug!(
-                        "process {} killed by {}",
-                        target.debug_name(),
-                        killer.owner().debug_name()
-                    );
-                    target.die();
-                    return ResultBuilder::ok();
-                }
-            } else {
-                return ResultBuilder::result(moto_rt::E_INVALID_ARGUMENT);
-            }
-        } else {
+        let Some(target_stats) = crate::xray::stats::stats_from_pid(target_pid) else {
             return ResultBuilder::result(moto_rt::E_INVALID_ARGUMENT);
+        };
+        let killer_proc = killer.owner();
+        let killer_kpid = killer_proc.kernel_pid();
+        let target_kpid = target_stats.kernel_pid();
+        if killer_kpid == target_kpid {
+            return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
         }
+        let mut ancestor = killer_proc.stats().parent();
+        while let Some(parent) = ancestor {
+            if parent.kernel_pid() == target_kpid {
+                return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+            }
+            ancestor = parent.parent();
+        }
+
+        let killer_role = ProcessRole::from_caps(killer.capabilities());
+        if killer_role == ProcessRole::None {
+            let mut ancestor = target_stats.parent();
+            loop {
+                let Some(parent) = ancestor else {
+                    return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+                };
+                if parent.kernel_pid() == killer_kpid {
+                    break;
+                }
+                ancestor = parent.parent();
+            }
+        }
+
+        let Some(target) = target_stats.owner.upgrade() else {
+            return ResultBuilder::result(moto_rt::E_INVALID_ARGUMENT);
+        };
+        let target_caps = target.capabilities();
+        if ProcessRole::from_caps(target_caps) > killer_role
+            || target.address_space().allocation_class() == crate::mm::AllocationClass::System
+            || target_caps & CAP_IO_MANAGER != 0
+        {
+            return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+        }
+        log::debug!(
+            "process {} killed by {}",
+            target.debug_name(),
+            killer_proc.debug_name()
+        );
+        target.die();
+        return ResultBuilder::ok();
     }
 
     if args.flags == SysCpu::F_KILL_CTRL_C {
@@ -570,6 +595,11 @@ fn sys_kill_impl(killer: &super::process::Thread, args: &SyscallArgs) -> Syscall
         ) else {
             return ResultBuilder::result(moto_rt::E_NOT_FOUND);
         };
+        if victim.capabilities() & moto_sys::caps::CAP_SYS != 0
+            && killer.capabilities() & moto_sys::caps::CAP_SYS == 0
+        {
+            return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+        }
         victim.exit(SysCpu::CTRL_C_EXIT_STATUS);
         return ResultBuilder::ok();
     }
@@ -579,30 +609,20 @@ fn sys_kill_impl(killer: &super::process::Thread, args: &SyscallArgs) -> Syscall
         return ResultBuilder::invalid_argument();
     }
 
-    let target = SysHandle::from_u64(args.args[0]);
     if target == SysHandle::KERNEL {
         if killer.capabilities() & moto_sys::caps::CAP_SHUTDOWN != 0 {
             log::info!("Shutting down via `{}`", killer.owner().debug_name());
             crate::arch::kernel_exit();
         }
-        // TODO: check for CAP_SHUTDOWN.
         return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
     }
 
-    if let Err(err) = killer.owner().kill(target) {
-        return ResultBuilder::result(err);
-    }
+    let target_obj = match killer.owner().kill(target) {
+        Ok(obj) => obj,
+        Err(err) => return ResultBuilder::result(err),
+    };
 
-    // Need to wait.
-    let target_obj = killer.owner().get_object(&target).unwrap();
-    target_obj.sys_object.add_waiting_thread(killer, target);
-    if target_obj.wake_count < target_obj.sys_object.wake_count() || target_obj.sys_object.done() {
-        // A prior wait may have consumed the exit wake of a completed process.
-        killer.add_waker(target)
-    }
-
-    killer.add_wait_objects(core::iter::once(target_obj));
-    let _ = killer.wait();
+    killer.wait_for_exit(target, target_obj.sys_object);
     ResultBuilder::ok()
 }
 
