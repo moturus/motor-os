@@ -42,6 +42,13 @@ pub fn verbose(level: u8, message: &str) {
     }
 }
 
+/// A decimal number of at most `max` as upstream curl reads one: digits and
+/// nothing else, not even a sign.
+pub(crate) fn parse_decimal(digits: &str, max: u64) -> Option<u64> {
+    let plain = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+    digits.parse().ok().filter(|number| plain && *number <= max)
+}
+
 pub fn help() -> &'static str {
     "Usage: curl [OPTIONS] --url <HTTP(S)-URL>
 

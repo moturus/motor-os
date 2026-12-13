@@ -219,7 +219,8 @@ fn options(url: String) -> Options {
         url,
         connect_timeout: Duration::from_secs(2),
         max_time: Some(Duration::from_secs(3)),
-        speed_time: Some(Duration::from_secs(2)),
+        speed_limit: 1,
+        speed_time: 2,
         ..Options::default()
     }
 }

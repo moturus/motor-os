@@ -4,6 +4,9 @@ use std::time::Duration;
 
 use crate::{CurlError, CurlResult, Scheme};
 
+/// Upstream's connect timeout, which `--connect-timeout 0` also stands for.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(300);
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Protocols {
     Http,
@@ -63,14 +66,15 @@ pub struct Options {
     pub silent: bool,
     pub show_error: bool,
     pub include: bool,
-    /// Name lookup, TCP and TLS of one connection. Upstream's default.
+    /// Name lookup, TCP and TLS of one connection.
     pub connect_timeout: Duration,
     /// The whole transfer, redirects included. Unbounded unless given, as in
     /// upstream curl.
     pub max_time: Option<Duration>,
-    /// `--speed-limit` and `--speed-time`; see [`Options::low_speed`].
-    pub speed_limit: Option<u64>,
-    pub speed_time: Option<Duration>,
+    /// `--speed-limit` in bytes per second and `--speed-time` in seconds,
+    /// zero when unset; see [`Options::low_speed`].
+    pub speed_limit: u64,
+    pub speed_time: u64,
     pub user_agent: String,
     /// Request headers as given, in order. Validated at parse time: token
     /// names, printable values, and never a header the transfer layer itself
@@ -96,10 +100,10 @@ impl Default for Options {
             silent: false,
             show_error: false,
             include: false,
-            connect_timeout: Duration::from_secs(300),
+            connect_timeout: CONNECT_TIMEOUT,
             max_time: None,
-            speed_limit: None,
-            speed_time: None,
+            speed_limit: 0,
+            speed_time: 0,
             user_agent: format!("curl/{}", crate::VERSION),
             headers: Vec::new(),
             suppressed: Vec::new(),
@@ -151,22 +155,27 @@ impl Options {
                 "--noproxy" => require_value(&mut arguments, "--noproxy", "*")?,
                 "--tls-max" => require_value(&mut arguments, "--tls-max", "1.3")?,
                 "--connect-timeout" => {
-                    options.connect_timeout =
-                        parse_duration(take_value(&mut arguments, "--connect-timeout")?)?;
+                    let value = take_value(&mut arguments, "--connect-timeout")?;
+                    options.connect_timeout = parse_seconds(&value)?.unwrap_or(CONNECT_TIMEOUT);
                 }
                 "--max-time" => {
-                    options.max_time =
-                        Some(parse_duration(take_value(&mut arguments, "--max-time")?)?);
+                    options.max_time = parse_seconds(&take_value(&mut arguments, "--max-time")?)?;
                 }
+                // Each of the two gives the other its default when that one
+                // is unset, in the order they come, as in upstream.
                 "--speed-limit" => {
-                    options.speed_limit = Some(parse_positive_u64(take_value(
-                        &mut arguments,
-                        "--speed-limit",
-                    )?)?);
+                    let value = take_value(&mut arguments, "--speed-limit")?;
+                    options.speed_limit = parse_count(&value)?;
+                    if options.speed_time == 0 {
+                        options.speed_time = 30;
+                    }
                 }
                 "--speed-time" => {
-                    options.speed_time =
-                        Some(parse_duration(take_value(&mut arguments, "--speed-time")?)?);
+                    let value = take_value(&mut arguments, "--speed-time")?;
+                    options.speed_time = parse_count(&value)?;
+                    if options.speed_limit == 0 {
+                        options.speed_limit = 1;
+                    }
                 }
                 "--user-agent" => {
                     options.user_agent = take_value(&mut arguments, "--user-agent")?;
@@ -241,13 +250,11 @@ impl Options {
     }
 
     /// The low-speed limit in bytes per second and its period. As in upstream
-    /// curl a slow transfer is not aborted unless one of the two options is
-    /// given, and that one defaults the other.
+    /// curl a slow transfer is aborted only when both are set; a zero given
+    /// for either turns the check off.
     pub fn low_speed(&self) -> Option<(u64, Duration)> {
-        (self.speed_limit.is_some() || self.speed_time.is_some()).then(|| {
-            let period = self.speed_time.unwrap_or(Duration::from_secs(30));
-            (self.speed_limit.unwrap_or(1), period)
-        })
+        (self.speed_limit != 0 && self.speed_time != 0)
+            .then(|| (self.speed_limit, Duration::from_secs(self.speed_time)))
     }
 
     /// Record one `--header` argument: `Name: value` sets, `Name:` (empty
@@ -356,17 +363,29 @@ fn require_value(
     Ok(())
 }
 
-fn parse_duration(value: String) -> CurlResult<Duration> {
-    Ok(Duration::from_secs(parse_positive_u64(value)?))
+/// `--max-time` and `--connect-timeout`, read as upstream reads them:
+/// seconds, with decimals down to the millisecond, and whatever follows the
+/// number is ignored. Zero is `None`.
+fn parse_seconds(value: &str) -> CurlResult<Option<Duration>> {
+    let invalid = || CurlError::usage(format!("expected a number of seconds, got `{value}`"));
+    let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+    let (whole, rest) = value.split_at(digits(value));
+    let seconds = crate::parse_decimal(whole, i64::MAX as u64 / 1000 - 1).ok_or_else(invalid)?;
+    let mut millis = 0;
+    if let Some(rest) = rest.strip_prefix('.') {
+        let decimals = &rest[..digits(rest)];
+        crate::parse_decimal(decimals, i64::MAX as u64).ok_or_else(invalid)?;
+        let thousandths = decimals.bytes().chain(*b"000").take(3);
+        millis = thousandths.fold(0, |sum, digit| sum * 10 + u64::from(digit - b'0'));
+    }
+    let total = Duration::from_millis(seconds * 1000 + millis);
+    Ok((!total.is_zero()).then_some(total))
 }
 
-fn parse_positive_u64(value: String) -> CurlResult<u64> {
-    match value.parse::<u64>() {
-        Ok(value) if value != 0 => Ok(value),
-        _ => Err(CurlError::usage(format!(
-            "expected a positive integer, got `{value}`"
-        ))),
-    }
+/// `--speed-limit` and `--speed-time`: a whole number, which may be zero.
+fn parse_count(value: &str) -> CurlResult<u64> {
+    crate::parse_decimal(value, i64::MAX as u64)
+        .ok_or_else(|| CurlError::usage(format!("expected a whole number, got `{value}`")))
 }
 
 fn reject_header_bytes(value: &str, option: &str) -> CurlResult<()> {
@@ -640,47 +659,82 @@ mod tests {
         assert!(Options::parse(["-vv", "-vv", "https://example.test"]).is_err());
     }
 
-    /// Upstream's defaults: 300 seconds to connect, and no low-speed limit
-    /// unless one of its two options is given.
-    #[test]
-    fn connect_and_low_speed_limits_default_as_upstream() {
-        let parse = |arguments: &[&str]| {
-            let arguments = arguments.iter().copied().chain(["https://example.test"]);
-            let Action::Transfer(options) = Options::parse(arguments).unwrap() else {
-                panic!("expected a transfer");
-            };
-            options
-        };
-        let seconds = Duration::from_secs;
-        assert_eq!(parse(&[]).connect_timeout, seconds(300));
-        assert_eq!(
-            parse(&["--connect-timeout", "7"]).connect_timeout,
-            seconds(7)
-        );
-        assert_eq!(parse(&[]).low_speed(), None);
-        assert_eq!(
-            parse(&["--speed-limit", "100"]).low_speed(),
-            Some((100, seconds(30)))
-        );
-        assert_eq!(
-            parse(&["--speed-time", "7"]).low_speed(),
-            Some((1, seconds(7)))
-        );
-        assert_eq!(
-            parse(&["--speed-limit", "100", "--speed-time", "7"]).low_speed(),
-            Some((100, seconds(7)))
-        );
+    fn parse(arguments: &[&str]) -> CurlResult<Options> {
+        let arguments = arguments.iter().copied().chain(["https://example.test"]);
+        match Options::parse(arguments)? {
+            Action::Transfer(options) => Ok(options),
+            _ => panic!("expected a transfer"),
+        }
     }
 
+    /// Upstream's defaults: 300 seconds to connect, and no low-speed limit
+    /// unless both of its values are set. Either option gives the other its
+    /// default when that one is unset, so the order matters with a zero.
     #[test]
-    fn the_transfer_is_unbounded_unless_max_time_is_given() {
+    fn connect_and_low_speed_limits_default_as_upstream() {
+        let seconds = Duration::from_secs;
+        assert_eq!(parse(&[]).unwrap().connect_timeout, seconds(300));
+        for (value, timeout) in [("7", 7), ("0", 300), ("0.0009", 300)] {
+            let options = parse(&["--connect-timeout", value]).unwrap();
+            assert_eq!(options.connect_timeout, seconds(timeout), "{value}");
+        }
+        for (arguments, low_speed) in [
+            (&[][..], None),
+            (&["--speed-limit", "100"], Some((100, 30))),
+            (&["--speed-time", "7"], Some((1, 7))),
+            (
+                &["--speed-limit", "100", "--speed-time", "7"],
+                Some((100, 7)),
+            ),
+            (
+                &["--speed-time", "007", "--speed-limit", "100"],
+                Some((100, 7)),
+            ),
+            (&["--speed-limit", "0"], None),
+            (&["--speed-time", "0"], None),
+            (&["--speed-limit", "5", "--speed-time", "0"], None),
+            (&["--speed-time", "0", "--speed-limit", "5"], Some((5, 30))),
+            (&["--speed-limit", "0", "--speed-time", "9"], Some((1, 9))),
+            (&["--speed-time", "9", "--speed-limit", "0"], None),
+        ] {
+            assert_eq!(
+                parse(arguments).unwrap().low_speed(),
+                low_speed.map(|(limit, period)| (limit, seconds(period))),
+                "{arguments:?}"
+            );
+        }
+    }
+
+    /// The milliseconds are what upstream curl 8.18 makes of each value.
+    #[test]
+    fn timeouts_take_decimals_and_zero_means_none() {
         assert_eq!(Options::default().max_time, None);
-        let Action::Transfer(options) =
-            Options::parse(["--max-time", "300", "https://example.test"]).unwrap()
-        else {
-            panic!("expected a transfer");
-        };
-        assert_eq!(options.max_time, Some(Duration::from_secs(300)));
+        for (value, millis) in [
+            ("300", Some(300_000)),
+            ("1.5", Some(1500)),
+            ("0.25", Some(250)),
+            ("00012", Some(12_000)),
+            ("1.0019", Some(1001)),
+            ("2.000000000000000000000000000009", Some(2000)),
+            ("0.001", Some(1)),
+            // What follows the number is ignored.
+            ("5x", Some(5000)),
+            ("1.5s", Some(1500)),
+            ("1.5.5", Some(1500)),
+            ("1 ", Some(1000)),
+            ("1e3", Some(1000)),
+            ("0x10", None),
+            ("0", None),
+            ("0.0009", None),
+            ("9223372036854774", Some(9_223_372_036_854_774_000)),
+        ] {
+            let options = parse(&["--max-time", value]).unwrap();
+            assert_eq!(
+                options.max_time,
+                millis.map(Duration::from_millis),
+                "{value}"
+            );
+        }
     }
 
     #[test]
@@ -712,12 +766,47 @@ mod tests {
     fn rejects_missing_and_invalid_values() {
         for arguments in [
             vec!["--url"],
-            vec!["--max-time", "0", "https://example.test"],
             vec!["--speed-time", "seconds", "https://example.test"],
             vec!["--user-agent", "bad\nvalue", "https://example.test"],
         ] {
             let error = Options::parse(arguments).unwrap_err();
             assert_eq!(error.code(), CurlError::USAGE);
         }
+        // Upstream refuses each of these as well.
+        for value in [
+            "",
+            ".5",
+            "1.",
+            "-1",
+            "+1",
+            " 1",
+            "x",
+            "9223372036854775",
+            "1.99999999999999999999",
+        ] {
+            for option in ["--max-time", "--connect-timeout"] {
+                let error = parse(&[option, value]).unwrap_err();
+                assert_eq!(error.code(), CurlError::USAGE, "{option} {value}");
+            }
+        }
+        for value in [
+            "",
+            "1.5",
+            "5x",
+            "-1",
+            "+1",
+            " 1",
+            "1 ",
+            "1k",
+            "0x10",
+            "9223372036854775808",
+        ] {
+            for option in ["--speed-time", "--speed-limit"] {
+                let error = parse(&[option, value]).unwrap_err();
+                assert_eq!(error.code(), CurlError::USAGE, "{option} {value}");
+            }
+        }
+        let options = parse(&["--speed-limit", "9223372036854775807"]).unwrap();
+        assert_eq!(options.speed_limit, i64::MAX as u64);
     }
 }

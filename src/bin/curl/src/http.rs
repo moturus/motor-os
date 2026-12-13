@@ -1,4 +1,5 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use std::cell::Cell;
+use std::io::{self, BufRead, BufReader, Read, Write};
 
 use crate::{CurlError, CurlResult, HttpUrl, Options};
 
@@ -32,15 +33,18 @@ pub fn write_request(
     options: &Options,
     body: Option<&[u8]>,
 ) -> CurlResult<()> {
-    write_request_for_origin(stream, url, options, body, true)
+    write_request_for_origin(stream, url, options, body, true, &Cell::new(0))
 }
 
+/// `transferred` counts the body bytes as they leave: with those received,
+/// they are what the low-speed limit is measured on.
 pub(crate) fn write_request_for_origin(
     stream: &mut impl Write,
     url: &HttpUrl,
     options: &Options,
     body: Option<&[u8]>,
     same_origin: bool,
+    transferred: &Cell<u64>,
 ) -> CurlResult<()> {
     let method = if body.is_some() { "POST" } else { "GET" };
     let mut head = format!(
@@ -106,8 +110,16 @@ pub(crate) fn write_request_for_origin(
     head.push_str("\r\n");
     let send = |error| CurlError::from_io(error, CurlError::SEND, "failed sending HTTP request");
     stream.write_all(head.as_bytes()).map_err(send)?;
-    if let Some(body) = body {
-        stream.write_all(body).map_err(send)?;
+    let mut body = body.unwrap_or_default();
+    while !body.is_empty() {
+        let count = match stream.write(body) {
+            Ok(0) => return Err(send(io::ErrorKind::WriteZero.into())),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(send(error)),
+        };
+        transferred.set(transferred.get() + count as u64);
+        body = &body[count..];
     }
     Ok(())
 }
@@ -123,18 +135,20 @@ pub fn receive_response(
     include: bool,
     output: &mut impl Write,
 ) -> CurlResult<Response> {
-    match receive_hop(stream, url, include, false, output)? {
+    match receive_hop(stream, url, include, false, output, &Cell::new(0))? {
         HopResponse::Final(response) => Ok(response),
         HopResponse::Redirect { .. } => unreachable!("redirect following is disabled"),
     }
 }
 
+/// `transferred` counts the body bytes received, as it does those sent.
 pub(crate) fn receive_hop(
     stream: &mut impl Read,
     url: &HttpUrl,
     include: bool,
     follow_redirects: bool,
     output: &mut impl Write,
+    transferred: &Cell<u64>,
 ) -> CurlResult<HopResponse> {
     let mut reader = BufReader::new(stream);
     let head = loop {
@@ -172,11 +186,11 @@ pub(crate) fn receive_hop(
     {
         0
     } else if head.chunked {
-        copy_chunked(&mut reader, output)?
+        copy_chunked(&mut reader, output, transferred)?
     } else if let Some(length) = head.content_length {
-        copy_exact(&mut reader, output, length)?
+        copy_exact(&mut reader, output, length, transferred)?
     } else {
-        copy_to_end(&mut reader, output)?
+        copy_to_end(&mut reader, output, transferred)?
     };
     let redirect_url = head
         .location
@@ -381,6 +395,7 @@ fn copy_exact(
     reader: &mut impl Read,
     output: &mut impl Write,
     mut remaining: u64,
+    transferred: &Cell<u64>,
 ) -> CurlResult<u64> {
     let total = remaining;
     let mut buffer = [0; 16 * 1024];
@@ -393,12 +408,17 @@ fn copy_exact(
             return Err(receive_error("response body ended before Content-Length"));
         }
         write_body(output, &buffer[..count])?;
+        transferred.set(transferred.get() + count as u64);
         remaining -= count as u64;
     }
     Ok(total)
 }
 
-fn copy_to_end(reader: &mut impl Read, output: &mut impl Write) -> CurlResult<u64> {
+fn copy_to_end(
+    reader: &mut impl Read,
+    output: &mut impl Write,
+    transferred: &Cell<u64>,
+) -> CurlResult<u64> {
     let mut total = 0_u64;
     let mut buffer = [0; 16 * 1024];
     loop {
@@ -409,13 +429,18 @@ fn copy_to_end(reader: &mut impl Read, output: &mut impl Write) -> CurlResult<u6
             return Ok(total);
         }
         write_body(output, &buffer[..count])?;
+        transferred.set(transferred.get() + count as u64);
         total = total
             .checked_add(count as u64)
             .ok_or_else(|| receive_error("response body is too large"))?;
     }
 }
 
-fn copy_chunked(reader: &mut impl BufRead, output: &mut impl Write) -> CurlResult<u64> {
+fn copy_chunked(
+    reader: &mut impl BufRead,
+    output: &mut impl Write,
+    transferred: &Cell<u64>,
+) -> CurlResult<u64> {
     let mut total = 0_u64;
     loop {
         let mut consumed = 0;
@@ -431,7 +456,7 @@ fn copy_chunked(reader: &mut impl BufRead, output: &mut impl Write) -> CurlResul
             read_trailers(reader)?;
             return Ok(total);
         }
-        copy_exact(reader, output, size)?;
+        copy_exact(reader, output, size, transferred)?;
         let mut ending = [0; 2];
         reader.read_exact(&mut ending).map_err(|error| {
             CurlError::from_io(error, CurlError::RECEIVE, "failed reading chunk ending")
@@ -594,7 +619,15 @@ mod tests {
                 "HTTP/1.1 {status} Redirect\r\nLocation: /next\r\nTransfer-Encoding: chunked\r\n\r\n"
             );
             let mut output = Vec::new();
-            let hop = receive_hop(&mut head.as_bytes(), &url, true, true, &mut output).unwrap();
+            let hop = receive_hop(
+                &mut head.as_bytes(),
+                &url,
+                true,
+                true,
+                &mut output,
+                &Cell::new(0),
+            )
+            .unwrap();
             assert_eq!(output, head.as_bytes());
             assert_eq!(
                 hop,
@@ -616,7 +649,15 @@ mod tests {
         ] {
             let wire = format!("HTTP/1.1 {status} Test\r\n{location}Content-Length: 4\r\n\r\nbody");
             let mut output = Vec::new();
-            let hop = receive_hop(&mut wire.as_bytes(), &url, false, true, &mut output).unwrap();
+            let hop = receive_hop(
+                &mut wire.as_bytes(),
+                &url,
+                false,
+                true,
+                &mut output,
+                &Cell::new(0),
+            )
+            .unwrap();
             let HopResponse::Final(response) = hop else {
                 panic!("unexpected redirect for {wire:?}");
             };
@@ -642,7 +683,8 @@ mod tests {
             response.redirect_url,
             b"https://example.test/lat%E9%20x?%7F"
         );
-        let hop = receive_hop(&mut &wire[..], &url, false, true, &mut output).unwrap();
+        let unused = Cell::new(0);
+        let hop = receive_hop(&mut &wire[..], &url, false, true, &mut output, &unused).unwrap();
         let HopResponse::Redirect { location, .. } = hop else {
             panic!("expected a redirect");
         };
@@ -662,7 +704,9 @@ mod tests {
         let request = |url: &str, options: &Options, same_origin| {
             let url = HttpUrl::parse(url).unwrap();
             let mut request = Vec::new();
-            write_request_for_origin(&mut request, &url, options, None, same_origin).unwrap();
+            let unused = Cell::new(0);
+            write_request_for_origin(&mut request, &url, options, None, same_origin, &unused)
+                .unwrap();
             String::from_utf8(request).unwrap()
         };
         let plain = Options::default();

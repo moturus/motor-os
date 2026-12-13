@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod common;
 
@@ -359,4 +359,146 @@ fn binary_reports_header_bytes_as_the_server_sent_them() {
     server.join().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"http://other.test/p q\xe9|text/\xff");
+}
+
+/// A URL without a scheme is taken for HTTP, and a host of numbers for an
+/// IPv4 address, as upstream curl takes them.
+#[test]
+fn requests_a_url_without_a_scheme_from_a_numeric_host() {
+    let (url, server) = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    let given = url.replace("http://127.0.0.1", "0x7f.1");
+    let mut body = Vec::new();
+    let info = curl::transfer(&options(given), None, &mut body).unwrap();
+    let request = String::from_utf8(server.join().unwrap()).unwrap();
+    assert_eq!(body, b"ok");
+    assert_eq!(info.url_effective, url);
+    let host = url.split('/').nth(2).unwrap();
+    assert!(
+        request.contains(&format!("\r\nHost: {host}\r\n")),
+        "{request}"
+    );
+}
+
+/// Answer one request piece by piece, each after its pause, then hold the
+/// connection until the client lets go of it.
+fn serve_slowly(pieces: Vec<(Duration, &'static [u8])>) -> (SocketAddr, Server<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::spawn(listener, move |listener| {
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_http_request(&mut stream);
+        for (pause, piece) in pieces {
+            std::thread::sleep(pause);
+            stream.write_all(piece).unwrap();
+        }
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let _ = stream.read(&mut [0]);
+        request
+    });
+    (addr, server)
+}
+
+/// A response that comes slowly, but within the limits, is received whole:
+/// the waits in between must not end the transfer.
+#[test]
+fn receives_a_slow_response_within_the_limits() {
+    let pause = Duration::from_millis(300);
+    let (addr, server) = serve_slowly(vec![
+        (pause, b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01234"),
+        (pause, b"56789"),
+    ]);
+    let options = Options {
+        speed_limit: 1,
+        speed_time: 5,
+        ..options(format!("http://{addr}/"))
+    };
+    let started = Instant::now();
+    let mut body = Vec::new();
+    let info = curl::transfer(&options, None, &mut body).unwrap();
+    assert!(started.elapsed() >= 2 * pause);
+    server.join().unwrap();
+    assert_eq!(body, b"0123456789");
+    assert_eq!(info.size_download, 10);
+}
+
+/// Both of the first two seconds exceed ten bytes per second. Deferring
+/// the first sample until 1.6 s would count only eight bytes per second.
+#[test]
+fn partial_reads_keep_the_low_speed_samples_on_schedule() {
+    let millis = Duration::from_millis;
+    let (addr, server) = serve_slowly(vec![
+        (
+            millis(600),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 37\r\n\r\nabcdefghijklm",
+        ),
+        (millis(1280), b"nopqrstuvwxyz012345678"),
+        (millis(360), b"9"),
+        (millis(260), b"!"),
+    ]);
+    let options = Options {
+        speed_limit: 10,
+        speed_time: 2,
+        ..options(format!("http://{addr}/"))
+    };
+    let mut body = Vec::new();
+    let result = curl::transfer(&options, None, &mut body);
+    server.join().unwrap();
+    assert_eq!(result.unwrap().size_download, 37);
+    assert_eq!(body, b"abcdefghijklmnopqrstuvwxyz0123456789!");
+}
+
+/// Upstream measures the speed over the last five seconds. Ten bytes that
+/// came at once make six a second or more for one second and less after
+/// it, so a limit of six for one second ends the transfer after three:
+/// upstream curl 8.18 takes 3.01 seconds here.
+#[test]
+fn ends_a_stalled_transfer_when_its_last_seconds_were_too_slow() {
+    let (addr, server) = serve_slowly(vec![(
+        Duration::ZERO,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789",
+    )]);
+    let options = Options {
+        speed_limit: 6,
+        speed_time: 1,
+        max_time: Some(Duration::from_secs(30)),
+        ..options(format!("http://{addr}/"))
+    };
+    let started = Instant::now();
+    let mut body = Vec::new();
+    let error = curl::transfer(&options, None, &mut body).unwrap_err();
+    let elapsed = started.elapsed();
+    server.join().unwrap();
+    assert_eq!(error.code(), CurlError::TIMEOUT);
+    assert!(error.message().contains("low-speed limit"), "{error}");
+    assert_eq!(body, b"0123456789");
+    // Not after the single second that a count from the stall would take.
+    assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
+}
+
+/// `--max-time` takes decimals, and a zero stands for no limit there and
+/// for the default in `--connect-timeout`, as in upstream curl.
+#[test]
+fn binary_takes_decimal_and_zero_timeouts() {
+    for (arguments, at_least) in [
+        (&["--max-time", "0.4"][..], Duration::from_millis(400)),
+        (
+            &["--max-time", "0", "--speed-time", "1"],
+            Duration::from_secs(1),
+        ),
+    ] {
+        let (addr, server) = serve_slowly(Vec::new());
+        let started = Instant::now();
+        let output = Command::new(env!("CARGO_BIN_EXE_curl"))
+            .args(["--proto", "=http", "--connect-timeout", "0"])
+            .args(arguments)
+            .arg(format!("http://{addr}/"))
+            .output()
+            .unwrap();
+        assert!(started.elapsed() >= at_least, "{arguments:?}");
+        server.join().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(28), "{arguments:?}: {stderr}");
+    }
 }
