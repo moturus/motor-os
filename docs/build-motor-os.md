@@ -16,7 +16,8 @@ toolchain that was installed last. A release is named by its version, such as
 patches. Its compilers use Rust's `dev` channel, so rustc and Cargo report
 `1.99.1-dev`, followed by the release name.
 
-For a short quick start using a prebuilt toolchain from GitHub, see
+To boot a prebuilt VM image directly, see [quick-start.md](quick-start.md); for
+a short build guide using a prebuilt toolchain from GitHub, see
 [build.md](build.md).
 
 ## Installing a prebuilt toolchain and building
@@ -474,7 +475,8 @@ The SSH tests drive Motor OS with the host's OpenSSH client, and
 
 ## Related documentation
 
-- [build.md](build.md) — short quick start with a prebuilt toolchain
+- [quick-start.md](quick-start.md) — boot a prebuilt standard image in QEMU
+- [build.md](build.md) — short build guide with a prebuilt toolchain
 - [toolchain.md](toolchain.md) — installing, selecting, and changing the toolchain
 - [build-llvm.md](build-llvm.md) and [build-rustc.md](build-rustc.md) — C/C++
   and Rust toolchains on Linux and on Motor OS

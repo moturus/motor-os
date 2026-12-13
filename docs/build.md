@@ -5,7 +5,8 @@ using a prebuilt toolchain from
 [motor-os-toolchain releases](https://github.com/moturus/motor-os-toolchain/releases).
 For full details—building the toolchain from source, build stages, directories,
 `make` targets, WebAssembly tools, and testing—see
-[build-motor-os.md](build-motor-os.md).
+[build-motor-os.md](build-motor-os.md). To boot a prebuilt Motor OS image
+without building from source, see [quick-start.md](quick-start.md).
 
 ## 1. Prerequisites
 

@@ -52,9 +52,11 @@ VM actually needs:
 
 ## Try it & explore
 
-Build and boot a Motor OS VM on x86-64 Linux in minutes using a prebuilt toolchain:
+Boot a prebuilt Motor OS VM on x86-64 Linux in under a minute, or build from source:
 
-* **[Quick start: download toolchain & build](docs/build.md)** — shortest path to a running VM
+* **[Quick start: download & run in QEMU](docs/quick-start.md)** — shortest path to a running VM
+  (with optional in-VM toolchain installation)
+* **[Build from source](docs/build.md)** — download the Linux cross toolchain and build images
 * **[Full build & test guide](docs/build-motor-os.md)** — from-source toolchain, build layout,
   Wasm tools, test suites
 * **[Toolchain](docs/toolchain.md)** · **[VM scripts & tools](docs/tools.md)** ·

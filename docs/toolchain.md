@@ -5,8 +5,9 @@ this repository, by
 [motor-os-toolchain](https://github.com/moturus/motor-os-toolchain), whose
 README describes how it is built, packaged, and changed. The current release,
 `x86_64-unknown-motor-1.99.1-7`, is based on Rust 1.99.1 and comes as two
-archives. This document describes how this repository uses them. The quick
-start is in [build.md](build.md), the build of the images in
+archives. This document describes how this repository uses them. The
+prebuilt-image quick start is in [quick-start.md](quick-start.md), the short
+build guide in [build.md](build.md), and the full build of the images in
 [build-motor-os.md](build-motor-os.md).
 
 ## 1. The pieces
