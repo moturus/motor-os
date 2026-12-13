@@ -149,17 +149,10 @@ fn try_attach(
     if debugger.kernel_pid() == debuggee_kpid {
         return Err(moto_rt::E_NOT_ALLOWED.into());
     }
-    let mut stats = debugger.stats().parent();
-    while let Some(parent) = stats {
-        if parent.kernel_pid() == debuggee_kpid {
-            #[cfg(debug_assertions)]
-            log::info!(
-                "sys_dbg_attach: not allowed: parent: {}, target: {pid}",
-                parent.pid().as_u64()
-            );
-            return Err(moto_rt::E_NOT_ALLOWED.into());
-        }
-        stats = parent.parent();
+    if debugger.stats().has_ancestor(debuggee_kpid) {
+        #[cfg(debug_assertions)]
+        log::info!("sys_dbg_attach: not allowed: target {pid} is an ancestor");
+        return Err(moto_rt::E_NOT_ALLOWED.into());
     }
 
     let target_caps = debuggee.capabilities();

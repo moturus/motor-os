@@ -534,7 +534,7 @@ fn sys_kill_impl(killer: &super::process::Thread, args: &SyscallArgs) -> Syscall
     }
 
     if args.flags == SysCpu::F_KILL_PID {
-        use moto_sys::caps::{ProcessRole, CAP_IO_MANAGER};
+        use moto_sys::caps::ProcessRole;
         let target_pid = args.args[0];
         let Some(target_stats) = crate::xray::stats::stats_from_pid(target_pid) else {
             return ResultBuilder::result(moto_rt::E_INVALID_ARGUMENT);
@@ -542,29 +542,13 @@ fn sys_kill_impl(killer: &super::process::Thread, args: &SyscallArgs) -> Syscall
         let killer_proc = killer.owner();
         let killer_kpid = killer_proc.kernel_pid();
         let target_kpid = target_stats.kernel_pid();
-        if killer_kpid == target_kpid {
-            return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
-        }
-        let mut ancestor = killer_proc.stats().parent();
-        while let Some(parent) = ancestor {
-            if parent.kernel_pid() == target_kpid {
-                return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
-            }
-            ancestor = parent.parent();
-        }
-
         let killer_role = ProcessRole::from_caps(killer.capabilities());
-        if killer_role == ProcessRole::None {
-            let mut ancestor = target_stats.parent();
-            loop {
-                let Some(parent) = ancestor else {
-                    return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
-                };
-                if parent.kernel_pid() == killer_kpid {
-                    break;
-                }
-                ancestor = parent.parent();
-            }
+        // Never oneself or an ancestor; a None-role caller only a descendant.
+        if killer_kpid == target_kpid
+            || killer_proc.stats().has_ancestor(target_kpid)
+            || (killer_role == ProcessRole::None && !target_stats.has_ancestor(killer_kpid))
+        {
+            return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
         }
 
         let Some(target) = target_stats.owner.upgrade() else {

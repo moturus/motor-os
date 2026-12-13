@@ -2618,7 +2618,6 @@ read_udp_socket_count() {
 
 cross_network_checks() (
   fail() { cross_fail "$@"; }
-  SSH=(ssh "${SSH_OPTIONS[@]}" motor@192.168.4.2)
   RNETBENCH_SSH_PID=
   cleanup_network_peers() {
     local status=$?

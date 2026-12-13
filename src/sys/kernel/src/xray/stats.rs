@@ -599,6 +599,8 @@ impl KProcessStats {
 
         match self_.parent.as_ref() {
             Some(parent) => {
+                // has_ancestor() relies on this order.
+                assert!(parent.kernel_pid < self_.kernel_pid);
                 parent.insert_child(&self_, false);
                 parent.total_children.fetch_add(1, Ordering::Relaxed);
                 parent.active_children.fetch_add(1, Ordering::Relaxed);
@@ -740,6 +742,20 @@ impl KProcessStats {
 
     pub fn parent(&self) -> Option<Arc<KProcessStats>> {
         self.parent.clone()
+    }
+
+    /// Whether `kernel_pid` names a strict ancestor. Each node pins its
+    /// parent, so the chain is walked by reference; kernel PIDs grow from
+    /// parent to child, so the walk ends at the first one not above it.
+    pub fn has_ancestor(&self, kernel_pid: u64) -> bool {
+        let mut ancestor = self.parent.as_deref();
+        while let Some(stats) = ancestor {
+            if stats.kernel_pid <= kernel_pid {
+                return stats.kernel_pid == kernel_pid;
+            }
+            ancestor = stats.parent.as_deref();
+        }
+        false
     }
 
     pub fn is_detached(&self) -> bool {
