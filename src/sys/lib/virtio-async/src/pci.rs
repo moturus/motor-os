@@ -250,7 +250,7 @@ impl PciBar {
     /// # Safety
     /// `virt_addr..virt_addr + addr_size` must remain mapped, aligned, and
     /// readable/writable until this BAR and every pointer to it are dropped.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(feature = "test-support", debug_assertions))]
     pub(crate) unsafe fn from_test_mapping(virt_addr: u64, addr_size: u64) -> Self {
         assert!(virt_addr.is_multiple_of(8));
         assert!(addr_size >= 2);

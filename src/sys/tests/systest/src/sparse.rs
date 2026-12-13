@@ -444,29 +444,22 @@ pub fn run_exit_child() -> ! {
 }
 
 /// `F_GUARDED`, eager or lazy: the segment is the request plus one page at
-/// each end, exactly; the guards have no translation, the interior works as
-/// usual, and a touch on a guard kills the toucher. Guards come only with
-/// a plain heap request.
+/// each end, exactly; the interior works as usual, and a touch on a guard
+/// kills the toucher. Guards come only with a plain heap request. sys-io's
+/// self-tests check the translations, which this process may not read.
 fn test_guarded_maps() {
     const PAGES: u64 = 257; // A plain heap would round this to 512 pages.
-    let present = |addr: u64| SysMem::virt_to_phys(addr).is_ok();
     for (pages, lazy) in [(1, false), (1, true), (PAGES, false), (PAGES, true)] {
         let (start, size) = map_guarded(pages, lazy).unwrap();
         assert_eq!(size, (pages + 2) * PAGE_SIZE_SMALL);
         let (lower, upper) = (start, start + size - PAGE_SIZE_SMALL);
         let ends = [lower + PAGE_SIZE_SMALL, upper - PAGE_SIZE_SMALL];
         let interior = if pages == 1 { &ends[..1] } else { &ends[..] };
-        assert!(!present(lower));
-        assert!(!present(upper));
         for addr in interior {
-            assert_eq!(present(*addr), !lazy, "{pages} pages, lazy {lazy}");
             assert_eq!(unsafe { (*addr as *const u64).read_volatile() }, 0);
             touch(*addr);
             assert_eq!(unsafe { (*addr as *const u64).read_volatile() }, *addr);
-            assert!(present(*addr));
         }
-        assert!(!present(lower));
-        assert!(!present(upper));
         SysMem::free(start).unwrap();
     }
 
@@ -511,12 +504,10 @@ fn test_guarded_maps() {
     }
 
     // IPC maps a client's pages into the listener's existing segment, so a
-    // guarded listener buffer is refused, and keeps its guards, its bytes
-    // and its translation.
-    let (start, size) = map_guarded(4, false).unwrap();
+    // guarded listener buffer is refused, and keeps its bytes.
+    let (start, _) = map_guarded(4, false).unwrap();
     let interior = start + PAGE_SIZE_SMALL;
     touch(interior);
-    let phys = SysMem::virt_to_phys(interior).unwrap();
     let source = SysMem::alloc(PAGE_SIZE_SMALL, 6).unwrap();
     let url = |addr: u64| {
         format!(
@@ -529,9 +520,6 @@ fn test_guarded_maps() {
         SysObj::get(SysHandle::SELF, 0, &url(source)),
         Err(moto_rt::E_INVALID_ARGUMENT)
     );
-    assert!(!present(start));
-    assert!(!present(start + size - PAGE_SIZE_SMALL));
-    assert_eq!(SysMem::virt_to_phys(interior), Ok(phys));
     assert_eq!(
         unsafe { (interior as *const u64).read_volatile() },
         interior

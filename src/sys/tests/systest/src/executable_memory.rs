@@ -16,9 +16,10 @@ pub fn run_child(mode: &str) {
     .unwrap();
     assert_ne!(executable, writable);
     assert_eq!(
-        SysMem::virt_to_phys(executable).unwrap(),
-        SysMem::virt_to_phys(writable).unwrap()
+        SysMem::virt_to_phys(executable),
+        Err(moto_rt::E_NOT_ALLOWED)
     );
+    assert_eq!(SysMem::virt_to_phys(writable), Err(moto_rt::E_NOT_ALLOWED));
     unsafe {
         for (offset, byte) in CODE.iter().enumerate() {
             (writable as *mut u8).add(offset).write_volatile(*byte);
@@ -34,15 +35,12 @@ pub fn run_child(mode: &str) {
         "execute" => {
             // Drop the writable alias before entering the generated code.
             SysMem::free(writable).unwrap();
-            assert_eq!(
-                SysMem::virt_to_phys(writable),
-                Err(moto_rt::E_INVALID_ARGUMENT)
-            );
+            assert_eq!(SysMem::virt_to_phys(writable), Err(moto_rt::E_NOT_ALLOWED));
             assert_eq!(execute(executable), 42);
             SysMem::free(executable).unwrap();
             assert_eq!(
                 SysMem::virt_to_phys(executable),
-                Err(moto_rt::E_INVALID_ARGUMENT)
+                Err(moto_rt::E_NOT_ALLOWED)
             );
         }
         "write-rx" => unsafe {

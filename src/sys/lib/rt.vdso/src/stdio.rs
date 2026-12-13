@@ -444,18 +444,16 @@ impl PosixFile for SelfStdio {
 /// stream has been created and one completion group can cover them all.
 struct InheritedRelayTask {
     from: StdioKind,
-    to: moto_sdk::ipc::stdio_pipe::RawPipeData,
+    to: StdioPipe,
     terminal: bool,
     ctrl_c_process: Option<moto_sys::syscalls::RaiiHandle>,
 }
 
 fn prepare_inherited_relay(
     from: moto_rt::RtFd,
-    to: *const u8,
+    to: moto_sdk::ipc::stdio_pipe::RawPipeData,
     remote_process: SysHandle,
 ) -> Result<InheritedRelayTask, ErrorCode> {
-    use moto_sdk::ipc::stdio_pipe::RawPipeData;
-
     let from = match from {
         moto_rt::FD_STDIN => StdioKind::Stdin,
         moto_rt::FD_STDOUT => StdioKind::Stdout,
@@ -464,8 +462,13 @@ fn prepare_inherited_relay(
         _ => panic!("bad stdio FD: {from}"),
     };
 
-    let to: RawPipeData =
-        unsafe { (to as usize as *const RawPipeData).as_ref().unwrap() }.unsafe_copy();
+    // Own the local end before dup or a later stream can fail. The
+    // unstarted child's exit releases the other end.
+    let to = if from.is_reader() {
+        unsafe { StdioPipe::new_writer(to) }
+    } else {
+        unsafe { StdioPipe::new_reader(to) }
+    };
     let terminal = posix::get_file(from.fd()).is_some_and(|file| file.is_terminal());
     let ctrl_c_process = if from.is_reader() && terminal {
         Some(moto_sys::syscalls::RaiiHandle::from(moto_sys::SysObj::dup(
@@ -500,10 +503,8 @@ impl InheritedRelayTask {
             if self.from.is_reader() {
                 relay_in(stdio, self.to, self.ctrl_c_process).await;
             } else {
-                // Safety: the pair was made for this process; see make_pair().
-                let dest = unsafe { StdioPipe::new_reader(self.to) };
-                if let Some((stderr, stderr_to)) = stderr {
-                    let stderr_pipe = unsafe { StdioPipe::new_reader(stderr_to) };
+                let dest = self.to;
+                if let Some((stderr, stderr_pipe)) = stderr {
                     let order = TerminalStderr {
                         pipe: &stderr_pipe,
                         forwarded: Default::default(),
@@ -605,14 +606,12 @@ const INHERITED_RELAY_BUFFER_SIZE: usize = moto_sys::sys_mem::PAGE_SIZE_SMALL as
 /// of any EOF, via the overflow stash.
 async fn relay_in(
     stdio: Arc<SelfStdio>,
-    to: moto_sdk::ipc::stdio_pipe::RawPipeData,
+    dest: StdioPipe,
     ctrl_c_process: Option<moto_sys::syscalls::RaiiHandle>,
 ) {
     use futures::future::Either;
     use moto_sdk::async_runtime::AsFuture;
 
-    // Safety: the pair was made for this process; see make_pair().
-    let dest = unsafe { StdioPipe::new_writer(to) };
     // One future per handle for the task's lifetime, re-armed before each
     // wait: a relay that wakes and parks again then allocates nothing, which
     // it must not while the pool is at the memory floor (the child may be
@@ -1457,14 +1456,24 @@ impl FileRelayTask {
     }
 }
 
-pub fn create_child_stdio(
+// Keep the parent's pipe ends private until the child starts successfully.
+pub(crate) struct ChildPipes([Option<Arc<ChildStdio>>; 3]);
+
+impl ChildPipes {
+    pub(crate) fn publish(self) -> [RtFd; 3] {
+        self.0
+            .map(|pipe| pipe.map_or(moto_rt::process::STDIO_NULL, |file| posix::push_file(file)))
+    }
+}
+
+pub(crate) fn create_child_stdio(
     remote_process: moto_sys::SysHandle,
     remote_process_data: *mut ProcessData,
     stdio: &mut PreparedChildStdio,
     terminal_hint: bool,
     detached: bool,
     no_terminal: bool,
-) -> Result<(RtFd, RtFd, RtFd), ErrorCode> {
+) -> Result<ChildPipes, ErrorCode> {
     let relay_claims = stdio.file_relays.claims.clone();
     let mut file_tasks = Vec::new();
     let mut inherited_tasks = Vec::new();
@@ -1512,8 +1521,7 @@ pub fn create_child_stdio(
     let terminal_theirs = if let Some(source) = terminal_source {
         let (local_data, remote_data) =
             moto_sdk::ipc::stdio_pipe::make_pair(moto_sys::SysHandle::SELF, remote_process)?;
-        let pdata = &local_data as *const _ as usize as *const u8;
-        inherited_tasks.push(prepare_inherited_relay(source, pdata, remote_process)?);
+        inherited_tasks.push(prepare_inherited_relay(source, local_data, remote_process)?);
         StdioData::pipe(
             remote_data.buf_addr as u64,
             remote_data.buf_size as u64,
@@ -1534,7 +1542,7 @@ pub fn create_child_stdio(
 
     let pending = file_tasks.len() + inherited_tasks.len();
     if pending != 0 {
-        let group = crate::stdio_relay::install_completion_group(remote_process.as_u64(), pending);
+        let group = crate::stdio_relay::install_completion_group(remote_process.as_u64(), pending)?;
         if !file_tasks.is_empty() {
             stdio.file_relays.commit();
         }
@@ -1552,7 +1560,7 @@ pub fn create_child_stdio(
         }
     }
 
-    Ok((stdin, stdout, stderr))
+    Ok(ChildPipes([stdin, stdout, stderr]))
 }
 
 fn create_stdio_pipes(
@@ -1563,15 +1571,10 @@ fn create_stdio_pipes(
     terminal_hint: bool,
     file_tasks: &mut Vec<FileRelayTask>,
     inherited_tasks: &mut Vec<InheritedRelayTask>,
-) -> Result<(RtFd, StdioData), ErrorCode> {
-    use crate::posix::PosixFile;
-    use alloc::sync::Arc;
-
+) -> Result<(Option<Arc<ChildStdio>>, StdioData), ErrorCode> {
     match stdio {
-        PreparedStdio::Null => Ok((moto_rt::process::STDIO_NULL, StdioData::null())),
-        PreparedStdio::File(snapshot) => {
-            Ok((moto_rt::process::STDIO_NULL, StdioData::file(*snapshot)))
-        }
+        PreparedStdio::Null => Ok((None, StdioData::null())),
+        PreparedStdio::File(snapshot) => Ok((None, StdioData::file(*snapshot))),
         PreparedStdio::Relay(_) => {
             let claim = relay_claim.cloned().unwrap();
             let (local_data, remote_data) = moto_sdk::ipc::stdio_pipe::make_pair_with_page_count(
@@ -1592,7 +1595,7 @@ fn create_stdio_pipes(
             };
             file_tasks.push(task);
             Ok((
-                moto_rt::process::STDIO_NULL,
+                None,
                 StdioData::pipe(
                     remote_data.buf_addr as u64,
                     remote_data.buf_size as u64,
@@ -1605,19 +1608,18 @@ fn create_stdio_pipes(
             let (local_data, remote_data) =
                 moto_sdk::ipc::stdio_pipe::make_pair(moto_sys::SysHandle::SELF, remote_process)?;
 
-            let pdata = &local_data as *const _ as usize as *const u8;
             // TODO: remote shutdowns are now detected via bad remote handle IPCs.
             //       Should we set up a protocol to do it explicitly?
             //       But why? On remote errors/panics we need to handle bad IPCs
             //       anyway.
             // An inherited stream is a terminal iff this process's matching
             // stream is one: the relay extends the same endpoint to the child.
-            let task = prepare_inherited_relay(*source, pdata, remote_process)?;
+            let task = prepare_inherited_relay(*source, local_data, remote_process)?;
             let terminal = task.terminal;
             inherited_tasks.push(task);
 
             Ok((
-                moto_rt::process::STDIO_NULL,
+                None,
                 StdioData::pipe(
                     remote_data.buf_addr as u64,
                     remote_data.buf_size as u64,
@@ -1633,33 +1635,25 @@ fn create_stdio_pipes(
             // terminal for the child only if this process said it will act
             // as one. The parent-side `ChildStdio` below stays non-terminal
             // either way: it is the provider's end of the connection.
-            if kind == moto_rt::FD_STDIN {
-                let pipe = unsafe { StdioPipe::new_writer(local_data) };
-                let pipe_fd =
-                    posix::push_file(ChildStdio::from_inner(pipe, remote_process, terminal_hint)?);
-                Ok((
-                    pipe_fd,
-                    StdioData::pipe(
-                        remote_data.buf_addr as u64,
-                        remote_data.buf_size as u64,
-                        remote_data.ipc_handle,
-                        terminal_hint,
-                    ),
-                ))
+            let stdin = kind == moto_rt::FD_STDIN;
+            let pipe = if stdin {
+                unsafe { StdioPipe::new_writer(local_data) }
             } else {
-                let pipe = unsafe { StdioPipe::new_reader(local_data) };
-                let pipe_fd =
-                    posix::push_file(ChildStdio::from_inner(pipe, remote_process, false)?);
-                Ok((
-                    pipe_fd,
-                    StdioData::pipe(
-                        remote_data.buf_addr as u64,
-                        remote_data.buf_size as u64,
-                        remote_data.ipc_handle,
-                        terminal_hint,
-                    ),
-                ))
-            }
+                unsafe { StdioPipe::new_reader(local_data) }
+            };
+            Ok((
+                Some(ChildStdio::from_inner(
+                    pipe,
+                    remote_process,
+                    stdin && terminal_hint,
+                )?),
+                StdioData::pipe(
+                    remote_data.buf_addr as u64,
+                    remote_data.buf_size as u64,
+                    remote_data.ipc_handle,
+                    terminal_hint,
+                ),
+            ))
         }
     }
 }

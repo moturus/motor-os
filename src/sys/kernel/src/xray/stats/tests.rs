@@ -86,5 +86,34 @@ pub(crate) fn run() {
     assert_eq!(allocate_pids_locked(&mut children).unwrap().0, u64::MAX - 1);
     assert!(allocate_pids_locked(&mut children).is_none());
     assert_eq!(children.next_kernel_pid, u64::MAX);
+
+    // Deep detached-ancestor chain drop must unwind iteratively without
+    // overflowing the kernel stack or touching live PID counters.
+    let mem_u = Arc::new(MemStats::new_user());
+    let mem_k = Arc::new(MemStats::new_kernel());
+    let root = KProcessStats::new_impl(
+        None,
+        (PID_SYSTEM, ProcessId::from_u64(PID_SYSTEM)),
+        "chain-root".to_owned(),
+        false,
+        mem_u.clone(),
+        mem_k.clone(),
+        Weak::new(),
+    );
+    let mut tail = root.clone();
+    for i in 0..4096_u64 {
+        tail = KProcessStats::new_impl(
+            Some(tail),
+            (10_000 + i, ProcessId::from_u64(PID_KERNEL)),
+            String::new(),
+            true,
+            mem_u.clone(),
+            mem_k.clone(),
+            Weak::new(),
+        );
+    }
+    drop(tail);
+    assert!(root.children.lock(line!()).by_kernel_pid.is_empty());
+    assert!(root.children.lock(line!()).by_user_pid.is_empty());
     crate::raw_log!("process PID tests PASS");
 }

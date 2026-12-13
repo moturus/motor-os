@@ -180,6 +180,9 @@ core_main() {
     images systest crossterm-smoke wg-self-test rnetbench
   core_step 'host: make mio-test and tokio-tests' make -C "$ROOT_DIR" -j"$(nproc)" BUILD="$TEST_BUILD" \
     mio-test tokio-tests
+  if [ "$TEST_BUILD" = debug ]; then
+    core_step 'host: make debug base image' make -C "$ROOT_DIR" -j"$(nproc)" BUILD=debug base.img
+  fi
   core_step 'host: make toolchain-archive' make -C "$ROOT_DIR" -j"$(nproc)" BUILD=release toolchain-archive
   core_step 'host: prepare native test inputs' "$ROOT_DIR/src/build-scripts/native-test-inputs.sh" "${NATIVE_ARGS[@]}"
   core_step 'host: cargo test (src/sys crates)' core_linux_tests
@@ -190,9 +193,12 @@ core_main() {
   trap core_exit EXIT
   core_step 'host: build console test programs' cross_prepare_console_programs
   core_step 'vm: base image boot' cross_base
+  if [ "$TEST_BUILD" = debug ]; then
+    core_step 'vm: debug base image boot (sys-io self-tests)' full_debug_boot
+  fi
   core_step 'vm: toolchain install' full_install_toolchain "$version"
   CROSS_IMAGE="$FULL_IMAGE"
-  core_step 'vm: fresh boot checks (mem-placement, kernel-log-boot)' core_fresh_boot
+  core_step 'vm: fresh boot checks (kernel-log-boot)' core_fresh_boot
   core_step 'vm: systest' core_vm_program systest 'systest: ALL PASS'
   core_step 'vm: mio-test' core_vm_program mio-test 'mio-test: ALL PASS'
   core_step 'vm: tokio-tests' core_vm_program tokio-tests 'tokio-tests PASS'

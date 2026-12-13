@@ -419,8 +419,11 @@ before committing.
 
 ### Coverage and test interpretation
 
-All component/native tests run in guest `systest`, directly or transitively
-through `full-test.sh`. Pure `sys-io` helpers are source-included by
+Component/native tests run in guest `systest`, directly or transitively
+through `full-test.sh`, except the in-process virtio queue fixtures: they need
+DMA addresses, so a debug `sys-io` runs them as self-tests at boot (see
+[testing.md](testing.md)); `full-test.sh` and `core-test.sh` boot one unless
+run with `--release`. Pure `sys-io` helpers are source-included by
 `virtio-task-tests`; the local UDS peer supplies actions/data for live cases.
 
 - [Virtio queue fixtures](../src/sys/lib/virtio-async/src/virtio_queue/tests.rs):

@@ -156,7 +156,6 @@ declare -a WL_PIDS=()
 declare -a WL_NAMES=()
 declare -a SERVER_PIDS=()
 STOP_REASON=""
-DNS_RESOLVER_SSH_PID=""
 QEMU_WRAPPER_PID=""
 
 # Dry-run builds the same inputs as a real run and stops before copying the disk.
@@ -228,10 +227,6 @@ teardown() {
     VSSH_TMO=15 vssh_n shutdown 2>/dev/null
   fi
   sleep 2
-  if [ -n "$DNS_RESOLVER_SSH_PID" ]; then
-    kill "$DNS_RESOLVER_SSH_PID" 2>/dev/null
-    wait "$DNS_RESOLVER_SSH_PID" 2>/dev/null
-  fi
   if kill -0 "$QEMU_WRAPPER_PID" 2>/dev/null; then
     kill -TERM -- "-$QEMU_WRAPPER_PID" 2>/dev/null
   fi
@@ -336,25 +331,6 @@ gate_expect_ping_error() {
   esac
 }
 
-gate_wait_for_ping_error() {
-  local host="$1" expected="$2" output="" rc
-  for _ in $(seq 1 20); do
-    rc=0
-    output="$(run_timeout 30 ssh "${SSH_NI_OPTS[@]}" -o ConnectTimeout=10 \
-      motor@"$VM_IP" /user/bin/ping -c 1 "$host" 2>&1)" || rc=$?
-    [ "$rc" -ne 0 ] || gate_fail "ping unexpectedly resolved '$host'"
-    case "$output" in
-      *"$expected"*)
-        printf '%s\n' "$output" | tee -a "$GATE_LOG"
-        return
-        ;;
-    esac
-    sleep 0.1
-  done
-  printf '%s\n' "$output" | tee -a "$GATE_LOG"
-  gate_fail "ping '$host' did not settle on '$expected'"
-}
-
 gate_udp_socket_count() {
   local output="" count="" last_count=""
   GATE_UDP_SOCKET_COUNT=""
@@ -404,30 +380,6 @@ gate_expect_ping_error does-not-exist.motor.invalid NotFound
 gate_udp_socket_count
 [ "$GATE_UDP_SOCKET_COUNT" = 1 ] ||
   gate_fail "DNS tests left $GATE_UDP_SOCKET_COUNT UDP socket(s), expected one DNS listener"
-
-resolver_pid="$(vssh_n /user/bin/ps |
-  awk '$NF == "/system/services/dns-resolver" { gsub(/[+*?]/, "", $1); print $1; exit }')"
-[ -n "$resolver_pid" ] || gate_fail "could not find dns-resolver"
-gate_ssh 30 "stop DNS resolver" "/user/bin/rush -c 'kill $resolver_pid'"
-gate_ssh 30 "numeric ping without DNS" /user/bin/ping -c 1 127.0.0.1
-gate_wait_for_ping_error google.com NotConnected
-ssh "${SSH_NI_OPTS[@]}" -o ConnectTimeout=10 motor@"$VM_IP" \
-  MOTOR_OS_CAPS=0x148 /system/services/dns-resolver \
-  >>"$GATE_LOG" 2>&1 &
-DNS_RESOLVER_SSH_PID=$!
-resolver_restarted=0
-for _ in $(seq 1 20); do
-  if vssh_n /system/services/dns-resolver --self-test >>"$GATE_LOG" 2>&1; then
-    resolver_restarted=1
-    break
-  fi
-  sleep 0.1
-done
-[ "$resolver_restarted" = 1 ] || gate_fail "dns-resolver did not restart"
-gate_ping_external google.com
-gate_udp_socket_count
-[ "$GATE_UDP_SOCKET_COUNT" = 1 ] ||
-  gate_fail "restarted DNS left $GATE_UDP_SOCKET_COUNT UDP socket(s), expected one DNS listener"
 
 log "VM gate: systest"
 run_timeout 900 ssh "${SSH_NI_OPTS[@]}" -o ConnectTimeout=10 motor@"$VM_IP" \

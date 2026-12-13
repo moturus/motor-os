@@ -10,6 +10,8 @@ mod runtime;
 #[cfg(debug_assertions)]
 mod self_test;
 mod stats_server;
+#[cfg(debug_assertions)]
+mod tests;
 mod util;
 
 extern crate alloc;
@@ -64,6 +66,9 @@ pub extern "C" fn motor_runtime_start() {
 }
 
 fn main() {
+    #[cfg(debug_assertions)]
+    self_test::run_before_boot();
+
     runtime::init();
     runtime::spawn_async();
 

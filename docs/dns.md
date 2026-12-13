@@ -125,11 +125,8 @@ completes the lookup over TCP.
 
 `dns-resolver --self-test-local` covers the hermetic subset, both loopback
 transports, IPC, and snapshot permissions. `src/tests/cross-test.sh` (invoked
-transitively by `src/tests/full-test.sh`) runs `--self-test`, restarts
-`dns-resolver` while another process holds port 53 (waiting only for service
-discovery, checking a native lookup once, and verifying that
-`/system/logs/dns-resolver.log` reports the loopback listener startup failure),
-runs `--self-test-local` on a read-only root containing `/system/cfg/libc`
-during its block-mount phase, and uses an isolated QEMU DHCP fixture with
-`--test-dhcp` and `--self-test-local` to verify lease acquisition, resolver
-selection, and that the root image stays byte-for-byte unchanged.
+transitively by `src/tests/full-test.sh`) runs `--self-test`, runs
+`--self-test-local` on a read-only root containing `/system/cfg/libc` during its
+block-mount phase, and uses an isolated QEMU DHCP fixture with `--test-dhcp` and
+`--self-test-local` to verify lease acquisition, resolver selection, and that
+the root image stays byte-for-byte unchanged.

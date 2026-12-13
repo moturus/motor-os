@@ -511,16 +511,31 @@ pub struct KProcessStats {
 
 impl Drop for KProcessStats {
     fn drop(&mut self) {
-        if let Some(parent) = self.parent.as_ref() {
-            parent.remove_child(self);
-        } else {
-            panic!("impossible");
+        // into_inner consumes our reference even if another owner remains.
+        // Dropping the Err of try_unwrap could race that owner's last drop
+        // and recurse into this destructor on the same kernel stack.
+        let mut parent = self.unlink();
+        let mut unwound = 0;
+        while let Some(mut ancestor) = parent.and_then(Arc::into_inner) {
+            parent = ancestor.unlink();
+            unwound += 1;
         }
-        SYSTEM_STATS.remove_child(self);
+        if unwound >= 16 {
+            crate::mm::kheap::reclaim();
+        }
     }
 }
 
 impl KProcessStats {
+    fn unlink(&mut self) -> Option<Arc<Self>> {
+        let parent = self.parent.take()?;
+        parent.remove_child(self);
+        if self.user_pid.as_u64() > PID_KERNEL {
+            SYSTEM_STATS.remove_child(self);
+        }
+        Some(parent)
+    }
+
     /// Global process-stat entries in kernel-PID order. The callback and all
     /// Arc drops run outside the map lock; no list snapshot is allocated.
     pub(crate) fn for_each_process(mut func: impl FnMut(Arc<Self>)) {
@@ -584,6 +599,8 @@ impl KProcessStats {
 
         match self_.parent.as_ref() {
             Some(parent) => {
+                // has_ancestor() relies on this order.
+                assert!(parent.kernel_pid < self_.kernel_pid);
                 parent.insert_child(&self_, false);
                 parent.total_children.fetch_add(1, Ordering::Relaxed);
                 parent.active_children.fetch_add(1, Ordering::Relaxed);
@@ -725,6 +742,20 @@ impl KProcessStats {
 
     pub fn parent(&self) -> Option<Arc<KProcessStats>> {
         self.parent.clone()
+    }
+
+    /// Whether `kernel_pid` names a strict ancestor. Each node pins its
+    /// parent, so the chain is walked by reference; kernel PIDs grow from
+    /// parent to child, so the walk ends at the first one not above it.
+    pub fn has_ancestor(&self, kernel_pid: u64) -> bool {
+        let mut ancestor = self.parent.as_deref();
+        while let Some(stats) = ancestor {
+            if stats.kernel_pid <= kernel_pid {
+                return stats.kernel_pid == kernel_pid;
+            }
+            ancestor = stats.parent.as_deref();
+        }
+        false
     }
 
     pub fn is_detached(&self) -> bool {

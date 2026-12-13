@@ -196,6 +196,7 @@ flags and contracts:
 | Applet  | Summary                                                       |
 | ------- | ------------------------------------------------------------- |
 | `caps`  | Print a process's capability mask in hex and by name          |
+| `kill`  | Terminate a process by PID under role and ancestry rules      |
 | `chmod` | Set System/Interactive/None filesystem permissions            |
 | `mkdir` | Create directories (`-p` / `--parents`)                       |
 | `sort`  | Sort newline-delimited byte strings with keys and `-n`/`-h`   |
@@ -213,6 +214,10 @@ flags and contracts:
 
 - `caps [PID]` prints a process's [capability mask](caps.md) in hex and by
   name; without a PID it prints the shell's own mask.
+- `kill PID` terminates a process directly by PID (Motor OS has no POSIX
+  signals). It refuses killing oneself, an ancestor, a higher-role process, a
+  `CAP_IO_MANAGER` holder, or a boot service started by `sys-init`, and
+  restricts `None`-role callers to strict descendants.
 - `chmod [-r] MODE PATH...` sets [filesystem permissions](fs-permissions.md).
   `MODE` is nine characters in System/Interactive/None order, such as
   `rwxr-xr--`, or a change such as `n+w`: one or more of the roles `s`, `i`,

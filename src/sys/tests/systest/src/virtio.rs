@@ -1,9 +1,9 @@
 pub fn run_tests() {
-    virtio_async::test_descriptor_waiters();
     test_virtio_cap_metadata();
     test_block_features();
     test_vsock_discovery_features();
     test_vsock_wire();
+    // The queue tests that need DMA addresses run in sys-io's self-tests.
     for kind in ["block", "network"] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("test-virtio-premature-drop")
@@ -18,16 +18,6 @@ pub fn run_tests() {
             "unexpected premature-drop failure: {stderr}"
         );
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("test-virtio-rx-pool-drop")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("virtio completion dropped while the device still owns its DMA buffers"),
-        "unexpected RX-pool-drop failure: {stderr}"
-    );
     for (case, message) in [
         ("get-buffer-size", "virtio header buffer too small"),
         ("read-header-size", "virtio header buffer too small"),

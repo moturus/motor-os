@@ -431,6 +431,32 @@ pub fn run_child(mode: &str) -> ! {
             SysCpu::sched_yield();
         }
         ready();
+    } else if mode == "kheap-handles" {
+        let page = SysMem::alloc(PAGE_SIZE_SMALL, 1).unwrap();
+        let (h1, _h2) = SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
+        let pid = moto_sys::current_pid();
+        for i in 0..2048_u64 {
+            SysObj::dup(h1).unwrap();
+            SysObj::create(
+                SysHandle::SELF,
+                0,
+                &format!(
+                    "shared:url=oom-kheap-{pid}-{i};address={page};page_type=small;page_num=1"
+                ),
+            )
+            .unwrap();
+        }
+        ready();
+        for i in 2048_u64..=u64::MAX {
+            let _ = SysObj::dup(h1);
+            let _ = SysObj::create(
+                SysHandle::SELF,
+                0,
+                &format!(
+                    "shared:url=oom-kheap-{pid}-{i};address={page};page_type=small;page_num=1"
+                ),
+            );
+        }
     } else if mode.starts_with("fault") {
         ready();
         for page in 0..256 {
@@ -443,7 +469,10 @@ pub fn run_child(mode: &str) -> ! {
         let result = map(
             space,
             if mode == "system" || mode.starts_with("cancel") {
-                1024
+                // At most 672 pages are free before go. With the 128-page
+                // System floor this must wait, yet at recovery (768) it fits
+                // with 64 pages for metadata even if victim teardown pauses.
+                576
             } else {
                 256
             },
@@ -603,7 +632,7 @@ fn child_wait(metrics: &Metrics, mode: &str) -> bool {
         // growth) proves reclaiming all four small victims stays below recovery,
         // so the initial run must select the large victim as the fifth kill.
         // Once the large victim crosses 768 free pages mid-teardown, the resumed
-        // 1,024-page System map runs concurrently with its remaining small-page
+        // System map runs concurrently with its remaining small-page
         // releases and can dip free pages back below 512 (starting up to 3 extra
         // zero-kill runs while pending_victim still holds the large victim).
         assert!(
@@ -725,6 +754,31 @@ fn paused_victim(metrics: &Metrics) {
     println!("oom: debugger-paused victim reclamation PASS");
 }
 
+fn kheap_handles(metrics: &Metrics) {
+    let child = Child::new("kheap-handles", false);
+    let runs = metrics.read(metrics.runs, PID_SYSTEM);
+    let kills = metrics.read(metrics.kills, PID_SYSTEM);
+    let mut pressure = Pressure::new();
+    pressure.drain_to(540);
+    child.control().go.store(true, Ordering::Release);
+    crate::raw_spawn::wait_exit(child.handle, "OOM kheap handle flood victim");
+    assert_eq!(SysRay::process_status(child.handle), Ok(Some(u64::MAX)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while moto_sys::free_pages() < 512 {
+        assert!(Instant::now() < deadline, "free pages stayed below 512");
+        SysCpu::sched_yield();
+    }
+    assert_eq!(metrics.read(metrics.kills, PID_SYSTEM), kills + 1);
+    assert!(metrics.read(metrics.runs, PID_SYSTEM) > runs);
+    drop(pressure);
+    drop(child);
+    let space = SysObj::create(SysHandle::NONE, 0, "address_space:debug_name=oom-kheap").unwrap();
+    let addr = map(space, 1).unwrap();
+    SysMem::unmap(space, 0, u64::MAX, addr).unwrap();
+    SysObj::put(space).unwrap();
+    println!("oom: kheap handle flood floor and reclamation PASS");
+}
+
 pub fn run_all_tests() {
     assert_eq!(
         moto_sys::caps::ProcessRole::from_caps(moto_sys::ProcessStaticPage::get().capabilities),
@@ -735,6 +789,7 @@ pub fn run_all_tests() {
     large_rollback();
     victims(&metrics);
     paused_victim(&metrics);
+    kheap_handles(&metrics);
     victimless_syscalls(&metrics);
     child_wait(&metrics, "fault");
     child_wait(&metrics, "fault-kill");

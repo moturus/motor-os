@@ -6,6 +6,9 @@
 //! run here at boot. The two cases that write to live mounts run through
 //! `systest live-filesystem-tests` on a disposable debug image.
 //!
+//! [`crate::tests`] holds the tests of the kernel and of the virtio queues
+//! that need page translations, which the kernel gives to no ordinary process.
+//!
 //! A test returns its failure rather than asserting, so that one failure does
 //! not hide the rest: all of them are logged, and then sys-io stops.
 //!
@@ -42,6 +45,14 @@ macro_rules! st_assert {
 
 pub(crate) use {st_assert, st_assert_eq};
 
+/// Run the one test that needs a quiet system, before sys-io starts anything.
+/// A failure stops sys-io like any other.
+pub(crate) fn run_before_boot() {
+    if let Err(err) = crate::tests::mem_blocks::placement() {
+        panic!("sys-io self-test 'mem_blocks::placement' FAILED: {err}");
+    }
+}
+
 /// Run the isolated boot self-tests. A failure stops sys-io, and with it the VM:
 /// a debug boot with a failing test must not look like a working one.
 pub(crate) fn run_at_boot() {
@@ -52,8 +63,10 @@ pub(crate) fn run_at_boot() {
     // kernel log between this line and the summary.
     log::info!("sys-io self-test: start; warnings and errors up to the summary are expected");
 
-    for (name, test) in crate::runtime::net::SELF_TESTS
+    // `crate::tests` first: it logs the most, see there.
+    for (name, test) in crate::tests::SELF_TESTS
         .iter()
+        .chain(crate::runtime::net::SELF_TESTS)
         .chain(crate::runtime::fs::SELF_TESTS)
         .chain(crate::runtime::channel_budget::SELF_TESTS)
         .copied()

@@ -112,25 +112,88 @@ pub(crate) struct Retry {
     pending: Option<WaitReason>,
 }
 
+pub(in crate::uspace) enum HandleOp {
+    Existing,
+    NamedObject,
+    IpcPair,
+    Listen,
+    Connect,
+    AddressSpace,
+    Thread,
+}
+
+impl HandleOp {
+    // Common small-object baseline (URL decoding, names, stats, page tables,
+    // and endpoint/session wrappers): at most ~2.3 KiB per CPU magazine.
+    const SMALL: &[(usize, u32)] = &[(16, 4), (32, 4), (64, 6), (128, 6), (256, 4)];
+    // Both handle B-tree node layouts round to 512 bytes. At fanout >= 6,
+    // 65,536 entries fit in at most six levels: a split needs at most one
+    // node per level plus a new root.
+    const TREE: u32 = 7;
+    // moto_sys::url_decode (chained str::replace) and debug formatting on a
+    // <= 256-byte URL can hold two 512-byte String buffers at once.
+    const EXTRA_512: u32 = 2;
+
+    fn prepare(self, class: AllocationClass) -> Result<(), AllocationFailure> {
+        let (small, slots_512, large): (bool, u32, &[(usize, u32)]) = match self {
+            Self::Existing => (false, Self::TREE, &[]),
+            Self::NamedObject => (true, Self::TREE + Self::EXTRA_512, &[]),
+            Self::IpcPair | Self::Connect => (true, 2 * Self::TREE + Self::EXTRA_512, &[]),
+            Self::Listen => (true, 2 * Self::TREE + Self::EXTRA_512, &[(1024, 12)]),
+            Self::AddressSpace => (true, Self::TREE + Self::EXTRA_512, &[(2048, 1)]),
+            Self::Thread => (true, 3 * Self::TREE + Self::EXTRA_512, &[(4096, 1)]),
+        };
+        if small {
+            crate::mm::kheap::prepare(class, Self::SMALL)?;
+        }
+        crate::mm::kheap::prepare(class, &[(512, slots_512)])?;
+        crate::mm::kheap::prepare(class, large)
+    }
+}
+
 impl Retry {
     /// Called by the inner helper after resolving its current recipient. A
     /// spurious wake must not let a System shortage retry in the same run.
     pub(crate) fn check(&self, class: AllocationClass) -> Result<(), AllocationFailure> {
+        self.check_floor(class, 0)
+    }
+
+    fn check_floor(&self, class: AllocationClass, floor: u64) -> Result<(), AllocationFailure> {
         let (state, free_pages) = phys::oom_snapshot();
         if let Some(reason) = self.pending.map(|reason| reason.with_class(class)) {
             if !reason.ready(state) {
                 return Err(AllocationFailure::Waiting(reason));
             }
         }
-        if !state.gate_closed(class) {
+        let kind = if state.gate_closed(class) {
+            RefusalKind::Gate
+        } else if state.armed() && free_pages < floor {
+            RefusalKind::Floor
+        } else {
             return Ok(());
-        }
+        };
         Err(AllocationFailure::Pressure {
             class,
-            kind: RefusalKind::Gate,
+            kind,
             state,
             free_pages,
         })
+    }
+
+    /// Start reclaiming a batch early for User handles. This check alone
+    /// cannot reserve pages: the actual refills must enforce the class too.
+    pub(in crate::uspace) fn check_kheap(
+        &self,
+        class: AllocationClass,
+        op: HandleOp,
+    ) -> Result<(), AllocationFailure> {
+        let floor = match class {
+            AllocationClass::Kernel => 0,
+            AllocationClass::System => 128,
+            AllocationClass::User => 512 + 64,
+        };
+        self.check_floor(class, floor)?;
+        op.prepare(class)
     }
 
     pub(crate) fn check_space(

@@ -412,7 +412,7 @@ fn copy_stats_to_user<T>(
 }
 
 fn sys_mem_query(
-    _curr_thread: &super::process::Thread,
+    curr_thread: &super::process::Thread,
     address_space: &UserAddressSpace,
     flags: u32,
     phys_addr: u64,
@@ -430,6 +430,16 @@ fn sys_mem_query(
         return ResultBuilder::invalid_argument();
     }
 
+    // Only a device driver needs a physical address.
+    if curr_thread.capabilities() & (moto_sys::caps::CAP_SYS | moto_sys::caps::CAP_IO_MANAGER) == 0
+    {
+        return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+    }
+
+    if !crate::mm::virt::is_user(virt_addr) {
+        return ResultBuilder::invalid_argument();
+    }
+
     if let Some(phys_addr) = address_space.virt_to_phys(virt_addr) {
         ResultBuilder::ok_1(phys_addr)
     } else {
@@ -438,8 +448,13 @@ fn sys_mem_query(
     }
 }
 
-fn sys_reclaim() -> SyscallResult {
-    log::warn!("SysMem::reclaim(): do CAPs check.");
+fn sys_reclaim(thread: &super::process::Thread, args: &SyscallArgs) -> SyscallResult {
+    if args.flags != 0 || args.args[1..] != [0; 5] {
+        return ResultBuilder::invalid_argument();
+    }
+    if thread.capabilities() & (moto_sys::caps::CAP_SYS | moto_sys::caps::CAP_INTERACTIVE) == 0 {
+        return ResultBuilder::result(moto_rt::E_NOT_ALLOWED);
+    }
 
     crate::mm::kheap::reclaim();
     ResultBuilder::ok()
@@ -492,7 +507,7 @@ fn try_sys_mem(
 
     if address_space_handle == SysHandle::KERNEL {
         if args.operation == SysMem::OP_RECLAIM {
-            return Ok(sys_reclaim());
+            return Ok(sys_reclaim(thread, args));
         }
         return Ok(ResultBuilder::invalid_argument());
     }
@@ -545,7 +560,8 @@ fn try_sys_mem(
             ))
         }
         SysMem::OP_QUERY => {
-            if args.args[5] != 0 {
+            // A caller translates only its own addresses.
+            if address_space_handle != SysHandle::SELF || args.args[5] != 0 {
                 return Ok(ResultBuilder::invalid_argument());
             }
             Ok(sys_mem_query(

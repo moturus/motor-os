@@ -6,7 +6,7 @@
 //! mappings are retired and sys-io is told through the same queue. Allocating
 //! pager syscalls and zero-fill faults also participate in OOM recovery waits.
 
-use super::oom::wait::Retry;
+use super::oom::wait::{HandleOp, Retry};
 use super::process::Thread;
 use super::syscall::{ResultBuilder, SyscallArgs};
 use super::SysObject;
@@ -122,7 +122,7 @@ fn try_sys_pager(
     }
     // sys-io has no file-paged segments, so its buffers need no page-fault retry.
     match args.flags {
-        SysMem::F_PAGER_INIT => init(&caller).map_err(Into::into),
+        SysMem::F_PAGER_INIT => init(&caller, retry),
         SysMem::F_PAGER_RESERVE => reserve(&caller, args, retry),
         SysMem::F_PAGER_DEQUEUE => dequeue(&caller, args.args[1], args.args[2]).map_err(Into::into),
         SysMem::F_PAGER_FILL => fill(&caller, args, retry, progress),
@@ -136,13 +136,14 @@ fn try_sys_pager(
     }
 }
 
-fn init(caller: &Arc<super::Process>) -> Result<u64, ErrorCode> {
+fn init(caller: &Arc<super::Process>, retry: &Retry) -> Result<u64, AllocationFailure> {
     let mut pager = registry().lock(line!());
     if pager.notify.is_some() {
-        return Err(moto_rt::E_ALREADY_IN_USE);
+        return Err(moto_rt::E_ALREADY_IN_USE.into());
     }
+    let permit = caller.prepare_handle(retry, HandleOp::NamedObject)?;
     let notify = SysObject::new(Arc::new(alloc::string::String::from("pager")));
-    let handle = caller.add_object(notify.clone());
+    let handle = permit.add(notify.clone());
     pager.notify = Some(notify);
     Ok(handle.as_u64())
 }

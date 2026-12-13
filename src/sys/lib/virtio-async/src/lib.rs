@@ -18,10 +18,11 @@ pub mod vsock {
         SHUTDOWN_RECEIVE, SHUTDOWN_SEND, SocketType, VsockDevice,
     };
 }
-#[cfg(feature = "test-support")]
+// Debug builds have the queue tests too: sys-io runs them as self-tests.
+#[cfg(any(feature = "test-support", debug_assertions))]
 pub use virtio_queue::tests::{
     test_descriptor_waiters, test_header_layout_rejection, test_ordered_completion_rejection,
-    test_premature_completion_drop, test_premature_rx_pool_drop, test_used_id_rejection,
+    test_premature_completion_drop, test_used_id_rejection,
 };
 #[cfg(feature = "test-support")]
 pub mod virtio_test_support {

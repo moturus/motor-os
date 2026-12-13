@@ -1,5 +1,6 @@
 // Userspace process.
 
+use super::oom::wait::{HandleOp, Retry};
 use super::sys_ray_dbg::DebugSession;
 use super::sysobject::SysObject;
 use crate::arch::current_cpu;
@@ -161,9 +162,10 @@ pub struct Process {
     // Protected by the status mutex.
     threads: BTreeMap<ThreadId, Arc<Thread>>,
 
-    // The index in the vector is SysHandle minus CUSTOM_HANDLE_OFFSET.
-    // These are the objects that this process has opened handles to.
+    // The count includes published handles and outstanding permits.
+    // HANDLES_CLOSED seals the table during the final drain.
     wait_objects: SpinLock<BTreeMap<SysHandle, WaitObject>>,
+    handle_count: AtomicUsize,
     next_wait_object_id: AtomicU64,
 
     stats: Arc<KProcessStats>,
@@ -200,6 +202,57 @@ impl Drop for Process {
     }
 }
 
+pub(super) struct HandlePermit<'a>(&'a Process);
+
+impl HandlePermit<'_> {
+    pub(super) fn add(self, object: Arc<SysObject>) -> SysHandle {
+        let owner = self.0;
+        let mut objects = owner.wait_objects.lock(line!());
+        // A remote recipient can exit after granting the permit. Complete
+        // that insertion as an immediate close, outside the table lock.
+        if owner.handle_count.load(Ordering::Relaxed) & Process::HANDLES_CLOSED != 0 {
+            drop(objects);
+            let id = owner.next_handle();
+            object.add_process_handle();
+            core::mem::forget(self);
+            owner.release_object(WaitObject::new(object));
+            return id;
+        }
+        self.insert(&mut objects, WaitObject::new(object))
+    }
+
+    /// A peer can wake a published listener before it gets its handle.
+    pub(super) fn add_at(self, sys_object: Arc<SysObject>, wake_count: u64) -> SysHandle {
+        let mut objects = self.0.wait_objects.lock(line!());
+        self.insert(
+            &mut objects,
+            WaitObject {
+                sys_object,
+                wake_count,
+            },
+        )
+    }
+
+    fn insert(
+        self,
+        objects: &mut BTreeMap<SysHandle, WaitObject>,
+        object: WaitObject,
+    ) -> SysHandle {
+        debug_assert!(self.0.handle_count.load(Ordering::Relaxed) & Process::HANDLES_CLOSED == 0);
+        object.sys_object.add_process_handle();
+        let id = self.0.next_handle();
+        objects.insert(id, object);
+        core::mem::forget(self); // The table owns the slot until release_object.
+        id
+    }
+}
+
+impl Drop for HandlePermit<'_> {
+    fn drop(&mut self) {
+        self.0.handle_count.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl Process {
     /*
      * There are built-in handles such as SysHandle::KERNEL. Custom handles
@@ -207,6 +260,8 @@ impl Process {
      * have per-process numbers.
      */
     const MIN_WAIT_OBJECT_ID: u64 = 65536;
+    const MAX_HANDLES: usize = 65_536;
+    const HANDLES_CLOSED: usize = 1 << (usize::BITS - 1);
 
     pub fn new(
         parent: Arc<KProcessStats>,
@@ -249,6 +304,7 @@ impl Process {
             main_thread: None,
             threads: BTreeMap::default(),
             wait_objects: SpinLock::new(BTreeMap::new()),
+            handle_count: AtomicUsize::new(0),
             next_wait_object_id: AtomicU64::new(Self::MIN_WAIT_OBJECT_ID),
             self_object: None,
             stats: KProcessStats::new(
@@ -284,8 +340,13 @@ impl Process {
             process_page.pid = self_mut.pid().as_u64();
             process_page.capabilities = capabilities;
 
+            let handles = (
+                self_.reserve_handle().unwrap(),
+                self_.reserve_handle().unwrap(),
+            );
             let thread = Thread::new(
                 self_.clone(),
+                handles,
                 user_stack,
                 kernel_stack,
                 self_mut.entry_point,
@@ -308,23 +369,19 @@ impl Process {
     }
 
     /// Creates a process from an address space in the caller's handle table.
-    /// Returns the child's object, for the caller's handle table (the object
-    /// rather than the process: a kill by pid can complete the child's exit,
-    /// which takes the object, before the caller holds a handle) and, for a
-    /// delegated spawn (`requester=<connection handle>`, sys-io only), the
-    /// peer of that IPC connection, which is the child's parent and whose
-    /// authority every check below uses; it may be the caller itself. The
-    /// peer is held across registration, so a peer that goes away kills the
-    /// child like any other of its children when it is dropped.
+    /// Returns the builder's handle and, for a delegated spawn, the handle
+    /// installed in the requester's table. The requester is the child's
+    /// parent and supplies its authority, even if it is also the builder.
     pub fn new_child(
         parent_thread: &Thread,
         address_space_handle: SysHandle,
         url_part: &str,
-    ) -> Result<(Arc<SysObject>, Option<Arc<Process>>), ErrorCode> {
+    ) -> Result<(SysHandle, u64), ErrorCode> {
         if crate::mm::phys::low_memory() {
             return Err(moto_rt::E_OUT_OF_MEMORY);
         }
 
+        let url_part = moto_sys::url_decode(url_part);
         let args: alloc::vec::Vec<&str> = url_part.split(';').collect();
         let entry_point: Option<u64> = crate::util::decode_arg::<u64>(&args, "entry_point");
         let capabilities: u64 = crate::util::decode_arg::<u64>(&args, "capabilities").unwrap_or(0);
@@ -403,6 +460,12 @@ impl Process {
             }
         };
 
+        let builder_permit = builder.reserve_handle()?;
+        let requester_permit = match requester.as_ref() {
+            Some(req) => Some(req.reserve_handle()?),
+            None => None,
+        };
+
         // A space hosts one process in its lifetime; see
         // UserAddressSpace::claim_for_process.
         let class = super::oom::allocation_class(
@@ -421,7 +484,11 @@ impl Process {
         )
         .inspect_err(|_| address_space.release_claim())?;
 
-        Ok((object, requester))
+        let handle = builder_permit.add(object.clone());
+        // A delegated child: the requester (its parent) gets a handle of its
+        // own, returned second; the builder's is for cleanup until told.
+        let delegated = requester_permit.map_or(0, |permit| permit.add(object).as_u64());
+        Ok((handle, delegated))
     }
 
     pub fn pid(&self) -> ProcessId {
@@ -447,44 +514,49 @@ impl Process {
         self.capabilities.load(Ordering::Relaxed)
     }
 
-    pub(super) fn add_object(&self, object: Arc<SysObject>) -> SysHandle {
-        let mut objects = self.wait_objects.lock(line!());
-        self.insert_object(&mut objects, WaitObject::new(object))
+    fn next_handle(&self) -> SysHandle {
+        self.next_wait_object_id
+            .fetch_add(1, Ordering::Relaxed)
+            .into()
     }
 
-    /// As `add_object`, for an object that peers could already wake before
-    /// this handle existed: the handle starts from `wake_count`, so a wait
-    /// reports every wake after it.
-    pub(super) fn add_object_at(&self, sys_object: Arc<SysObject>, wake_count: u64) -> SysHandle {
-        self.insert_object(
-            &mut self.wait_objects.lock(line!()),
-            WaitObject {
-                sys_object,
-                wake_count,
-            },
-        )
+    pub(super) fn reserve_handle(&self) -> Result<HandlePermit<'_>, ErrorCode> {
+        self.handle_count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                (cur < Self::MAX_HANDLES).then_some(cur + 1)
+            })
+            .map(|_| HandlePermit(self))
+            .map_err(|count| {
+                if count & Self::HANDLES_CLOSED != 0 {
+                    moto_rt::E_INVALID_ARGUMENT
+                } else {
+                    moto_rt::E_OUT_OF_MEMORY
+                }
+            })
+    }
+
+    pub(super) fn prepare_handle(
+        &self,
+        retry: &Retry,
+        op: HandleOp,
+    ) -> Result<HandlePermit<'_>, mm::AllocationFailure> {
+        let permit = self.reserve_handle()?;
+        retry.check_kheap(self.address_space.allocation_class(), op)?;
+        Ok(permit)
     }
 
     // The lookup and the new handle share one table lock: put_object removes
     // handles under it, so closing the last other handle cannot slip between.
-    pub(super) fn dup_object(&self, handle: &SysHandle) -> Option<SysHandle> {
-        let mut objects = self.wait_objects.lock(line!());
-        let object = objects.get(handle)?.sys_object.clone();
-        Some(self.insert_object(&mut objects, WaitObject::new(object)))
-    }
-
-    fn insert_object(
+    pub(super) fn dup_object(
         &self,
-        objects: &mut BTreeMap<SysHandle, WaitObject>,
-        object: WaitObject,
-    ) -> SysHandle {
-        object.sys_object.add_process_handle();
-        let object_id = self
-            .next_wait_object_id
-            .fetch_add(1, Ordering::Relaxed)
-            .into();
-        objects.insert(object_id, object);
-        object_id
+        retry: &Retry,
+        handle: &SysHandle,
+    ) -> Result<SysHandle, mm::AllocationFailure> {
+        let mut objects = self.wait_objects.lock(line!());
+        let source = objects.get(handle).ok_or(moto_rt::E_BAD_HANDLE)?;
+        let permit = self.prepare_handle(retry, HandleOp::Existing)?;
+        let object = WaitObject::new(source.sys_object.clone());
+        Ok(permit.insert(&mut objects, object))
     }
 
     pub(super) fn get_object(&self, handle: &SysHandle) -> Option<WaitObject> {
@@ -498,7 +570,7 @@ impl Process {
         // LISTENERS, which is held while process status locks are taken, and
         // spawn_thread holds status while adding to wait_objects.
         let removed = self.wait_objects.lock(line!()).remove(handle);
-        Self::release_object(removed.ok_or(())?);
+        self.release_object(removed.ok_or(())?);
         Ok(())
     }
 
@@ -520,7 +592,7 @@ impl Process {
             }
             objects.remove(handle)
         };
-        Self::release_object(removed.ok_or(())?);
+        self.release_object(removed.ok_or(())?);
         Ok(())
     }
 
@@ -542,11 +614,13 @@ impl Process {
             .downcast_ref::<DebugSession>()
             .unwrap()
             .finish_detach();
-        Self::release_object(removed);
+        self.release_object(removed);
         Ok(())
     }
 
-    fn release_object(obj: WaitObject) {
+    fn release_object(&self, obj: WaitObject) {
+        let prev = self.handle_count.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(prev & !Self::HANDLES_CLOSED > 0);
         if obj.sys_object.remove_process_handle() {
             // A process handle, not an incidental kernel Arc, owns a
             // shared endpoint's and debug session's lifetime.
@@ -705,7 +779,7 @@ impl Process {
 
     pub(super) fn spawn_thread(
         &self,
-        retry: &super::oom::wait::Retry,
+        retry: &Retry,
         stack_size: u64,
         thread_entry_point: u64,
         thread_arg: u64,
@@ -727,7 +801,8 @@ impl Process {
         }
         self.address_space
             .check_stack_allocation(num_pages, Thread::DEFAULT_KERNEL_STACK_SIZE_PAGES)?;
-        retry.check(self.address_space.allocation_class())?;
+        let handles = (self.reserve_handle()?, self.reserve_handle()?);
+        retry.check_kheap(self.address_space.allocation_class(), HandleOp::Thread)?;
         let stack = self.address_space.alloc_user_stack(num_pages)?;
         let kernel_stack = match self
             .address_space
@@ -751,10 +826,11 @@ impl Process {
             return Err(moto_rt::E_INTERNAL_ERROR.into());
         }
 
-        // add_object uses the separate wait_objects lock. Keep status locked
+        // Handle insertion uses the separate wait_objects lock. Keep status locked
         // until Thread::new and the thread-map insertion are both published.
         let thread = Thread::new(
             self.this.clone().upgrade().unwrap(),
+            handles,
             stack,
             kernel_stack,
             thread_entry_point,
@@ -776,7 +852,7 @@ impl Process {
         Ok(thread_handle)
     }
 
-    pub(super) fn kill(&self, target: SysHandle) -> Result<(), ErrorCode> {
+    pub(super) fn kill(&self, target: SysHandle) -> Result<WaitObject, ErrorCode> {
         let target_obj = if let Some(obj) = self.get_object(&target) {
             obj
         } else {
@@ -790,6 +866,11 @@ impl Process {
             log::info!("victim 0x{:x} not process", target.as_u64());
             return Err(moto_rt::E_NOT_FOUND);
         };
+        if target.capabilities() & moto_sys::caps::CAP_SYS != 0
+            && self.capabilities() & moto_sys::caps::CAP_SYS == 0
+        {
+            return Err(moto_rt::E_NOT_ALLOWED);
+        }
 
         log::debug!("killing {}", target.debug_name());
 
@@ -813,7 +894,7 @@ impl Process {
             }
         }
 
-        Ok(())
+        Ok(target_obj)
     }
 
     pub(super) fn die(&self) {
@@ -1005,9 +1086,18 @@ impl Process {
 
             // Close existing IPC endpoints and debug sessions before completion
             // becomes visible to waiters or status queries.
-            let objects = core::mem::take(&mut *self.wait_objects.lock(line!()));
+            let objects = {
+                let mut objects = self.wait_objects.lock(line!());
+                self.handle_count
+                    .fetch_or(Self::HANDLES_CLOSED, Ordering::Relaxed);
+                core::mem::take(&mut *objects)
+            };
+            let reclaim_kheap = objects.len() >= 1024;
             for (_, object) in objects {
-                Self::release_object(object);
+                self.release_object(object);
+            }
+            if reclaim_kheap {
+                crate::mm::kheap::reclaim();
             }
 
             // The process's memory goes back now, not with the last handle
@@ -1219,6 +1309,10 @@ pub struct Thread {
     // wait: steady-state waits register handles without allocating (S13).
     sys_wait_objects: SpinLock<Vec<WaitObject>>,
 
+    // A kill keeps its target across unrelated wakes, even if another thread
+    // closes the handle. Only the caller and, after it exits, cleanup touch it.
+    kill_target: core::cell::Cell<Option<Arc<SysObject>>>,
+
     // The handle list of a sys_wait() too long for the syscall's inline
     // buffer. It lives here, not on the syscall stack, because a killed
     // thread's stack is discarded without running Rust destructors. Kept
@@ -1259,6 +1353,7 @@ impl Thread {
 
     fn new(
         owner: Arc<Process>,
+        handles: (HandlePermit<'_>, HandlePermit<'_>),
         user_stack: crate::mm::user::UserStack,
         kernel_stack: mm::MemorySegment,
         thread_entry_point: u64,
@@ -1300,6 +1395,7 @@ impl Thread {
             timer_id: AtomicU64::new(0),
             timer_cpu: AtomicU32::new(u32::MAX),
             sys_wait_objects: SpinLock::new(Vec::new()),
+            kill_target: core::cell::Cell::new(None),
             wait_handle_spill: core::cell::UnsafeCell::new(Vec::new()),
             timed_out: AtomicBool::new(false),
             wakers: SpinLock::new(WakerVec::new(SysHandle::NONE)),
@@ -1322,7 +1418,7 @@ impl Thread {
             );
 
             self_mut.self_object = Some(self_object.clone());
-            self_mut.self_handle = owner.add_object(self_object);
+            self_mut.self_handle = handles.0.add(self_object);
 
             let join_object = SysObject::new_owned(
                 Arc::new(alloc::format!(
@@ -1335,7 +1431,7 @@ impl Thread {
             );
 
             self_mut.join_object = Some(join_object.clone());
-            self_mut.join_handle = owner.add_object(join_object);
+            self_mut.join_handle = handles.1.add(join_object);
         }
 
         owner
@@ -1433,6 +1529,24 @@ impl Thread {
         if waker != SysHandle::NONE {
             self.wakers.lock(line!()).push(waker);
         }
+    }
+
+    pub(super) fn wait_for_exit(&self, handle: SysHandle, mut target: Arc<SysObject>) {
+        if target.done() {
+            return;
+        }
+        let wakes_taken = self.wakes_taken.load(Ordering::Relaxed);
+        target.add_waiting_thread(self, handle);
+        // Recheck after registration so an exit racing the registration is seen.
+        while !target.done() {
+            // A killed caller's stack is discarded without running destructors.
+            self.kill_target.set(Some(target));
+            let _ = self.wait();
+            target = self.kill_target.take().unwrap();
+        }
+        target.remove_waiting_thread(self);
+        // Leave thread wakes pending for the caller's next userspace wait.
+        self.wakes_taken.store(wakes_taken, Ordering::Relaxed);
     }
 
     #[allow(clippy::mut_from_ref)]
@@ -2489,6 +2603,9 @@ impl Thread {
     }
 
     fn cleanup(&self) {
+        if let Some(target) = self.kill_target.take() {
+            target.remove_waiting_thread(self);
+        }
         let user_tcb_page = {
             let _status = self.status.lock(line!());
             self.user_tcb_kernel_addr.store(0, Ordering::Relaxed);

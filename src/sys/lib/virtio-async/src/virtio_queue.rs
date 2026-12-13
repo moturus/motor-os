@@ -1,5 +1,5 @@
 //! VirtIO Queue.
-#[cfg(feature = "test-support")]
+#[cfg(any(feature = "test-support", debug_assertions))]
 pub(crate) mod tests;
 use super::virtio_device::VirtioDevice;
 use super::{le16, le32, le64};

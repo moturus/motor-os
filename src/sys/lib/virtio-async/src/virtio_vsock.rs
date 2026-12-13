@@ -397,7 +397,7 @@ impl TxPool {
         })
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(feature = "test-support", debug_assertions))]
     pub(crate) fn pages(&self) -> &[VirtioIoBuf] {
         &self.pages
     }
@@ -460,7 +460,7 @@ impl TxPool {
         std::task::Poll::Pending
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(feature = "test-support", debug_assertions))]
     pub(crate) fn counts(&self) -> (usize, usize) {
         (self.pages.len(), self.completions.len())
     }
@@ -594,7 +594,7 @@ impl PreparedRxPool {
         })
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(feature = "test-support", debug_assertions))]
     pub(crate) fn pages(&self) -> &[VirtioIoBuf] {
         &self.pages
     }
@@ -742,7 +742,7 @@ impl PreparedEventPool {
         })
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(feature = "test-support", debug_assertions))]
     pub(crate) fn len(&self) -> usize {
         self.count
     }

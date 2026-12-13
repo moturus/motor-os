@@ -78,6 +78,24 @@ fn main() {
         return;
     }
 
+    // An Interactive killer cannot terminate its ancestor either.
+    let ancestor = run(&[&std::process::id().to_string()]);
+    assert_eq!(ancestor.status.code(), Some(1), "{ancestor:?}");
+    assert!(String::from_utf8_lossy(&ancestor.stderr).contains("operation not permitted"));
+
+    let denied_reclaim = Command::new(SYSBOX)
+        .args(["free", "reclaim"])
+        .env(MOTOR_OS_CAPS_ENV_KEY, "0")
+        .output()
+        .unwrap();
+    assert_eq!(denied_reclaim.status.code(), Some(1), "{denied_reclaim:?}");
+    assert!(String::from_utf8_lossy(&denied_reclaim.stderr).contains("operation not permitted"));
+    let allowed_reclaim = Command::new(SYSBOX)
+        .args(["free", "reclaim"])
+        .output()
+        .unwrap();
+    assert!(allowed_reclaim.status.success(), "{allowed_reclaim:?}");
+
     let mut child = sleeper();
     let denied = Command::new(SYSBOX)
         .args(["kill", &child.id().to_string()])

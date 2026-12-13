@@ -526,7 +526,14 @@ fn run_elf(
         pd.env = create_remote_env(process.syshandle(), env)?;
     }
 
-    let (stdin, stdout, stderr) = crate::stdio::create_child_stdio(
+    // Get the thread handle before starting relays. A full handle table
+    // must unwind through KillUnstarted too.
+    let main_thread = moto_sys::syscalls::RaiiHandle::from(moto_sys::SysObj::get(
+        process.syshandle(),
+        0,
+        "main_thread",
+    )?);
+    let pipes = crate::stdio::create_child_stdio(
         process.syshandle(),
         remote_process_data,
         stdio,
@@ -535,11 +542,8 @@ fn run_elf(
         no_terminal,
     )?;
 
-    let main_thread = moto_sys::SysObj::get(process.syshandle(), 0, "main_thread").unwrap();
-    let wake_result = moto_sys::SysCpu::wake(main_thread);
-    // While thread objects extracted from TCB or returned from spawn() must
-    // not be put(), this is a cross-process thread handle, and so it must be.
-    moto_sys::SysObj::put(main_thread).unwrap();
+    let wake_result = moto_sys::SysCpu::wake(main_thread.syshandle());
+    drop(main_thread);
     if wake_result.is_ok() {
         unstarted.disarm();
         // The spawner gets the child's pid; the handle is still held here.
@@ -548,9 +552,7 @@ fn run_elf(
         result_rt.pid = i32::try_from(pid).expect("pid fits i32");
 
         result_rt.handle = process.take().as_u64();
-        result_rt.stdin = stdin;
-        result_rt.stdout = stdout;
-        result_rt.stderr = stderr;
+        [result_rt.stdin, result_rt.stdout, result_rt.stderr] = pipes.publish();
 
         Ok(())
     } else {
@@ -558,6 +560,7 @@ fn run_elf(
         // lets the relays finish, but the handle number is reusable the moment
         // it is released, so it cannot be used to find the group afterwards.
         let relays = crate::stdio_relay::completion_group(process.syshandle().as_u64());
+        drop(pipes);
         drop(unstarted);
         drop(process);
         if let Some(relays) = relays {

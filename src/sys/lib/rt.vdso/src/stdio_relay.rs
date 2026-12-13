@@ -28,9 +28,8 @@ enum RelayMsg {
 
 struct RelayState {
     tasks_tx: Option<moto_sdk::async_runtime::channel::Sender<RelayMsg>>,
-    // Relay tasks alive or queued. A queued Spawn is always counted
-    // before it is sent, so live == 0 implies an empty queue: the
-    // dispatcher may exit, and the next spawn() starts a new thread.
+    // Groups with outstanding relays, including ones still being queued.
+    // A group pins the dispatcher until its last relay finishes.
     live: usize,
 }
 
@@ -107,8 +106,29 @@ pub(crate) struct CompletionGroup {
 static COMPLETION_GROUPS: SpinLock<BTreeMap<u64, Arc<CompletionGroup>>> =
     SpinLock::new(BTreeMap::new());
 
-pub(crate) fn install_completion_group(child: u64, pending: usize) -> Arc<CompletionGroup> {
+pub(crate) fn install_completion_group(
+    child: u64,
+    pending: usize,
+) -> Result<Arc<CompletionGroup>, moto_rt::ErrorCode> {
     assert!(pending > 0 && pending <= u32::MAX as usize);
+    // Starting the dispatcher takes two handles. Fail before committing
+    // any relay or transferring ownership of the child's streams.
+    {
+        let mut state = STATE.lock();
+        if state.tasks_tx.is_none() {
+            let (tasks_tx, tasks_rx) = moto_sdk::async_runtime::channel(8);
+            let param = Box::into_raw(Box::new((tasks_rx, tasks_tx.clone())));
+            moto_sys::SysCpu::spawn(
+                SysHandle::SELF,
+                4096 * 16,
+                runtime_thread as *const () as usize as u64,
+                param as u64,
+            )
+            .inspect_err(|_| unsafe { drop(Box::from_raw(param)) })?;
+            state.tasks_tx = Some(tasks_tx);
+        }
+        state.live += 1;
+    }
     let group = Arc::new(CompletionGroup {
         child,
         pending: AtomicU32::new(pending as u32),
@@ -120,7 +140,7 @@ pub(crate) fn install_completion_group(child: u64, pending: usize) -> Arc<Comple
     // collision as a bug. Its relays own their own `Arc` and still finish;
     // `complete_one()` already declines to remove an entry it does not own.
     COMPLETION_GROUPS.lock().insert(child, group.clone());
-    group
+    Ok(group)
 }
 
 impl CompletionGroup {
@@ -169,6 +189,7 @@ impl CompletionGroup {
                 source.check_interests_all();
             }
         }
+        STATE.lock().live -= 1;
     }
 
     pub(crate) fn wait(&self) {
@@ -202,8 +223,7 @@ pub(crate) fn child_is_finalized(child: u64) -> bool {
         .is_none_or(|group| group.is_complete())
 }
 
-/// Spawn the future `make_task` builds onto the relay runtime,
-/// creating the runtime thread if none is running. Returns only after
+/// Spawn the future `make_task` builds onto the group's relay runtime. Returns only after
 /// the task's first poll: a relay must have its pipe-handle future
 /// registered before the child process spawns, or output written just
 /// before an early child exit can die unread (the old relay threads
@@ -213,26 +233,7 @@ where
     C: FnOnce() -> F + Send + 'static,
     F: Future<Output = ()> + 'static,
 {
-    let tasks_tx = {
-        let mut state = STATE.lock();
-        state.live += 1;
-        match &state.tasks_tx {
-            Some(tasks_tx) => tasks_tx.clone(),
-            None => {
-                let (tasks_tx, tasks_rx) = moto_sdk::async_runtime::channel(8);
-                let thread_param = Box::into_raw(Box::new((tasks_rx, tasks_tx.clone())));
-                moto_sys::SysCpu::spawn(
-                    SysHandle::SELF,
-                    4096 * 16,
-                    runtime_thread as *const () as usize as u64,
-                    thread_param as u64,
-                )
-                .expect("Error spawning the stdio relay thread.");
-                state.tasks_tx = Some(tasks_tx.clone());
-                tasks_tx
-            }
-        }
-    };
+    let tasks_tx = STATE.lock().tasks_tx.as_ref().unwrap().clone();
 
     let started = Arc::new((AtomicBool::new(false), SyncWaiter::new()));
     let started_task = started.clone();
@@ -324,7 +325,7 @@ type Channel = (
 );
 
 extern "C" fn runtime_thread(param: u64) {
-    // Safety: uniquely owned; see spawn().
+    // Safety: uniquely owned after a successful spawn in install_completion_group.
     let channel = *unsafe { Box::from_raw(param as usize as *mut Channel) };
     moto_sys::set_current_thread_name("rt::stdio_relay").unwrap();
     run_relays(channel);
@@ -349,11 +350,7 @@ fn run_relays((mut tasks_rx, tasks_tx): Channel) {
                         let tasks_tx = tasks_tx.clone();
                         core::mem::drop(moto_sdk::async_runtime::LocalRuntime::spawn(async move {
                             ctor().await;
-                            let last = {
-                                let mut state = STATE.lock();
-                                state.live -= 1;
-                                state.live == 0
-                            };
+                            let last = STATE.lock().live == 0;
                             if last {
                                 let _ = tasks_tx.send(RelayMsg::ExitCheck).await;
                             }

@@ -579,9 +579,6 @@ fn main() {
             assert!(!std::fs::exists("/system/cfg/libc/resolv.conf").unwrap());
             println!("dns-resolver local self-test PASS");
         }
-        Some("--test-service-ready") if args.next().is_none() => {
-            let _client = connect_with_retry();
-        }
         Some("--test-dhcp") if args.next().is_none() => config::dhcp_self_test(),
         Some("--test-capabilities") if args.next().is_none() => capability_self_test(),
         Some("--test-capability-child") if args.next().is_none() => capability_test_child(),

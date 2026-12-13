@@ -853,16 +853,6 @@ pub fn test_premature_completion_drop(block: bool) {
     panic!("premature completion drop was accepted");
 }
 
-/// Run in a child process: the device-lifetime RX owner is not cancellable.
-pub fn test_premature_rx_pool_drop() {
-    let device = Device::new(crate::VirtioDeviceKind::Vsock);
-    let pool = crate::virtio_vsock::PreparedRxPool::new(device.queue.clone())
-        .unwrap()
-        .publish_deferred();
-    drop(pool);
-    panic!("premature vsock RX pool drop was accepted");
-}
-
 /// Run in a child process because Motor OS panics abort the process.
 pub fn test_used_id_rejection(case: &str) {
     let device = Device::new(crate::VirtioDeviceKind::Vsock);

@@ -142,6 +142,10 @@ pub fn ownership_tests() {
     assert_eq!(share(device.0), Err(invalid));
     // Failure must release the destination reservation; ordinary sharing works.
     assert_eq!(share(ram.0), Ok(dest));
+    // A translation is only for the caller's own address space.
+    let query = (u64::from(SYS_MEM) << 56) | (u64::from(SysMem::OP_QUERY) << 48);
+    let foreign = do_syscall(query, target.0.as_u64(), u64::MAX, dest, 0, 0, 0);
+    assert_eq!(foreign.error_code(), invalid);
     SysMem::unmap(target.0, 0, u64::MAX, dest).unwrap();
 
     let addr = device.0;
