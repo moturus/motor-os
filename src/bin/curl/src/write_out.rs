@@ -6,8 +6,8 @@ use crate::{CurlError, CurlResult};
 pub struct TransferInfo {
     pub response_code: u16,
     pub url_effective: String,
-    pub redirect_url: String,
-    pub content_type: String,
+    pub redirect_url: Vec<u8>,
+    pub content_type: Vec<u8>,
     pub size_download: u64,
 }
 
@@ -44,8 +44,8 @@ pub fn write_out(
                         literal.extend_from_slice(info.response_code.to_string().as_bytes())
                     }
                     "url_effective" => literal.extend_from_slice(info.url_effective.as_bytes()),
-                    "redirect_url" => literal.extend_from_slice(info.redirect_url.as_bytes()),
-                    "content_type" => literal.extend_from_slice(info.content_type.as_bytes()),
+                    "redirect_url" => literal.extend_from_slice(&info.redirect_url),
+                    "content_type" => literal.extend_from_slice(&info.content_type),
                     "size_download" => {
                         literal.extend_from_slice(info.size_download.to_string().as_bytes())
                     }

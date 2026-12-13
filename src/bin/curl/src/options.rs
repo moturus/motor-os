@@ -56,13 +56,21 @@ pub enum DataSource {
 pub struct Options {
     pub protocols: Protocols,
     pub verbosity: u8,
+    pub follow_redirects: bool,
+    /// Refuse a URL with user information, given or redirected to, instead
+    /// of authenticating with it.
+    pub disallow_username_in_url: bool,
     pub silent: bool,
     pub show_error: bool,
     pub include: bool,
+    /// Name lookup, TCP and TLS of one connection. Upstream's default.
     pub connect_timeout: Duration,
-    pub max_time: Duration,
-    pub speed_limit: u64,
-    pub speed_time: Duration,
+    /// The whole transfer, redirects included. Unbounded unless given, as in
+    /// upstream curl.
+    pub max_time: Option<Duration>,
+    /// `--speed-limit` and `--speed-time`; see [`Options::low_speed`].
+    pub speed_limit: Option<u64>,
+    pub speed_time: Option<Duration>,
     pub user_agent: String,
     /// Request headers as given, in order. Validated at parse time: token
     /// names, printable values, and never a header the transfer layer itself
@@ -83,13 +91,15 @@ impl Default for Options {
         Self {
             protocols: Protocols::default(),
             verbosity: 0,
+            follow_redirects: false,
+            disallow_username_in_url: false,
             silent: false,
             show_error: false,
             include: false,
-            connect_timeout: Duration::from_secs(30),
-            max_time: Duration::from_secs(300),
-            speed_limit: 1,
-            speed_time: Duration::from_secs(30),
+            connect_timeout: Duration::from_secs(300),
+            max_time: None,
+            speed_limit: None,
+            speed_time: None,
             user_agent: format!("curl/{}", crate::VERSION),
             headers: Vec::new(),
             suppressed: Vec::new(),
@@ -130,12 +140,13 @@ impl Options {
                 "--disable"
                 | "--globoff"
                 | "--http1.1"
-                | "--disallow-username-in-url"
                 | "--no-buffer" // Output is unbuffered already.
                 | "--tlsv1.2" => {}
                 "--silent" => options.silent = true,
                 "--show-error" => options.show_error = true,
                 "--include" => options.include = true,
+                "-L" | "--location" => options.follow_redirects = true,
+                "--disallow-username-in-url" => options.disallow_username_in_url = true,
                 "--proto" => options.protocols = Protocols::parse(&take_value(&mut arguments, "--proto")?)?,
                 "--noproxy" => require_value(&mut arguments, "--noproxy", "*")?,
                 "--tls-max" => require_value(&mut arguments, "--tls-max", "1.3")?,
@@ -144,15 +155,18 @@ impl Options {
                         parse_duration(take_value(&mut arguments, "--connect-timeout")?)?;
                 }
                 "--max-time" => {
-                    options.max_time = parse_duration(take_value(&mut arguments, "--max-time")?)?;
+                    options.max_time =
+                        Some(parse_duration(take_value(&mut arguments, "--max-time")?)?);
                 }
                 "--speed-limit" => {
-                    options.speed_limit =
-                        parse_positive_u64(take_value(&mut arguments, "--speed-limit")?)?;
+                    options.speed_limit = Some(parse_positive_u64(take_value(
+                        &mut arguments,
+                        "--speed-limit",
+                    )?)?);
                 }
                 "--speed-time" => {
                     options.speed_time =
-                        parse_duration(take_value(&mut arguments, "--speed-time")?)?;
+                        Some(parse_duration(take_value(&mut arguments, "--speed-time")?)?);
                 }
                 "--user-agent" => {
                     options.user_agent = take_value(&mut arguments, "--user-agent")?;
@@ -224,6 +238,16 @@ impl Options {
 
         options.url = url.ok_or_else(|| CurlError::usage("no URL specified"))?;
         Ok(Action::Transfer(options))
+    }
+
+    /// The low-speed limit in bytes per second and its period. As in upstream
+    /// curl a slow transfer is not aborted unless one of the two options is
+    /// given, and that one defaults the other.
+    pub fn low_speed(&self) -> Option<(u64, Duration)> {
+        (self.speed_limit.is_some() || self.speed_time.is_some()).then(|| {
+            let period = self.speed_time.unwrap_or(Duration::from_secs(30));
+            (self.speed_limit.unwrap_or(1), period)
+        })
     }
 
     /// Record one `--header` argument: `Name: value` sets, `Name:` (empty
@@ -431,6 +455,7 @@ mod tests {
             panic!("expected a transfer");
         };
         assert!(options.silent);
+        assert!(options.disallow_username_in_url);
         assert!(options.show_error);
         assert_eq!(options.user_agent, "lorry/0.1.0");
         assert_eq!(options.ca_cert, Some(PathBuf::from("/tmp/ca.pem")));
@@ -615,10 +640,65 @@ mod tests {
         assert!(Options::parse(["-vv", "-vv", "https://example.test"]).is_err());
     }
 
+    /// Upstream's defaults: 300 seconds to connect, and no low-speed limit
+    /// unless one of its two options is given.
+    #[test]
+    fn connect_and_low_speed_limits_default_as_upstream() {
+        let parse = |arguments: &[&str]| {
+            let arguments = arguments.iter().copied().chain(["https://example.test"]);
+            let Action::Transfer(options) = Options::parse(arguments).unwrap() else {
+                panic!("expected a transfer");
+            };
+            options
+        };
+        let seconds = Duration::from_secs;
+        assert_eq!(parse(&[]).connect_timeout, seconds(300));
+        assert_eq!(
+            parse(&["--connect-timeout", "7"]).connect_timeout,
+            seconds(7)
+        );
+        assert_eq!(parse(&[]).low_speed(), None);
+        assert_eq!(
+            parse(&["--speed-limit", "100"]).low_speed(),
+            Some((100, seconds(30)))
+        );
+        assert_eq!(
+            parse(&["--speed-time", "7"]).low_speed(),
+            Some((1, seconds(7)))
+        );
+        assert_eq!(
+            parse(&["--speed-limit", "100", "--speed-time", "7"]).low_speed(),
+            Some((100, seconds(7)))
+        );
+    }
+
+    #[test]
+    fn the_transfer_is_unbounded_unless_max_time_is_given() {
+        assert_eq!(Options::default().max_time, None);
+        let Action::Transfer(options) =
+            Options::parse(["--max-time", "300", "https://example.test"]).unwrap()
+        else {
+            panic!("expected a transfer");
+        };
+        assert_eq!(options.max_time, Some(Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn parses_location_flags() {
+        assert!(!Options::default().follow_redirects);
+        for flag in ["-L", "--location"] {
+            let Action::Transfer(options) = Options::parse([flag, "https://example.test"]).unwrap()
+            else {
+                panic!("expected a transfer");
+            };
+            assert!(options.follow_redirects, "{flag}");
+        }
+    }
+
     #[test]
     fn rejects_unsupported_or_ambiguous_arguments() {
         for arguments in [
-            vec!["--location"],
+            vec!["--unknown-option"],
             vec!["--proto", "http", "--url", "https://example.test"],
             vec!["--header", "Host: other.test", "https://example.test"],
             vec!["--cacert", "relative.pem", "https://example.test"],

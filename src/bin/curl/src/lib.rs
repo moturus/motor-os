@@ -43,39 +43,60 @@ pub fn verbose(level: u8, message: &str) {
 }
 
 pub fn help() -> &'static str {
-    "Usage: curl [OPTIONS] --url <HTTP(S)-URL>\n\
-\n\
-Options:\n\
-  -v, -vv, -vvv                     Print increasing detail to stdout\n\
-      --disable                       Disable curl configuration files\n\
-      --silent                        Suppress progress output\n\
-      --show-error                    Show errors when used with --silent\n\
-      --include                       Write the response head before the body\n\
-      --no-buffer                     Unbuffered output (always on)\n\
-      --globoff                       Disable URL globbing\n\
-      --http1.1                       Use HTTP/1.1\n\
-      --proto <SET>                   =https (default), =http, or =http,https\n\
-      --noproxy *                     Disable proxies\n\
-      --disallow-username-in-url      Reject URL user information\n\
-      --tlsv1.2                       Require TLS 1.2 or newer\n\
-      --tls-max 1.3                   Permit TLS 1.3 at most\n\
-      --connect-timeout <SECONDS>     Bound connection establishment\n\
-      --max-time <SECONDS>            Bound the complete transfer\n\
-      --speed-limit <BYTES>           Set the low-speed byte threshold\n\
-      --speed-time <SECONDS>          Set the low-speed interval\n\
-      --user-agent <VALUE>            Set the User-Agent header\n\
-      --header <HEADER>               Add a request header (`Name:` removes)\n\
-      --variable %NAME                Import NAME from the environment\n\
-      --expand-header <HEADER>        Add a header, expanding {{NAME}}\n\
-      --data-binary <DATA | @->       POST the data (@- reads stdin)\n\
-      --output -                      Write the response body to stdout\n\
-      --write-out <FORMAT>            Write transfer metadata\n\
-      --cacert <ABSOLUTE-PATH>        Load trust roots from a PEM file\n\
-      --url <HTTP(S)-URL>             Set the request URL\n\
-      --help                          Print help\n\
-      --version                       Print version\n"
+    "Usage: curl [OPTIONS] --url <HTTP(S)-URL>
+
+Options:
+  -L, --location                      Follow HTTP redirects
+  -v, -vv, -vvv                       Print increasing detail to stdout
+      --disable                       Disable curl configuration files
+      --silent                        Suppress progress output
+      --show-error                    Show errors when used with --silent
+      --include                       Write the response head before the body
+      --no-buffer                     Unbuffered output (always on)
+      --globoff                       Disable URL globbing
+      --http1.1                       Use HTTP/1.1
+      --proto <SET>                   =https (default), =http, or =http,https
+      --noproxy *                     Disable proxies
+      --disallow-username-in-url      Reject URL user information
+      --tlsv1.2                       Require TLS 1.2 or newer
+      --tls-max 1.3                   Permit TLS 1.3 at most
+      --connect-timeout <SECONDS>     Bound connection establishment
+      --max-time <SECONDS>            Bound the complete transfer
+      --speed-limit <BYTES>           Set the low-speed byte threshold
+      --speed-time <SECONDS>          Set the low-speed interval
+      --user-agent <VALUE>            Set the User-Agent header
+      --header <HEADER>               Add a request header (`Name:` removes)
+      --variable %NAME                Import NAME from the environment
+      --expand-header <HEADER>        Add a header, expanding {{NAME}}
+      --data-binary <DATA | @->       POST the data (@- reads stdin)
+      --output -                      Write the response body to stdout
+      --write-out <FORMAT>            Write transfer metadata
+      --cacert <ABSOLUTE-PATH>        Load trust roots from a PEM file
+      --url <HTTP(S)-URL>             Set the request URL
+      --help                          Print help
+      --version                       Print version
+"
 }
 
 pub fn version() -> String {
     format!("curl {VERSION} (Motor OS) rustls\nProtocols: http https\n")
+}
+
+#[cfg(test)]
+mod tests {
+    /// A `\` line continuation in the literal would strip the indentation.
+    #[test]
+    fn help_options_are_indented_and_their_descriptions_aligned() {
+        let options = super::help().split_once("Options:\n").unwrap().1;
+        assert!(options.lines().count() > 20);
+        for line in options.lines() {
+            let (flags, description) = line.split_at(38);
+            assert!(
+                flags.starts_with("  -") || flags.starts_with("      --"),
+                "{line:?}"
+            );
+            assert!(flags.ends_with("  "), "{line:?}");
+            assert!(!description.starts_with(' '), "{line:?}");
+        }
+    }
 }

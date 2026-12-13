@@ -15,14 +15,17 @@ impl CurlError {
     pub const MALFORMED_URL: u8 = 3;
     pub const RESOLVE: u8 = 6;
     pub const CONNECT: u8 = 7;
+    pub const WEIRD_SERVER_REPLY: u8 = 8;
     pub const LOCAL_WRITE: u8 = 23;
     pub const LOCAL_READ: u8 = 26;
     pub const TIMEOUT: u8 = 28;
     pub const TLS_CONNECT: u8 = 35;
+    pub const TOO_MANY_REDIRECTS: u8 = 47;
     pub const EMPTY_REPLY: u8 = 52;
     pub const SEND: u8 = 55;
     pub const RECEIVE: u8 = 56;
     pub const CERTIFICATE: u8 = 60;
+    pub const LOGIN_DENIED: u8 = 67;
     pub const CA_CERTIFICATE: u8 = 77;
 
     pub fn new(code: u8, message: impl Into<String>) -> Self {

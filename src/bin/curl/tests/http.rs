@@ -1,41 +1,21 @@
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::process::Command;
 use std::time::Duration;
 
+mod common;
+
+use common::Server;
 use curl::{CurlError, Options, Protocols};
 
-fn serve(response: &'static [u8]) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+fn serve(response: &'static [u8]) -> (String, Server<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = std::thread::spawn(move || {
+    let server = Server::spawn(listener, move |listener| {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            assert!(head.len() < 65536);
-            let mut byte = [0];
-            stream.read_exact(&mut byte).unwrap();
-            head.push(byte[0]);
-        }
-        let length = String::from_utf8_lossy(&head)
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().unwrap())
-            })
-            .unwrap_or(0);
-        let start = head.len();
-        head.resize(start + length, 0);
-        stream.read_exact(&mut head[start..]).unwrap();
+        let request = read_http_request(&mut stream);
         stream.write_all(response).unwrap();
-        head
+        request
     });
     (format!("http://{addr}/v1/chat/completions"), server)
 }
@@ -44,7 +24,7 @@ fn options(url: String) -> Options {
     Options {
         protocols: Protocols::Http,
         url,
-        max_time: Duration::from_secs(3),
+        max_time: Some(Duration::from_secs(3)),
         // An explicit HTTP transfer must not attempt to load this file.
         ca_cert: Some("/nonexistent/http-ca.pem".into()),
         ..Options::default()
@@ -64,7 +44,7 @@ fn get_reports_body_and_redirect_without_following_it() {
     assert_eq!(info.url_effective, url);
     assert_eq!(
         info.redirect_url,
-        url.replace("/v1/chat/completions", "/next")
+        url.replace("/v1/chat/completions", "/next").as_bytes()
     );
 }
 
@@ -120,4 +100,263 @@ fn refuses_truncated_plaintext_responses() {
         server.join().unwrap();
         assert_eq!(error.code(), CurlError::RECEIVE);
     }
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        assert!(head.len() < 65536);
+        let mut byte = [0];
+        stream
+            .read_exact(&mut byte)
+            .expect("client stopped before sending the expected request");
+        head.push(byte[0]);
+    }
+    let length = String::from_utf8_lossy(&head)
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    let start = head.len();
+    head.resize(start + length, 0);
+    stream.read_exact(&mut head[start..]).unwrap();
+    head
+}
+
+/// The two requests of a redirect that was followed once.
+type Hops = (Vec<u8>, Vec<u8>);
+
+/// Answer the first request with `redirect` and the second with a 200.
+fn serve_redirect(redirect: String) -> (SocketAddr, Server<Hops>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::spawn(listener, move |listener| {
+        let (mut first_stream, _) = listener.accept().unwrap();
+        let first = read_http_request(&mut first_stream);
+        first_stream.write_all(redirect.as_bytes()).unwrap();
+
+        let (mut second_stream, _) = listener.accept().unwrap();
+        let second = read_http_request(&mut second_stream);
+        second_stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        (first, second)
+    });
+    (addr, server)
+}
+
+/// A server may send a space or raw UTF-8 in a Location. Upstream curl
+/// follows it percent-encoded, and so must this one.
+#[test]
+fn location_percent_encodes_an_unencoded_redirect_target() {
+    let (addr, server) = serve_redirect(
+        "HTTP/1.1 302 Found\r\nLocation: /caf\u{e9} au lait?q=a b#top\r\nContent-Length: 0\r\n\r\n"
+            .to_owned(),
+    );
+    let mut opts = options(format!("http://{addr}/start"));
+    opts.follow_redirects = true;
+    let mut out = Vec::new();
+    let result = curl::transfer(&opts, None, &mut out);
+    let (_, second) = server.join().unwrap();
+    let info = result.unwrap();
+    let second = String::from_utf8(second).unwrap();
+
+    assert!(
+        second.starts_with("GET /caf%C3%A9%20au%20lait?q=a+b HTTP/1.1\r\n"),
+        "{second}"
+    );
+    assert_eq!(
+        info.url_effective,
+        format!("http://{addr}/caf%C3%A9%20au%20lait?q=a+b#top")
+    );
+    assert_eq!(out, b"ok");
+}
+
+#[test]
+fn location_uses_the_redirect_status_to_choose_the_next_request_method() {
+    for (status, method, expected_tail) in [
+        ("300 Multiple Choices", "POST", "payload"),
+        ("302 Found", "GET", "\r\n\r\n"),
+        ("307 Temporary Redirect", "POST", "payload"),
+    ] {
+        // Withhold the 300 body until the next request. For the other
+        // redirects, make sure the received body never reaches the output.
+        let body = if status.starts_with("300") {
+            ""
+        } else {
+            "skip"
+        };
+        let (addr, server) = serve_redirect(format!(
+            "HTTP/1.1 {status}\r\nLocation: /final\r\nContent-Length: 4\r\n\r\n{body}"
+        ));
+
+        let mut opts = options(format!("http://{addr}/start"));
+        opts.follow_redirects = true;
+        opts.include = status.starts_with("302");
+        let mut out = Vec::new();
+        let result = curl::transfer(&opts, Some(b"payload"), &mut out);
+        let (first, second) = server.join().unwrap();
+        let info = result.unwrap();
+        let first = String::from_utf8(first).unwrap();
+        let second = String::from_utf8(second).unwrap();
+
+        assert!(first.starts_with("POST /start HTTP/1.1\r\n"), "{first}");
+        assert!(first.ends_with("payload"), "{first}");
+        assert!(
+            second.starts_with(&format!("{method} /final HTTP/1.1\r\n")),
+            "{second}"
+        );
+        assert!(second.ends_with(expected_tail), "{second}");
+        assert_eq!(info.response_code, 200);
+        assert_eq!(info.url_effective, format!("http://{addr}/final"));
+        assert!(info.redirect_url.is_empty());
+        assert_eq!(info.size_download, 2);
+        if opts.include {
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 4\r\n\r\n\
+                 HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            );
+        } else {
+            assert_eq!(out, b"ok");
+        }
+    }
+}
+
+#[test]
+fn location_stops_after_fifty_redirects() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::spawn(listener, |listener| {
+        for _ in 0..=50 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        }
+    });
+    let mut opts = options(format!("http://{addr}/loop"));
+    opts.follow_redirects = true;
+    let result = curl::transfer(&opts, None, &mut Vec::new());
+    server.join().unwrap();
+    assert_eq!(result.unwrap_err().code(), CurlError::TOO_MANY_REDIRECTS);
+}
+
+#[test]
+fn location_includes_headers_before_reporting_redirect_errors() {
+    for (head, code) in [
+        (
+            b"HTTP/1.1 302 Found\r\nLocation: ftp://example.test/file\r\nContent-Length: 0\r\n\r\n"
+                .as_slice(),
+            CurlError::UNSUPPORTED_PROTOCOL,
+        ),
+        (
+            b"HTTP/1.1 302 Found\r\nLocation: http://[bad\r\nContent-Length: 0\r\n\r\n".as_slice(),
+            CurlError::MALFORMED_URL,
+        ),
+    ] {
+        let (url, server) = serve(head);
+        let mut opts = options(url);
+        opts.follow_redirects = true;
+        opts.include = true;
+        let mut output = Vec::new();
+        let result = curl::transfer(&opts, None, &mut output);
+        server.join().unwrap();
+        assert_eq!(result.unwrap_err().code(), code);
+        assert_eq!(output, head);
+    }
+}
+
+/// Credentials in the URL authenticate, a relative redirect keeps them, and
+/// the effective URL never shows them. Upstream curl does the same.
+#[test]
+fn url_credentials_authenticate_across_a_relative_redirect() {
+    let (addr, server) = serve_redirect(
+        "HTTP/1.1 302 Found\r\nLocation: next?q\r\nContent-Length: 0\r\n\r\n".to_owned(),
+    );
+    let mut opts = options(format!("http://us%40er:p%20w@{addr}/dir/start"));
+    opts.follow_redirects = true;
+    let result = curl::transfer(&opts, None, &mut Vec::new());
+    let (first, second) = server.join().unwrap();
+    let info = result.unwrap();
+    for request in [first, second] {
+        let request = String::from_utf8(request).unwrap();
+        assert!(
+            request.contains("\r\nAuthorization: Basic dXNAZXI6cCB3\r\n"),
+            "{request}"
+        );
+    }
+    assert_eq!(info.url_effective, format!("http://{addr}/dir/next?q"));
+}
+
+#[test]
+fn disallow_username_in_url_refuses_credentials_given_or_redirected_to() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut opts = options(format!(
+        "http://user:pw@{}/",
+        listener.local_addr().unwrap()
+    ));
+    opts.disallow_username_in_url = true;
+    let error = curl::transfer(&opts, None, &mut Vec::new()).unwrap_err();
+    assert_eq!(error.code(), CurlError::LOGIN_DENIED);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let redirect: &[u8] =
+        b"HTTP/1.1 302 Found\r\nLocation: //u2:p2@other.test/next\r\nContent-Length: 0\r\n\r\n";
+    let (url, server) = serve(redirect);
+    let mut opts = options(url);
+    opts.follow_redirects = true;
+    opts.disallow_username_in_url = true;
+    let error = curl::transfer(&opts, None, &mut Vec::new()).unwrap_err();
+    server.join().unwrap();
+    assert_eq!(error.code(), CurlError::LOGIN_DENIED);
+
+    // A redirect that is not followed is only reported.
+    let (url, server) = serve(redirect);
+    let mut opts = options(url);
+    opts.disallow_username_in_url = true;
+    let info = curl::transfer(&opts, None, &mut Vec::new()).unwrap();
+    server.join().unwrap();
+    assert_eq!(info.redirect_url, b"http://u2:p2@other.test/next");
+}
+
+/// Header bytes that are not UTF-8 reach `--write-out` as received, and a
+/// `Location` that does not parse is reported unchanged.
+#[test]
+fn binary_reports_header_bytes_as_the_server_sent_them() {
+    let (url, server) = serve(
+        b"HTTP/1.1 302 Found\r\nLocation: http://other.test/p q\xe9\r\n\
+          Content-Type: text/\xff\r\nContent-Length: 0\r\n\r\n",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_curl"))
+        .args([
+            "--proto",
+            "=http",
+            "--silent",
+            "--max-time",
+            "3",
+            "--write-out",
+            "%{redirect_url}|%{content_type}",
+            "--url",
+            &url,
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"http://other.test/p q\xe9|text/\xff");
 }

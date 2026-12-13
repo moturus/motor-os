@@ -6,6 +6,9 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+mod common;
+
+use common::Server;
 use curl::{CurlError, Options};
 use rustls::crypto::aws_lc_rs;
 use rustls::version::{TLS12, TLS13};
@@ -215,8 +218,8 @@ fn options(url: String) -> Options {
         ca_cert: Some(fixture_path("test-ca.pem")),
         url,
         connect_timeout: Duration::from_secs(2),
-        max_time: Duration::from_secs(3),
-        speed_time: Duration::from_secs(2),
+        max_time: Some(Duration::from_secs(3)),
+        speed_time: Some(Duration::from_secs(2)),
         ..Options::default()
     }
 }
@@ -350,7 +353,7 @@ fn enforces_the_total_transfer_timeout() {
         Duration::from_secs(2),
     );
     let mut options = options(url);
-    options.max_time = Duration::from_secs(1);
+    options.max_time = Some(Duration::from_secs(1));
     let error = curl::transfer(&options, None, &mut Vec::new()).unwrap_err();
     server.join().unwrap();
     assert_eq!(error.code(), CurlError::TIMEOUT);
@@ -476,4 +479,137 @@ fn matches_upstream_curl_for_supported_success_output() {
     assert!(motor.status.success(), "{motor:?}");
     assert_eq!(motor.stdout, upstream.stdout);
     assert_eq!(motor.stderr, upstream.stderr);
+}
+
+#[test]
+fn binary_follows_https_redirects_and_strips_cross_origin_credentials() {
+    let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin_listener.local_addr().unwrap();
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cdn_addr = cdn_listener.local_addr().unwrap();
+
+    let cdn_url = format!("https://{cdn_addr}/asset.tar.zst?sig=1#download");
+    let hop2_response = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {cdn_url}\r\nContent-Length: 11\r\n\r\nredirecting"
+    )
+    .into_bytes();
+
+    let origin_server = Server::spawn(origin_listener, move |origin_listener| {
+        let first = serve_one(
+            origin_listener.try_clone().unwrap(),
+            b"HTTP/1.1 302 Found\r\nLocation: ../download/1.99.1-7/asset.tar.zst\r\nContent-Length: 4\r\n\r\nhop1",
+            Duration::ZERO,
+            CERTIFICATE,
+            PRIVATE_KEY,
+        );
+        assert!(!first.is_empty(), "client exited before the first request");
+        let second = serve_one(
+            origin_listener,
+            &hop2_response,
+            Duration::ZERO,
+            CERTIFICATE,
+            PRIVATE_KEY,
+        );
+        (first, second)
+    });
+    let cdn_server = Server::spawn(cdn_listener, |cdn_listener| {
+        serve_one(
+            cdn_listener,
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 13\r\n\r\narchive-bytes",
+            Duration::ZERO,
+            CERTIFICATE,
+            PRIVATE_KEY,
+        )
+    });
+
+    let start_url = format!("https://{origin_addr}/releases/latest/asset.tar.zst");
+    let output = Command::new(env!("CARGO_BIN_EXE_curl"))
+        .args([
+            "-L",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "3",
+            "--cacert",
+            fixture_path("test-ca.pem").to_str().unwrap(),
+            "--header",
+            "Authorization: Bearer secret-token",
+            "--header",
+            "Cookie: session=abc",
+            "--write-out",
+            "%{stderr}%{response_code}|%{url_effective}|%{redirect_url}|%{size_download}",
+            &start_url,
+        ])
+        .output();
+
+    let origin = origin_server.join();
+    let cdn = cdn_server.join();
+    let output = output.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"archive-bytes");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!("200|{cdn_url}||13")
+    );
+
+    let (first_req, second_req) = origin.unwrap();
+    let cdn_req = cdn.unwrap();
+    let first_req = String::from_utf8(first_req).unwrap();
+    let second_req = String::from_utf8(second_req).unwrap();
+    let cdn_req = String::from_utf8(cdn_req).unwrap();
+    assert!(
+        first_req.starts_with("GET /releases/latest/asset.tar.zst HTTP/1.1\r\n"),
+        "{first_req}"
+    );
+    assert!(
+        second_req.starts_with("GET /releases/download/1.99.1-7/asset.tar.zst HTTP/1.1\r\n"),
+        "{second_req}"
+    );
+    assert!(
+        second_req.contains("\r\nAuthorization: Bearer secret-token\r\n")
+            && second_req.contains("\r\nCookie: session=abc\r\n"),
+        "same-origin redirect keeps credentials: {second_req}"
+    );
+    assert!(
+        cdn_req.starts_with("GET /asset.tar.zst?sig=1 HTTP/1.1\r\n"),
+        "{cdn_req}"
+    );
+    assert!(
+        !cdn_req.to_ascii_lowercase().contains("authorization")
+            && !cdn_req.to_ascii_lowercase().contains("cookie"),
+        "cross-origin redirect must strip credentials: {cdn_req}"
+    );
+}
+
+#[test]
+fn location_refuses_https_to_http_downgrade_under_default_protocol_policy() {
+    let plain_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    plain_listener.set_nonblocking(true).unwrap();
+    let plain_addr = plain_listener.local_addr().unwrap();
+    let downgrade = format!(
+        "HTTP/1.1 302 Found\r\nLocation: http://{plain_addr}/plain\r\nContent-Length: 0\r\n\r\n"
+    )
+    .into_bytes();
+
+    let https_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let https_addr = https_listener.local_addr().unwrap();
+    let server = Server::spawn(https_listener, move |https_listener| {
+        serve_one(
+            https_listener,
+            &downgrade,
+            Duration::ZERO,
+            CERTIFICATE,
+            PRIVATE_KEY,
+        );
+    });
+
+    let mut opts = options(format!("https://{https_addr}/start"));
+    opts.follow_redirects = true;
+    let result = curl::transfer(&opts, None, &mut Vec::new());
+    server.join().unwrap();
+    assert_eq!(result.unwrap_err().code(), CurlError::UNSUPPORTED_PROTOCOL);
+    assert_eq!(
+        plain_listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
