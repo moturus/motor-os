@@ -174,7 +174,11 @@ pub fn run_all_tests() {
     // Wait arrays must be resident before entering the syscall.
     unsafe { core::ptr::read_volatile(&READ_ONLY_ZERO) };
     assert_copied(&READ_ONLY_ZERO as *const u64 as u64, 0);
-    assert_copied(KernelStaticPage::VADDR, KernelStaticPage::get().version);
+    assert_copied(
+        KernelStaticPage::VADDR
+            + core::mem::offset_of!(KernelStaticPage, system_start_time_tsc) as u64,
+        KernelStaticPage::get().system_start_time_tsc,
+    );
     assert_copied(ProcessStaticPage::VADDR, ProcessStaticPage::get().version);
 
     let lazy = Mapping(

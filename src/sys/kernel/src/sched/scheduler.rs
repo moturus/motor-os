@@ -532,7 +532,7 @@ impl Scheduler {
         Some(job)
     }
 
-    fn sched_loop(&mut self) -> ! {
+    fn sched_loop(&mut self, mut last_tsc_scale: Option<moto_sys::TscScale>) -> ! {
         let mut idle_iterations = 0_u8;
 
         // The I/O manager's thread is pinned to CPU 0 (see sys_affine_cpu).
@@ -571,7 +571,7 @@ impl Scheduler {
                 let last = Instant::from_u64(LAST_SYSTEM_TIME_UPDATE.load(Ordering::Relaxed));
                 if now > last + SYSTEM_TIME_UPDATE_INTERVAL {
                     LAST_SYSTEM_TIME_UPDATE.store(now.as_u64(), Ordering::Relaxed);
-                    update_system_time();
+                    update_system_time(&mut last_tsc_scale);
                 }
             }
 
@@ -725,19 +725,12 @@ pub fn start() -> ! {
 
     PERCPU_SCHEDULERS.set_per_cpu(Box::leak(Box::new(Scheduler::new())));
 
+    let mut last_tsc_scale = None;
     if cpu == crate::arch::bsp() {
         PERCPU_SCHEDULERS.spin_until_all_set();
 
         core::sync::atomic::fence(Ordering::Acquire);
-        {
-            // Safe because we have proper memory fences around and are calling this after
-            // the bootup has completed.
-            let shared_page = crate::mm::virt::get_kernel_static_page_mut();
-            shared_page.version = 0;
-            shared_page.num_cpus = crate::arch::num_cpus() as u32;
-            shared_page.boot_random_id = new_boot_random_id();
-            update_system_time();
-        }
+        update_system_time(&mut last_tsc_scale);
         core::sync::atomic::fence(Ordering::Release);
 
         fn start_init(_: Weak<Thread>, _: u64) {
@@ -751,29 +744,12 @@ pub fn start() -> ! {
     on_timer_irq();
 
     let queue = PERCPU_SCHEDULERS.get_per_cpu();
-    queue.sched_loop();
+    queue.sched_loop(last_tsc_scale);
 }
 
-fn new_boot_random_id() -> u64 {
-    assert!(
-        x86::cpuid::CpuId::new()
-            .get_feature_info()
-            .is_some_and(|info| info.has_rdrand()),
-        "boot identity requires RDRAND"
-    );
-    // Use the runtime's bounded hardware-reseed allowance; zero marks an older
-    // kernel without boot identity support and must never be published.
-    for _ in 0..10 {
-        if let Ok(id @ 1..) = moto_sys::rdrand() {
-            return id;
-        }
-    }
-    panic!("RDRAND did not provide a nonzero boot identity");
-}
-
-fn update_system_time() {
-    let shared_page = crate::mm::virt::get_kernel_static_page_mut();
-    crate::arch::time::populate_kernel_static_page(shared_page);
+fn update_system_time(last_tsc_scale: &mut Option<moto_sys::TscScale>) {
+    let shared_page = crate::mm::virt::get_kernel_static_page();
+    crate::arch::time::populate_kernel_static_page(shared_page, last_tsc_scale);
 }
 
 // Guest halt polling (see Scheduler::halt_poll): how long an idle CPU polls

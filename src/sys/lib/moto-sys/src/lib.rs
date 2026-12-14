@@ -27,6 +27,8 @@ pub const MAX_THREAD_NAME_LEN: usize = 32;
 // Kernel/usperspace shared memory.
 mod shared_mem;
 pub use shared_mem::*;
+mod tsc;
+pub use tsc::TscScale;
 
 #[cfg(feature = "userspace")]
 pub fn align_up(addr: u64, align: u64) -> u64 {

@@ -103,11 +103,28 @@ pub fn is_user(vmem_addr: u64) -> bool {
 pub fn init() {
     KERNEL_ADDRESS_SPACE.set(KernelAddressSpace::new());
     // Userspace reads the live free-page count from the shared page.
-    super::phys::publish_free_pages(&get_kernel_static_page_mut().free_pages);
+    super::phys::publish_free_pages(&get_kernel_static_page().free_pages);
 }
 
-pub fn get_kernel_static_page_mut() -> &'static mut moto_sys::KernelStaticPage {
-    KERNEL_ADDRESS_SPACE.get_static_shared_page_mut()
+pub fn get_kernel_static_page() -> &'static moto_sys::KernelStaticPage {
+    KERNEL_ADDRESS_SPACE.get_static_shared_page()
+}
+
+fn new_boot_random_id() -> u64 {
+    assert!(
+        x86::cpuid::CpuId::new()
+            .get_feature_info()
+            .is_some_and(|info| info.has_rdrand()),
+        "boot identity requires RDRAND"
+    );
+    // Use the runtime's bounded hardware-reseed allowance; zero marks an older
+    // kernel without boot identity support and must never be published.
+    for _ in 0..10 {
+        if let Ok(id @ 1..) = moto_sys::rdrand() {
+            return id;
+        }
+    }
+    panic!("RDRAND did not provide a nonzero boot identity");
 }
 
 // The most pages one slab takes; a `Frame` slab with its refcounts takes 21.
@@ -824,10 +841,8 @@ pub struct KernelAddressSpace {
 }
 
 impl KernelAddressSpace {
-    // Unsafe to indicate the caller(s) must deal with memory barriers properly.
-    // Otherwise safe, if called after the bootup init.
-    fn get_static_shared_page_mut(&self) -> &'static mut moto_sys::KernelStaticPage {
-        unsafe { self.static_shared_page.get_mut() }
+    fn get_static_shared_page(&self) -> &'static moto_sys::KernelStaticPage {
+        unsafe { self.static_shared_page.get() }
     }
 
     fn new() -> &'static mut Self {
@@ -874,9 +889,16 @@ impl KernelAddressSpace {
                 super::phys::phys_allocate_frameless(PageType::SmallPage, AllocationClass::Kernel)
                     .unwrap();
             let virt_addr = phys_addr + PAGING_DIRECT_MAP_OFFSET;
-            result.static_shared_page =
-                UnsafeRef::from_ptr(virt_addr as usize as *const moto_sys::KernelStaticPage);
             super::zero_page(virt_addr, PageType::SmallPage);
+            // The page is still private. In particular the allocator has no
+            // reference to free_pages until virt::init publishes it.
+            let page = unsafe { &mut *(virt_addr as *mut moto_sys::KernelStaticPage) };
+            page.num_cpus = crate::arch::num_cpus() as u32;
+            page.boot_random_id = new_boot_random_id();
+            page.tsc_scale = crate::arch::time::tsc_scale();
+            page.tsc_in_sec = crate::arch::time::tsc_in_sec();
+            page.system_start_time_tsc = crate::arch::time::system_start_time().as_u64();
+            result.static_shared_page = UnsafeRef::from(page);
 
             result.base.mem_stats.add(1);
             result.base.mem_stats.add_resident(1);

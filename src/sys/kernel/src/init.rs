@@ -355,6 +355,8 @@ fn cpu_main(this_cpu: u64) -> ! {
         crate::mm::init_mm_bsp_stage2();
         #[cfg(debug_assertions)]
         cmdline::self_test();
+        #[cfg(debug_assertions)]
+        crate::arch::time::self_test();
         crate::xray::stats::init();
         #[cfg(debug_assertions)]
         crate::xray::stats::tests::run();
