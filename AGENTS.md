@@ -63,6 +63,21 @@ General guidelines:
   fails, stop and discuss.
 * Explicit user instructions may override anything stated above.
 
+Patch quality & design bar:
+
+* One logical issue per patch. If a plan or review item bundles several distinct bugs,
+  split them and implement/stage one patch at a time.
+* Treat "Fix:" notes in review or plan docs as hints, not specs. Re-derive invariants
+  from first principles: arbitrary caller locks or IRQs held at entry, early-boot vs.
+  post-init state, assembly/ABI boundaries, and type-level invariants.
+* Prefer structural simplicity over smallest line diff: unify duplicated logic,
+  encode invariants in types, and reuse existing primitives rather than adding
+  parallel flags or ad-hoc guards (without unrelated scope creep).
+* Every fix should include a direct, deterministic unit or kernel self-test for the
+  exact boundary or failure mode, not just end-to-end boot coverage.
+* Before running multi-pass validation (`3+3 core-test.sh`), review `git diff` with
+  a fresh adversarial pass (e.g. via a review subagent) to simplify and catch gaps.
+
 Notes:
 
 (1) Do not add retries, longer timeouts, ignored failures, or other workarounds
