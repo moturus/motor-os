@@ -9,10 +9,7 @@ use core::arch::asm;
 use core::arch::naked_asm;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
-// Note: we use super::serial::write_serial_!() below instead of raw_log!()
-// because raw_log!() grabs a mutex which is not allowed in IRQ context.
-//
-// We also don't use panic!(), because it uses raw_log!().
+// Use direct serial writes in IRQ context. raw_log!() takes a lock.
 
 use super::syscall::kill_current_thread;
 
@@ -108,6 +105,7 @@ macro_rules! push_irq_registers {
         push r14
         push r15
 
+        xor ebp, ebp
         cld
         test dword ptr [rsp + 144], 0x40000
         jz 8f

@@ -76,7 +76,9 @@ fn start_aps(num_cpus: uCpus) {
 
     let (l4, _) = x86_64::registers::control::Cr3::read();
 
-    let stack = core::alloc::Layout::from_size_align(16 * 1024, 32).unwrap();
+    // The kernel bounds early backtraces at the next 16 KiB boundary.
+    const STACK_SIZE: usize = 16 * 1024;
+    let stack = core::alloc::Layout::from_size_align(STACK_SIZE, STACK_SIZE).unwrap();
     for ap in 1..num_cpus {
         let stack_start = unsafe { mm::alloc(stack) } as u64;
 

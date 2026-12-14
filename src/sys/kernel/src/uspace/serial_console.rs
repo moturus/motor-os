@@ -4,8 +4,6 @@
 //! An important part of this logic is to forward kernel logs to
 //! the userspace driver to avoid kernel logs intermixing with userspace
 //! output.
-use crate::util::StaticRef;
-
 use super::sysobject::SysObject;
 use alloc::{borrow::ToOwned, boxed::Box, sync::Arc};
 use core::sync::atomic::*;
@@ -41,10 +39,6 @@ struct SerialConsole {
 }
 
 static CONSOLE: crate::util::StaticRef<SerialConsole> = crate::util::StaticRef::default_const();
-
-// We don't (want to) support nested logging, so we protect top-level log
-// routines with per cpu bool flags, and log directly to serial port when nested.
-static PERCPU_LOG_GUARD: StaticRef<crate::util::StaticPerCpu<bool>> = StaticRef::default_const();
 
 pub fn init() {
     CONSOLE.set(Box::leak(Box::new(SerialConsole {
@@ -122,8 +116,6 @@ pub(super) fn get_for_process(
     control.end.store(0, Ordering::Relaxed);
     control.generation.store(0, Ordering::Release);
 
-    PERCPU_LOG_GUARD.set(Box::leak(Box::new(crate::util::StaticPerCpu::init())));
-
     *driver = Some(ConsoleDriver {
         address_space,
         _control_page: kernel_control_page,
@@ -170,6 +162,7 @@ fn copy_to_ring(
     Ok(())
 }
 
+// The logger holds its per-CPU guard through the ring update and wake.
 pub fn log_to_uspace(msg: &str) -> bool {
     let kernel_control_addr = CONSOLE.kernel_log_control_addr.load(Ordering::Acquire);
     if kernel_control_addr == 0 {
@@ -183,18 +176,11 @@ pub fn log_to_uspace(msg: &str) -> bool {
 
     let bytes = msg.as_bytes();
 
-    if PERCPU_LOG_GUARD.is_null() {
-        PERCPU_LOG_GUARD.set_per_cpu(Box::leak(Box::new(false)));
-    }
-    *PERCPU_LOG_GUARD.get_per_cpu() = true;
-
     let mut state = CONSOLE.kernel_log_ring_state.lock(line!());
     let sequence = state.next_sequence;
     state.next_sequence = state.next_sequence.wrapping_add(1);
 
     if bytes.len() > KERNEL_LOG_MAX_PAYLOAD {
-        core::mem::drop(state);
-        *PERCPU_LOG_GUARD.get_per_cpu() = false;
         return false;
     }
 
@@ -223,9 +209,6 @@ pub fn log_to_uspace(msg: &str) -> bool {
     state.generation = even_generation;
     if copy_result.is_err() {
         control.generation.store(even_generation, Ordering::Release);
-        *PERCPU_LOG_GUARD.get_per_cpu() = false;
-        core::mem::drop(address_space_guard);
-        core::mem::drop(state);
         return false;
     }
 
@@ -238,24 +221,14 @@ pub fn log_to_uspace(msg: &str) -> bool {
     core::mem::drop(address_space_guard);
     core::mem::drop(state);
 
+    // Logging can run under other kernel locks. Let a scheduler wake the
+    // waiters and make sure a CPU will drain the queue even without an IRQ.
     SysObject::wake_irq(&CONSOLE.this_object);
-    *PERCPU_LOG_GUARD.get_per_cpu() = false;
+    if !crate::sched::irq_wake_fast_path_ok() {
+        crate::sched::local_wake();
+    }
 
     true
-}
-
-pub fn log_to_uspace_protected(msg: &str) -> bool {
-    if CONSOLE.kernel_log_control_addr.load(Ordering::Relaxed) == 0 {
-        return false;
-    }
-    if PERCPU_LOG_GUARD.is_null() {
-        return false;
-    }
-    if *PERCPU_LOG_GUARD.get_per_cpu() {
-        return false;
-    }
-
-    log_to_uspace(msg)
 }
 
 pub fn sys_panic_notify() {

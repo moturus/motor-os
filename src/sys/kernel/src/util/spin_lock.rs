@@ -52,6 +52,11 @@ impl<T> SpinLock<T> {
     }
 
     #[inline]
+    pub fn try_lock(&self) -> Option<LockGuard<'_, T>> {
+        (!self.locked.swap(true, AcqRel)).then(|| LockGuard { lock: self })
+    }
+
+    #[inline]
     pub fn lock(&self, lockword: u32) -> LockGuard<'_, T> {
         let mut iters = 0_u64;
         while self.locked.swap(true, AcqRel) {

@@ -832,17 +832,13 @@ impl UserAddressSpace {
             if rbp == 0 {
                 break;
             }
-            let mut val_u64: u64 = 0;
-            let buf: &mut [u8] =
-                unsafe { core::slice::from_raw_parts_mut(&mut val_u64 as *mut _ as *mut u8, 8) };
-            if self.read_from_user_into(rbp + 8, buf).is_err() {
+            // The user copy checks the full range, including overflow and page splits.
+            let mut frame = [0u8; 16];
+            if self.read_from_user_into(rbp, &mut frame).is_err() {
                 break;
             }
-            backtrace.push(val_u64);
-            if self.read_from_user_into(rbp, buf).is_err() {
-                break;
-            }
-            rbp = val_u64;
+            rbp = u64::from_ne_bytes(frame[..8].try_into().unwrap());
+            backtrace.push(u64::from_ne_bytes(frame[8..].try_into().unwrap()));
         }
 
         backtrace
@@ -1358,6 +1354,14 @@ pub fn guarded_heap_self_test() {
     );
     assert!(space.copy_to_user(b"x", lower).is_err());
     assert!(space.read_from_user(upper, 1).is_err());
+    // A split frame needs both words, even if the return address is readable.
+    let rbp = upper - PAGE_SIZE_SMALL - 8;
+    space.copy_to_user(&0u64.to_ne_bytes(), rbp).unwrap();
+    space.copy_to_user(&42u64.to_ne_bytes(), rbp + 8).unwrap();
+    assert_eq!(space.get_backtrace(1, rbp), [1, 42]);
+    for partial in [lower + PAGE_SIZE_SMALL - 8, upper - 8, u64::MAX - 7] {
+        assert_eq!(space.get_backtrace(1, partial), [1]);
+    }
     assert_eq!(descriptors(), descriptors_before + PAGES + 2);
 
     // Lazy: nothing until touched; the guards refuse and never get a

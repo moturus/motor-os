@@ -94,6 +94,25 @@ pub fn is_kernel_ip(vmem_addr: u64) -> bool {
     vmem_addr >= VMEM_KERNEL_CODE_START
 }
 
+// Only for the running stack, whose mapping stays live after we drop the lock.
+pub(crate) fn kernel_stack_top(rsp: u64) -> Option<u64> {
+    if !(VMEM_KSTACKS_START..VMEM_KSTACKS_END).contains(&rsp) {
+        // x64.kloader aligns AP stacks and the BSP stack top to 16 KiB.
+        // We can still be on one of these after memory_initialized().
+        return (rsp < KERNEL_PHYS_START && !cpu_initialized())
+            .then(|| align_up(rsp + 1, 16 * 1024));
+    }
+
+    let Some(stacks) = KERNEL_ADDRESS_SPACE.kernel_stacks.used_segments.try_lock() else {
+        // A panic may have interrupted a stack allocation. The current page
+        // is still safe to walk, and guards always start on page boundaries.
+        return Some(align_up(rsp + 1, PAGE_SIZE_SMALL));
+    };
+    let stack = stacks.find(rsp)?.segment();
+    let top = stack.end() - PAGE_SIZE_SMALL;
+    (stack.start + PAGE_SIZE_SMALL <= rsp && rsp < top).then_some(top)
+}
+
 pub fn is_user(vmem_addr: u64) -> bool {
     vmem_addr < VMEM_USER_END
         || (moto_sys::CUSTOM_USERSPACE_REGION_START..moto_sys::CUSTOM_USERSPACE_REGION_END)
@@ -1033,10 +1052,21 @@ pub(super) fn allocation_role_self_test(
     );
     let user_stack = space.alloc_user_stack(4).unwrap();
     let kernel_stack = space.alloc_kernel_stack(4).unwrap();
+    let stacks = &KERNEL_ADDRESS_SPACE.kernel_stacks.used_segments;
+    let bottom = kernel_stack.start + PAGE_SIZE_SMALL;
+    let top = kernel_stack.end() - PAGE_SIZE_SMALL;
+    assert_eq!(kernel_stack_top(bottom - 8), None);
+    assert_eq!(kernel_stack_top(bottom), Some(top));
+    assert_eq!(kernel_stack_top(top), None);
+    {
+        // Simulate a panic with the stack map locked. A failed try_lock
+        // must leave the original guard in control.
+        let _guard = stacks.lock(line!());
+        assert_eq!(kernel_stack_top(bottom), Some(bottom + PAGE_SIZE_SMALL));
+        assert!(stacks.try_lock().is_none());
+    }
     assert_eq!(
-        KERNEL_ADDRESS_SPACE
-            .kernel_stacks
-            .used_segments
+        stacks
             .lock(line!())
             .find(kernel_stack.start)
             .unwrap()
