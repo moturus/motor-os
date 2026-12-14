@@ -440,7 +440,7 @@ pages describe each piece.</p>
   <li>A ~18k release runtime LoC <code>no_std</code> Rust microkernel with four syscalls,
   cooperative in-kernel scheduling (the kernel never blocks, so it does not need to be
   preemptible), and preemptive userspace scheduling with a 10 ms tick.</li>
-  <li>SMP with per-CPU ready queues and work stealing, up to 16 vCPUs.</li>
+  <li>SMP with per-CPU ready queues and work stealing, up to 64 vCPUs.</li>
   <li>4 KiB pages and 2 MiB huge pages for large heaps (&gt; 1 MiB); guarded lazily-allocated
   stacks and optional guarded heaps (<code>F_GUARDED</code>); eager mappings by default with
   kernel-handled lazy and pager faults on userspace mappings. The live free-page count is

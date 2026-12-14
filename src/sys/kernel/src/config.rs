@@ -4,7 +4,7 @@ use core::sync::atomic::*;
 pub type uCpus = u8;
 pub type AtomicUCpus = AtomicU8;
 
-pub const MAX_CPUS: uCpus = 16;
+pub const MAX_CPUS: uCpus = 64;
 pub const KERNEL_STACK_PAGES: u64 = 64;
 
 pub const TRACE_BUFFER_SIZE: usize = 128;
@@ -30,10 +30,6 @@ pub struct KernelConfig {
     pub allow_user_logging: bool,
     pub log_level: log::LevelFilter,
 
-    /// The scheduler will never put a CPU to sleep (hlt), but will wait
-    /// for events spin-looping.
-    pub nosleep: bool,
-
     // Runtime config
     pub default_max_user_memory: AtomicU64,
     pub max_wait_handles: AtomicU32,
@@ -52,7 +48,6 @@ impl KernelConfig {
             custom_irqs: 16,
             allow_user_logging: false,
             log_level: log::LevelFilter::Info,
-            nosleep: false,
             default_max_user_memory: AtomicU64::new(Self::DEFAULT_MAX_USER_MEMORY),
             max_wait_handles: AtomicU32::new(Self::DEFAULT_MAX_WAIT_HANDLES),
         }

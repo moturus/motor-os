@@ -96,20 +96,24 @@ pub(crate) fn run() {
         (PID_SYSTEM, ProcessId::from_u64(PID_SYSTEM)),
         "chain-root".to_owned(),
         false,
-        mem_u.clone(),
-        mem_k.clone(),
+        (mem_u.clone(), mem_k.clone()),
         Weak::new(),
+        PerCpuStats::new(),
     );
     let mut tail = root.clone();
     for i in 0..4096_u64 {
+        // These nodes only exercise unlinking. Full counters would consume
+        // 176 MiB at 64 CPUs and fragment the boot tests' low-memory pool.
         tail = KProcessStats::new_impl(
             Some(tail),
             (10_000 + i, ProcessId::from_u64(PID_KERNEL)),
             String::new(),
             true,
-            mem_u.clone(),
-            mem_k.clone(),
+            (mem_u.clone(), mem_k.clone()),
             Weak::new(),
+            PerCpuStats {
+                data: alloc::vec::Vec::new(),
+            },
         );
     }
     drop(tail);

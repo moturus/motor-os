@@ -395,7 +395,7 @@ impl GS {
     const MSR_IA32_KERNEL_GSBASE: u32 = 0xc000_0102;
 
     fn init(this_cpu: u64) {
-        assert!(this_cpu <= crate::config::MAX_CPUS as u64);
+        assert!(this_cpu < crate::config::MAX_CPUS as u64);
         assert_eq!(crate::arch::apic_cpu_id_32() as u64, this_cpu);
 
         // Enable WRGSBASE (bit 16) and global pages (PGE, bit 7 — see

@@ -179,7 +179,7 @@ pub struct KernelBootupInfo {
 
 impl KernelBootupInfo {
     pub fn validate(&self) {
-        assert!(self.num_cpus <= (crate::config::MAX_CPUS as u32));
+        assert!((1..=u32::from(crate::config::MAX_CPUS)).contains(&self.num_cpus));
         assert!(self
             .kernel_bytes_phys()
             .intersect(&self.initrd_bytes_phys())

@@ -564,9 +564,9 @@ impl KProcessStats {
             pids,
             debug_name,
             detached,
-            mem_stats_user,
-            mem_stats_kernel,
+            (mem_stats_user, mem_stats_kernel),
             owner,
+            PerCpuStats::new(),
         )
     }
 
@@ -575,9 +575,9 @@ impl KProcessStats {
         pids: (u64, ProcessId),
         debug_name: String,
         detached: bool,
-        mem_stats_user: Arc<MemStats>,
-        mem_stats_kernel: Arc<MemStats>,
+        (mem_stats_user, mem_stats_kernel): (Arc<MemStats>, Arc<MemStats>),
         owner: Weak<crate::uspace::Process>,
+        per_cpu_stats: PerCpuStats,
     ) -> Arc<Self> {
         let self_ = Arc::new(Self {
             kernel_pid: pids.0,
@@ -594,7 +594,7 @@ impl KProcessStats {
             mem_stats_user,
             mem_stats_kernel,
             owner,
-            per_cpu_stats: PerCpuStats::new(),
+            per_cpu_stats,
         });
 
         match self_.parent.as_ref() {
@@ -1076,9 +1076,12 @@ pub fn init() {
         (PID_SYSTEM, ProcessId::from_u64(PID_SYSTEM)),
         "(total)".to_owned(),
         false,
-        Arc::new(MemStats::new_user()),
-        Arc::new(MemStats::new_kernel()),
+        (
+            Arc::new(MemStats::new_user()),
+            Arc::new(MemStats::new_kernel()),
+        ),
         Weak::new(),
+        PerCpuStats::new(),
     ))));
 
     KERNEL_STATS.set(Box::leak(Box::new(KProcessStats::new_impl(
@@ -1086,9 +1089,12 @@ pub fn init() {
         (PID_KERNEL, ProcessId::from_u64(PID_KERNEL)),
         "kernel".to_owned(),
         false,
-        Arc::new(MemStats::new_user()),
-        crate::mm::virt::kernel_mem_stats(),
+        (
+            Arc::new(MemStats::new_user()),
+            crate::mm::virt::kernel_mem_stats(),
+        ),
         Weak::new(),
+        PerCpuStats::new(),
     ))));
 
     let num_cpus = crate::config::num_cpus() as u64;

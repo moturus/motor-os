@@ -13,7 +13,6 @@ struct TlbShootdownMessage {
     num_pages: AtomicU64,
     cpumask: AtomicU64,
     generation: AtomicU64,
-    done_mask: AtomicU64,
     shootdown_count: AtomicU64,
     lock: SpinLock<()>,
 }
@@ -34,9 +33,6 @@ pub fn setup() {
 
     let num_cpus = crate::arch::num_cpus();
     MESSAGE.set(Box::leak(Box::new(TlbShootdownMessage::default())));
-    MESSAGE
-        .done_mask
-        .store((1_u64 << num_cpus) - 1, Ordering::Release);
 
     let mut vec = Vec::with_capacity(num_cpus as usize);
     for _ in 0..num_cpus {
@@ -118,7 +114,6 @@ pub fn invalidate(page_table: u64, first_page_vaddr: u64, num_pages: u64) {
         );
         mask
     };
-    MESSAGE.done_mask.store(target_mask, Ordering::Release);
 
     for cpu in 0..num_cpus {
         if cpu != this_cpu && (target_mask & (1_u64 << cpu)) != 0 {
@@ -128,10 +123,9 @@ pub fn invalidate(page_table: u64, first_page_vaddr: u64, num_pages: u64) {
 
     shoot_from_irq(); // Invalidate for the current CPU.
 
-    let done_mask = target_mask;
     let mut counter: u64 = 0;
     let mut noted_slow = false;
-    while MESSAGE.cpumask.load(Ordering::Relaxed) != done_mask {
+    while MESSAGE.cpumask.load(Ordering::Relaxed) != target_mask {
         counter += 1;
         // A shootdown almost never spins this long for a real reason. Under a
         // hypervisor a peer vCPU can be descheduled by the host for many ms
@@ -147,7 +141,7 @@ pub fn invalidate(page_table: u64, first_page_vaddr: u64, num_pages: u64) {
             TLB_SHOOTDOWN_SLOW_COUNT.fetch_add(1, Ordering::Relaxed);
             crate::write_serial!(
                 "\nTLB shootdown slow on cpu {this_cpu}: 1e9 spins, still waiting for cpu mask 0b{:b} (likely host vCPU preemption)\n",
-                done_mask & !MESSAGE.cpumask.load(Ordering::Acquire)
+                target_mask & !MESSAGE.cpumask.load(Ordering::Acquire)
             );
         }
         if counter > 100_000_000_000 {
