@@ -266,6 +266,9 @@ struct Control {
     recovered_before_fault: AtomicBool,
     driver_pid: AtomicU64,
     driver_done: AtomicBool,
+    ipc_handle: AtomicU64,
+    release_wait: AtomicBool,
+    wait_checked: AtomicBool,
 }
 
 struct Child {
@@ -483,6 +486,40 @@ pub fn run_child(mode: &str) -> ! {
         result.unwrap();
     }
     control.done.store(true, Ordering::Release);
+    let ipc = control.ipc_handle.load(Ordering::Acquire);
+    if ipc != 0 {
+        while !control.release_wait.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        let ipc = SysHandle::from_u64(ipc);
+        SysCpu::wait(
+            &mut [],
+            SysHandle::NONE,
+            SysHandle::NONE,
+            Some(moto_rt::time::Instant::now() + Duration::from_millis(50)),
+        )
+        .unwrap();
+        let mut handles = [ipc];
+        SysCpu::wait(
+            &mut handles,
+            SysHandle::NONE,
+            SysHandle::NONE,
+            Some(moto_rt::time::Instant::now() + Duration::from_millis(50)),
+        )
+        .unwrap();
+        assert_eq!(handles[0], ipc);
+        let mut handles = [ipc];
+        assert_eq!(
+            SysCpu::wait(
+                &mut handles,
+                SysHandle::NONE,
+                SysHandle::NONE,
+                Some(moto_rt::time::Instant::now() + Duration::from_millis(20)),
+            ),
+            Err(moto_rt::E_TIMED_OUT)
+        );
+        control.wait_checked.store(true, Ordering::Release);
+    }
     // The parent controls termination and keeps both handles through cleanup.
     loop {
         SysCpu::wait(&mut [], SysHandle::NONE, SysHandle::NONE, None).unwrap();
@@ -544,7 +581,19 @@ fn child_wait(metrics: &Metrics, mode: &str) -> bool {
     let before = metrics.read(metric, child.pid);
     let runs = metrics.read(metrics.runs, PID_SYSTEM);
     let kills = metrics.read(metrics.kills, PID_SYSTEM);
-    in_map(debug, child.control().ready.load(Ordering::Acquire)); // Warm observation before pressure.
+    let child_tid = child.control().ready.load(Ordering::Acquire);
+    let system_probes = (mode == "system").then(|| {
+        let thread = SysObj::get(child.handle, 0, "main_thread").unwrap();
+        let (parent_ipc, child_ipc) =
+            SysObj::create_ipc_pair(SysHandle::SELF, child.handle, 0).unwrap();
+        child
+            .control()
+            .ipc_handle
+            .store(child_ipc.as_u64(), Ordering::Release);
+        let miss_before = crate::kernel_metric("direct_switch_miss", moto_sys::current_pid());
+        (thread, parent_ipc, miss_before)
+    });
+    in_map(debug, child_tid); // Warm observation before pressure.
     child.resources(); // Warm cleanup observation before pressure too.
     let mut pressure = Pressure::new();
     pressure.drain_to(if mode.starts_with("system") { 576 } else { 640 });
@@ -562,9 +611,23 @@ fn child_wait(metrics: &Metrics, mode: &str) -> bool {
                 Ordering::Release,
             );
         }
-        if mode == "system" {
-            parked |= metrics.read(metric, child.pid) > before
-                && in_map(debug, child.control().ready.load(Ordering::Acquire));
+        if let Some((child_thread, parent_ipc, _)) = system_probes
+            && !parked
+            && metrics.read(metric, child.pid) > before
+            && in_map(debug, child_tid)
+        {
+            parked = true;
+            // Probe direct-switch claiming first, then thread and IPC wakes,
+            // while the child is parked in OomWait inside SysMem::map.
+            SysCpu::wait(
+                &mut [],
+                child_thread,
+                SysHandle::NONE,
+                Some(moto_rt::time::Instant::nan()),
+            )
+            .unwrap();
+            SysCpu::wake(child_thread).unwrap();
+            SysCpu::wake(parent_ipc).unwrap();
         }
         // Registration survives recovery; an instantaneous parked snapshot does not.
         if mode == "cancel" && metrics.read(metric, child.pid) > before {
@@ -645,6 +708,24 @@ fn child_wait(metrics: &Metrics, mode: &str) -> bool {
             (1..=4).contains(&run_delta),
             "unexpected OOM run count delta: {run_delta}"
         );
+    }
+    if let Some((child_thread, parent_ipc, miss_before)) = system_probes {
+        assert!(parked && completed, "{mode}: wrong waiter outcome");
+        assert!(
+            crate::kernel_metric("direct_switch_miss", moto_sys::current_pid()) > miss_before,
+            "swap wake claimed OOM-parked thread"
+        );
+        child.control().release_wait.store(true, Ordering::Release);
+        let check_deadline = Instant::now() + Duration::from_secs(10);
+        while !child.control().wait_checked.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < check_deadline,
+                "OOM child did not finish post-recovery wait check"
+            );
+            SysCpu::sched_yield();
+        }
+        SysObj::put(child_thread).unwrap();
+        SysObj::put(parent_ipc).unwrap();
     }
     drop(child);
     drop(driver);

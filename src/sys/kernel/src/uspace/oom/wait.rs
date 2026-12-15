@@ -37,18 +37,6 @@ pub(super) fn take_ready<T>(
         .collect()
 }
 
-/// Whether the syscall queue still owns `thread`'s resume. Called by
-/// `Thread::on_thread_paused()` under the thread's status lock.
-pub(crate) fn is_parked(thread: &Thread) -> bool {
-    let me = core::ptr::from_ref(thread);
-    state()
-        .work
-        .lock(line!())
-        .syscall_waiters
-        .iter()
-        .any(|(queued, _)| queued.as_ptr() == me)
-}
-
 #[cfg(debug_assertions)]
 pub(super) fn test() {
     use alloc::sync::Arc;
@@ -152,8 +140,7 @@ impl HandleOp {
 }
 
 impl Retry {
-    /// Called by the inner helper after resolving its current recipient. A
-    /// spurious wake must not let a System shortage retry in the same run.
+    /// Called by the inner helper after resolving its current recipient.
     pub(crate) fn check(&self, class: AllocationClass) -> Result<(), AllocationFailure> {
         self.check_floor(class, 0)
     }
@@ -241,7 +228,6 @@ impl Retry {
 /// already is. A kill ends the thread inside `Thread::oom_wait()`.
 fn park(thread: &Thread, reason: WaitReason) {
     super::count_park(thread, crate::xray::stats::MetricType::OomParkedSyscalls);
-    let me = core::ptr::from_ref(thread);
     let ready = {
         let mut work = state().work.lock(line!());
         // Read under the same lock as removal, after the entry is present.
@@ -252,15 +238,13 @@ fn park(thread: &Thread, reason: WaitReason) {
     if ready.is_some() {
         return;
     }
-    // The pause sleeps only while the entry is still queued; its removal by
-    // attend() resumes the thread. A wake latched for the userspace wait that
-    // follows the syscall can also return early: take back an entry the
-    // scheduler has not claimed, so no resume is owed and the next
-    // registration cannot duplicate it.
+    // Even if attend() already removed the entry, wait for its oom_resume()
+    // before allowing this thread to register another wait.
     thread.oom_wait();
-    state()
+    debug_assert!(!state()
         .work
         .lock(line!())
         .syscall_waiters
-        .retain(|(queued, _)| queued.as_ptr() != me);
+        .iter()
+        .any(|(queued, _)| core::ptr::eq(queued.as_ptr(), thread)));
 }
