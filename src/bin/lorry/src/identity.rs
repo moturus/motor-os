@@ -229,7 +229,8 @@ fn hash_profile(profile: &CargoProfile<'_>, hasher: &mut StableHasher) {
     profile.rpath.hash(hasher);
     (profile.incremental, profile.panic, profile.strip).hash(hasher);
     profile.rustflags.hash(hasher);
-    // Lorry does not admit Cargo's unstable trim-paths profile setting.
+    // Lorry admits only the default trim-paths. Cargo 1.99's Option::None
+    // and 1.100's TomlTrimPaths::None hash the same zero discriminant.
     Option::<&str>::None.hash(hasher);
 }
 
@@ -703,6 +704,27 @@ mod tests {
         });
         assert_eq!(integration.metadata, "f062644c6d042c2e");
         assert_eq!(integration.extra_filename, "-c1332ac83febc65d");
+    }
+
+    #[test]
+    fn shared_workspace_library_matches_both_cargo_families() {
+        // cross-test.sh's identity workspace, --release --workspace on Linux.
+        // Cargo 5f94df478 and 3acc79c0c produced the same pair with Motor rustc.
+        for compatibility in [CargoCompat::V1_99, CargoCompat::V1_100] {
+            let rustc = Toolchain {
+                compatibility,
+                ..motor_toolchain()
+            };
+            let identity = cargo_unit_identity(&CargoUnitIdentityInput {
+                source: CargoSource::Path("shared"),
+                features: &["blue".to_owned(), "red".to_owned()],
+                target_kind: library(),
+                lto: CargoUnitLto::OnlyBitcode,
+                ..root_unit(&version(), "shared", "shared", &release_profile(), &rustc)
+            });
+            assert_eq!(identity.metadata, "d67cd1afa49f9afd");
+            assert_eq!(identity.extra_filename, "-170e6d2328e4ae82");
+        }
     }
 
     #[test]

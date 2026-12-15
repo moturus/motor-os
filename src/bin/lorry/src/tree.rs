@@ -56,14 +56,7 @@ fn execute_with(cli: &Cli, notes: Verbosity, options: &TreeOptions) -> Result<i3
     } else {
         target.clone()
     };
-    if notes == Verbosity::Verbose {
-        eprintln!(
-            "Using {} (rustc {}, Cargo {:?} compatibility)",
-            toolchain.rustc.display(),
-            toolchain.release,
-            toolchain.compatibility
-        );
-    }
+    toolchain.report(&config, notes);
 
     // Extraction for inspection creates its own private directories here.
     let scratch = env::temp_dir();

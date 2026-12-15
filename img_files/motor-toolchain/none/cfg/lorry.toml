@@ -1,5 +1,4 @@
 config-version = 1
-cargo-compat-version = "1.99"
 
 # Motor repository paths have defaults; compilers come from PATH and the
 # caller's environment. Per-workspace rules go in [workspaces."<root>"].

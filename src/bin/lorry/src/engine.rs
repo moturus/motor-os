@@ -206,14 +206,7 @@ fn execute_inner(cli: &Cli, notes: Verbosity, reported: &mut bool) -> Result<i32
         check_rust_version(manifest, &toolchain)?;
     }
     crate::trace::event("discovered rustc toolchain");
-    if notes == Verbosity::Verbose {
-        eprintln!(
-            "Using {} (rustc {}, Cargo {:?} compatibility)",
-            toolchain.rustc.display(),
-            toolchain.release,
-            toolchain.compatibility
-        );
-    }
+    toolchain.report(&config, notes);
 
     let validation = build_options.validation;
     let release = profile.release;
@@ -4227,9 +4220,9 @@ mod tests {
         let target = toolchain.target_info(None).unwrap();
         let target_options = TargetOptions::default();
         let sources = Sources::open(&config);
-        let build_once = || {
+        let build_with = |config: &Config, toolchain: &Toolchain| {
             let (members, resolution) =
-                select_members(&fixture.0, false, &config, &toolchain, &target, &sources);
+                select_members(&fixture.0, false, config, toolchain, &target, &sources);
             build(
                 Build {
                     documents: &Default::default(),
@@ -4239,8 +4232,8 @@ mod tests {
                     manifest: &members[0],
                     members: &members,
                     global_cache_root: &manifest.root.join("global-cache"),
-                    config: &config,
-                    toolchain: &toolchain,
+                    config,
+                    toolchain,
                     host: &target,
                     target: &target,
                     host_options: &target_options,
@@ -4266,6 +4259,7 @@ mod tests {
             .unwrap()
         };
 
+        let build_once = || build_with(&config, &toolchain);
         let cold = build_once();
         let cold_binary = only_binary(&cold);
         let cold_inode = fs::metadata(cold_binary).unwrap().ino();
@@ -4350,6 +4344,19 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(output.stdout, b"root-source-changed");
+
+        // The same rustc can implement either family. Even when unit hashes
+        // coincide, the previous profile and cached command must not be reused.
+        let mut newer = config.clone();
+        newer.cargo_compat = Some(CargoCompat::V1_100);
+        let newer_toolchain = Toolchain::discover(None, &newer, false).unwrap();
+        assert_eq!(newer_toolchain.rustc, toolchain.rustc);
+        let switched = build_with(&newer, &newer_toolchain);
+        assert_eq!(cache_entry_count(&fixture.0), 3);
+        let switched_hash = sha256_file(only_binary(&switched)).unwrap();
+        let original = build_once();
+        assert_eq!(cache_entry_count(&fixture.0), 3);
+        assert_eq!(sha256_file(only_binary(&original)).unwrap(), switched_hash);
     }
 
     #[test]

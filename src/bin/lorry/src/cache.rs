@@ -10,7 +10,6 @@ use crate::artifact_owner;
 use crate::atomic::AtomicDirectory;
 use crate::build_script::{Directive, Output as BuildScriptOutput};
 use crate::compile::{RustcInvocation, RustcOutput};
-use crate::config::CargoCompat;
 use crate::diagnostic::{Error, Result};
 use crate::hash::{FieldDigest, Sha256, hex, modified_time, sha256_file};
 use crate::json::Value;
@@ -151,9 +150,7 @@ impl BuildCache {
         digest.string("rustc-version", &options.toolchain.verbose_version);
         digest.string(
             "cargo-compatibility",
-            match options.toolchain.compatibility {
-                CargoCompat::V1_99 => "1.99",
-            },
+            options.toolchain.compatibility.as_str(),
         );
         digest.string("build-script-sandbox-contract", "1");
         target_digest(&mut digest, "host", options.host);

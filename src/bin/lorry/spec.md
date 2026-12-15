@@ -92,11 +92,19 @@ The paired Cargo identity fixture covers a selected workspace member with a
 path dependency, its library and binary, and its library, binary, and
 integration-test harnesses and program.
 
-The sole supported metadata compatibility family is Cargo 1.99, selected by
-the current Motor Rust toolchain. Lorry must infer it from a Rust 1.99
-compiler, accept `cargo-compat-version = "1.99"` for an equivalent custom or
-unpaired toolchain, and reject every other family. Native Motor target units
-use the logical identity of an explicit
+Lorry must infer Cargo 1.99 or 1.100 from a matching Rust release, including
+`-dev` builds. An explicit `cargo-compat-version` of `"1.99"` or `"1.100"`
+selects that family with either compiler. Reject other settings and require
+an explicit family when inference fails. A workspace setting overrides user
+configuration. With Rust 1.100, an unpinned workspace must use 1.100 even
+when a preserved Motor role file specifies the old 1.99 default. Report
+this choice in non-quiet builds and leave the file unchanged. Linux user
+settings have no such exception. The manifest's `rust-version` remains a
+minimum compiler version.
+
+Compiler and family changes invalidate cached builds and freshness records.
+An identical dependency review retains its approval. Native Motor target
+units use the logical identity of an explicit
 `x86_64-unknown-motor` target even when `--target` was omitted.
 Resolved metadata matches dependency declarations by alias, package, kind,
 and platform condition. Crates.io sparse-index positions are not manifest
@@ -1709,14 +1717,15 @@ profile's top level after compilation.
 
 Each rustc unit writes into its deterministic unit path below the profile's
 `build` tree, directly or through a private sibling directory as described
-above. Lorry passes one
-`-L dependency` search path for every
-unit in the complete transitive Rust dependency closure and passes direct
-artifacts through exact `--extern` paths. A unit's own output directory is
-never one of its dependency search paths, and completed unit directories are
-not modified later in the build. This follows Cargo's current per-unit output
-layout while retaining the selected compatibility family's unit identities
-and artifact names.
+above. Both families pass direct artifacts through exact `--extern` paths.
+For `-L dependency`, walk Rust dependencies, skip build scripts and stop
+at proc macros. Cargo 1.99 includes direct and indirect dependencies.
+Cargo 1.100 includes indirect dependencies, even those also reached
+directly. Sort and deduplicate these directories. Cross-target units append
+the corresponding host search directory for reexported proc macros. Keep
+the full closure for runtime library paths and build-script inputs. A
+unit's own output directory is never a dependency search path. Completed
+unit directories are immutable for the rest of the build.
 
 A dependency manifest with `[lib] proc-macro = true` produces a first-class
 procedural-macro unit. Lorry must compile it with `--crate-type proc-macro`
@@ -1734,13 +1743,14 @@ also use host library and harness units, with named member execution grants.
 
 Rustc arguments, environment, Cargo-compatible metadata/extra-filename hashes,
 target search paths, `--extern` paths, lints/check-cfg, profile/LTO behavior,
-and primary output handling must match Cargo compatibility family 1.99.
+and primary output handling must match the selected Cargo family.
 Registry and Git dependencies receive Cargo's `--cap-lints` setting: `warn`
 in verbose builds and `allow` otherwise. A reused unit of theirs replays its
 recorded warnings only in verbose builds, as Cargo does, even when an earlier
 verbose build recorded them.
-Verbose builds pass Cargo 1.99's diagnostic-only `--verbose` flag to rustc;
-the flag does not alter unit identity or executable bytes. Default output is isolated below
+Cargo 1.100 requests silent unused-extern reports from rustc. Both families
+pass the diagnostic-only `--verbose` flag in verbose builds. The flag
+does not alter unit identity or executable bytes. Default output is isolated below
 `target/lorry/`, with Cargo-shaped native or explicit-target debug/release
 subdirectories.
 

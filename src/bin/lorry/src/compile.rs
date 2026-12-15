@@ -3,6 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::build_script::{Directive, LinkArgTarget, Output as BuildScriptOutput};
+use crate::config::CargoCompat;
 use crate::diagnostic::{Error, Result};
 use crate::identity::{CargoDebugInfo, CargoPanicStrategy, CargoStrip, CargoUnitLto, Identity};
 use crate::manifest::{Edition, LibraryTarget, Manifest, TargetKind};
@@ -11,6 +12,7 @@ use crate::unit::{CompilationPlan, PlannedUnit, UnitEdgeKind, UnitKey, UnitKind,
 
 pub struct CommandOptions<'a> {
     pub cargo: &'a Path,
+    pub compatibility: CargoCompat,
     pub workspace_root: &'a Path,
     pub selected_packages: &'a [PackageKey],
     pub host_profile: &'a Path,
@@ -147,6 +149,7 @@ impl RustcInvocation {
 pub(crate) struct DependencyDirectory {
     pub compile_kind: CompileKind,
     pub path: PathBuf,
+    search: bool,
 }
 
 #[cfg(test)]
@@ -351,7 +354,12 @@ pub fn dependency_rustc_invocation_with_build_output(
     push(&mut arguments, "--error-format=json");
     push(
         &mut arguments,
-        "--json=diagnostic-rendered-ansi,artifacts,future-incompat",
+        match options.compatibility {
+            CargoCompat::V1_99 => "--json=diagnostic-rendered-ansi,artifacts,future-incompat",
+            CargoCompat::V1_100 => {
+                "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent"
+            }
+        },
     );
     if key.is_harness() {
         let harness = match key.kind {
@@ -440,6 +448,9 @@ pub fn dependency_rustc_invocation_with_build_output(
     if let Some(remap) = &planned.source_remap {
         push(&mut arguments, "--remap-path-prefix");
         arguments.push(remap.rustc_argument());
+    }
+    if options.compatibility == CargoCompat::V1_100 {
+        push(&mut arguments, "--force-warn=unused_crate_dependencies");
     }
     let mut environment =
         rustc_environment(options.cargo, manifest, crate_name, &dependency_directories)?;
@@ -706,9 +717,23 @@ fn dependency_arguments(
     options: &CommandOptions<'_>,
 ) -> Result<Vec<DependencyDirectory>> {
     let directories = dependency_directories(plan, planned, options)?;
-    for directory in &directories {
+    let paths = directories
+        .iter()
+        .filter(|dir| dir.search)
+        .map(|dir| dir.path.as_os_str())
+        .collect::<BTreeSet<_>>();
+    // Cargo also searches the host layout for reexported proc macros.
+    let host = (options.physical_target.is_some()
+        && planned.unit.key.compile_kind == CompileKind::Target)
+        .then(|| unit_directory(planned, options.host_profile).join("deps"));
+    for path in paths
+        .into_iter()
+        .chain(host.iter().map(|dir| dir.as_os_str()))
+    {
         push(arguments, "-L");
-        arguments.push(format!("dependency={}", directory.path.display()).into());
+        let mut argument = OsString::from("dependency=");
+        argument.push(path);
+        arguments.push(argument);
     }
 
     for dependency in planned
@@ -794,55 +819,75 @@ pub(crate) fn dependency_directories(
     planned: &PlannedUnit,
     options: &CommandOptions<'_>,
 ) -> Result<Vec<DependencyDirectory>> {
-    let mut selected = BTreeSet::new();
+    // Keep the full closure for the loader and build scripts. A stronger
+    // route to a unit can make it visible to rustc even after a prior visit.
+    #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+    enum Reach {
+        BehindMacro,
+        Direct,
+        Indirect,
+    }
+    let mut selected = BTreeMap::new();
     let mut pending = planned
         .unit
         .dependencies
         .iter()
         .filter(|edge| edge.kind == UnitEdgeKind::RustDependency)
-        .map(|edge| edge.unit.clone())
+        .map(|edge| (&edge.unit, Reach::Direct))
         .collect::<Vec<_>>();
-    while let Some(key) = pending.pop() {
-        if !selected.insert(key.clone()) {
+    while let Some((key, reach)) = pending.pop() {
+        if selected.get(key).is_some_and(|previous| *previous >= reach) {
             continue;
         }
-        let dependency = plan.units.get(&key).ok_or_else(|| {
+        selected.insert(key, reach);
+        let dependency = plan.units.get(key).ok_or_else(|| {
             Error::failure(format!(
                 "dependency search path references absent unit `{} {}`",
                 key.package.name, key.package.version
             ))
         })?;
+        let children = if key.kind == UnitKind::ProcMacro || reach == Reach::BehindMacro {
+            Reach::BehindMacro
+        } else {
+            Reach::Indirect
+        };
         pending.extend(
             dependency
                 .unit
                 .dependencies
                 .iter()
                 .filter(|edge| edge.kind == UnitEdgeKind::RustDependency)
-                .map(|edge| edge.unit.clone()),
+                .map(|edge| (&edge.unit, children)),
         );
     }
     Ok(plan
         .order
         .iter()
-        .filter(|key| selected.contains(*key))
-        .map(|key| {
+        .filter_map(|key| {
+            let reach = *selected.get(key)?;
             let dependency = &plan.units[key];
-            DependencyDirectory {
+            Some(DependencyDirectory {
                 compile_kind: key.compile_kind,
                 path: unit_output_directory(dependency, options),
-            }
+                search: reach == Reach::Indirect
+                    || (reach == Reach::Direct && options.compatibility == CargoCompat::V1_99),
+            })
         })
         .collect())
+}
+
+fn unit_directory(planned: &PlannedUnit, profile: &Path) -> PathBuf {
+    profile
+        .join("build")
+        .join(&planned.unit.key.package.name)
+        .join(planned.identity.extra_filename.trim_start_matches('-'))
 }
 
 pub(crate) fn unit_output_directory(
     planned: &PlannedUnit,
     options: &CommandOptions<'_>,
 ) -> PathBuf {
-    let unit = profile_dir(planned.unit.key.compile_kind, options)
-        .join("build")
-        .join(&planned.unit.key.package.name)
-        .join(planned.identity.extra_filename.trim_start_matches('-'));
+    let unit = unit_directory(planned, profile_dir(planned.unit.key.compile_kind, options));
     match planned.unit.key.kind {
         UnitKind::Library
         | UnitKind::Binary
@@ -1185,7 +1230,6 @@ fn codegen(arguments: &mut Vec<OsString>, value: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::CargoCompat;
     use crate::manifest::{Lto, Profile, Strip};
     use crate::resolver::{
         FeatureContext, PackageSourceKey, Resolution, ResolvedEdge, ResolvedPackage, ResolvedSource,
@@ -1487,6 +1531,7 @@ mod tests {
         let host = Path::new("/target/release");
         let command_options = CommandOptions {
             cargo: Path::new("/cargo"),
+            compatibility: CargoCompat::V1_99,
             workspace_root: &fixture.0,
             selected_packages: &[],
             host_profile: host,
@@ -1880,24 +1925,70 @@ mod tests {
             unit_output_directory(&transitive_plan.units[&typenum_key], &command_options);
         let own_directory =
             unit_output_directory(&transitive_plan.units[library_key], &command_options);
-        let dependency_arguments = arguments
+        let search_paths = arguments
             .windows(2)
             .filter(|arguments| arguments[0] == "-L")
             .map(|arguments| arguments[1].clone())
             .filter(|argument| argument.starts_with("dependency="))
             .collect::<Vec<_>>();
         assert_eq!(
-            dependency_arguments,
+            search_paths,
             [
                 format!("dependency={}", typenum_directory.display()),
                 format!("dependency={}", version_directory.display()),
             ]
         );
-        assert!(!dependency_arguments.contains(&format!("dependency={}", own_directory.display())));
+        assert!(!search_paths.contains(&format!("dependency={}", own_directory.display())));
         assert!(arguments.iter().any(|argument| {
             argument.starts_with("typenum=")
                 && argument.contains(&typenum_directory.display().to_string())
         }));
+
+        // version_check is indirect through typenum. Adding a direct edge
+        // visits it first, but it must still appear exactly once in -L.
+        for shared in [false, true] {
+            if shared {
+                transitive_plan
+                    .units
+                    .get_mut(library_key)
+                    .unwrap()
+                    .unit
+                    .dependencies
+                    .insert(UnitEdge {
+                        unit: version_key.clone(),
+                        kind: UnitEdgeKind::RustDependency,
+                        alias: Some("version_check".to_owned()),
+                    });
+            }
+            let mut args = Vec::new();
+            let directories = dependency_arguments(
+                &mut args,
+                &transitive_plan,
+                &manifests,
+                &transitive_plan.units[library_key],
+                &CommandOptions {
+                    compatibility: CargoCompat::V1_100,
+                    ..command_options
+                },
+            )
+            .unwrap();
+            assert_eq!(directories.len(), 2);
+            assert_eq!(args[0], "-L");
+            assert_eq!(
+                args[1],
+                OsString::from(format!("dependency={}", version_directory.display()))
+            );
+            assert_eq!(args.iter().filter(|arg| *arg == "-L").count(), 1);
+            assert!(
+                args.iter()
+                    .any(|arg| arg.to_string_lossy().starts_with("typenum="))
+            );
+            assert_eq!(
+                args.iter()
+                    .any(|arg| arg.to_string_lossy().starts_with("version_check=")),
+                shared
+            );
+        }
 
         let cross_flags = vec!["--cfg=cross_oracle".to_owned()];
         let cross_plan = plan_dependency_units(
@@ -1923,6 +2014,7 @@ mod tests {
         .unwrap();
         let cross_options = CommandOptions {
             cargo: Path::new("/cargo"),
+            compatibility: CargoCompat::V1_99,
             workspace_root: &fixture.0,
             selected_packages: &[],
             host_profile: Path::new("/target/release"),
@@ -1956,11 +2048,11 @@ mod tests {
                 .windows(2)
                 .any(|args| args == ["-C", "linker=/target-cc"])
         );
-        assert!(
-            !target
-                .iter()
-                .any(|argument| argument.starts_with("dependency="))
-        );
+        let host_search =
+            unit_directory(&cross_plan.units[target_key], cross_options.host_profile).join("deps");
+        assert!(target.windows(2).any(|args| {
+            args[0] == "-L" && args[1] == format!("dependency={}", host_search.display())
+        }));
         assert!(target.contains(&"--cfg=cross_oracle".to_owned()));
 
         let host_key = cross_plan
@@ -2014,9 +2106,14 @@ mod tests {
     fn proc_macro_extern_path_matches_its_declared_output() {
         let fixture = Fixture::new();
         fixture.package(
+            "helper",
+            "[package]\nname = \"helper\"\nversion = \"1.0.0\"\nedition = \"2024\"\n",
+            false,
+        );
+        fixture.package(
             "derive",
             "[package]\nname = \"derive\"\nversion = \"1.0.0\"\nedition = \"2024\"\n\
-             [lib]\nproc-macro = true\n",
+             [lib]\nproc-macro = true\n[dependencies]\nhelper = \"=1.0.0\"\n",
             false,
         );
         fixture.package(
@@ -2025,12 +2122,27 @@ mod tests {
              [dependencies]\nderive = \"=1.0.0\"\n",
             false,
         );
+        let helper = key("helper", "1.0.0");
         let derive = key("derive", "1.0.0");
         let consumer = key("consumer", "1.0.0");
         let resolution = Resolution {
             root_edges: Vec::new(),
             packages: vec![
-                package(derive.clone(), CompileKind::Host, Vec::new()),
+                package(helper.clone(), CompileKind::Host, Vec::new()),
+                package(
+                    derive.clone(),
+                    CompileKind::Host,
+                    vec![ResolvedEdge {
+                        dependency_index: 0,
+                        alias: "helper".to_owned(),
+                        target: None,
+                        kind: DependencyKind::Normal,
+                        parent_compile_kind: Some(CompileKind::Host),
+                        compile_kind: CompileKind::Host,
+                        context: FeatureContext::Host,
+                        package: helper.clone(),
+                    }],
+                ),
                 package(
                     consumer.clone(),
                     CompileKind::Target,
@@ -2047,7 +2159,7 @@ mod tests {
                 ),
             ],
         };
-        let manifests = [derive.clone(), consumer.clone()]
+        let manifests = [helper, derive.clone(), consumer.clone()]
             .into_iter()
             .map(|key| {
                 let manifest = Manifest::load_path_dependency(&fixture.0.join(&key.name)).unwrap();
@@ -2072,6 +2184,7 @@ mod tests {
         .unwrap();
         let options = CommandOptions {
             cargo: Path::new("/cargo"),
+            compatibility: CargoCompat::V1_99,
             workspace_root: &fixture.0,
             selected_packages: &[],
             host_profile: Path::new("/target/debug/.host"),
@@ -2105,11 +2218,43 @@ mod tests {
             .iter()
             .find(|key| key.package == consumer && key.kind == UnitKind::Library)
             .unwrap();
-        let consumer_arguments = string_arguments(
-            &dependency_rustc_invocation(&plan, &manifests, consumer_key, &options)
+        for compatibility in [CargoCompat::V1_99, CargoCompat::V1_100] {
+            let options = CommandOptions {
+                compatibility,
+                ..options
+            };
+            let unit = &plan.units[consumer_key];
+            let directories = dependency_directories(&plan, unit, &options).unwrap();
+            assert_eq!(directories.len(), 2, "the loader still needs helper");
+            let invocation = dependency_rustc_invocation(&plan, &manifests, consumer_key, &options)
                 .unwrap()
-                .unwrap(),
-        );
-        assert!(consumer_arguments.contains(&format!("derive={}", dynamic_library.display())));
+                .unwrap();
+            let args = string_arguments(&invocation);
+            assert!(args.contains(&format!("derive={}", dynamic_library.display())));
+            assert_eq!(
+                args.iter()
+                    .any(|arg| arg.ends_with(",unused-externs-silent")),
+                compatibility == CargoCompat::V1_100
+            );
+            assert_eq!(
+                args.iter()
+                    .any(|arg| arg == "--force-warn=unused_crate_dependencies"),
+                compatibility == CargoCompat::V1_100
+            );
+            let mut expected = Vec::new();
+            if compatibility == CargoCompat::V1_99 {
+                expected.push(format!(
+                    "dependency={}",
+                    dynamic_library.parent().unwrap().display()
+                ));
+            }
+            let host = unit_directory(unit, options.host_profile).join("deps");
+            expected.push(format!("dependency={}", host.display()));
+            let search = args
+                .into_iter()
+                .filter(|arg| arg.starts_with("dependency="))
+                .collect::<Vec<_>>();
+            assert_eq!(search, expected);
+        }
     }
 }

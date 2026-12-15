@@ -366,6 +366,7 @@ pub fn execute(
 ) -> Result<Outputs> {
     let commands = CommandOptions {
         cargo: options.cargo,
+        compatibility: options.toolchain.compatibility,
         workspace_root: options.workspace_root,
         selected_packages: options.selected_packages,
         host_profile: options.host_profile,

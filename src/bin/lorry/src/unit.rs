@@ -3144,6 +3144,7 @@ mod tests {
                     &roots[0],
                     &crate::compile::CommandOptions {
                         cargo: Path::new("/lorry"),
+                        compatibility: CargoCompat::V1_99,
                         workspace_root: &fixture.0,
                         selected_packages: &selected,
                         host_profile: Path::new("/outputs"),

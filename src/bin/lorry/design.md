@@ -115,12 +115,12 @@ feature references too; selected compilation can leave those optional edges
 inactive. Acquisition and admission project their feature/platform closures
 from the complete graph.
 
-Cargo compatibility is the explicit current Motor family (`1.99`), either
-inferred from a paired rustc or supplied by installation configuration. The
-family selects Cargo-shaped compiler identity behavior and is part of every
-build-cache key. Cargo invocation and the identity/resolution oracles used to
-qualify a new family are test infrastructure only; the selected compatibility
-behavior contains no Cargo invocation at runtime.
+Lorry infers Cargo 1.99 or 1.100 from rustc. A workspace can select either
+family explicitly. Configuration tracks whether a 1.99 setting came from a
+Motor role file, so upgraded unpinned workspaces can follow rustc 1.100
+without rewriting user policy or grants. The effective family and compiler
+identity enter build-cache keys and freshness checks. Only the test
+infrastructure invokes Cargo to verify identities and resolution.
 
 ## Resolution and source identity
 
@@ -395,12 +395,13 @@ must exit before any artifact changes; malformed records and failed queries
 remain errors. Interrupted-unit recovery finishes before parallel compiler
 workers begin. Compilation and publication can then proceed in parallel.
 
-Compilation units use Cargo's current private per-unit output layout. Direct
-and transitive Rust dependencies are exposed as separate search directories,
-so concurrently executing rustc processes never scan a directory another
-unit is changing. Direct `--extern` arguments still name exact artifacts, and
-the Cargo 1.99 compatibility selection continues to control unit hashes
-and filenames rather than the output-directory topology.
+Compilation units use private output directories. A single traversal keeps
+the full Rust dependency closure for the loader and build scripts. For
+rustc search paths, a route through a proc macro stops at the macro. A
+direct route also supplies `--extern`. Cargo 1.99 searches direct and
+indirect directories. Cargo 1.100 searches only indirect ones. Revisiting
+a unit by a stronger route preserves indirect paths even when the same
+unit is also a direct dependency.
 
 `cache.rs` stores only verified library/procedural-macro artifacts and
 build-script results.

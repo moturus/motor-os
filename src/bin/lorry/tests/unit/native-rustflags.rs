@@ -98,6 +98,7 @@ fn native_motor_rustflags_reach_host_commands_environment_and_identity() {
         .unwrap();
         let commands = CommandOptions {
             cargo: Path::new("/lorry"),
+            compatibility: rustc.compatibility,
             workspace_root: root,
             selected_packages: &[],
             host_profile: root,

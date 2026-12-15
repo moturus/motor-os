@@ -886,6 +886,7 @@ mod tests {
         ]);
         let command_options = CommandOptions {
             cargo: Path::new("/cargo"),
+            compatibility: CargoCompat::V1_99,
             workspace_root: &fixture.0,
             selected_packages: std::slice::from_ref(&library.package),
             host_profile: Path::new("/target/release"),

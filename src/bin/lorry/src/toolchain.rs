@@ -1,4 +1,5 @@
 use crate::atomic::AtomicFile;
+use crate::cli::Verbosity;
 use crate::config::{CargoCompat, Config};
 use crate::diagnostic::{Error, Result};
 use crate::hash::{FieldDigest, hex};
@@ -110,12 +111,12 @@ impl Toolchain {
         let release = fields["release"].clone();
         let host = fields["host"].clone();
         let inferred = infer_compatibility(&release);
-        let compatibility = config.cargo_compat.or(inferred).ok_or_else(|| {
+        let compatibility = config.compatibility(inferred).ok_or_else(|| {
             Error::failure(format!(
-                "rustc release `{release}` does not identify the current Motor Cargo compatibility family"
+                "rustc release `{release}` does not identify a supported Cargo compatibility family"
             ))
             .with_help(
-                "use the current Motor Rust toolchain or set `cargo-compat-version = \"1.99\"` for an equivalent custom toolchain",
+                "use Rust 1.99 or 1.100, or set `cargo-compat-version` to \"1.99\" or \"1.100\" for an equivalent custom toolchain",
             )
         })?;
         let clippy = clippy
@@ -132,6 +133,29 @@ impl Toolchain {
             compatibility,
             query_cache,
         })
+    }
+
+    pub fn report(&self, config: &Config, notes: Verbosity) {
+        if notes == Verbosity::Quiet {
+            return;
+        }
+        if config
+            .cargo_compat
+            .is_some_and(|setting| setting != self.compatibility)
+        {
+            eprintln!(
+                "note: using Cargo 1.100 with rustc {} despite the preserved Motor role setting 1.99. Set `cargo-compat-version = \"1.99\"` in the workspace lorry.toml to keep 1.99 behavior.",
+                self.release
+            );
+        }
+        if notes == Verbosity::Verbose {
+            eprintln!(
+                "Using {} (rustc {}, Cargo {} compatibility)",
+                self.rustc.display(),
+                self.release,
+                self.compatibility.as_str()
+            );
+        }
     }
 
     pub fn target_info(&self, explicit_target: Option<&str>) -> Result<TargetInfo> {
@@ -326,11 +350,12 @@ fn parse_verbose_version(text: &str) -> Result<BTreeMap<String, String>> {
 }
 
 fn infer_compatibility(release: &str) -> Option<CargoCompat> {
-    // The family is the minor version: every 1.99.x release ships Cargo 1.99.
-    let patch = release.strip_prefix("1.99.")?;
-    let patch = patch.split('-').next()?;
-    (!patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit()))
-        .then_some(CargoCompat::V1_99)
+    let version = release.split('-').next()?;
+    let (family, patch) = version.rsplit_once('.')?;
+    if patch.is_empty() || !patch.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    CargoCompat::parse(family)
 }
 
 /// Where a program runs from: like `Command`, a bare name is looked up on
@@ -838,6 +863,14 @@ mod tests {
         assert_eq!(infer_compatibility("1.99.0-dev"), Some(CargoCompat::V1_99));
         assert_eq!(infer_compatibility("1.99.1"), Some(CargoCompat::V1_99));
         assert_eq!(infer_compatibility("1.99.1-dev"), Some(CargoCompat::V1_99));
+        assert_eq!(
+            infer_compatibility("1.100.1-dev"),
+            Some(CargoCompat::V1_100)
+        );
+        assert_eq!(infer_compatibility("1.100.0"), Some(CargoCompat::V1_100));
+        assert_eq!(infer_compatibility("1.100"), None);
+        assert_eq!(infer_compatibility("1.100.1.2"), None);
+        assert_eq!(infer_compatibility("1.101.0"), None);
         assert_eq!(infer_compatibility("1.99."), None);
         assert_eq!(infer_compatibility("1.99.x"), None);
         assert_eq!(infer_compatibility("1.98.0"), None);

@@ -16,11 +16,31 @@ mod wire;
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CargoCompat {
     V1_99,
+    V1_100,
+}
+
+impl CargoCompat {
+    pub fn parse(family: &str) -> Option<Self> {
+        match family {
+            "1.99" => Some(Self::V1_99),
+            "1.100" => Some(Self::V1_100),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V1_99 => "1.99",
+            Self::V1_100 => "1.100",
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, Eq, PartialEq)]
 pub struct Config {
     pub cargo_compat: Option<CargoCompat>,
+    /// Old Motor installers shipped a 1.99 pin that survives upgrades.
+    legacy_motor_compat: bool,
     /// The `use-cargo-registry` setting, if any layer sets it.
     pub use_cargo_registry: Option<bool>,
     pub rustc: Option<PathBuf>,
@@ -293,6 +313,14 @@ enum LayerKind {
 }
 
 impl Config {
+    pub fn compatibility(&self, inferred: Option<CargoCompat>) -> Option<CargoCompat> {
+        if self.legacy_motor_compat && inferred == Some(CargoCompat::V1_100) {
+            inferred
+        } else {
+            self.cargo_compat.or(inferred)
+        }
+    }
+
     /// Builds from Cargo's cache trust their packages as Cargo does. Lorry's
     /// default package limit does not apply; a configured limit still does.
     pub(crate) fn trust_cargo_cache(&mut self) {
@@ -760,26 +788,19 @@ fn merge_lorry_file(
         ));
     }
     if let Some(item) = document.root().get("cargo-compat-version") {
-        config.cargo_compat = Some(match item.as_str() {
-            Some("1.99") => CargoCompat::V1_99,
-            Some(value) => {
-                return Err(Error::at(
-                    path,
-                    document.line_of_item(item),
-                    format!("unsupported Cargo compatibility family `{value}`"),
-                    "use `1.99`, the compatibility family of the current Motor Cargo",
-                ));
-            }
-            None => {
-                return Err(type_error(
-                    path,
-                    &document,
-                    item,
-                    "cargo-compat-version",
-                    "a string",
-                ));
-            }
-        });
+        let value = item
+            .as_str()
+            .ok_or_else(|| type_error(path, &document, item, "cargo-compat-version", "a string"))?;
+        let family = CargoCompat::parse(value).ok_or_else(|| {
+            Error::at(
+                path,
+                document.line_of_item(item),
+                format!("unsupported Cargo compatibility family `{value}`"),
+                "use `1.99` or `1.100`",
+            )
+        })?;
+        config.cargo_compat = Some(family);
+        config.legacy_motor_compat = kind == LayerKind::MotorUser && family == CargoCompat::V1_99;
     }
     if let Some(item) = document.root().get("use-cargo-registry") {
         config.use_cargo_registry =
@@ -2565,7 +2586,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_the_current_cargo_compatibility_family() {
+    fn rejects_unsupported_cargo_compatibility_families() {
         let temp = TempDir::new();
         let path = temp.0.join("lorry.toml");
         fs::write(
@@ -2575,7 +2596,40 @@ mod tests {
         .unwrap();
         let error = merge_lorry_file(&path, LayerKind::LinuxBase, None, &mut Config::default())
             .unwrap_err();
-        assert!(error.render().contains("current Motor Cargo"));
+        assert!(error.render().contains("use `1.99` or `1.100`"));
+    }
+
+    #[test]
+    fn only_the_old_motor_role_default_defers_to_cargo_1_100() {
+        use CargoCompat::{V1_99, V1_100};
+        let temp = TempDir::new();
+        let path = temp.0.join("lorry.toml");
+        let merge = |config: &mut Config, kind, setting: &str| {
+            fs::write(&path, format!("config-version = 1\n{setting}\n")).unwrap();
+            merge_lorry_file(&path, kind, None, config).unwrap();
+        };
+        let old = "cargo-compat-version = \"1.99\"";
+        let new = "cargo-compat-version = \"1.100\"";
+        let mut config = Config::default();
+        merge(&mut config, LayerKind::MotorUser, "");
+        assert_eq!(config.compatibility(None), None);
+        for family in [V1_99, V1_100] {
+            assert_eq!(config.compatibility(Some(family)), Some(family));
+        }
+        merge(&mut config, LayerKind::MotorUser, old);
+        merge(&mut config, LayerKind::Local, "");
+        assert_eq!(config.compatibility(Some(V1_99)), Some(V1_99));
+        assert_eq!(config.compatibility(Some(V1_100)), Some(V1_100));
+        assert_eq!(config.compatibility(None), Some(V1_99));
+        merge(&mut config, LayerKind::Local, old);
+        assert_eq!(config.compatibility(Some(V1_100)), Some(V1_99));
+
+        let mut config = Config::default();
+        merge(&mut config, LayerKind::LinuxBase, old);
+        assert_eq!(config.compatibility(Some(V1_100)), Some(V1_99));
+        merge(&mut config, LayerKind::Local, new);
+        assert_eq!(config.compatibility(Some(V1_99)), Some(V1_100));
+        assert_eq!(config.compatibility(None), Some(V1_100));
     }
 
     #[test]
