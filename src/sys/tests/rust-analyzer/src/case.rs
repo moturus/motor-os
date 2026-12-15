@@ -59,6 +59,8 @@ impl SemanticCase {
                 "rootUri": file_uri(root),
                 "workspaceFolders": workspace_folders,
                 "capabilities": {
+                    // Keep constant values in labelDetails so completion labels stay identifiers.
+                    "textDocument": {"completion": {"completionItem": {"labelDetailsSupport": true}}},
                     "window": {"workDoneProgress": true},
                     "workspace": {"workspaceFolders": true},
                     "experimental": {

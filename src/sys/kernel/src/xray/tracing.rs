@@ -68,19 +68,15 @@ impl TraceBuffer {
     fn dump(cpu: uCpus, buffer: &Self) {
         x86_64::instructions::interrupts::without_interrupts(|| {
             crate::write_serial!("\nTRACE DUMP for CPU {}:\n\n", cpu);
-            let next = buffer.next_record.load(Ordering::Acquire);
-            if next <= TRACE_BUFFER_SIZE {
-                for idx in 0..next {
-                    buffer.traces[idx].dump(cpu);
+            let mut next = buffer.next_record.load(Ordering::Acquire);
+            if next > TRACE_BUFFER_SIZE {
+                next &= TRACE_BUFFER_SIZE - 1;
+                for trace in &buffer.traces[next..] {
+                    trace.dump(cpu);
                 }
-            } else {
-                let next = next & (TRACE_BUFFER_SIZE - 1);
-                for idx in next..TRACE_BUFFER_SIZE {
-                    buffer.traces[idx].dump(cpu);
-                }
-                for idx in 0..next {
-                    buffer.traces[idx].dump(cpu);
-                }
+            }
+            for trace in &buffer.traces[..next] {
+                trace.dump(cpu);
             }
         });
     }

@@ -24,7 +24,7 @@ getrandom    = { version = "=0.2.17", features = ["custom"] }
 
 # Proc-macros (const-random-macro, via russh-sftp -> flurry -> ahash) use
 # getrandom 0.2 on the host; a native Motor OS host has no backend but RDRAND.
-[build-dependencies]
+[target.'cfg(target_os = "motor")'.build-dependencies]
 getrandom = { version = "=0.2.17", features = ["rdrand"] }
 
 [dev-dependencies]

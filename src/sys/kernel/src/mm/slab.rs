@@ -138,11 +138,11 @@ impl<T: Slabbable> Slab4096<T> {
         owner: *const MMSlab<T>,
     ) -> &'static Self {
         let slab_ref = &mut *mem;
-        for idx in 0..Self::NUM_BITMAPS {
-            slab_ref.used_bitmap[idx].store(0, Ordering::Relaxed);
+        for bitmap in &slab_ref.used_bitmap {
+            bitmap.store(0, Ordering::Relaxed);
         }
-        for idx in 0..Self::NUM_ELEMENTS {
-            slab_ref.data[idx].inplace_init()
+        for entry in &mut slab_ref.data {
+            entry.inplace_init();
         }
 
         slab_ref.used.store(0, Ordering::Relaxed);

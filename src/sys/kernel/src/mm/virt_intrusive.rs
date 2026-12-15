@@ -1179,8 +1179,7 @@ impl SegmentMap {
         self.slab_count += 1;
 
         // Initialize the rest.
-        for idx in 0..SEGMENT_NODES_IN_SMALL_PAGE {
-            let node = &mut segment_slab.segments[idx];
+        for node in &mut segment_slab.segments {
             debug_assert!(node.is_empty());
 
             self.free_list

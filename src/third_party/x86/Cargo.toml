@@ -36,7 +36,6 @@ authors = [
 build = "build.rs"
 exclude = ["./.github/*"]
 description = "Library to program x86 (amd64) hardware. Contains x86 specific data structure descriptions, data-tables, as well as convenience function to call assembly instructions typically not exposed in higher level languages."
-homepage = "https://github.com/gz/rust-x86"
 documentation = "https://docs.rs/x86"
 readme = "README.md"
 keywords = [

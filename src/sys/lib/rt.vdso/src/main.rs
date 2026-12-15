@@ -3,7 +3,9 @@
 #![allow(unused)]
 #![feature(str_from_raw_parts)]
 #![feature(box_into_inner)]
-#![feature(allocator_api)]
+#![feature(cfg_version)]
+#![cfg_attr(version("1.100"), feature(allocator_ext))]
+#![cfg_attr(not(version("1.100")), feature(allocator_api))]
 
 mod io_runtime;
 mod posix;

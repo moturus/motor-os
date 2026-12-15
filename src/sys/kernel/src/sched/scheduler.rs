@@ -1103,12 +1103,8 @@ pub fn timer_irq_fast_path_ok() -> bool {
     // The BSP updates system time from its sched loop about once a second;
     // don't starve that (or, in debug builds, the watchdog's alive() scan).
     let last_system_update = Instant::from_u64(LAST_SYSTEM_TIME_UPDATE.load(Ordering::Relaxed));
-    if scheduler.cpu == 0
-        && Instant::from_u64(now) > last_system_update + 3 * SYSTEM_TIME_UPDATE_INTERVAL
-    {
-        return false;
-    }
-    true
+    scheduler.cpu != 0
+        || Instant::from_u64(now) <= last_system_update + 3 * SYSTEM_TIME_UPDATE_INTERVAL
 }
 
 // Re-arms the preemption timer from the timer-IRQ fast path: the earliest

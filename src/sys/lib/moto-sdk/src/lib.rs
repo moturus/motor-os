@@ -8,7 +8,12 @@
 //! SDK without it, with `core` and `alloc` only.
 
 #![no_std]
-#![cfg_attr(target_os = "motor", feature(allocator_api))]
+#![cfg_attr(
+    target_os = "motor",
+    feature(cfg_version),
+    cfg_attr(version("1.100"), feature(allocator_ext)),
+    cfg_attr(not(version("1.100")), feature(allocator_api))
+)]
 #![cfg_attr(target_os = "motor", feature(async_trait_bounds))]
 #![cfg_attr(target_os = "motor", feature(likely_unlikely))]
 #![cfg_attr(target_os = "motor", feature(local_waker))]

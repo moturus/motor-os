@@ -378,8 +378,8 @@ impl UdpDefragmentingQueue {
 
             // Determine if we have all fragments.
             let mut last_fragment_idx = 0;
-            for idx in 1..self.queue.len() {
-                let fragment_id = self.queue[idx].fragment_id;
+            for (idx, fragment) in self.queue.iter().enumerate().skip(1) {
+                let fragment_id = fragment.fragment_id;
                 if fragment_id == u16::MAX {
                     last_fragment_idx = idx;
                     break;
