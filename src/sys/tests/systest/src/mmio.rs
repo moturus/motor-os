@@ -57,7 +57,52 @@ pub fn validation_tests() {
         );
     }
     assert_eq!(SysMem::virt_to_phys(page.0), Ok(allocated_ram));
+    custom_user_validation_tests();
     println!("mmio::validation_tests PASS");
+}
+
+fn custom_user_validation_tests() {
+    let target =
+        Handle(SysObj::create(SysHandle::NONE, 0, "address_space:debug_name=custom-user").unwrap());
+    let rw = SysMem::F_CUSTOM_USER | SysMem::F_READABLE | SysMem::F_WRITABLE;
+    let map_custom =
+        |virt_addr, pages| SysMem::map(target.0, rw, u64::MAX, virt_addr, PAGE_SIZE_SMALL, pages);
+    let start = moto_sys::CUSTOM_USERSPACE_REGION_START;
+    let end = moto_sys::CUSTOM_USERSPACE_REGION_END;
+    let last_page = end - PAGE_SIZE_SMALL;
+
+    for (addr, pages) in [
+        (start - PAGE_SIZE_SMALL, 1),
+        (start + 1, 1),
+        (end, 1),
+        (last_page, 2),
+        (u64::MAX - PAGE_SIZE_SMALL + 1, 2),
+    ] {
+        assert_eq!(
+            map_custom(addr, pages),
+            Err(moto_rt::E_INVALID_ARGUMENT),
+            "F_CUSTOM_USER accepted address {addr:#x}, {pages} pages"
+        );
+    }
+
+    // Mapping and unmapping the final valid page in the custom region must
+    // keep total_usage balanced so later allocations do not underflow into OOM.
+    assert_eq!(map_custom(last_page, 1), Ok(last_page));
+    assert_eq!(map_custom(last_page, 1), Err(moto_rt::E_INVALID_ARGUMENT));
+    SysMem::unmap(target.0, 0, u64::MAX, last_page).unwrap();
+
+    assert_eq!(map_custom(start, 1), Ok(start));
+    let heap = SysMem::map(
+        target.0,
+        SysMem::F_READABLE | SysMem::F_WRITABLE,
+        u64::MAX,
+        u64::MAX,
+        PAGE_SIZE_SMALL,
+        1,
+    )
+    .unwrap();
+    SysMem::unmap(target.0, 0, u64::MAX, heap).unwrap();
+    SysMem::unmap(target.0, 0, u64::MAX, start).unwrap();
 }
 
 pub fn ownership_tests() {

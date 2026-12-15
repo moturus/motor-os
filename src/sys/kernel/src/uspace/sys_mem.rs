@@ -152,21 +152,19 @@ fn sys_map(
             return Ok(ResultBuilder::invalid_argument());
         }
 
-        if virt_addr < moto_sys::CUSTOM_USERSPACE_REGION_START
-            || (virt_addr + (num_pages << sys_mem::PAGE_SIZE_SMALL_LOG2))
-                >= CUSTOM_USERSPACE_REGION_END
+        if (virt_addr & (sys_mem::PAGE_SIZE_SMALL - 1)) != 0
+            || virt_addr < moto_sys::CUSTOM_USERSPACE_REGION_START
+            || virt_addr
+                .checked_add(new_bytes)
+                .is_none_or(|end| end > CUSTOM_USERSPACE_REGION_END)
         {
             return Ok(ResultBuilder::invalid_argument());
         }
 
-        retry.check_space(address_space, 0)?;
-        return match address_space.allocate_user_fixed(virt_addr, num_pages, mapping_options) {
-            Ok(()) => Ok(ResultBuilder::ok_2(
-                virt_addr,
-                num_pages << sys_mem::PAGE_SIZE_SMALL_LOG2,
-            )),
-            Err(err) => Err(err),
-        };
+        retry.check_space(address_space, new_bytes)?;
+        return address_space
+            .allocate_user_fixed(virt_addr, num_pages, mapping_options)
+            .map(|()| ResultBuilder::ok_2(virt_addr, new_bytes));
     }
 
     if flags == (SysMem::F_READABLE | SysMem::F_WRITABLE) {

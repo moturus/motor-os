@@ -505,12 +505,16 @@ impl VmemRegion {
         class: Option<AllocationClass>,
     ) -> Result<MemorySegment, AllocationFailure> {
         debug_assert!(!self.address_space.is_null());
-        debug_assert_ne!(num_pages, 0);
         if segments.is_closed() {
             return Err(moto_rt::E_BAD_HANDLE.into());
         }
+        let Some(size) = num_pages
+            .checked_mul(PAGE_SIZE_SMALL)
+            .filter(|&size| size > 0)
+        else {
+            return Err(moto_rt::E_INVALID_ARGUMENT.into());
+        };
         segments.ensure_free_node(class.unwrap_or_else(|| self.allocation_class()))?;
-        let size = num_pages << PAGE_SIZE_SMALL_LOG2;
         // Huge-eligible segments start on a 2 MiB boundary, whether or not
         // any candidate ends up huge.
         let align = if mapping_options.contains(MappingOptions::HUGE_ELIGIBLE) {
@@ -717,7 +721,12 @@ impl VmemRegion {
         if segments.is_closed() {
             return Err(moto_rt::E_BAD_HANDLE.into());
         }
-        let size = num_pages << PAGE_SIZE_SMALL_LOG2;
+        let Some(size) = num_pages
+            .checked_mul(PAGE_SIZE_SMALL)
+            .filter(|&size| size > 0)
+        else {
+            return Err(moto_rt::E_INVALID_ARGUMENT.into());
+        };
 
         let memory_segment = MemorySegment {
             start: vaddr_start,
@@ -1287,8 +1296,6 @@ impl UserAddressSpaceBase {
         num_pages: u64,
         mapping_options: Option<MappingOptions>,
     ) -> Result<MemorySegment, AllocationFailure> {
-        debug_assert_ne!(num_pages, 0);
-
         if let Some(m_o) = mapping_options {
             return self.normal_memory.allocate_pages(num_pages, m_o);
         };
@@ -1334,23 +1341,23 @@ impl UserAddressSpaceBase {
         vaddr_start: u64,
         num_pages: u64,
         mapping_options: MappingOptions,
-    ) -> Result<MemorySegment, AllocationFailure> {
+    ) -> Result<(), AllocationFailure> {
         // File faults and fills are served only in the normal region.
-        if mapping_options.contains(MappingOptions::FILE_PAGED) {
-            return self
-                .normal_memory
-                .allocate_user_fixed(vaddr_start, num_pages, mapping_options);
-        }
-        match vaddr_start {
-            0..=VMEM_USER_END => {
-                self.normal_memory
-                    .allocate_user_fixed(vaddr_start, num_pages, mapping_options)
-            }
-            moto_sys::CUSTOM_USERSPACE_REGION_START..=moto_sys::CUSTOM_USERSPACE_REGION_END => self
-                .custom_memory
-                .allocate_user_fixed(vaddr_start, num_pages, mapping_options),
-            _ => Err(moto_rt::E_INVALID_ARGUMENT.into()),
-        }
+        let region = if mapping_options.contains(MappingOptions::FILE_PAGED) {
+            &self.normal_memory
+        } else {
+            self.region_for(vaddr_start)
+                .ok_or(moto_rt::E_INVALID_ARGUMENT)?
+        };
+        region
+            .allocate_user_fixed(vaddr_start, num_pages, mapping_options)
+            .map(|_| ())
+    }
+
+    pub(super) fn free_user(&self, addr: u64) -> Result<u64, moto_sys::ErrorCode> {
+        self.region_for(addr)
+            .ok_or(moto_rt::E_INVALID_ARGUMENT)?
+            .free(addr)
     }
 
     pub(super) fn pin_user_page(
@@ -1358,13 +1365,9 @@ impl UserAddressSpaceBase {
         addr: u64,
         access: MappingOptions,
     ) -> Result<(SlabArc<Frame>, u64), super::user_copy::UserCopyError> {
-        match addr {
-            0..=VMEM_USER_END => self.normal_memory.pin_user_page(addr, access),
-            moto_sys::CUSTOM_USERSPACE_REGION_START..=moto_sys::CUSTOM_USERSPACE_REGION_END => {
-                self.custom_memory.pin_user_page(addr, access)
-            }
-            _ => Err(moto_rt::E_INVALID_ARGUMENT.into()),
-        }
+        self.region_for(addr)
+            .ok_or(moto_rt::E_INVALID_ARGUMENT)?
+            .pin_user_page(addr, access)
     }
 
     pub(super) fn mmio_map(

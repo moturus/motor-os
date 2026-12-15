@@ -125,13 +125,41 @@ pub(crate) fn test_map_error_codes() {
         invalid
     );
 
+    // Without CAP_IO_MANAGER, F_CUSTOM_USER is refused.
+    if moto_sys::ProcessStaticPage::get().capabilities & moto_sys::caps::CAP_IO_MANAGER == 0 {
+        assert_eq!(
+            map(
+                SysHandle::SELF,
+                SysMem::F_CUSTOM_USER | RW,
+                moto_sys::CUSTOM_USERSPACE_REGION_START,
+                1
+            ),
+            Err(moto_rt::E_NOT_ALLOWED)
+        );
+    }
+
     // A share into another space at an address the kernel cannot use, not
     // page-aligned or in no user region, and an unmap of what was never
-    // mapped: the caller's error, not a shortage.
+    // mapped: the caller's error, not a shortage. The final page before each
+    // exclusive region end is valid; the end itself is outside the region.
     let space = SysObj::create(SysHandle::NONE, 0, "address_space:debug_name=map-errors").unwrap();
     let share = SysMem::F_SHARE_SELF | RW;
     assert_eq!(map(space, share, PAGE_SIZE_SMALL + 8, 1), invalid);
     assert_eq!(map(space, share, 1 << 50, 1), invalid);
+    for region_end in [
+        moto_sys::USERSPACE_REGION_END,
+        moto_sys::CUSTOM_USERSPACE_REGION_END,
+    ] {
+        assert_eq!(map(space, share, region_end, 1), invalid);
+        let last_page = region_end - PAGE_SIZE_SMALL;
+        assert_eq!(map(space, share, last_page, 2), invalid);
+        let (remote, local) =
+            SysMem::map2(space, share, u64::MAX, last_page, PAGE_SIZE_SMALL, 1).unwrap();
+        assert_eq!(remote, last_page);
+        unsafe { (local as *mut u64).write_volatile(0x1234_5678) };
+        SysMem::unmap(space, 0, u64::MAX, remote).unwrap();
+        SysMem::unmap(SysHandle::SELF, 0, u64::MAX, local).unwrap();
+    }
     SysObj::put(space).unwrap();
     assert_eq!(
         SysMem::unmap(SysHandle::SELF, 0, u64::MAX, 1 << 40),
