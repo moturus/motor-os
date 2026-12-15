@@ -1150,6 +1150,18 @@ pub fn kernel_stats_ref() -> &'static KProcessStats {
     &KERNEL_STATS
 }
 
+// IRQs and faults can arrive between loading the IDT and publishing KERNEL_STATS.
+// Take one snapshot so all counters for an interrupt start together.
+#[inline]
+pub(crate) fn irq_counter() -> impl Fn(MetricType) {
+    let stats = KERNEL_STATS.get();
+    move |metric| {
+        if let Some(stats) = stats {
+            stats.adjust_metric(metric, 1);
+        }
+    }
+}
+
 pub fn fill_percpu_stats_entry(
     page_addr: usize,
     num_cpus: usize,

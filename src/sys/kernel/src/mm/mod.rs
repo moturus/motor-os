@@ -283,6 +283,7 @@ bitflags! {
 
 const INIT_STATUS_NONE: u32 = 0;
 const INIT_STATUS_MEMORY: u32 = 1;
+const INIT_STATUS_PAGING: u32 = 2;
 const INIT_STATUS_CPU: u32 = u32::MAX;
 
 static INIT_STATUS: core::sync::atomic::AtomicU32 =
@@ -297,15 +298,11 @@ pub fn initrd_reserved() -> bool {
 }
 
 pub(super) fn memory_initialized() -> bool {
-    INIT_STATUS.load(Ordering::Relaxed) > 0
-}
-
-fn inc_cpu_initialized() {
-    INIT_STATUS.fetch_add(1, Ordering::Relaxed);
+    INIT_STATUS.load(Ordering::Acquire) >= INIT_STATUS_MEMORY
 }
 
 // Acquire pairs with the all-CPU publication in stage 2: GS CPU identity is
-// valid on every CPU once this holds.
+// valid and low-memory boot translations are flushed on every CPU once this holds.
 pub(super) fn cpu_initialized() -> bool {
     INIT_STATUS.load(Ordering::Acquire) == INIT_STATUS_CPU
 }
@@ -396,19 +393,23 @@ pub fn init_mm_bsp_stage1(boot_info: &crate::init::KernelBootupInfo) -> u64 {
     allocate_kernel_stack()
 }
 
-pub fn init_mm_bsp_stage2() {
+pub fn init_mm_bsp_stage2(boot_rsp: u64) {
+    let _ = boot_rsp;
     #[cfg(debug_assertions)]
     log::warn!("TODO: there is some stranded (wasted) memory in the bootup KHEAP.");
 
     crate::arch::paging::init_paging_bsp(); // Unmaps the lower 1G.
-    phys::release_low_memory();
+    #[cfg(debug_assertions)]
+    crate::arch::irq::assert_unmapped_faults(boot_rsp);
 
-    inc_cpu_initialized();
-
-    while INIT_STATUS.load(Ordering::Relaxed) < (crate::config::num_cpus() + 1) as u32 {
+    // Let APs flush their cached L4[0] translations before low RAM is freed.
+    INIT_STATUS.store(INIT_STATUS_PAGING, Ordering::Release);
+    let all_flushed = INIT_STATUS_PAGING + (crate::config::num_cpus() - 1) as u32;
+    while INIT_STATUS.load(Ordering::Acquire) < all_flushed {
         core::hint::spin_loop();
     }
 
+    phys::release_low_memory();
     INIT_STATUS.store(INIT_STATUS_CPU, Ordering::Release);
 }
 
@@ -423,8 +424,19 @@ pub fn init_mm_ap_stage1() -> u64 {
     allocate_kernel_stack()
 }
 
-pub fn init_mm_ap_stage2() {
-    inc_cpu_initialized();
+pub fn init_mm_ap_stage2(boot_rsp: u64) {
+    let _ = boot_rsp;
+    while INIT_STATUS.load(Ordering::Acquire) < INIT_STATUS_PAGING {
+        core::hint::spin_loop();
+    }
+    crate::arch::paging::flush_kpt();
+    #[cfg(debug_assertions)]
+    crate::arch::irq::assert_unmapped_faults(boot_rsp);
+
+    INIT_STATUS.fetch_add(1, Ordering::Release);
+    while !cpu_initialized() {
+        core::hint::spin_loop();
+    }
 }
 
 fn allocate_kernel_stack() -> u64 {

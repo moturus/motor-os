@@ -4,6 +4,14 @@ use super::*;
 pub(crate) fn run() {
     assert_eq!(system_stats_ref().kernel_pid(), PID_SYSTEM);
     assert_eq!(kernel_stats_ref().kernel_pid(), PID_KERNEL);
+
+    // The same breakpoint used at IDT setup must now be counted on this CPU.
+    let cpu = kernel_stats_ref().get_percpu_stats_entry(current_cpu());
+    let fired = &cpu.metrics[MetricType::IrqFired as usize];
+    let before = fired.load(Ordering::Relaxed);
+    crate::arch::irq::test_breakpoint();
+    assert!(fired.load(Ordering::Relaxed) > before);
+
     let mut children = Children::default();
     for expected in PID_KERNEL + 1..10 {
         let (kernel_pid, user_pid) = allocate_pids_locked(&mut children).unwrap();

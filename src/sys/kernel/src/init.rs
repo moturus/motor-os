@@ -266,18 +266,7 @@ fn start_bsp(arg: u64) -> ! {
     let cmdline = Box::leak(Box::new(cmdline[..cmdline_len].to_vec()));
     crate::config::get().cmdline.set(cmdline);
     place_sys_io(boot_info.pvh().sys_io_bytes());
-    let cpu_main_addr = cpu_main as *const fn(u64) as usize as u64;
-    unsafe {
-        core::arch::asm!("
-        mov rsp, rax
-        call r10
-        ",
-            in("rax") new_stack,
-            in("rdi") 0_u64,
-            in("r10") cpu_main_addr
-        )
-    };
-    unreachable!()
+    enter_cpu_main(0, new_stack)
 }
 
 fn start_ap(this_cpu: uCpus) -> ! {
@@ -285,18 +274,22 @@ fn start_ap(this_cpu: uCpus) -> ! {
 
     AP_STARTED.fetch_add(1, Ordering::Relaxed);
     let new_stack = crate::mm::init_mm_ap_stage1();
-    let cpu_main_addr = cpu_main as *const fn(u64) as usize as u64;
+    enter_cpu_main(this_cpu as u64, new_stack)
+}
+
+fn enter_cpu_main(this_cpu: u64, new_stack: u64) -> ! {
     unsafe {
-        core::arch::asm!("
-        mov rsp, rax
-        call r10 
-        ",
+        core::arch::asm!(
+            "mov rsi, rsp",
+            "mov rsp, rax",
+            "xor ebp, ebp",
+            "call r10",
             in("rax") new_stack,
-            in("rdi") (this_cpu as u64),
-            in("r10") cpu_main_addr
-        )
-    };
-    unreachable!()
+            in("rdi") this_cpu,
+            in("r10") cpu_main as *const () as usize as u64,
+            options(noreturn)
+        );
+    }
 }
 
 static SYS_IO_ELF_START: AtomicUsize = AtomicUsize::new(0);
@@ -340,19 +333,19 @@ fn copy_sys_io(sys_io_bytes: &[u8]) {
     SYS_IO_ELF_SIZE.store(seg.size as usize, Ordering::Relaxed);
 }
 
-fn cpu_main(this_cpu: u64) -> ! {
+extern "C" fn cpu_main(this_cpu: u64, boot_rsp: u64) -> ! {
     use crate::config::AtomicUCpus;
 
     static CPUS_INITIALIZED: AtomicUCpus = AtomicUCpus::new(0);
     if this_cpu == 0 {
         CPUS_INITIALIZED.fetch_add(1, Ordering::Release);
-        while CPUS_INITIALIZED.load(Ordering::Relaxed) != crate::config::num_cpus() {
+        while CPUS_INITIALIZED.load(Ordering::Acquire) != crate::config::num_cpus() {
             core::hint::spin_loop();
         }
 
         crate::xray::logger::init_logging();
 
-        crate::mm::init_mm_bsp_stage2();
+        crate::mm::init_mm_bsp_stage2(boot_rsp);
         #[cfg(debug_assertions)]
         cmdline::self_test();
         #[cfg(debug_assertions)]
@@ -395,7 +388,7 @@ fn cpu_main(this_cpu: u64) -> ! {
         crate::sched::start()
     } else {
         CPUS_INITIALIZED.fetch_add(1, Ordering::Release);
-        crate::mm::init_mm_ap_stage2();
+        crate::mm::init_mm_ap_stage2(boot_rsp);
         crate::sched::start()
     }
 }

@@ -726,10 +726,9 @@ pub fn init_paging_bsp() {
     // invalidate()'s kernel-PT check.
     KPT_PHYS.store(kpt_phys_addr(), core::sync::atomic::Ordering::Release);
 
-    // W6a: mark every kernel leaf GLOBAL (runs before the APs boot; new
-    // kernel mappings get the bit in map_page). Only flush behavior changes
-    // — the translations themselves are identical — so no flush is needed
-    // here; entries cached pre-retrofit age out on the next CR3 write.
+    // W6a: mark every kernel leaf GLOBAL (new kernel mappings get the bit in
+    // map_page). APs are parked in init_mm_ap_stage2() and reload CR3 right
+    // after this returns, dropping their non-global L4[0] boot entries.
     set_global_on_kernel_leaves(table_l4);
 
     crate::util::full_fence();
