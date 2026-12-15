@@ -2856,7 +2856,10 @@ cross_oom_abort() {
   wait_vm_ssh
   printf 'put "%s" /none/tmp/oom-abort\nchmod 755 /none/tmp/oom-abort\n' \
     "$ROOT_DIR/build/bin/$BUILD/systest" | vm_sftp
+  local offset=$(( $(wc -c < "$CONSOLE_LOG") + 1 ))
   printf '/none/tmp/oom-abort system-oom-abort\r' >&"$VM_SERIAL_FD"
+  wait_console_line "$offset" '^oom-abort: READY pid=[0-9]+$'
+  printf '\r' >&"$VM_SERIAL_FD"
   finish_test_image 30
   tr -d '\r' < "$CONSOLE_LOG" | awk '
     /^oom-abort: READY pid=[0-9]+$/ { split($3, field, "="); pid = field[2] }
