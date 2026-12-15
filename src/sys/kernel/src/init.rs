@@ -380,6 +380,8 @@ extern "C" fn cpu_main(this_cpu: u64, boot_rsp: u64) -> ! {
         #[cfg(debug_assertions)]
         crate::mm::user::exhaustion_self_test();
         crate::uspace::init();
+        #[cfg(debug_assertions)]
+        crate::uspace::process::self_test();
 
         // If we print the boot logo before init_clock(), KVM in the host misbehaves and
         // often does not respond properly to the clock initialization dance.

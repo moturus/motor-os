@@ -1,5 +1,11 @@
 // Userspace process.
 
+mod handles;
+
+#[cfg(debug_assertions)]
+pub(crate) use handles::self_test;
+use handles::{HandlePermit, HandleTable};
+
 use super::oom::wait::{HandleOp, Retry};
 use super::sys_ray_dbg::DebugSession;
 use super::sysobject::SysObject;
@@ -162,11 +168,7 @@ pub struct Process {
     // Protected by the status mutex.
     threads: BTreeMap<ThreadId, Arc<Thread>>,
 
-    // The count includes published handles and outstanding permits.
-    // HANDLES_CLOSED seals the table during the final drain.
-    wait_objects: SpinLock<BTreeMap<SysHandle, WaitObject>>,
-    handle_count: AtomicUsize,
-    next_wait_object_id: AtomicU64,
+    handles: HandleTable,
 
     stats: Arc<KProcessStats>,
 
@@ -202,67 +204,7 @@ impl Drop for Process {
     }
 }
 
-pub(super) struct HandlePermit<'a>(&'a Process);
-
-impl HandlePermit<'_> {
-    pub(super) fn add(self, object: Arc<SysObject>) -> SysHandle {
-        let owner = self.0;
-        let mut objects = owner.wait_objects.lock(line!());
-        // A remote recipient can exit after granting the permit. Complete
-        // that insertion as an immediate close, outside the table lock.
-        if owner.handle_count.load(Ordering::Relaxed) & Process::HANDLES_CLOSED != 0 {
-            drop(objects);
-            let id = owner.next_handle();
-            object.add_process_handle();
-            core::mem::forget(self);
-            owner.release_object(WaitObject::new(object));
-            return id;
-        }
-        self.insert(&mut objects, WaitObject::new(object))
-    }
-
-    /// A peer can wake a published listener before it gets its handle.
-    pub(super) fn add_at(self, sys_object: Arc<SysObject>, wake_count: u64) -> SysHandle {
-        let mut objects = self.0.wait_objects.lock(line!());
-        self.insert(
-            &mut objects,
-            WaitObject {
-                sys_object,
-                wake_count,
-            },
-        )
-    }
-
-    fn insert(
-        self,
-        objects: &mut BTreeMap<SysHandle, WaitObject>,
-        object: WaitObject,
-    ) -> SysHandle {
-        debug_assert!(self.0.handle_count.load(Ordering::Relaxed) & Process::HANDLES_CLOSED == 0);
-        object.sys_object.add_process_handle();
-        let id = self.0.next_handle();
-        objects.insert(id, object);
-        core::mem::forget(self); // The table owns the slot until release_object.
-        id
-    }
-}
-
-impl Drop for HandlePermit<'_> {
-    fn drop(&mut self) {
-        self.0.handle_count.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 impl Process {
-    /*
-     * There are built-in handles such as SysHandle::KERNEL. Custom handles
-     * that are not available to every process and are quieried by url, all
-     * have per-process numbers.
-     */
-    const MIN_WAIT_OBJECT_ID: u64 = 65536;
-    const MAX_HANDLES: usize = 65_536;
-    const HANDLES_CLOSED: usize = 1 << (usize::BITS - 1);
-
     pub fn new(
         parent: Arc<KProcessStats>,
         address_space: Arc<UserAddressSpace>,
@@ -303,9 +245,7 @@ impl Process {
             this: me.clone(),
             main_thread: None,
             threads: BTreeMap::default(),
-            wait_objects: SpinLock::new(BTreeMap::new()),
-            handle_count: AtomicUsize::new(0),
-            next_wait_object_id: AtomicU64::new(Self::MIN_WAIT_OBJECT_ID),
+            handles: HandleTable::new(),
             self_object: None,
             stats: KProcessStats::new(
                 parent,
@@ -514,25 +454,8 @@ impl Process {
         self.capabilities.load(Ordering::Relaxed)
     }
 
-    fn next_handle(&self) -> SysHandle {
-        self.next_wait_object_id
-            .fetch_add(1, Ordering::Relaxed)
-            .into()
-    }
-
     pub(super) fn reserve_handle(&self) -> Result<HandlePermit<'_>, ErrorCode> {
-        self.handle_count
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                (cur < Self::MAX_HANDLES).then_some(cur + 1)
-            })
-            .map(|_| HandlePermit(self))
-            .map_err(|count| {
-                if count & Self::HANDLES_CLOSED != 0 {
-                    moto_rt::E_INVALID_ARGUMENT
-                } else {
-                    moto_rt::E_OUT_OF_MEMORY
-                }
-            })
+        self.handles.reserve()
     }
 
     pub(super) fn prepare_handle(
@@ -540,38 +463,26 @@ impl Process {
         retry: &Retry,
         op: HandleOp,
     ) -> Result<HandlePermit<'_>, mm::AllocationFailure> {
-        let permit = self.reserve_handle()?;
-        retry.check_kheap(self.address_space.allocation_class(), op)?;
-        Ok(permit)
+        self.handles
+            .prepare(retry, self.address_space.allocation_class(), op)
     }
 
-    // The lookup and the new handle share one table lock: put_object removes
-    // handles under it, so closing the last other handle cannot slip between.
     pub(super) fn dup_object(
         &self,
         retry: &Retry,
         handle: &SysHandle,
     ) -> Result<SysHandle, mm::AllocationFailure> {
-        let mut objects = self.wait_objects.lock(line!());
-        let source = objects.get(handle).ok_or(moto_rt::E_BAD_HANDLE)?;
-        let permit = self.prepare_handle(retry, HandleOp::Existing)?;
-        let object = WaitObject::new(source.sys_object.clone());
-        Ok(permit.insert(&mut objects, object))
+        self.handles
+            .dup(retry, self.address_space.allocation_class(), handle)
     }
 
     pub(super) fn get_object(&self, handle: &SysHandle) -> Option<WaitObject> {
-        let objects = self.wait_objects.lock(line!());
-        objects.get(handle).cloned()
+        self.handles.get(handle)
     }
 
     // TODO: put_object should not remove live threads, as they can self-ref.
     pub(super) fn put_object(&self, handle: &SysHandle) -> Result<(), ()> {
-        // Release wait_objects before endpoint cleanup: shared::on_drop takes
-        // LISTENERS, which is held while process status locks are taken, and
-        // spawn_thread holds status while adding to wait_objects.
-        let removed = self.wait_objects.lock(line!()).remove(handle);
-        self.release_object(removed.ok_or(())?);
-        Ok(())
+        self.handles.put(handle)
     }
 
     /// put_object() for a handle that must still refer to `object`: sys-io
@@ -582,52 +493,20 @@ impl Process {
         handle: &SysHandle,
         object: &Arc<SysObject>,
     ) -> Result<(), ()> {
-        let removed = {
-            let mut objects = self.wait_objects.lock(line!());
-            if !objects
-                .get(handle)
-                .is_some_and(|obj| Arc::ptr_eq(&obj.sys_object, object))
-            {
-                return Err(());
-            }
-            objects.remove(handle)
-        };
-        self.release_object(removed.ok_or(())?);
-        Ok(())
+        self.handles
+            .put_if(handle, |obj| Arc::ptr_eq(obj, object).then_some(()))
     }
 
     pub(super) fn detach_debug_session(&self, handle: &SysHandle) -> Result<(), ErrorCode> {
-        let removed = {
-            let mut objects = self.wait_objects.lock(line!());
-            let ok = objects
-                .get(handle)
-                .and_then(|o| o.sys_object.owner().downcast_ref::<DebugSession>())
-                .is_some_and(DebugSession::claim_detach);
-            if !ok {
-                return Err(moto_rt::E_BAD_HANDLE);
-            }
-            objects.remove(handle).unwrap()
-        };
-        removed
-            .sys_object
-            .owner()
-            .downcast_ref::<DebugSession>()
-            .unwrap()
-            .finish_detach();
-        self.release_object(removed);
+        let session = self
+            .handles
+            .put_if(handle, |obj| {
+                let session = super::sysobject::object_from_sysobject::<DebugSession>(obj)?;
+                session.claim_detach().then_some(session)
+            })
+            .map_err(|()| moto_rt::E_BAD_HANDLE)?;
+        session.finish_detach();
         Ok(())
-    }
-
-    fn release_object(&self, obj: WaitObject) {
-        let prev = self.handle_count.fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(prev & !Self::HANDLES_CLOSED > 0);
-        if obj.sys_object.remove_process_handle() {
-            // A process handle, not an incidental kernel Arc, owns a
-            // shared endpoint's and debug session's lifetime.
-            super::shared::on_drop(&obj.sys_object);
-            super::sys_ray_dbg::on_drop(&obj.sys_object);
-        }
-        drop(obj);
     }
 
     // Note: we only mark the process as PausedDebuggee and don't
@@ -702,10 +581,7 @@ impl Process {
     }
 
     pub(super) fn process_wake(&self, handle: &SysHandle) {
-        let mut objects = self.wait_objects.lock(line!());
-        if let Some(obj) = objects.get_mut(handle) {
-            obj.wake_count = obj.sys_object.wake_count();
-        }
+        self.handles.ack_wake(handle);
     }
 
     pub fn debug_name(&self) -> &str {
@@ -826,7 +702,7 @@ impl Process {
             return Err(moto_rt::E_INTERNAL_ERROR.into());
         }
 
-        // Handle insertion uses the separate wait_objects lock. Keep status locked
+        // Handle insertion uses the separate handle-table lock. Keep status locked
         // until Thread::new and the thread-map insertion are both published.
         let thread = Thread::new(
             self.this.clone().upgrade().unwrap(),
@@ -1086,17 +962,7 @@ impl Process {
 
             // Close existing IPC endpoints and debug sessions before completion
             // becomes visible to waiters or status queries.
-            let objects = {
-                let mut objects = self.wait_objects.lock(line!());
-                self.handle_count
-                    .fetch_or(Self::HANDLES_CLOSED, Ordering::Relaxed);
-                core::mem::take(&mut *objects)
-            };
-            let reclaim_kheap = objects.len() >= 1024;
-            for (_, object) in objects {
-                self.release_object(object);
-            }
-            if reclaim_kheap {
+            if self.handles.close() >= 1024 {
                 crate::mm::kheap::reclaim();
             }
 

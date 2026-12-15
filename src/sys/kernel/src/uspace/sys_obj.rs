@@ -156,13 +156,12 @@ fn sys_handle_shared(
     };
     let permit = owner.prepare_handle(retry, operation)?;
     let url = moto_sys::url_decode(url);
-    if op == SysObj::OP_CREATE {
-        let (obj, wake_count) = super::shared::create(&owner, url, address, page_type, page_num)?;
-        Ok(permit.add_at(obj, wake_count))
+    let obj = if op == SysObj::OP_CREATE {
+        super::shared::create(&owner, url, address, page_type, page_num)?
     } else {
-        let obj = super::shared::get(retry, owner.clone(), url, address, page_type, page_num)?;
-        Ok(permit.add(obj))
-    }
+        super::shared::get(retry, owner.clone(), url, address, page_type, page_num)?
+    };
+    Ok(permit.add_endpoint(obj))
 }
 
 fn sys_handle_get(

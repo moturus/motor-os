@@ -148,16 +148,14 @@ pub(super) fn init() {
     IPC_PAIR_URL.set(Box::leak(Box::new(Arc::new("ipc_pair".to_owned()))));
 }
 
-/// Creates a listener and publishes it. Also returns its wake count from
-/// before publication, which is where the creator's handle must start: a
-/// peer can connect and wake the listener before that handle exists.
+/// Publishes a listener in `LISTENERS` before its handle is installed.
 pub(super) fn create(
     owner: &Arc<Process>,
     url: String,
     owner_addr: u64,
     page_type: PageType,
     page_num: u16,
-) -> Result<(Arc<SysObject>, u64), ErrorCode> {
+) -> Result<Arc<SysObject>, ErrorCode> {
     // Only sys-io can create "sys-io" listeners.
     if url == "sys-io" && owner.pid() != super::process::SYS_IO_PID {
         return Err(moto_rt::E_NOT_ALLOWED);
@@ -204,10 +202,9 @@ pub(super) fn create(
         (*ptr).sharer = Arc::downgrade(&sharer);
     }
 
-    let wake_count = sharer.wake_count();
     service.endpoints += 1;
     service.pending.insert(sharer.id(), self_);
-    Ok((sharer, wake_count))
+    Ok(sharer)
 }
 
 pub(super) fn get(
@@ -392,6 +389,33 @@ pub(super) fn on_drop(maybe_shared: &SysObject) {
     }
 }
 
+pub(super) fn new_ipc_pair_objects(
+    process1: Weak<Process>,
+    process2: Weak<Process>,
+) -> (Arc<SysObject>, Arc<SysObject>) {
+    let url = IPC_PAIR_URL.clone();
+    let mut shared = Arc::new(Shared {
+        page_type: PageType::Unknown,
+        page_num: 0,
+        owner_addr: 0,
+        url: url.clone(),
+        owner: Weak::new(), // Unnamed pairs have no service owner.
+        sharer: Weak::new(),
+        sharee: SpinLock::new(Weak::new()),
+    });
+
+    let obj1 = SysObject::new_owned(url.clone(), shared.clone(), process1);
+
+    // Safety: nobody else uses shared yet.
+    unsafe {
+        Arc::get_mut_unchecked(&mut shared).sharer = Arc::downgrade(&obj1);
+    }
+
+    let obj2 = SysObject::new_owned(url, shared.clone(), process2);
+    *shared.sharee.lock(line!()) = Arc::downgrade(&obj2);
+    (obj1, obj2)
+}
+
 pub(super) fn create_ipc_pair(
     retry: &Retry,
     requesting_thread: &super::process::Thread,
@@ -429,26 +453,7 @@ pub(super) fn create_ipc_pair(
     };
     retry.check_kheap(class, HandleOp::IpcPair)?;
 
-    let url = IPC_PAIR_URL.clone();
-    let mut shared = Arc::new(Shared {
-        page_type: PageType::Unknown,
-        page_num: 0,
-        owner_addr: 0,
-        url: url.clone(),
-        owner: Weak::new(), // Unnamed pairs have no service owner.
-        sharer: Weak::new(),
-        sharee: SpinLock::new(Weak::new()),
-    });
-
-    let obj1 = SysObject::new_owned(url.clone(), shared.clone(), Arc::downgrade(&process1));
-
-    // Safety: nobody else uses shared yet.
-    unsafe {
-        Arc::get_mut_unchecked(&mut shared).sharer = Arc::downgrade(&obj1);
-    }
-
-    let obj2 = SysObject::new_owned(url.clone(), shared.clone(), Arc::downgrade(&process2));
-    *shared.sharee.lock(line!()) = Arc::downgrade(&obj2);
+    let (obj1, obj2) = new_ipc_pair_objects(Arc::downgrade(&process1), Arc::downgrade(&process2));
 
     log::debug!(
         "created ipc pair: {}:{}-{}:{}",
@@ -458,5 +463,5 @@ pub(super) fn create_ipc_pair(
         obj2.id()
     );
 
-    Ok((permit1.add(obj1), permit2.add(obj2)))
+    Ok((permit1.add_endpoint(obj1), permit2.add_endpoint(obj2)))
 }
