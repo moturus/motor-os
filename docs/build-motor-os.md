@@ -12,9 +12,9 @@ The toolchain itself is built and released as two archives by
 and changes it. `rust-toolchain.toml` names the toolchain by its target alone,
 `x86_64-unknown-motor`, with no version: rustup resolves it to the Motor
 toolchain that was installed last. A release is named by its version, such as
-`x86_64-unknown-motor-1.99.1-8`: upstream Rust 1.99.1 with the Motor OS
+`x86_64-unknown-motor-1.100.1`: upstream Rust 1.100.1 with the Motor OS
 patches. Its compilers use Rust's `dev` channel, so rustc and Cargo report
-`1.99.1-dev`, followed by the release name.
+`1.100.1-dev`, followed by the release name.
 
 To boot a prebuilt VM image directly, see [quick-start.md](quick-start.md); for
 a short build guide using a prebuilt toolchain from GitHub, see
@@ -45,7 +45,7 @@ From `motor-dev`, download (or place) both archives and their `.sha256` files
 the host toolchain, clone Motor OS, and build:
 
 ```sh
-TAG=1.99.1-8
+TAG=1.100.1
 BASE="https://github.com/moturus/motor-os-toolchain/releases/download/$TAG"
 HOST="motor-toolchain-x86_64-unknown-motor-$TAG-x86_64-linux"
 NATIVE="motor-toolchain-x86_64-unknown-motor-$TAG"
@@ -66,7 +66,7 @@ src/build-motor-os.sh
 
 `install.sh` installs the Linux-host toolchain and links it into rustup
 ([toolchain.md](toolchain.md)). The native archive of the same version,
-`motor-toolchain-x86_64-unknown-motor-1.99.1-8.tar.zst`, stays in the
+`motor-toolchain-x86_64-unknown-motor-1.100.1.tar.zst`, stays in the
 development root, `MOTORH`, which defaults to the parent of the Motor OS
 checkout. `src/build-motor-os.sh` asks the installed compiler for its version
 and takes the archive of that name.
@@ -127,10 +127,10 @@ Motor OS toolchain. It writes these files into its parent directory,
 `motor-dev`, where the commands above leave you:
 
 ```text
-motor-toolchain-x86_64-unknown-motor-1.99.1-8-x86_64-linux.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-8-x86_64-linux.tar.zst.sha256
-motor-toolchain-x86_64-unknown-motor-1.99.1-8.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.99.1-8.tar.zst.sha256
+motor-toolchain-x86_64-unknown-motor-1.100.1-x86_64-linux.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.100.1-x86_64-linux.tar.zst.sha256
+motor-toolchain-x86_64-unknown-motor-1.100.1.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.100.1.tar.zst.sha256
 ```
 
 Each toolchain build starts from scratch, replaces archives of the same name,

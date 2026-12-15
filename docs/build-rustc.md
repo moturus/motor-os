@@ -12,7 +12,7 @@ and `cargo -Vv` report the commits they were built from; do not infer them from
 a branch name or copy a historical revision from documentation.
 
 The fork uses Rust's `dev` channel. Its compiler description is the toolchain's
-name, `x86_64-unknown-motor-1.99.1-8`, and its Cargo reports `1.99.1-dev` plus
+name, `x86_64-unknown-motor-1.100.1`, and its Cargo reports `1.100.1-dev` plus
 the exact Cargo commit. Rust's downloaded Stage 0 compiler is only a bootstrap
 input selected by that Rust revision's `src/stage0`; repository commands never
 select Stage 0 or an independent nightly/stable Cargo.
@@ -20,7 +20,7 @@ select Stage 0 or an independent nightly/stable Cargo.
 ## Linux-host toolchain
 
 The Linux-host toolchain is installed from its archive into a directory that
-rustup links under both `x86_64-unknown-motor-1.99.1-8` and
+rustup links under both `x86_64-unknown-motor-1.100.1` and
 `x86_64-unknown-motor` (the name in `rust-toolchain.toml`; see
 [toolchain.md](toolchain.md)). It contains:
 
@@ -381,9 +381,8 @@ packages (exact pinned commits live in the fork's lockfiles):
 - `rustfmt` needs no patched dependency: behind `cfg(target_os = "motor")`, the
   fork resolves `/user` and `/user/cfg` directly and compiles `dirs` only off
   Motor OS.
-- `rustc` LLVM retains its pinned `cc` dependency (`=1.2.16`).
-- Rust std uses published crates.io `moto-rt` (never a path into the Motor OS
-  checkout).
+- `rustc_llvm` pins `cc` to `=1.4.3`.
+- Rust std uses the published `moto-rt 0.17.9` from crates.io.
 
 These selections are lockfile inputs and normal builds do not refresh them.
 
@@ -398,5 +397,7 @@ src/tests/full-test.sh
 src/tests/full-test.sh --release
 ```
 
-`x86_64-unknown-motor-1.99.1` is built from both forks rebased onto the
-upstream `1.99.1` tag on their `motor-os-1.99.1` branches.
+Both forks use the branch `motor-os-toolchain-1.100.1`. The Rust fork
+starts at the upstream `1.100.1` tag. The LLVM fork starts at the LLVM
+23.1.5 revision selected by that tag. The Rust fork pins the patched
+LLVM commit in `src/llvm-project`.
