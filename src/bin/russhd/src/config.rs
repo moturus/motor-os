@@ -2,6 +2,7 @@
 //! `auth_store`.
 use std::{net::SocketAddr, path::Path, str::FromStr, sync::Arc};
 
+use russh::keys::ssh_key::HashAlg;
 use serde::Deserialize;
 
 use crate::auth_store::{self, AuthStore};
@@ -52,20 +53,12 @@ fn credential_path<'a>(field: &str, value: &'a str) -> Result<&'a Path, russh::E
 }
 
 impl Config {
-    const DEFAULT_HOST_KEY: &str = r#"-----BEGIN OPENSSH PRIVATE KEY-----
-b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-QyNTUxOQAAACCOL5sIfuwv5TaS4iNec2TlPJ5fow/1nEQQVIy+eLk90wAAAIjvOC/D7zgv
-wwAAAAtzc2gtZWQyNTUxOQAAACCOL5sIfuwv5TaS4iNec2TlPJ5fow/1nEQQVIy+eLk90w
-AAAEAIyXvYqbau3uMgFiaVFLN+W1NGPW6XNXNfGKiRpyUXW44vmwh+7C/lNpLiI15zZOU8
-nl+jD/WcRBBUjL54uT3TAAAAAAECAwQF
------END OPENSSH PRIVATE KEY-----"#;
+    const DEFAULT_HOST_FINGERPRINT: &str = "SHA256:WTCXvjjnub1maqNaHORaeMNfcfMQJMwAHWju87lGWx0";
 
     /// Whether the host key is the shipped test key. Shipped login credentials
     /// are reported per connection, when they are loaded.
     pub fn is_default(&self) -> bool {
-        let default_host_key =
-            russh::keys::PrivateKey::from_openssh(Self::DEFAULT_HOST_KEY).unwrap();
-        default_host_key == *self.host_key()
+        self.host_key.fingerprint(HashAlg::Sha256).to_string() == Self::DEFAULT_HOST_FINGERPRINT
     }
 
     fn new(conf: ServiceConfig) -> Result<Arc<Self>, russh::Error> {
