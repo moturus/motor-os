@@ -3,7 +3,10 @@
 mod handles;
 
 #[cfg(debug_assertions)]
-pub(crate) use handles::self_test;
+pub(crate) fn self_test() {
+    handles::self_test();
+    thread_status_self_test();
+}
 use handles::{HandlePermit, HandleTable};
 
 use super::oom::wait::{HandleOp, Retry};
@@ -1037,15 +1040,17 @@ impl Process {
 // Running -> Preempted
 // Running -> Syscall
 //
-// Preempted -> Running (will be resume in the userspace)
+// Preempted -> Running (will be resumed in userspace)
 //
 // Syscall -> Running
 // Syscall -> InWait
+// Syscall -> OomWait
 // Syscall -> Runnable
 //
 // InWait -> Runnable
+// OomWait -> Runnable
 //
-// Runnable -> Running
+// Runnable -> Syscall
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub enum LiveThreadStatus {
     FirstEntry, // Initialized in do_start, not yet entered userspace.
@@ -1054,8 +1059,9 @@ pub enum LiveThreadStatus {
 
     // Numbers in statuses below represent the current syscall number/operation.
     Runnable(u8, u8), // Waiting to be scheduled by the kernel.
-    Syscall(u8, u8),  // Running in the kenrel.
-    InWait(u8, u8),   // Paused.
+    Syscall(u8, u8),  // Running in the kernel.
+    InWait(u8, u8),   // Paused in wait().
+    OomWait(u8, u8),  // Paused in oom_wait().
 }
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
@@ -1069,6 +1075,42 @@ pub enum ThreadStatus {
     Exited(u64), // SysCpu::OP_EXIT.
     Error(ErrorCode),
     Killed(ThreadKilledReason),
+}
+
+impl ThreadStatus {
+    // Publish the wake and claim its wait under one lock. Otherwise a
+    // waiter can consume the counter and park again before the claim.
+    fn queue_wake(status: &mut LockGuard<'_, Self>, queued: &AtomicU64) -> bool {
+        // The lock serializes all writers. Fast waiters read without it.
+        let next = queued.load(Ordering::Relaxed).wrapping_add(1);
+        queued.store(next, Ordering::Relaxed);
+        status.take_in_wait()
+    }
+
+    fn take_in_wait(&mut self) -> bool {
+        if let Self::Live(LiveThreadStatus::InWait(nr, op)) = *self {
+            *self = Self::Live(LiveThreadStatus::Runnable(nr, op));
+            true
+        } else {
+            false
+        }
+    }
+
+    // Only the scheduler that removed this wait can complete it. If it
+    // arrives before the context is saved, on_thread_paused posts the job.
+    fn resume_oom(&mut self, wake_immediately: &AtomicBool) -> bool {
+        match *self {
+            Self::Live(LiveThreadStatus::Syscall(..)) => {
+                wake_immediately.store(true, Ordering::Relaxed);
+                false
+            }
+            Self::Live(LiveThreadStatus::OomWait(nr, op)) => {
+                *self = Self::Live(LiveThreadStatus::Runnable(nr, op));
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 // The reason a thread got off a CPU.
@@ -1146,6 +1188,7 @@ pub struct Thread {
 
     wakes_queued: AtomicU64, // Counts wakes for self wakes.
     wakes_taken: AtomicU64,
+    // A scheduler tick or an OOM resume delivered before the pause.
     wake_immediately: AtomicBool,
     // The next pause is an OOM park: see oom_wait() and on_thread_paused().
     oom_park: AtomicBool,
@@ -1499,8 +1542,9 @@ impl Thread {
                     self.post_wake_locked(false);
                     Ok(())
                 }
-                LiveThreadStatus::Runnable(_, _) => panic!("not possible"),
-                LiveThreadStatus::InWait(_, _) => panic!("not possible"),
+                LiveThreadStatus::Runnable(_, _)
+                | LiveThreadStatus::InWait(_, _)
+                | LiveThreadStatus::OomWait(_, _) => panic!("not possible"),
             },
             _ => Err(moto_rt::E_NOT_READY),
         }
@@ -1648,7 +1692,9 @@ impl Thread {
                         LiveThreadStatus::Preempted | LiveThreadStatus::FirstEntry => {
                             post_exited = true
                         }
-                        LiveThreadStatus::Runnable(_, _) | LiveThreadStatus::InWait(_, _) => {
+                        LiveThreadStatus::Runnable(_, _)
+                        | LiveThreadStatus::InWait(_, _)
+                        | LiveThreadStatus::OomWait(_, _) => {
                             unreachable!()
                         }
                     }
@@ -1668,7 +1714,7 @@ impl Thread {
                     LiveThreadStatus::Runnable(_, _) | LiveThreadStatus::Syscall(_, _) => {
                         *status = ThreadStatus::Killed(reason);
                     }
-                    LiveThreadStatus::InWait(_, _) => {
+                    LiveThreadStatus::InWait(_, _) | LiveThreadStatus::OomWait(_, _) => {
                         *status = ThreadStatus::Killed(reason);
                         self.post_wake_locked(false);
                     }
@@ -1871,17 +1917,13 @@ impl Thread {
         self.trace("thread::oom_wait", 0, 0);
         self.oom_park.store(true, Ordering::Release);
         self.tcb.pause();
-        finish_direct_switch(self);
         self.back_in_syscall();
     }
 
-    /// Resumes a thread parked by oom_wait(). Only the removal of its OOM
-    /// queue entry may call this; a thread that has not paused yet sees that
-    /// entry gone in on_thread_paused() and does not sleep.
+    /// Called exactly once for a queued wait, after removal by attend().
     pub(super) fn oom_resume(&self) {
         let mut status = self.status.lock(line!());
-        if let ThreadStatus::Live(LiveThreadStatus::InWait(nr, op)) = *status {
-            *status = ThreadStatus::Live(LiveThreadStatus::Runnable(nr, op));
+        if status.resume_oom(&self.wake_immediately) {
             self.post_wake_locked(false);
         }
     }
@@ -1968,28 +2010,22 @@ impl Thread {
         self.trace("thread::on_thread_paused", 0, 0);
         self.tcb.validate_rsp();
         let mut call_on_exited = false;
-        let wake_immediately = self.wake_immediately.swap(false, Ordering::AcqRel);
         let oom_park = self.oom_park.swap(false, Ordering::AcqRel);
         {
             let mut status = self.status.lock(line!());
+            // Serialize consuming an early resume with publishing OomWait.
+            // Queue removal alone could let us re-park before delivery.
+            let wake_immediately = self.wake_immediately.swap(false, Ordering::AcqRel);
             match *status {
                 ThreadStatus::Live(LiveThreadStatus::Syscall(nr, op)) if wake_immediately => {
                     *status = ThreadStatus::Live(LiveThreadStatus::Runnable(nr, op));
-                    let this_cpu = self.get_cpu_affinity() == uCpus::MAX
+                    let this_cpu = !oom_park
+                        && self.get_cpu_affinity() == uCpus::MAX
                         && crate::sched::this_cpu_queues_empty();
                     self.post_wake_locked(this_cpu);
                 }
                 ThreadStatus::Live(LiveThreadStatus::Syscall(nr, op)) if oom_park => {
-                    // Latched userspace wakes stay pending for the wait that
-                    // follows the syscall. Sleep only while the OOM queue still
-                    // owns this thread's resume (status lock, then OOM lock;
-                    // nothing nests them the other way around).
-                    if super::oom::wait::is_parked(self) {
-                        *status = ThreadStatus::Live(LiveThreadStatus::InWait(nr, op));
-                    } else {
-                        *status = ThreadStatus::Live(LiveThreadStatus::Runnable(nr, op));
-                        self.post_wake_locked(false);
-                    }
+                    *status = ThreadStatus::Live(LiveThreadStatus::OomWait(nr, op));
                 }
                 ThreadStatus::Live(LiveThreadStatus::Syscall(nr, op)) => {
                     let wakers_empty = self.wakers.lock(line!()).is_empty();
@@ -2097,22 +2133,24 @@ impl Thread {
         Self::off_cpu_current().on_thread_descheduled(tocr);
     }
 
+    fn claim_thread_wake(&self) -> Option<LockGuard<'_, ThreadStatus>> {
+        let mut status = self.status.lock(line!());
+        if ThreadStatus::queue_wake(&mut status, &self.wakes_queued) {
+            self.diag.w_in.fetch_add(1, Ordering::Relaxed);
+            return Some(status);
+        }
+        if *status == ThreadStatus::Created {
+            self.post_start();
+        } else {
+            self.diag.w_run.fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    }
+
     pub fn post_wake(&self, this_cpu: bool) {
         self.trace("thread::post_wake", 0, 0);
-        self.wakes_queued.fetch_add(1, Ordering::Relaxed);
-        let mut status = self.status.lock(line!());
-        match *status {
-            ThreadStatus::Live(LiveThreadStatus::InWait(nr, op)) => {
-                self.diag.w_in.fetch_add(1, Ordering::Relaxed);
-                *status = ThreadStatus::Live(LiveThreadStatus::Runnable(nr, op));
-                self.post_resume(this_cpu, true);
-            }
-            ThreadStatus::Created => {
-                self.post_start();
-            }
-            _ => {
-                self.diag.w_run.fetch_add(1, Ordering::Relaxed);
-            }
+        if let Some(_status) = self.claim_thread_wake() {
+            self.post_resume(this_cpu, true);
         }
     }
 
@@ -2122,23 +2160,7 @@ impl Thread {
     // (release_switch_claim).
     pub fn post_wake_for_switch(self: &Arc<Self>) -> Option<Arc<Thread>> {
         self.trace("thread::post_wake_for_switch", 0, 0);
-        self.wakes_queued.fetch_add(1, Ordering::Relaxed);
-        let mut status = self.status.lock(line!());
-        match *status {
-            ThreadStatus::Live(LiveThreadStatus::InWait(nr, op)) => {
-                self.diag.w_in.fetch_add(1, Ordering::Relaxed);
-                *status = ThreadStatus::Live(LiveThreadStatus::Runnable(nr, op));
-                Some(self.clone())
-            }
-            ThreadStatus::Created => {
-                self.post_start();
-                None
-            }
-            _ => {
-                self.diag.w_run.fetch_add(1, Ordering::Relaxed);
-                None
-            }
-        }
+        self.claim_thread_wake().map(|_status| self.clone())
     }
 
     // W7: wake_by_object(), but claiming instead of posting; see
@@ -2149,18 +2171,14 @@ impl Thread {
         self.diag
             .last_wake_handle
             .store(handle.as_u64(), Ordering::Relaxed);
-        match *status {
-            ThreadStatus::Live(LiveThreadStatus::InWait(nr, op)) => {
-                self.diag.o_in.fetch_add(1, Ordering::Relaxed);
-                *status = ThreadStatus::Live(LiveThreadStatus::Runnable(nr, op));
-                self.trace("thread::wake_by_object_for_switch", handle.as_u64(), 0);
-                core::mem::drop(status);
-                Some(self)
-            }
-            _ => {
-                self.diag.o_run.fetch_add(1, Ordering::Relaxed);
-                None
-            }
+        if status.take_in_wait() {
+            self.diag.o_in.fetch_add(1, Ordering::Relaxed);
+            self.trace("thread::wake_by_object_for_switch", handle.as_u64(), 0);
+            core::mem::drop(status);
+            Some(self)
+        } else {
+            self.diag.o_run.fetch_add(1, Ordering::Relaxed);
+            None
         }
     }
 
@@ -2200,7 +2218,7 @@ impl Thread {
                 thread_data.ip = self.tcb.rip();
                 thread_data.rbp = self.tcb.rbp();
             }
-            LiveThreadStatus::InWait(s, o) => {
+            LiveThreadStatus::InWait(s, o) | LiveThreadStatus::OomWait(s, o) => {
                 thread_data.status = moto_sys::stats::ThreadStatus::LiveInWait;
                 thread_data.syscall_num = s;
                 thread_data.syscall_op = o;
@@ -2287,10 +2305,8 @@ impl Thread {
         {
             return;
         }
-        if let ThreadStatus::Live(LiveThreadStatus::InWait(nr, op)) = *status {
+        if status.take_in_wait() {
             self.diag.to_wakes.fetch_add(1, Ordering::Relaxed);
-            *status = ThreadStatus::Live(LiveThreadStatus::Runnable(nr, op));
-
             self.timed_out.store(true, Ordering::Release);
             self.post_wake_locked(false);
         }
@@ -2329,23 +2345,12 @@ impl Thread {
         self.diag
             .last_wake_handle
             .store(handle.as_u64(), Ordering::Relaxed);
-        match *status {
-            ThreadStatus::Live(LiveThreadStatus::InWait(nr, op)) => {
-                self.diag.o_in.fetch_add(1, Ordering::Relaxed);
-                *status = ThreadStatus::Live(LiveThreadStatus::Runnable(nr, op));
-                self.trace("thread::wake_by_object", handle.as_u64(), 0);
-                self.post_resume(this_cpu, true);
-            }
-            _ => {
-                self.diag.o_run.fetch_add(1, Ordering::Relaxed);
-                /*
-                log::debug!(
-                    "Thread::wake_by_object: not waking: t {} {:?}",
-                    self.tid.as_u64(),
-                    *status
-                );
-                */
-            }
+        if status.take_in_wait() {
+            self.diag.o_in.fetch_add(1, Ordering::Relaxed);
+            self.trace("thread::wake_by_object", handle.as_u64(), 0);
+            self.post_resume(this_cpu, true);
+        } else {
+            self.diag.o_run.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -2790,4 +2795,91 @@ pub fn post_parent_dropped(target: Weak<Process>) {
         Weak::into_raw(target) as usize as u64,
         uCpus::MAX,
     ));
+}
+
+#[cfg(debug_assertions)]
+fn thread_status_self_test() {
+    let wake_immediately = AtomicBool::new(false);
+    let non_wait_states = [
+        ThreadStatus::Created,
+        ThreadStatus::Live(LiveThreadStatus::FirstEntry),
+        ThreadStatus::Live(LiveThreadStatus::Running),
+        ThreadStatus::Live(LiveThreadStatus::Preempted),
+        ThreadStatus::Live(LiveThreadStatus::Runnable(3, 7)),
+        ThreadStatus::PausingDebuggee(LiveThreadStatus::InWait(3, 7)),
+        ThreadStatus::PausedDebuggee(LiveThreadStatus::InWait(3, 7)),
+        ThreadStatus::PausingDebuggee(LiveThreadStatus::OomWait(3, 7)),
+        ThreadStatus::PausedDebuggee(LiveThreadStatus::OomWait(3, 7)),
+        ThreadStatus::Finished,
+        ThreadStatus::Exited(0),
+        ThreadStatus::Error(moto_rt::E_INTERNAL_ERROR),
+        ThreadStatus::Killed(ThreadKilledReason::ProcessKilled),
+    ];
+    for original in non_wait_states {
+        let mut status = original;
+        assert!(!status.take_in_wait());
+        assert_eq!(status, original);
+        assert!(!status.resume_oom(&wake_immediately));
+        assert_eq!(status, original);
+        assert!(!wake_immediately.load(Ordering::Relaxed));
+    }
+
+    // Delayed oom_resume() must leave a thread's next userspace wait untouched.
+    let mut in_wait = ThreadStatus::Live(LiveThreadStatus::InWait(3, 7));
+    assert!(!in_wait.resume_oom(&wake_immediately));
+    assert!(!wake_immediately.load(Ordering::Relaxed));
+    assert_eq!(in_wait, ThreadStatus::Live(LiveThreadStatus::InWait(3, 7)));
+    assert!(in_wait.take_in_wait());
+    assert_eq!(
+        in_wait,
+        ThreadStatus::Live(LiveThreadStatus::Runnable(3, 7))
+    );
+    assert!(!in_wait.take_in_wait());
+
+    // Delivery before pause defers the post until the context is saved.
+    let mut syscall = ThreadStatus::Live(LiveThreadStatus::Syscall(5, 9));
+    assert!(!syscall.take_in_wait());
+    assert!(!syscall.resume_oom(&wake_immediately));
+    assert_eq!(syscall, ThreadStatus::Live(LiveThreadStatus::Syscall(5, 9)));
+    assert!(wake_immediately.swap(false, Ordering::AcqRel));
+
+    // A second park in the same syscall needs its own delivery, even if
+    // the scheduler removed the entry before the thread finished pausing.
+    let mut oom_wait = ThreadStatus::Live(LiveThreadStatus::OomWait(5, 9));
+    assert!(!wake_immediately.load(Ordering::Relaxed));
+    assert!(!oom_wait.take_in_wait());
+    assert_eq!(
+        oom_wait,
+        ThreadStatus::Live(LiveThreadStatus::OomWait(5, 9))
+    );
+    assert!(oom_wait.resume_oom(&wake_immediately));
+    assert_eq!(
+        oom_wait,
+        ThreadStatus::Live(LiveThreadStatus::Runnable(5, 9))
+    );
+    assert!(!oom_wait.resume_oom(&wake_immediately));
+    assert!(!wake_immediately.load(Ordering::Relaxed));
+
+    // A queued wake is visible to the fast path, but the next wait cannot
+    // park until the same critical section has finished its claim.
+    let status = SpinLock::new(ThreadStatus::Live(LiveThreadStatus::Syscall(3, 7)));
+    let queued = AtomicU64::new(0);
+    {
+        let mut locked = status.lock(line!());
+        assert!(!ThreadStatus::queue_wake(&mut locked, &queued));
+        assert_eq!(queued.load(Ordering::Relaxed), 1);
+        assert!(status.try_lock().is_none());
+    }
+    let mut locked = status.lock(line!());
+    *locked = ThreadStatus::Live(LiveThreadStatus::InWait(3, 7));
+    assert!(ThreadStatus::queue_wake(&mut locked, &queued));
+    assert_eq!(
+        *locked,
+        ThreadStatus::Live(LiveThreadStatus::Runnable(3, 7))
+    );
+    assert!(!ThreadStatus::queue_wake(&mut locked, &queued));
+    assert_eq!(queued.load(Ordering::Relaxed), 3);
+    drop(locked);
+
+    crate::raw_log!("thread status tests PASS");
 }
