@@ -360,6 +360,11 @@ impl SysObject {
     pub fn wake_count(&self) -> u64 {
         self.wake_counter.load(Ordering::Acquire)
     }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn has_waiting_threads(&self) -> bool {
+        !matches!(*self.waiting_threads.lock(line!()), WaitingThreads::Empty)
+    }
 }
 
 pub fn object_from_handle<T: Any + Send + Sync>(

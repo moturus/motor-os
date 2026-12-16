@@ -1078,6 +1078,13 @@ pub enum ThreadStatus {
 }
 
 impl ThreadStatus {
+    fn is_dead(&self) -> bool {
+        matches!(
+            self,
+            Self::Finished | Self::Exited(_) | Self::Error(_) | Self::Killed(_)
+        )
+    }
+
     // Publish the wake and claim its wait under one lock. Otherwise a
     // waiter can consume the counter and park again before the claim.
     fn queue_wake(status: &mut LockGuard<'_, Self>, queued: &AtomicU64) -> bool {
@@ -1226,7 +1233,7 @@ pub struct Thread {
     // buffer. It lives here, not on the syscall stack, because a killed
     // thread's stack is discarded without running Rust destructors. Kept
     // between waits: at most max_wait_handles entries. Only the thread
-    // itself touches it, so it needs no lock.
+    // itself while live and, after it exits, cleanup touch it.
     wait_handle_spill: core::cell::UnsafeCell<Vec<u64>>,
 
     timed_out: AtomicBool,
@@ -1398,7 +1405,7 @@ impl Thread {
     }
 
     pub fn cancel_timeout(&self) {
-        let timer_id = self.timer_id.swap(0, Ordering::Relaxed);
+        let timer_id = self.timer_id.swap(0, Ordering::AcqRel);
         if timer_id != 0 {
             crate::sched::cancel_timer(timer_id, self.timer_cpu.load(Ordering::Relaxed) as uCpus);
         }
@@ -1412,10 +1419,11 @@ impl Thread {
             // Note: timers are always created for the current CPU to avoid wait/wake races.
             let cpu = current_cpu();
             let timer = crate::sched::Timer::new(Self::job_fn_wake_by_timeout, self, when, cpu);
-            let prev_id = self.timer_id.swap(timer.id(), Ordering::Relaxed);
-            assert_eq!(0, prev_id);
+            let timer_id = timer.id();
             self.timer_cpu.store(cpu as u32, Ordering::Relaxed);
             crate::sched::post_timer(timer);
+            let prev_id = self.timer_id.swap(timer_id, Ordering::Release);
+            assert_eq!(0, prev_id);
         }
     }
 
@@ -1427,8 +1435,9 @@ impl Thread {
 
     /// # Safety
     ///
-    /// Only the thread itself may call this, and it must not hold an earlier
-    /// borrow: see the field comment.
+    /// The caller must have exclusive access to the buffer with no outstanding
+    /// borrows. This holds for the running thread, for cleanup once the thread
+    /// can never resume, or for the sole user of a never-scheduled thread.
     #[allow(clippy::mut_from_ref)]
     pub(super) unsafe fn wait_handle_spill(&self) -> &mut Vec<u64> {
         &mut *self.wait_handle_spill.get()
@@ -1834,27 +1843,25 @@ impl Thread {
         self.trace("back from spawn usermode", 0, 0);
     }
 
-    fn clear_wait_objects_on_wake(&self) {
-        // Note: we consciously drop all wait objects on wakeup below and
-        // require a full list of wait objects on each new wait. While it
-        // may seem that requiring a full list of wait objects on each wait
-        // is wasteful and does not scale, this is done consciously so that
-        // we avoid synchronous designs (where many wait objects are needed).
-        //
-        // Holding sys_wait_objects across remove_waiting_thread() is safe:
-        // nothing takes sys_wait_objects while holding an object's
-        // waiting_threads lock (the order is always wait list -> waiters).
-        let mut wait_objects = self.sys_wait_objects.lock(line!());
-        for obj in wait_objects.iter() {
+    fn unregister_wait_objects(&self, objects: &[WaitObject]) {
+        for obj in objects {
             obj.sys_object.remove_waiting_thread(self);
         }
-        // Drops the Arc refs (must happen before the thread resumes), but
-        // keeps the capacity for the next wait's registration (S13). Bound
-        // what a single huge wait can pin per thread.
+    }
+
+    fn clear_wait_objects_on_wake(&self) {
+        // Lock order is always the thread's wait list before the object's waiters.
+        let mut wait_objects = self.sys_wait_objects.lock(line!());
+        self.unregister_wait_objects(&wait_objects);
+        // Drop all object references before resuming. Each wait supplies its
+        // full list, but can reuse a bounded amount of capacity (S13).
         wait_objects.clear();
-        if wait_objects.capacity() > 64 {
-            wait_objects.shrink_to(64);
-        }
+        wait_objects.shrink_to(64);
+    }
+
+    fn finish_wait(&self) {
+        self.cancel_timeout();
+        self.clear_wait_objects_on_wake();
     }
 
     // The negation of on_thread_paused()'s park condition: a thread that
@@ -1952,8 +1959,7 @@ impl Thread {
         self.trace("thread::wait_and_switch", next.tid.as_u64(), 0);
 
         // Mirror resume_in_kernel() for the wakee.
-        next.cancel_timeout();
-        next.clear_wait_objects_on_wake();
+        next.finish_wait();
 
         let next_tcb = core::ptr::addr_of!(next.tcb);
         set_direct_switch(self.get_weak().upgrade().unwrap(), next);
@@ -2092,8 +2098,7 @@ impl Thread {
         self.tcb.validate_rsp();
         // @self is not currently running. So we don't check its status; it will
         // be checked when it is resumed in Self::wait().
-        self.cancel_timeout();
-        self.clear_wait_objects_on_wake();
+        self.finish_wait();
 
         /*
          * Resumes the thread on this CPU:
@@ -2163,23 +2168,31 @@ impl Thread {
         self.claim_thread_wake().map(|_status| self.clone())
     }
 
-    // W7: wake_by_object(), but claiming instead of posting; see
-    // post_wake_for_switch.
-    pub fn wake_by_object_for_switch(self: Arc<Self>, handle: SysHandle) -> Option<Arc<Thread>> {
+    fn claim_object_wake(&self, handle: SysHandle) -> Option<LockGuard<'_, ThreadStatus>> {
         let mut status = self.status.lock(line!());
+        if status.is_dead() {
+            return None;
+        }
         self.add_waker(handle);
         self.diag
             .last_wake_handle
             .store(handle.as_u64(), Ordering::Relaxed);
         if status.take_in_wait() {
             self.diag.o_in.fetch_add(1, Ordering::Relaxed);
-            self.trace("thread::wake_by_object_for_switch", handle.as_u64(), 0);
-            core::mem::drop(status);
-            Some(self)
+            Some(status)
         } else {
             self.diag.o_run.fetch_add(1, Ordering::Relaxed);
             None
         }
+    }
+
+    // W7: wake_by_object(), but claiming instead of posting; see
+    // post_wake_for_switch.
+    pub fn wake_by_object_for_switch(self: Arc<Self>, handle: SysHandle) -> Option<Arc<Thread>> {
+        let status = self.claim_object_wake(handle)?;
+        self.trace("thread::wake_by_object_for_switch", handle.as_u64(), 0);
+        drop(status);
+        Some(self)
     }
 
     // W7: releases a thread claimed for a direct switch that will not
@@ -2300,7 +2313,7 @@ impl Thread {
         let mut status = self.status.lock(line!());
         if self
             .timer_id
-            .compare_exchange(timer_id, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .compare_exchange(timer_id, 0, Ordering::AcqRel, Ordering::Relaxed)
             .is_err()
         {
             return;
@@ -2337,20 +2350,9 @@ impl Thread {
     }
 
     pub fn wake_by_object(&self, handle: SysHandle, this_cpu: bool) {
-        if self.tid().as_u64() == 2 {
-            log::debug!("sys-io wake_by_object 0x{:x}", handle.as_u64());
-        }
-        let mut status = self.status.lock(line!());
-        self.add_waker(handle);
-        self.diag
-            .last_wake_handle
-            .store(handle.as_u64(), Ordering::Relaxed);
-        if status.take_in_wait() {
-            self.diag.o_in.fetch_add(1, Ordering::Relaxed);
+        if let Some(_status) = self.claim_object_wake(handle) {
             self.trace("thread::wake_by_object", handle.as_u64(), 0);
             self.post_resume(this_cpu, true);
-        } else {
-            self.diag.o_run.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -2434,6 +2436,14 @@ impl Thread {
             thread_status
         );
 
+        // A kill between arming `sys_wait` and `on_thread_paused` skips `resume_in_kernel`.
+        self.cancel_timeout();
+        // No future wait can reuse the buffer. Shrinking it could allocate on exit.
+        {
+            let objects = core::mem::take(&mut *self.sys_wait_objects.lock(line!()));
+            self.unregister_wait_objects(&objects);
+        }
+
         let (self_object, self_handle) = {
             let (self_mut, _lock) = unsafe { self.get_mut() };
             let self_object = self_mut.self_object.take().unwrap();
@@ -2486,6 +2496,11 @@ impl Thread {
             .address_space
             .drop_stacks(&self.user_stack, &self.kernel_stack_segment);
         drop(user_tcb_page);
+        // Dup'd thread handles can retain `Thread` after exit; release wait buffers.
+        *self.wakers.lock(line!()) = WakerVec::new(SysHandle::NONE);
+        // SAFETY: The thread can never resume its syscall. Only cleanup can
+        // access the spill buffer now, even if the kernel stack is reused.
+        unsafe { *self.wait_handle_spill() = Vec::new() };
     }
 
     #[cfg(debug_assertions)]
@@ -2881,5 +2896,104 @@ fn thread_status_self_test() {
     assert_eq!(queued.load(Ordering::Relaxed), 3);
     drop(locked);
 
+    for live in [
+        ThreadStatus::Created,
+        ThreadStatus::Live(LiveThreadStatus::FirstEntry),
+        ThreadStatus::Live(LiveThreadStatus::Running),
+        ThreadStatus::Live(LiveThreadStatus::Preempted),
+        ThreadStatus::Live(LiveThreadStatus::Runnable(1, 2)),
+        ThreadStatus::Live(LiveThreadStatus::Syscall(1, 2)),
+        ThreadStatus::Live(LiveThreadStatus::InWait(1, 2)),
+        ThreadStatus::Live(LiveThreadStatus::OomWait(1, 2)),
+        ThreadStatus::PausingDebuggee(LiveThreadStatus::Syscall(1, 2)),
+        ThreadStatus::PausedDebuggee(LiveThreadStatus::Syscall(1, 2)),
+    ] {
+        assert!(!live.is_dead());
+    }
+    for dead in [
+        ThreadStatus::Finished,
+        ThreadStatus::Exited(0),
+        ThreadStatus::Error(moto_rt::E_INTERNAL_ERROR),
+        ThreadStatus::Killed(ThreadKilledReason::ProcessKilled),
+    ] {
+        assert!(dead.is_dead());
+    }
+
     crate::raw_log!("thread status tests PASS");
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn exit_wait_cleanup_self_test() {
+    assert_eq!(crate::sched::this_cpu_next_timer_deadline(), None);
+
+    let space = UserAddressSpace::new().unwrap();
+    space.claim_for_process(mm::AllocationClass::User).unwrap();
+    let (proc, proc_obj) = Process::new(
+        crate::xray::stats::kernel_stats(),
+        space,
+        mm::PAGE_SIZE_SMALL,
+        0,
+        false,
+        String::from("wait-cleanup-self-test"),
+    )
+    .unwrap();
+
+    let test_pid = proc.pid().as_u64();
+    let thread = proc.main_thread().unwrap();
+    let retained_join = thread.join_object.clone().unwrap();
+    let wait_target = SysObject::new(Arc::new(String::from("test:wait-cleanup")));
+    let wait_handle = SysHandle::from_u64(0x55);
+
+    // Simulate a thread in `sys_wait` that registered objects and armed a
+    // far-future timer, then was killed before `on_thread_paused` parked it.
+    *thread.status.lock(line!()) = ThreadStatus::Live(LiveThreadStatus::Syscall(0, 0));
+    wait_target.add_waiting_thread(&thread, wait_handle);
+    thread.add_wait_objects(core::iter::once(WaitObject::new(wait_target.clone())));
+    let deadline = Instant::from_u64(u64::MAX - 1);
+    thread.new_timeout(deadline);
+    // SAFETY: This test alone accesses the never-scheduled thread's buffer.
+    unsafe { thread.wait_handle_spill() }.resize(128, wait_handle.as_u64());
+    for raw in 1..=8 {
+        thread.add_waker(SysHandle::from_u64(raw));
+    }
+
+    assert_ne!(thread.timer_id.load(Ordering::Acquire), 0);
+    assert_eq!(crate::sched::this_cpu_next_timer_deadline(), Some(deadline));
+    assert!(wait_target.has_waiting_threads());
+    assert_eq!(Arc::strong_count(&wait_target), 2);
+
+    proc.die();
+    assert_eq!(
+        thread.status(),
+        ThreadStatus::Killed(ThreadKilledReason::ProcessKilled)
+    );
+    thread.on_thread_exited();
+
+    assert_eq!(thread.timer_id.load(Ordering::Acquire), 0);
+    assert_eq!(crate::sched::this_cpu_next_timer_deadline(), None);
+    assert!(!wait_target.has_waiting_threads());
+    assert_eq!(Arc::strong_count(&wait_target), 1);
+    assert_eq!(thread.sys_wait_objects.lock(line!()).capacity(), 0);
+    // SAFETY: Cleanup has returned and the thread will never run.
+    assert_eq!(unsafe { thread.wait_handle_spill() }.capacity(), 0);
+    assert!(thread.wakers.lock(line!()).is_empty());
+
+    // Late object wakes racing removal must not re-populate a dead thread's wakers.
+    thread.wake_by_object(wait_handle, false);
+    assert!(thread
+        .clone()
+        .wake_by_object_for_switch(wait_handle)
+        .is_none());
+    assert!(thread.wakers.lock(line!()).is_empty());
+
+    drop(retained_join);
+    drop(proc);
+    drop(proc_obj);
+    assert_eq!(Arc::strong_count(&thread), 1);
+    // Only `thread.this` remains: no leaked `Weak<Thread>` in `Timers` or `SysObject`.
+    assert_eq!(Arc::weak_count(&thread), 1);
+    drop(thread);
+    assert!(crate::xray::stats::stats_from_pid(test_pid).is_none());
+
+    crate::raw_log!("exit wait cleanup tests PASS");
 }

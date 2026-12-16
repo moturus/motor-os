@@ -446,6 +446,8 @@ pub fn start_userspace_processes() {
     .unwrap();
 
     assert_eq!(process.pid().as_u64(), moto_sys::stats::PID_SYS_IO);
+    #[cfg(debug_assertions)]
+    crate::uspace::process::exit_wait_cleanup_self_test();
 
     // crate::xray::tracing::start();
     // #[cfg(debug_assertions)]

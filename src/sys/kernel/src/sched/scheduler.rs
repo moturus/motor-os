@@ -1181,3 +1181,8 @@ pub fn get_usage(buf: &mut [f32]) {
 pub fn print_stack_trace_and_die(cpu: uCpus) {
     PERCPU_SCHEDULERS.get_for_cpu(cpu).die()
 }
+
+#[cfg(debug_assertions)]
+pub(crate) fn this_cpu_next_timer_deadline() -> Option<Instant> {
+    PERCPU_SCHEDULERS.get_per_cpu().timers.next_deadline()
+}

@@ -1,4 +1,4 @@
-use moto_sys::{SysCpu, SysHandle, stats::ProcessInfoV1};
+use moto_sys::{SysCpu, SysHandle, SysObj, stats::ProcessInfoV1};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -30,13 +30,15 @@ pub fn run_command(args: &[String]) -> bool {
     }
 }
 
-fn handoff(peer: SysHandle, swap: bool) {
+fn handoff(peer: SysHandle, wait_object: SysHandle, swap: bool) {
     let (swap_target, wake_target) = if swap {
         (peer, SysHandle::NONE)
     } else {
         (SysHandle::NONE, peer)
     };
-    SysCpu::wait(&mut [], swap_target, wake_target, None).unwrap();
+    let mut handles = [wait_object];
+    let far_future = moto_rt::time::Instant::from_u64(u64::MAX - 1);
+    SysCpu::wait(&mut handles, swap_target, wake_target, Some(far_future)).unwrap();
 }
 
 /// Affinity applies at the thread's next reschedule. Threads still on
@@ -58,12 +60,16 @@ fn run_worker(swap: bool) -> ! {
     let before = crate::kernel_metric("direct_switch", moto_sdk::stats::provider::KERNEL);
     let peer_token = token.clone();
     let published_handle = peer_handle.clone();
+    let (_main_peer_ep, main_wait_obj) =
+        SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
+    let (_worker_peer_ep, worker_wait_obj) =
+        SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
     std::thread::spawn(move || {
         move_to_cpu(cpu);
         published_handle.store(moto_sys::current_thread().as_u64(), Ordering::Release);
         for index in 0..u64::MAX / 2 {
             while peer_token.load(Ordering::Acquire) != index * 2 + 1 {
-                handoff(main_handle, swap);
+                handoff(main_handle, worker_wait_obj, swap);
             }
             peer_token.store(index * 2 + 2, Ordering::Release);
         }
@@ -78,7 +84,7 @@ fn run_worker(swap: bool) -> ! {
     for index in 0..u64::MAX / 2 {
         token.store(index * 2 + 1, Ordering::Release);
         while token.load(Ordering::Acquire) != index * 2 + 2 {
-            handoff(peer, swap);
+            handoff(peer, main_wait_obj, swap);
         }
         if index == ready_index {
             if swap {
@@ -97,6 +103,7 @@ fn run_worker(swap: bool) -> ! {
 pub fn run_tests() {
     test_swap_cancel_releases_children();
     test_killed_waiters_release_handle_lists();
+    test_retained_exited_threads_release_wait_buffers();
 }
 
 /// Kills during direct CPU handoffs beside unrelated workloads. The
@@ -169,17 +176,24 @@ fn test_swap_cancel_releases_children() {
 const SPILL_HANDLES: usize = 1024;
 const SPILL_WAITERS: usize = 64;
 
-fn spill_wait(tid: &AtomicU64) -> ! {
+fn spill_wait(tid: &AtomicU64, wait_object: SysHandle) -> ! {
     let mut handles = vec![SysHandle::NONE; SPILL_HANDLES];
+    let far_future = moto_rt::time::Instant::from_u64(u64::MAX - 1);
     tid.store(
         moto_sys::UserThreadControlBlock::this_thread_tid(),
         Ordering::Release,
     );
     loop {
-        // Empty handles are skipped, so nothing wakes this wait on purpose. A
-        // stray wake only repeats it; an error means it never held its list.
+        // Register one un-woken IPC object and arm a far-future timer while
+        // spilling the handle buffer onto the kernel heap.
         handles.fill(SysHandle::NONE);
-        if let Err(err) = SysCpu::wait(&mut handles, SysHandle::NONE, SysHandle::NONE, None) {
+        handles[0] = wait_object;
+        if let Err(err) = SysCpu::wait(
+            &mut handles,
+            SysHandle::NONE,
+            SysHandle::NONE,
+            Some(far_future),
+        ) {
             eprintln!("wait on {SPILL_HANDLES} handles failed: {err}");
             std::process::exit(1);
         }
@@ -187,11 +201,13 @@ fn spill_wait(tid: &AtomicU64) -> ! {
 }
 
 fn run_spill_worker(root: &Path) -> ! {
+    let (_peer_ep, wait_object) =
+        SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
     let tids: Arc<Vec<AtomicU64>> =
         Arc::new((0..SPILL_WAITERS).map(|_| AtomicU64::new(0)).collect());
     for index in 0..SPILL_WAITERS {
         let tids = tids.clone();
-        std::thread::spawn(move || spill_wait(&tids[index]));
+        std::thread::spawn(move || spill_wait(&tids[index], wait_object));
     }
     // Ready means every waiter is parked with its list in the kernel. The
     // parent's readiness deadline bounds this loop.
@@ -262,4 +278,75 @@ fn test_killed_waiters_release_handle_lists() {
         std::thread::sleep(Duration::from_millis(1));
     };
     println!("test_killed_waiters_release_handle_lists PASS (kernel heap grew by {growth} bytes)");
+}
+
+/// Dup'd thread handles keep `Arc<Thread>` alive after exit; `cleanup()` must
+/// still release the exited thread's spilled wait buffers.
+fn test_retained_exited_threads_release_wait_buffers() {
+    const BATCH: usize = 16;
+    const ROUNDS: usize = 8;
+    const TOTAL: usize = BATCH * ROUNDS;
+
+    let (peer_ep, wait_ep) = SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
+
+    let spawn_retained_round = || -> Vec<SysHandle> {
+        let mut joiners = Vec::with_capacity(BATCH);
+        for _ in 0..BATCH {
+            joiners.push(std::thread::spawn(move || {
+                let mut handles = vec![SysHandle::NONE; SPILL_HANDLES];
+                handles[0] = wait_ep;
+                let deadline = moto_rt::time::Instant::now() + Duration::from_micros(50);
+                assert_eq!(
+                    SysCpu::wait(
+                        &mut handles,
+                        SysHandle::NONE,
+                        SysHandle::NONE,
+                        Some(deadline)
+                    ),
+                    Err(moto_rt::E_TIMED_OUT)
+                );
+                SysObj::dup(moto_sys::current_thread()).unwrap()
+            }));
+        }
+        joiners.into_iter().map(|j| j.join().unwrap()).collect()
+    };
+
+    // Warm up `Frusa4K` slabs to the full `TOTAL` retained-thread peak before
+    // sampling `RAW_ALLOCATOR` bytes, while `8 KiB` spill buffers return directly.
+    let mut warmup = Vec::with_capacity(TOTAL);
+    for _ in 0..ROUNDS {
+        warmup.extend(spawn_retained_round());
+    }
+    for handle in warmup {
+        SysObj::put(handle).unwrap();
+    }
+
+    let before = kernel_heap_bytes();
+    let mut retained = Vec::with_capacity(TOTAL);
+    for _ in 0..ROUNDS {
+        retained.extend(spawn_retained_round());
+    }
+
+    let spilled_bytes = (TOTAL * SPILL_HANDLES * size_of::<SysHandle>()) as u64;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let growth = loop {
+        let growth = kernel_heap_bytes().saturating_sub(before);
+        if growth < spilled_bytes / 2 {
+            break growth;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "retained dead threads kept {growth} heap bytes (spilled buffers = {spilled_bytes})"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+
+    for handle in retained {
+        SysObj::put(handle).unwrap();
+    }
+    SysObj::put(wait_ep).unwrap();
+    SysObj::put(peer_ep).unwrap();
+    println!(
+        "test_retained_exited_threads_release_wait_buffers PASS (kernel heap grew by {growth} bytes)"
+    );
 }
