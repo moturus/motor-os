@@ -287,66 +287,41 @@ pub fn kernel_exit() -> ! {
     loop {} // The above did not work, so just loop
 }
 
-fn get_backtrace() -> [u64; 256] {
-    let mut backtrace: [u64; 256] = [0; 256];
-
-    let kernel_offset = crate::mm::kernel_offset_virt();
-
-    let mut rbp: u64;
+#[inline(never)]
+pub fn log_backtrace(msg: &str) {
+    let (mut rbp, mut low): (u64, u64);
     unsafe {
         core::arch::asm!(
-            "mov rdx, rbp", out("rdx") rbp, options(nomem, nostack)
-        )
+            "mov {}, rbp",
+            "mov {}, rsp",
+            out(reg) rbp, out(reg) low,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+
+    let Some(top) = crate::mm::virt::kernel_stack_top(low) else {
+        crate::write_serial!("backtrace ({msg}): unknown stack\n");
+        return;
     };
+    crate::write_serial!("backtrace ({msg}): run\n\naddr2line -e kernel \\\n");
 
-    if rbp == 0 {
-        // Use raw_log because log allocates.
-        crate::write_serial!("Unable to collect backtrace: empty RBP.\n");
-        return backtrace;
+    let kernel_offset = crate::mm::kernel_offset_virt();
+    for _ in 0..256 {
+        // Both words must be on this stack. Advancing past the entire
+        // frame also rejects cycles and overlapping frames.
+        if !rbp.is_multiple_of(8) || rbp < low || rbp > top - 16 {
+            break;
+        }
+        let [next, ret] = unsafe { *(rbp as *const [u64; 2]) };
+        if ret <= kernel_offset {
+            break;
+        }
+
+        crate::write_serial!("\t0x{:x} \\\n", ret - kernel_offset);
+        low = rbp + 16;
+        rbp = next;
     }
-
-    // Skip the first stack frame, which is one of the log_backtrace
-    // functions below.
-    rbp = unsafe { *(rbp as *mut u64) };
-
-    for idx in 0..256 {
-        if rbp == 0 {
-            break;
-        }
-        if rbp & 7 != 0 {
-            crate::write_serial!("get_backtrace(): unaligned rbp: 0x{:x}\n", rbp);
-            return backtrace;
-        }
-        unsafe {
-            backtrace[idx] = *((rbp + 8) as *mut u64);
-            rbp = *(rbp as *mut u64);
-        }
-
-        if backtrace[idx] <= kernel_offset {
-            break;
-        }
-        backtrace[idx] -= kernel_offset;
-        if crate::mm::memory_initialized() && rbp < crate::mm::virt::VMEM_KERNEL_DATA_START {
-            break;
-        }
-    }
-
-    backtrace
-}
-
-pub fn log_backtrace(msg: &str) {
-    let backtrace = get_backtrace();
-
-    crate::raw_log!("backtrace ({msg}): run\n\naddr2line -e kernel \\");
-
-    for addr in backtrace {
-        if addr == 0 {
-            break;
-        }
-
-        crate::raw_log!("\t0x{:x} \\", addr);
-    }
-    crate::raw_log!("\n");
+    crate::write_serial!("\n");
 }
 
 pub fn apic_cpu_id_32() -> u32 {
@@ -395,7 +370,7 @@ impl GS {
     const MSR_IA32_KERNEL_GSBASE: u32 = 0xc000_0102;
 
     fn init(this_cpu: u64) {
-        assert!(this_cpu <= crate::config::MAX_CPUS as u64);
+        assert!(this_cpu < crate::config::MAX_CPUS as u64);
         assert_eq!(crate::arch::apic_cpu_id_32() as u64, this_cpu);
 
         // Enable WRGSBASE (bit 16) and global pages (PGE, bit 7 — see

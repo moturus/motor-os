@@ -151,6 +151,15 @@ needs no interrupt; waking a halted CPU on a VM takes about 25 µs. After
 three spins in a row that found nothing, the spin shrinks to 10 µs until
 work arrives.
 
+Motor OS supports up to 64 vCPUs. Each sets its bit in the idle bitmap
+before spinning and keeps it set until it resumes scheduling. Before
+halting it checks for a pending wake and checks both queues. A CPU that
+adds a thread to the global queue checks the bitmap again after the
+enqueue. That way, if a CPU went idle too late to get the thread directly
+and too early to see it in the queue, the sender wakes it. A busy CPU
+still gets the short slice for a woken thread because the idle CPU may
+run a local thread first.
+
 A halted CPU other than the boot CPU stops its timer unless a timeout is
 pending. The boot CPU keeps its timer running to update the system clock
 about once a second.
@@ -201,7 +210,7 @@ time. Now the time is split about evenly between all runnable threads.
 ## Observing it
 
 The kernel counts what the scheduler does. Read the counters with
-`stats get 1` (kernel provider ID `1`) before and after a run and take the
+`stats get 1::1` (kernel provider and kernel scope) before and after a run and take the
 difference ([profiling](recipes/profiling.md)).
 
 | Metric                         | Counts                                                   |
@@ -249,10 +258,11 @@ The numbers above are constants in `scheduler.rs`:
 of `src/tests/full-test.sh`. With compute threads on every CPU it checks
 that 512 page faults take less than 500 ms and that 64 message exchanges
 between two threads take less than 300 ms. With two or more CPUs it also
-checks that a 1 ms sleep on a CPU shared with a thread that spends nearly
-all its time in syscalls, or with one that takes page faults all the time,
-never takes longer than 150 ms. In the page-fault check, a peer yields 16
-times on the same CPU. At least one of the faulting thread's slices must end
-on a tick during those turns. `futex_stress.rs` in the same directory
-exercises waits and wakes under load; `full-test.sh` runs it briefly and
-`stress-soak.sh` for longer.
+wakes unpinned peers after confirming they are waiting, varying the delay
+across the polling window. It checks that a 1 ms sleep on a CPU shared with
+a thread that spends nearly all its time in syscalls, or with one that
+takes page faults all the time, never takes longer than 150 ms. In the
+page-fault check, a peer yields 16 times on the same CPU. At least one of
+the faulting thread's slices must end on a tick during those turns.
+`futex_stress.rs` in the same directory exercises waits and wakes under
+load; `full-test.sh` runs it briefly and `stress-soak.sh` for longer.

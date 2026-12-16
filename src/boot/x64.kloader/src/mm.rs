@@ -19,11 +19,11 @@ use core::sync::atomic::Ordering;
  * [0..1G) - direct mapped by bootup_bsp.s
  *
  * KLOADER: 1M + 512, direct mapped.
- * STACK  : phys: [15M..15.5M), the BSP stack grows down from 15.5M.
- * HEAP   : phys: [15.5M..16M).
+ * STACK  : phys: [14.5M..14.75M), the BSP stack grows down from 14.75M.
+ * HEAP   : phys: [14.75M..16M).
  * KERNEL : phys: [16M..), virt: at kernel_offset.
  *
- * An initrd at 1M must end below the stack: the debug one is about 11M.
+ * An initrd at 1M must end below the stack. The debug one is about 13M.
  * Everything below the kernel is released by the kernel once it is up, so
  * placing the kernel higher costs no RAM; it only raises the smallest RAM
  * that can boot.
@@ -37,13 +37,12 @@ const ONE_MB: usize = 1 << 20;
 // Keep in sync with KERNEL_PHYS_START in the kernel and with layout.ld.
 pub const KERNEL_PHYS_START: usize = ONE_MB * 16;
 
-// The heap holds the AP stacks (16K each) and the kernel's bootup info:
-// 240K with 16 CPUs.
-const HEAP_SZ: usize = ONE_MB / 2;
+// 63 AP stacks use 1,008 KiB. Leave room for ACPI and kernel boot info.
+const HEAP_SZ: usize = 5 * ONE_MB / 4;
 const HEAP_START: usize = KERNEL_PHYS_START - HEAP_SZ;
 
 // The BSP stack needs under 8K even in debug builds.
-const STACK_SZ: usize = ONE_MB / 2;
+const STACK_SZ: usize = ONE_MB / 4;
 const STACK_BOTTOM: usize = HEAP_START - STACK_SZ;
 
 #[no_mangle]

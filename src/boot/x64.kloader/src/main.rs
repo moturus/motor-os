@@ -76,8 +76,11 @@ fn start_aps(num_cpus: uCpus) {
 
     let (l4, _) = x86_64::registers::control::Cr3::read();
 
+    // The kernel bounds early backtraces at the next 16 KiB boundary.
+    const STACK_SIZE: usize = 16 * 1024;
+    let stack = core::alloc::Layout::from_size_align(STACK_SIZE, STACK_SIZE).unwrap();
     for ap in 1..num_cpus {
-        let stack_start = allocate_kernel_stack();
+        let stack_start = unsafe { mm::alloc(stack) } as u64;
 
         let ap_data_start = (ap_bootup_addr) as *mut u64;
         let ap_cpu_id = unsafe { ap_data_start.offset(1) };
@@ -91,7 +94,7 @@ fn start_aps(num_cpus: uCpus) {
             *ap_cpu_id = ap as u64;
             *ap_page_table = l4.start_address().as_u64();
             *ap_stack_start = stack_start;
-            *ap_stack_end = stack_start + 4096;
+            *ap_stack_end = stack_start + stack.size() as u64;
             *ap_code = ap_start as *const () as usize as u64;
             *ap_gdt = &gdt::GDT64_PTR as *const gdt::Pointer as usize as u64;
         }
@@ -135,12 +138,6 @@ fn validate_bsp() {
     assert!(cpuid::has_pdpe1gb());
     assert!(cpuid::has_kvm_clockshource2());
     assert!(cpuid::has_kvm_clockshource_stable_bit());
-}
-
-fn allocate_kernel_stack() -> u64 {
-    const AP_STACK_SIZE: usize = 4096 * 4;
-    (unsafe { crate::mm::alloc(core::alloc::Layout::from_size_align(AP_STACK_SIZE, 32).unwrap()) }
-        + AP_STACK_SIZE) as u64
 }
 
 // Called from bootup_bsp.s.

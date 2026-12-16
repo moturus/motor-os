@@ -832,6 +832,7 @@ unsafe extern "C" fn syscall_handler_asm() {
         "push rcx",     // save user RIP
 
         push_preserved_registers!(),
+        "xor ebp, ebp", // End the kernel frame chain at the saved user registers.
 
         // Reserve 16-byte-aligned stack space for SyscallResult ([rsp + 8..64])
         // and pass its pointer as the 7th C argument at [rsp].

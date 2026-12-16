@@ -3,6 +3,7 @@ use core::sync::atomic::*;
 
 use core::arch::asm;
 use core::time::Duration;
+use moto_sys::TscScale;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant {
@@ -28,7 +29,7 @@ impl Instant {
 
     pub fn from_nanos(nanos: u64) -> Self {
         Instant {
-            tsc_val: nanos_to_tsc(nanos),
+            tsc_val: tsc_scale().nanos_to_ticks(nanos),
         }
     }
 
@@ -56,12 +57,12 @@ impl Instant {
             return Duration::ZERO;
         }
 
-        let tsc_in_sec = GLOBALS.tsc_in_sec.load(Ordering::Relaxed);
+        let tsc_in_sec = GLOBALS.tsc_in_sec.load(Ordering::Acquire);
         if core::intrinsics::unlikely(tsc_in_sec == 0) {
             return Duration::ZERO;
         }
         let secs = tsc_diff / tsc_in_sec;
-        let nanos = tsc_to_nanos(tsc_diff % tsc_in_sec);
+        let nanos = tsc_scale().ticks_to_nanos(tsc_diff % tsc_in_sec);
 
         Duration::new(secs, nanos as u32)
     }
@@ -75,16 +76,23 @@ impl Instant {
     }
 }
 
+fn duration_to_ticks(duration: Duration) -> u64 {
+    let secs = duration
+        .as_secs()
+        .saturating_mul(GLOBALS.tsc_in_sec.load(Ordering::Acquire));
+    let nanos = duration.subsec_nanos();
+    if nanos == 0 {
+        secs
+    } else {
+        secs.saturating_add(tsc_scale().nanos_to_ticks(nanos as u64))
+    }
+}
+
 impl core::ops::Add<Duration> for Instant {
     type Output = Instant;
 
     fn add(self, other: Duration) -> Instant {
-        let tsc_secs = other.as_secs() * GLOBALS.tsc_in_sec.load(Ordering::Relaxed);
-        let tsc_diff = nanos_to_tsc(other.subsec_nanos() as u64) + tsc_secs;
-
-        Instant {
-            tsc_val: self.tsc_val + tsc_diff,
-        }
+        Instant::from_u64(self.tsc_val.saturating_add(duration_to_ticks(other)))
     }
 }
 
@@ -92,16 +100,7 @@ impl core::ops::Sub<Duration> for Instant {
     type Output = Instant;
 
     fn sub(self, other: Duration) -> Self::Output {
-        let tsc_secs = other.as_secs() * GLOBALS.tsc_in_sec.load(Ordering::Relaxed);
-        let tsc_diff = nanos_to_tsc(other.subsec_nanos() as u64) + tsc_secs;
-
-        if tsc_diff > self.tsc_val {
-            Instant::nan()
-        } else {
-            Instant {
-                tsc_val: self.tsc_val - tsc_diff,
-            }
-        }
+        Instant::from_u64(self.tsc_val.saturating_sub(duration_to_ticks(other)))
     }
 }
 
@@ -135,13 +134,18 @@ pub fn init_pvclock() {
         return;
     }
 
-    // Note: because we count the full boot time from zero TSC as kernel CPU
-    // usage, we also have to use zero TSC as system start time to have
-    // `uptime` match total CPU usage.
-    GLOBALS.system_start_time_tsc.store(0, Ordering::Relaxed);
-    // .store(rdtsc(), Ordering::Relaxed);
+    // Keep KVM's wall-clock initialization before the boot logo (see init.rs).
+    let _ = read_wall_clock();
+    let (scale, _, _) = read_vcpu_time_info(ti);
+    let (mul, shift) = scale.components();
+    let ticks = scale.nanos_to_ticks(NANOS_IN_SEC);
+    assert_ne!(ticks, 0);
 
-    update_globals();
+    // The BSP publishes one rate for all CPUs and userspace. Deadlines
+    // remain in these units across subsequent wall-clock updates.
+    GLOBALS.tsc_shift.store(shift, Ordering::Relaxed);
+    GLOBALS.tsc_mul.store(mul, Ordering::Release);
+    GLOBALS.tsc_in_sec.store(ticks, Ordering::Release);
 }
 
 fn enable_kvm_system_time(ti: &PvClockVcpuTimeInfo) {
@@ -154,7 +158,7 @@ fn enable_kvm_system_time(ti: &PvClockVcpuTimeInfo) {
     super::wrmsr(MSR_KVM_SYSTEM_TIME_NEW, addr_ti + 1);
 }
 
-fn update_globals() {
+fn read_wall_clock() -> u64 {
     assert_eq!(crate::arch::apic_cpu_id_32(), crate::arch::bsp() as u32);
     let ptr_wc: *const PvClockWallClock = &PVCLOCK.wall_clock as *const _;
     let addr_wc = crate::arch::paging::virt_to_phys(ptr_wc as usize as u64).unwrap();
@@ -200,24 +204,10 @@ fn update_globals() {
         }
     }
 
-    const NSEC_IN_SEC: u64 = 1_000_000_000;
-    let base = (sec as u64) * NSEC_IN_SEC + (nsec as u64);
-
-    GLOBALS.base_nsec.store(base, Ordering::Release);
-
-    let ti = &PVCLOCK.vcpu_time_info[crate::arch::bsp() as usize].info;
-    let (tsc_mul, tsc_shift, tsc_ts, system_time) = read_vcpu_time_info(ti);
-
-    GLOBALS.tsc_ts.store(tsc_ts, Ordering::Relaxed);
-    GLOBALS.tsc_mul.store(tsc_mul, Ordering::Relaxed);
-    GLOBALS.tsc_shift.store(tsc_shift, Ordering::Relaxed);
-    GLOBALS.system_time.store(system_time, Ordering::Relaxed);
-    GLOBALS
-        .tsc_in_sec
-        .store(nanos_to_tsc(NANOS_IN_SEC), Ordering::Relaxed);
+    sec as u64 * NANOS_IN_SEC + nsec as u64
 }
 
-fn read_vcpu_time_info(ti: &PvClockVcpuTimeInfo) -> (u32, i8, u64, u64) {
+fn read_vcpu_time_info(ti: &PvClockVcpuTimeInfo) -> (TscScale, u64, u64) {
     let mut iter = 0_u64;
     loop {
         iter += 1;
@@ -239,76 +229,68 @@ fn read_vcpu_time_info(ti: &PvClockVcpuTimeInfo) -> (u32, i8, u64, u64) {
         // reordered past the second version load (Linux: virt_rmb()).
         fence(Ordering::Acquire);
         if ti.version.load(Ordering::Relaxed) == ver {
-            assert_ne!(tsc_mul, 0, "PvClockVcpuTimeInfo (KVM clock) not working");
-            return (tsc_mul, tsc_shift, tsc_ts, system_time);
+            let scale = TscScale::new(tsc_mul, tsc_shift).expect("invalid KVM clock scale");
+            return (scale, tsc_ts, system_time);
         }
     }
 }
 
-fn tsc_to_nanos(tsc: u64) -> u64 {
-    let mut nanos = tsc;
-    let tsc_shift = GLOBALS.tsc_shift.load(Ordering::Relaxed);
-    if tsc_shift >= 0 {
-        nanos <<= tsc_shift;
-    } else {
-        nanos >>= -tsc_shift;
+pub fn tsc_scale() -> TscScale {
+    TscScale::new(
+        GLOBALS.tsc_mul.load(Ordering::Acquire),
+        GLOBALS.tsc_shift.load(Ordering::Relaxed),
+    )
+    .unwrap()
+}
+
+pub fn tsc_in_sec() -> u64 {
+    let val = GLOBALS.tsc_in_sec.load(Ordering::Acquire);
+    assert_ne!(0, val);
+    val
+}
+
+pub fn system_start_time() -> Instant {
+    // CPU accounting starts at TSC zero, so uptime must start there too.
+    Instant::from_u64(0)
+}
+
+pub fn populate_kernel_static_page(
+    page: &moto_sys::KernelStaticPage,
+    last_scale: &mut Option<TscScale>,
+) {
+    let base_nsec = read_wall_clock();
+    let ti = &PVCLOCK.vcpu_time_info[crate::arch::bsp() as usize].info;
+    let (scale, tsc_ts, system_time) = read_vcpu_time_info(ti);
+
+    // Report each transition once, outside the publication window. Existing
+    // deadlines and the runtime still use the original boot scale.
+    let previous = last_scale.replace(scale).unwrap_or(page.tsc_scale);
+    if scale != previous {
+        #[cfg(debug_assertions)]
+        panic!("KVM TSC scale changed from {previous:?} to {scale:?}");
+        #[cfg(not(debug_assertions))]
+        crate::raw_log!(
+            "\nERROR: KVM TSC scale changed from {previous:?} to {scale:?}, keeping boot scale {:?}",
+            page.tsc_scale
+        );
     }
 
-    (nanos * (GLOBALS.tsc_mul.load(Ordering::Relaxed) as u64)) >> 32
+    // Odd/even seqlock publication (BSP is the sole writer).
+    let prev = page.version.load(Ordering::Relaxed);
+    debug_assert_eq!(prev & 1, 0);
+    page.version.store(prev.wrapping_add(1), Ordering::Relaxed);
+    // A reader seeing any new field must also see the odd version or later.
+    fence(Ordering::Release);
+    page.tsc_ts.store(tsc_ts, Ordering::Relaxed);
+    page.system_time.store(system_time, Ordering::Relaxed);
+    page.base_nsec.store(base_nsec, Ordering::Relaxed);
+    page.version.store(prev.wrapping_add(2), Ordering::Release);
 }
 
-fn nanos_to_tsc(nanos: u64) -> u64 {
-    let tsc_shift = GLOBALS.tsc_shift.load(Ordering::Relaxed);
-
-    // TODO: optimize?
-    // TODO: fix panic on overflow.
-    let res = if nanos >= (1u64 << 32) {
-        (nanos >> 4) * ((1u64 << 36) / (GLOBALS.tsc_mul.load(Ordering::Relaxed) as u64))
-    } else {
-        (nanos << 32) / (GLOBALS.tsc_mul.load(Ordering::Relaxed) as u64)
-    };
-
-    if tsc_shift >= 0 {
-        res >> tsc_shift
-    } else {
-        res << -tsc_shift
-    }
-}
-
-pub fn system_start_time() -> super::time::Instant {
-    // Instant { tsc_val: 0 }
-    Instant {
-        tsc_val: GLOBALS.system_start_time_tsc.load(Ordering::Relaxed),
-    }
-}
-
-pub fn populate_kernel_static_page(page: &mut moto_sys::KernelStaticPage) {
-    update_globals();
-
-    page.tsc_in_sec = GLOBALS.tsc_in_sec.load(Ordering::Acquire);
-    page.tsc_mul = GLOBALS.tsc_mul.load(Ordering::Relaxed);
-    page.tsc_shift = GLOBALS.tsc_shift.load(Ordering::Relaxed);
-    page.tsc_ts = GLOBALS.tsc_ts.load(Ordering::Relaxed);
-    page.system_time = GLOBALS.system_time.load(Ordering::Relaxed);
-    page.base_nsec = GLOBALS.base_nsec.load(Ordering::Relaxed);
-
-    page.system_start_time_tsc = GLOBALS.system_start_time_tsc.load(Ordering::Relaxed);
-
-    assert_ne!(0, page.tsc_in_sec);
-}
-
-#[derive(Debug)]
-pub struct Globals {
-    pub system_time: AtomicU64,
-    pub tsc_ts: AtomicU64,
-    pub tsc_in_sec: AtomicU64,
-    pub tsc_mul: AtomicU32,
-    pub tsc_shift: AtomicI8,
-
-    pub system_start_time_tsc: AtomicU64,
-
-    // Wallclock base.
-    pub base_nsec: AtomicU64,
+struct Globals {
+    tsc_in_sec: AtomicU64,
+    tsc_mul: AtomicU32,
+    tsc_shift: AtomicI8,
 }
 
 #[derive(core::fmt::Debug)]
@@ -357,5 +339,16 @@ const _: () = {
     assert!(core::mem::size_of::<PvClockData>() == 64 * (1 + crate::config::MAX_CPUS as usize));
 };
 
-static GLOBALS: Globals = unsafe { MaybeUninit::<Globals>::zeroed().assume_init() };
+static GLOBALS: Globals = Globals {
+    tsc_in_sec: AtomicU64::new(0),
+    tsc_mul: AtomicU32::new(0),
+    tsc_shift: AtomicI8::new(0),
+};
 static PVCLOCK: PvClockData = unsafe { MaybeUninit::<PvClockData>::zeroed().assume_init() };
+
+#[cfg(debug_assertions)]
+pub fn self_test() {
+    let far = Instant::now() + Duration::MAX;
+    assert_eq!(far.as_u64(), u64::MAX);
+    assert_eq!((Instant::now() - Duration::MAX).as_u64(), 0);
+}

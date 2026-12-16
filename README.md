@@ -21,7 +21,7 @@ and Jujutsu (`jj`) history (bottom right).*
 
 | Area             | Summary                                                                     |
 | ---------------- | --------------------------------------------------------------------------- |
-| **Kernel**       | ~18k LoC `no_std` Rust, **4 syscalls**, preemptive userspace, 16 vCPUs, OOM |
+| **Kernel**       | ~18k LoC `no_std` Rust, **4 syscalls**, preemptive userspace, 64 vCPUs, OOM |
 | **Boot**         | ~15 ms Firecracker, ~35 ms Cloud Hypervisor (PVH), ~110 ms QEMU (MBR)       |
 | **Security**     | Immutable `u64` capabilities, 3 roles, no `root`, no `fork`, static ELF     |
 | **Storage**      | Userspace VirtIO (`sys-io`), journaling Motor FS, locks, multiple mounts    |

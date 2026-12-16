@@ -43,6 +43,7 @@ use crate::util::{SpinLock, StaticPerCpu};
 use moto_sys::ErrorCode;
 use x86_64::instructions::interrupts;
 
+use super::idle::{self, IdleCpus};
 use super::timers::Timers;
 use super::Timer;
 
@@ -85,8 +86,14 @@ impl GlobalQueue {
 // the rest.
 const MAX_WOKEN_IN_A_ROW: u32 = 8;
 
-static GLOBAL_READY_QUEUE_NORMAL: StaticRef<crate::util::SpinLock<GlobalQueue>> =
-    StaticRef::default_const();
+const _: () = assert!(crate::config::MAX_CPUS as u32 <= u64::BITS);
+
+struct ReadyQueue {
+    jobs: SpinLock<GlobalQueue>,
+    idle: IdleCpus,
+}
+
+static GLOBAL_READY_QUEUE_NORMAL: StaticRef<ReadyQueue> = StaticRef::default_const();
 
 // The number of jobs in GLOBAL_READY_QUEUE_NORMAL, maintained on push/pop.
 // Lets sched-loop iterations skip taking the global spinlock when the queue
@@ -174,7 +181,6 @@ struct Scheduler {
     armed_timer: AtomicU64,
     // If now() < serve_woken_intil, the CPU will be using short slices.
     serve_woken_until: AtomicU64,
-    idle: AtomicBool,
     // True while this idle CPU polls `wake` before halting; wake() then
     // skips the IPI (see halt_poll).
     polling: AtomicBool,
@@ -214,7 +220,6 @@ impl Scheduler {
             running_a_job: AtomicBool::new(false),
             armed_timer: AtomicU64::new(0),
             serve_woken_until: AtomicU64::new(0),
-            idle: AtomicBool::new(false),
             polling: AtomicBool::new(false),
             poll_misses: AtomicU32::new(0),
             local_queue: SpinLock::new(VecDeque::with_capacity(INITIAL_QUEUE_SIZE)),
@@ -291,10 +296,15 @@ impl Scheduler {
     #[inline]
     fn idle_start(&mut self) {
         self.update_load(true);
+        // Stay visible throughout the poll, including the transition to hlt.
+        self.polling.store(true, Ordering::Release);
+        GLOBAL_READY_QUEUE_NORMAL.idle.enter(self.cpu);
     }
 
     #[inline]
     fn idle_stop(&mut self) {
+        GLOBAL_READY_QUEUE_NORMAL.idle.leave(self.cpu);
+        self.polling.store(false, Ordering::Release);
         self.update_load(false);
     }
 
@@ -318,14 +328,18 @@ impl Scheduler {
             return;
         }
         self.wake.store(true, Ordering::SeqCst);
-        // A polling CPU sees `wake` without an IPI (SeqCst pairs with the
-        // stores in halt_poll).
+        // A polling CPU sees `wake` without an IPI (see the final check
+        // after the poll in sched_loop).
         if self.polling.load(Ordering::SeqCst) {
             crate::xray::stats::kernel_stats()
                 .adjust_metric(crate::xray::stats::MetricType::SchedIpiElided, 1);
             return;
         }
         crate::arch::irq::wake_remote_cpu(self.cpu); // Will send an IPI that will call local_wake().
+    }
+
+    fn has_ready_work(&self) -> bool {
+        idle::has_ready_work(&self.wake, &self.queue_length, &GLOBAL_QUEUE_LENGTH)
     }
 
     // Guest halt polling: before hlt, an idle CPU spins on `wake` for a
@@ -340,13 +354,12 @@ impl Scheduler {
     // halting.
     //
     // Orderings: skipping the IPI makes the exit a store-buffer pattern
-    // (the waker stores `wake` then loads `polling`; this CPU stores
-    // `polling = false` then, in the caller, loads `wake` before hlt), so
+    // (the waker stores `wake` then loads `polling`; the caller stores
+    // `polling = false` then loads `wake` before hlt), so
     // those four accesses are SeqCst: with weaker ones both sides can read
-    // stale values and the wake is lost until the next interrupt. The
-    // loop's loads only need eventual visibility.
+    // stale values and the wake is lost until the next interrupt.
     fn halt_poll(&self) -> bool {
-        if HALT_POLL.is_zero() || self.wake.load(Ordering::Acquire) {
+        if HALT_POLL.is_zero() {
             return false;
         }
         let window = if self.poll_misses.load(Ordering::Relaxed) >= HALT_POLL_IDLE_AFTER {
@@ -355,10 +368,11 @@ impl Scheduler {
             HALT_POLL
         };
         let deadline = (Instant::now() + window).as_u64();
-        self.idle.store(true, Ordering::Release);
-        self.polling.store(true, Ordering::Release);
         let mut hit = false;
         loop {
+            // A local post always sets wake. Reacting to the length first
+            // can clear polling before the poster sees it, costing an IPI.
+            // The final check before hlt still covers both queues.
             if self.wake.load(Ordering::Relaxed) || GLOBAL_QUEUE_LENGTH.load(Ordering::Relaxed) != 0
             {
                 hit = true;
@@ -369,8 +383,6 @@ impl Scheduler {
             }
             core::hint::spin_loop();
         }
-        self.polling.store(false, Ordering::SeqCst);
-        self.idle.store(false, Ordering::Release);
         let metric = if hit {
             self.poll_misses.store(0, Ordering::Relaxed);
             crate::xray::stats::MetricType::SchedPollHit
@@ -408,7 +420,7 @@ impl Scheduler {
         self.last_alive_check.store(now.as_u64(), Ordering::Release);
 
         let mut check = |cpu: uCpus, scheduler: &Scheduler| -> bool {
-            if scheduler.idle.load(Ordering::Acquire) {
+            if GLOBAL_READY_QUEUE_NORMAL.idle.mask() & (1 << cpu) != 0 {
                 // Idle CPUs quiesce completely (no timer ticks), so they may
                 // legitimately not update last_alive_check for a long time.
                 return false;
@@ -419,7 +431,7 @@ impl Scheduler {
                 log::error!(
                     "CPU {cpu} dead: now: {}; last check: {last_check}; idle: {} OOPS.",
                     now.as_u64(),
-                    scheduler.idle.load(Ordering::Acquire)
+                    GLOBAL_READY_QUEUE_NORMAL.idle.mask() & (1 << cpu) != 0
                 );
                 crate::xray::tracing::dump();
                 scheduler.die(); // Will print stack if can wake.
@@ -488,7 +500,7 @@ impl Scheduler {
         if GLOBAL_QUEUE_LENGTH.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let mut global = GLOBAL_READY_QUEUE_NORMAL.lock(line!());
+        let mut global = GLOBAL_READY_QUEUE_NORMAL.jobs.lock(line!());
         if global.woken_jobs.is_empty() {
             return None;
         }
@@ -512,6 +524,7 @@ impl Scheduler {
             return None;
         }
         let (job, ahead) = GLOBAL_READY_QUEUE_NORMAL
+            .jobs
             .lock(line!())
             .pop(*woken_in_a_row >= MAX_WOKEN_IN_A_ROW)?;
         GLOBAL_QUEUE_LENGTH.fetch_sub(1, Ordering::Relaxed);
@@ -519,9 +532,7 @@ impl Scheduler {
         Some(job)
     }
 
-    fn sched_loop(&mut self) -> ! {
-        let nosleep = crate::config::get().nosleep;
-
+    fn sched_loop(&mut self, mut last_tsc_scale: Option<moto_sys::TscScale>) -> ! {
         let mut idle_iterations = 0_u8;
 
         // The I/O manager's thread is pinned to CPU 0 (see sys_affine_cpu).
@@ -560,7 +571,7 @@ impl Scheduler {
                 let last = Instant::from_u64(LAST_SYSTEM_TIME_UPDATE.load(Ordering::Relaxed));
                 if now > last + SYSTEM_TIME_UPDATE_INTERVAL {
                     LAST_SYSTEM_TIME_UPDATE.store(now.as_u64(), Ordering::Relaxed);
-                    update_system_time();
+                    update_system_time(&mut last_tsc_scale);
                 }
             }
 
@@ -649,43 +660,26 @@ impl Scheduler {
             // Let the last process's TLB shootdowns skip this idle CPU.
             crate::arch::install_kernel_page_table();
             self.idle_start();
-            if nosleep {
-                interrupts::without_interrupts(|| self.program_idle_timer());
-                self.idle.store(true, Ordering::Release);
-                while !self.wake.load(Ordering::Relaxed) {
-                    core::hint::spin_loop();
-                }
-                self.idle.store(false, Ordering::Release);
-            } else {
-                // A hit means a job is queued already: resume the loop.
-                if !self.halt_poll() {
-                    interrupts::disable();
-                    if self.wake.load(Ordering::SeqCst) {
-                        interrupts::enable();
-                    } else {
-                        self.idle.store(true, Ordering::Release);
 
-                        // Check again.
-                        if self.wake.load(Ordering::Acquire) {
-                            interrupts::enable();
-                            self.idle.store(false, Ordering::Release);
-                        } else {
-                            // Go to sleep. Interrupts are disabled, so the timer
-                            // can be reprogrammed without racing on_timer_irq().
-                            self.program_idle_timer();
-                            crate::xray::tracing::trace("scheduler hlt", 0, 0, 0);
-                            crate::xray::stats::system_stats_ref().start_cpu_usage_kernel();
-                            interrupts::enable_and_hlt();
-                            #[cfg(debug_assertions)]
-                            self.last_alive_check.store(
-                                crate::arch::time::Instant::now().as_u64(),
-                                Ordering::Release,
-                            );
-                            self.idle.store(false, Ordering::Release);
-                            crate::xray::stats::system_stats_ref().stop_cpu_usage_kernel();
-                            crate::xray::tracing::trace("scheduler hlt wake", 0, 0, 0);
-                        }
-                    }
+            if !self.halt_poll() {
+                interrupts::disable();
+                self.polling.store(false, Ordering::SeqCst);
+                if self.has_ready_work() {
+                    interrupts::enable();
+                } else {
+                    // Go to sleep. Interrupts are disabled, so the timer
+                    // can be reprogrammed without racing on_timer_irq().
+                    self.program_idle_timer();
+                    crate::xray::tracing::trace("scheduler hlt", 0, 0, 0);
+                    crate::xray::stats::system_stats_ref().start_cpu_usage_kernel();
+                    interrupts::enable_and_hlt();
+                    #[cfg(debug_assertions)]
+                    self.last_alive_check.store(
+                        crate::arch::time::Instant::now().as_u64(),
+                        Ordering::Release,
+                    );
+                    crate::xray::stats::system_stats_ref().stop_cpu_usage_kernel();
+                    crate::xray::tracing::trace("scheduler hlt wake", 0, 0, 0);
                 }
             }
             self.idle_stop();
@@ -715,12 +709,13 @@ pub fn start() -> ! {
         }
         USER_IRQ_WAITERS.set(Box::leak(vec));
 
-        GLOBAL_READY_QUEUE_NORMAL.set(Box::leak(Box::new(crate::util::SpinLock::new(
-            GlobalQueue {
+        GLOBAL_READY_QUEUE_NORMAL.set(Box::leak(Box::new(ReadyQueue {
+            jobs: SpinLock::new(GlobalQueue {
                 woken_jobs: VecDeque::new(),
                 normal_jobs: VecDeque::with_capacity(INITIAL_QUEUE_SIZE),
-            },
-        ))));
+            }),
+            idle: IdleCpus::default(),
+        })));
 
         PERCPU_SCHEDULERS.set(Box::leak(Box::new(StaticPerCpu::init())));
     } else {
@@ -730,19 +725,12 @@ pub fn start() -> ! {
 
     PERCPU_SCHEDULERS.set_per_cpu(Box::leak(Box::new(Scheduler::new())));
 
+    let mut last_tsc_scale = None;
     if cpu == crate::arch::bsp() {
         PERCPU_SCHEDULERS.spin_until_all_set();
 
         core::sync::atomic::fence(Ordering::Acquire);
-        {
-            // Safe because we have proper memory fences around and are calling this after
-            // the bootup has completed.
-            let shared_page = crate::mm::virt::get_kernel_static_page_mut();
-            shared_page.version = 0;
-            shared_page.num_cpus = crate::arch::num_cpus() as u32;
-            shared_page.boot_random_id = new_boot_random_id();
-            update_system_time();
-        }
+        update_system_time(&mut last_tsc_scale);
         core::sync::atomic::fence(Ordering::Release);
 
         fn start_init(_: Weak<Thread>, _: u64) {
@@ -756,29 +744,12 @@ pub fn start() -> ! {
     on_timer_irq();
 
     let queue = PERCPU_SCHEDULERS.get_per_cpu();
-    queue.sched_loop();
+    queue.sched_loop(last_tsc_scale);
 }
 
-fn new_boot_random_id() -> u64 {
-    assert!(
-        x86::cpuid::CpuId::new()
-            .get_feature_info()
-            .is_some_and(|info| info.has_rdrand()),
-        "boot identity requires RDRAND"
-    );
-    // Use the runtime's bounded hardware-reseed allowance; zero marks an older
-    // kernel without boot identity support and must never be published.
-    for _ in 0..10 {
-        if let Ok(id @ 1..) = moto_sys::rdrand() {
-            return id;
-        }
-    }
-    panic!("RDRAND did not provide a nonzero boot identity");
-}
-
-fn update_system_time() {
-    let shared_page = crate::mm::virt::get_kernel_static_page_mut();
-    crate::arch::time::populate_kernel_static_page(shared_page);
+fn update_system_time(last_tsc_scale: &mut Option<moto_sys::TscScale>) {
+    let shared_page = crate::mm::virt::get_kernel_static_page();
+    crate::arch::time::populate_kernel_static_page(shared_page, last_tsc_scale);
 }
 
 // Guest halt polling (see Scheduler::halt_poll): how long an idle CPU polls
@@ -831,40 +802,46 @@ pub fn post_runnable(job: Job, woken: bool) {
         // convoys form on one CPU (one 10ms tick per queued thread) while
         // the rest of the machine sleeps; RR latency went 0.2ms -> 55ms.
         let hint = job.thread.upgrade().and_then(|t| t.last_cpu());
-        let num_cpus = crate::arch::num_cpus() as usize;
-        let start = hint.unwrap_or(0) as usize;
-        for i in 0..num_cpus {
-            let cpu = ((start + i) % num_cpus) as uCpus;
+        let start = hint.unwrap_or(0);
+        let global = &*GLOBAL_READY_QUEUE_NORMAL;
+        if let Some(cpu) = idle::first_cpu(global.idle.mask(), start) {
             let scheduler = PERCPU_SCHEDULERS.get_for_cpu(cpu);
-            if scheduler.idle.load(Ordering::Acquire) {
-                scheduler.local_queue.lock(line!()).push_back(job);
-                scheduler.queue_length.fetch_add(1, Ordering::Relaxed);
-                scheduler.wake();
-                crate::xray::stats::kernel_stats().adjust_metric(
-                    if hint == Some(cpu) {
-                        crate::xray::stats::MetricType::PlacementHintIdle
-                    } else {
-                        crate::xray::stats::MetricType::PlacementOtherIdle
-                    },
-                    1,
-                );
-                return;
-            }
+            scheduler.local_queue.lock(line!()).push_back(job);
+            scheduler.queue_length.fetch_add(1, Ordering::Relaxed);
+            scheduler.wake();
+            crate::xray::stats::kernel_stats().adjust_metric(
+                if hint == Some(cpu) {
+                    crate::xray::stats::MetricType::PlacementHintIdle
+                } else {
+                    crate::xray::stats::MetricType::PlacementOtherIdle
+                },
+                1,
+            );
+            return;
         }
 
-        // We are here if the loop above didn't find an idle CPU, so we need
-        // to shorten the slice of a busy CPU so that it can take the woken job.
-        // The job stays available to all.
-        GLOBAL_READY_QUEUE_NORMAL.lock(line!()).push(job, woken);
-        GLOBAL_QUEUE_LENGTH.fetch_add(1, Ordering::Release);
+        // The job stays available to all. Check only CPUs that went idle
+        // between placement and publication.
+        global.jobs.lock(line!()).push(job, woken);
+        let mut idle = global.idle.post_global(&GLOBAL_QUEUE_LENGTH);
+        while let Some(cpu) = idle::first_cpu(idle, start) {
+            let scheduler = PERCPU_SCHEDULERS.get_for_cpu(cpu);
+            if !scheduler.wake.load(Ordering::SeqCst) {
+                scheduler.wake();
+                break;
+            }
+            idle &= !(1 << cpu);
+        }
+        // An idle CPU can take a local job first. Keep the short slice on
+        // the busy target even if we just woke an idle CPU.
         if woken {
-            let here = current_cpu() as usize;
+            let here = current_cpu();
             let target = if start == here {
-                (here + 1) % num_cpus
+                (here + 1) % crate::arch::num_cpus()
             } else {
                 start
             };
-            let scheduler = PERCPU_SCHEDULERS.get_for_cpu(target as uCpus);
+            let scheduler = PERCPU_SCHEDULERS.get_for_cpu(target);
             if scheduler.running_a_job.load(Ordering::Relaxed) && scheduler.serve_woken() {
                 scheduler.wake();
             }
@@ -1152,18 +1129,11 @@ pub fn irq_wake_fast_path_ok() -> bool {
         return false;
     }
 
-    let mut woken = false;
-    let mut wake_idle = |_cpu: uCpus, sched: &Scheduler| -> bool {
-        if sched.idle.load(Ordering::Acquire) {
-            sched.wake();
-            woken = true;
-            true
-        } else {
-            false
-        }
+    let Some(cpu) = idle::first_cpu(GLOBAL_READY_QUEUE_NORMAL.idle.mask(), 0) else {
+        return false;
     };
-    PERCPU_SCHEDULERS.for_each_cpu(&mut wake_idle);
-    woken
+    PERCPU_SCHEDULERS.get_for_cpu(cpu).wake();
+    true
 }
 
 // Wakes a CPU's scheduler so its next tick preempts whatever userspace

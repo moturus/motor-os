@@ -94,6 +94,25 @@ pub fn is_kernel_ip(vmem_addr: u64) -> bool {
     vmem_addr >= VMEM_KERNEL_CODE_START
 }
 
+// Only for the running stack, whose mapping stays live after we drop the lock.
+pub(crate) fn kernel_stack_top(rsp: u64) -> Option<u64> {
+    if !(VMEM_KSTACKS_START..VMEM_KSTACKS_END).contains(&rsp) {
+        // x64.kloader aligns AP stacks and the BSP stack top to 16 KiB.
+        // We can still be on one of these after memory_initialized().
+        return (rsp < KERNEL_PHYS_START && !cpu_initialized())
+            .then(|| align_up(rsp + 1, 16 * 1024));
+    }
+
+    let Some(stacks) = KERNEL_ADDRESS_SPACE.kernel_stacks.used_segments.try_lock() else {
+        // A panic may have interrupted a stack allocation. The current page
+        // is still safe to walk, and guards always start on page boundaries.
+        return Some(align_up(rsp + 1, PAGE_SIZE_SMALL));
+    };
+    let stack = stacks.find(rsp)?.segment();
+    let top = stack.end() - PAGE_SIZE_SMALL;
+    (stack.start + PAGE_SIZE_SMALL <= rsp && rsp < top).then_some(top)
+}
+
 pub fn is_user(vmem_addr: u64) -> bool {
     vmem_addr < VMEM_USER_END
         || (moto_sys::CUSTOM_USERSPACE_REGION_START..moto_sys::CUSTOM_USERSPACE_REGION_END)
@@ -103,11 +122,28 @@ pub fn is_user(vmem_addr: u64) -> bool {
 pub fn init() {
     KERNEL_ADDRESS_SPACE.set(KernelAddressSpace::new());
     // Userspace reads the live free-page count from the shared page.
-    super::phys::publish_free_pages(&get_kernel_static_page_mut().free_pages);
+    super::phys::publish_free_pages(&get_kernel_static_page().free_pages);
 }
 
-pub fn get_kernel_static_page_mut() -> &'static mut moto_sys::KernelStaticPage {
-    KERNEL_ADDRESS_SPACE.get_static_shared_page_mut()
+pub fn get_kernel_static_page() -> &'static moto_sys::KernelStaticPage {
+    KERNEL_ADDRESS_SPACE.get_static_shared_page()
+}
+
+fn new_boot_random_id() -> u64 {
+    assert!(
+        x86::cpuid::CpuId::new()
+            .get_feature_info()
+            .is_some_and(|info| info.has_rdrand()),
+        "boot identity requires RDRAND"
+    );
+    // Use the runtime's bounded hardware-reseed allowance; zero marks an older
+    // kernel without boot identity support and must never be published.
+    for _ in 0..10 {
+        if let Ok(id @ 1..) = moto_sys::rdrand() {
+            return id;
+        }
+    }
+    panic!("RDRAND did not provide a nonzero boot identity");
 }
 
 // The most pages one slab takes; a `Frame` slab with its refcounts takes 21.
@@ -469,12 +505,16 @@ impl VmemRegion {
         class: Option<AllocationClass>,
     ) -> Result<MemorySegment, AllocationFailure> {
         debug_assert!(!self.address_space.is_null());
-        debug_assert_ne!(num_pages, 0);
         if segments.is_closed() {
             return Err(moto_rt::E_BAD_HANDLE.into());
         }
+        let Some(size) = num_pages
+            .checked_mul(PAGE_SIZE_SMALL)
+            .filter(|&size| size > 0)
+        else {
+            return Err(moto_rt::E_INVALID_ARGUMENT.into());
+        };
         segments.ensure_free_node(class.unwrap_or_else(|| self.allocation_class()))?;
-        let size = num_pages << PAGE_SIZE_SMALL_LOG2;
         // Huge-eligible segments start on a 2 MiB boundary, whether or not
         // any candidate ends up huge.
         let align = if mapping_options.contains(MappingOptions::HUGE_ELIGIBLE) {
@@ -681,7 +721,12 @@ impl VmemRegion {
         if segments.is_closed() {
             return Err(moto_rt::E_BAD_HANDLE.into());
         }
-        let size = num_pages << PAGE_SIZE_SMALL_LOG2;
+        let Some(size) = num_pages
+            .checked_mul(PAGE_SIZE_SMALL)
+            .filter(|&size| size > 0)
+        else {
+            return Err(moto_rt::E_INVALID_ARGUMENT.into());
+        };
 
         let memory_segment = MemorySegment {
             start: vaddr_start,
@@ -824,10 +869,8 @@ pub struct KernelAddressSpace {
 }
 
 impl KernelAddressSpace {
-    // Unsafe to indicate the caller(s) must deal with memory barriers properly.
-    // Otherwise safe, if called after the bootup init.
-    fn get_static_shared_page_mut(&self) -> &'static mut moto_sys::KernelStaticPage {
-        unsafe { self.static_shared_page.get_mut() }
+    fn get_static_shared_page(&self) -> &'static moto_sys::KernelStaticPage {
+        unsafe { self.static_shared_page.get() }
     }
 
     fn new() -> &'static mut Self {
@@ -874,9 +917,16 @@ impl KernelAddressSpace {
                 super::phys::phys_allocate_frameless(PageType::SmallPage, AllocationClass::Kernel)
                     .unwrap();
             let virt_addr = phys_addr + PAGING_DIRECT_MAP_OFFSET;
-            result.static_shared_page =
-                UnsafeRef::from_ptr(virt_addr as usize as *const moto_sys::KernelStaticPage);
             super::zero_page(virt_addr, PageType::SmallPage);
+            // The page is still private. In particular the allocator has no
+            // reference to free_pages until virt::init publishes it.
+            let page = unsafe { &mut *(virt_addr as *mut moto_sys::KernelStaticPage) };
+            page.num_cpus = crate::arch::num_cpus() as u32;
+            page.boot_random_id = new_boot_random_id();
+            page.tsc_scale = crate::arch::time::tsc_scale();
+            page.tsc_in_sec = crate::arch::time::tsc_in_sec();
+            page.system_start_time_tsc = crate::arch::time::system_start_time().as_u64();
+            result.static_shared_page = UnsafeRef::from(page);
 
             result.base.mem_stats.add(1);
             result.base.mem_stats.add_resident(1);
@@ -1011,10 +1061,21 @@ pub(super) fn allocation_role_self_test(
     );
     let user_stack = space.alloc_user_stack(4).unwrap();
     let kernel_stack = space.alloc_kernel_stack(4).unwrap();
+    let stacks = &KERNEL_ADDRESS_SPACE.kernel_stacks.used_segments;
+    let bottom = kernel_stack.start + PAGE_SIZE_SMALL;
+    let top = kernel_stack.end() - PAGE_SIZE_SMALL;
+    assert_eq!(kernel_stack_top(bottom - 8), None);
+    assert_eq!(kernel_stack_top(bottom), Some(top));
+    assert_eq!(kernel_stack_top(top), None);
+    {
+        // Simulate a panic with the stack map locked. A failed try_lock
+        // must leave the original guard in control.
+        let _guard = stacks.lock(line!());
+        assert_eq!(kernel_stack_top(bottom), Some(bottom + PAGE_SIZE_SMALL));
+        assert!(stacks.try_lock().is_none());
+    }
     assert_eq!(
-        KERNEL_ADDRESS_SPACE
-            .kernel_stacks
-            .used_segments
+        stacks
             .lock(line!())
             .find(kernel_stack.start)
             .unwrap()
@@ -1235,8 +1296,6 @@ impl UserAddressSpaceBase {
         num_pages: u64,
         mapping_options: Option<MappingOptions>,
     ) -> Result<MemorySegment, AllocationFailure> {
-        debug_assert_ne!(num_pages, 0);
-
         if let Some(m_o) = mapping_options {
             return self.normal_memory.allocate_pages(num_pages, m_o);
         };
@@ -1282,23 +1341,23 @@ impl UserAddressSpaceBase {
         vaddr_start: u64,
         num_pages: u64,
         mapping_options: MappingOptions,
-    ) -> Result<MemorySegment, AllocationFailure> {
+    ) -> Result<(), AllocationFailure> {
         // File faults and fills are served only in the normal region.
-        if mapping_options.contains(MappingOptions::FILE_PAGED) {
-            return self
-                .normal_memory
-                .allocate_user_fixed(vaddr_start, num_pages, mapping_options);
-        }
-        match vaddr_start {
-            0..=VMEM_USER_END => {
-                self.normal_memory
-                    .allocate_user_fixed(vaddr_start, num_pages, mapping_options)
-            }
-            moto_sys::CUSTOM_USERSPACE_REGION_START..=moto_sys::CUSTOM_USERSPACE_REGION_END => self
-                .custom_memory
-                .allocate_user_fixed(vaddr_start, num_pages, mapping_options),
-            _ => Err(moto_rt::E_INVALID_ARGUMENT.into()),
-        }
+        let region = if mapping_options.contains(MappingOptions::FILE_PAGED) {
+            &self.normal_memory
+        } else {
+            self.region_for(vaddr_start)
+                .ok_or(moto_rt::E_INVALID_ARGUMENT)?
+        };
+        region
+            .allocate_user_fixed(vaddr_start, num_pages, mapping_options)
+            .map(|_| ())
+    }
+
+    pub(super) fn free_user(&self, addr: u64) -> Result<u64, moto_sys::ErrorCode> {
+        self.region_for(addr)
+            .ok_or(moto_rt::E_INVALID_ARGUMENT)?
+            .free(addr)
     }
 
     pub(super) fn pin_user_page(
@@ -1306,13 +1365,9 @@ impl UserAddressSpaceBase {
         addr: u64,
         access: MappingOptions,
     ) -> Result<(SlabArc<Frame>, u64), super::user_copy::UserCopyError> {
-        match addr {
-            0..=VMEM_USER_END => self.normal_memory.pin_user_page(addr, access),
-            moto_sys::CUSTOM_USERSPACE_REGION_START..=moto_sys::CUSTOM_USERSPACE_REGION_END => {
-                self.custom_memory.pin_user_page(addr, access)
-            }
-            _ => Err(moto_rt::E_INVALID_ARGUMENT.into()),
-        }
+        self.region_for(addr)
+            .ok_or(moto_rt::E_INVALID_ARGUMENT)?
+            .pin_user_page(addr, access)
     }
 
     pub(super) fn mmio_map(

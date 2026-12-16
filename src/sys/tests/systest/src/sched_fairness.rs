@@ -38,6 +38,7 @@ pub fn run_all_tests() {
         println!("sched_fairness::run_all_tests: SKIPPED (one cpu)");
         return;
     }
+    test_idle_wakeups(num_cpus);
     // CPU 0 is reserved for the I/O manager's affinity.
     let cpu = num_cpus - 1;
     let yields_before =
@@ -211,4 +212,75 @@ fn test_wakes_on_busy_cpus() {
         "{BUSY_EXCHANGES} exchanges between two threads on busy CPUs took {elapsed:?}"
     );
     println!("test_wakes_on_busy_cpus PASS: {BUSY_EXCHANGES} exchanges in {elapsed:?}");
+}
+
+/// Exercise real unpinned wakes on both sides of the halt-poll deadline.
+fn test_idle_wakeups(num_cpus: u32) {
+    const ROUNDS: u32 = 64;
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    let peers = (num_cpus - 1) as usize;
+    let (register, registrations) = std::sync::mpsc::channel();
+    let step = AtomicU32::new(0);
+    let awake = AtomicU32::new(0);
+    let finished = std::sync::Barrier::new(peers + 1);
+
+    std::thread::scope(|scope| {
+        for _ in 0..peers {
+            scope.spawn(|| {
+                let tid = moto_sys::UserThreadControlBlock::this_thread_tid();
+                register.send((tid, moto_sys::current_thread())).unwrap();
+                for round in 1..=ROUNDS {
+                    while step.load(Ordering::Acquire) < round {
+                        SysCpu::wait(&mut [], SysHandle::NONE, SysHandle::NONE, None).unwrap();
+                    }
+                    awake.fetch_add(1, Ordering::Release);
+                }
+                // A spurious wake must not let this handle expire during the final batch.
+                finished.wait();
+            });
+        }
+        let targets: Vec<_> = (0..peers)
+            .map(|_| {
+                registrations
+                    .recv_timeout(TIMEOUT)
+                    .expect("peer did not start")
+            })
+            .collect();
+
+        let started = Instant::now();
+        for round in 1..=ROUNDS {
+            let deadline = Instant::now() + TIMEOUT;
+            for &(tid, _) in &targets {
+                while !crate::parked_in_wait(tid) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "peer {tid} never parked in round {round}"
+                    );
+                    core::hint::spin_loop();
+                }
+            }
+            awake.store(0, Ordering::Release);
+            let pause = Duration::from_micros(u64::from((round % 22) + 1) * 10);
+            let until = Instant::now() + pause;
+            while Instant::now() < until {
+                core::hint::spin_loop();
+            }
+            step.store(round, Ordering::Release);
+            for &(_, handle) in &targets {
+                SysCpu::wake(handle).unwrap();
+            }
+            while awake.load(Ordering::Acquire) < peers as u32 {
+                assert!(
+                    Instant::now() < deadline,
+                    "idle wakeup stalled at round {round}"
+                );
+                core::hint::spin_loop();
+            }
+        }
+        finished.wait();
+        println!(
+            "test_idle_wakeups PASS: {ROUNDS} rounds across {peers} peers in {:?}",
+            started.elapsed()
+        );
+    });
 }

@@ -25,7 +25,7 @@ impl<T> core::ops::Deref for StaticRef<T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        self.inst()
+        self.get().expect("uninitialized StaticRef")
     }
 }
 
@@ -53,13 +53,6 @@ impl<T> StaticRef<T> {
     //     self.ptr.store(new_ptr, Ordering::Release);
     // }
 
-    fn inst(&self) -> &T {
-        let ptr = self.ptr.load(Ordering::Acquire);
-        assert_ne!(ptr, 0);
-        let ptr = ptr as *const T;
-        unsafe { &*ptr }
-    }
-
     pub fn spin_until_set(&self) {
         while self.ptr.load(Ordering::Acquire) == 0 {
             crate::arch::nop();
@@ -71,14 +64,10 @@ impl<T> StaticRef<T> {
     }
 
     pub fn get(&self) -> Option<&T> {
-        let ptr = self.ptr.load(Ordering::Relaxed);
-        if ptr == 0 {
-            None
-        } else {
-            let ptr = ptr as *const T;
-            let ptr = unsafe { &*ptr };
-            Some(ptr)
-        }
+        // Pair with set() even when the first access is an optional lookup.
+        let ptr = self.ptr.load(Ordering::Acquire) as *const T;
+        // set() only publishes shared references with a static lifetime.
+        unsafe { ptr.as_ref() }
     }
 
     /*

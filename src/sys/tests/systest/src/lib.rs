@@ -14,6 +14,7 @@ mod alloc_bench;
 mod block_mounts;
 mod boot_identity;
 mod boot_options;
+mod clock;
 mod closerace;
 mod command_output;
 mod ctrl_c;
@@ -1849,6 +1850,10 @@ pub fn run() {
         kernel_log::boot_latency();
         return;
     }
+    if args.len() == 2 && args[1] == "test-clock" {
+        clock::test_conversions();
+        return;
+    }
     if cold_spawn::is_child(&args) {
         cold_spawn::run_child(&args);
     }
@@ -2459,6 +2464,7 @@ pub fn run() {
     let boot_random_id = boot_identity::run_tests();
     // Before any test that leaves children: it expects exactly its own two.
     stats::test_process_info();
+    let clock_version = clock::test_conversions();
 
     assert!(!args.is_empty());
     assert_eq!(
@@ -2616,6 +2622,7 @@ pub fn run() {
         boot_random_id,
         "boot identity changed during the system tests"
     );
+    clock::test_refresh(clock_version);
     println!("systest: ALL PASS");
 
     std::thread::sleep(Duration::new(0, 10_000_000));

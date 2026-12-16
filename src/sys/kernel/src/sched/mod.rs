@@ -1,3 +1,4 @@
+mod idle;
 mod scheduler;
 mod timers;
 

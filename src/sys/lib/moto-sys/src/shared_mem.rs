@@ -1,4 +1,4 @@
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{fence, AtomicU64, Ordering};
 
 /// Exclusive end of the normal userspace region, including file-paged mappings.
 pub const USERSPACE_REGION_END: u64 = 1_u64 << 45;
@@ -15,19 +15,20 @@ pub const CUSTOM_USERSPACE_REGION_END: u64 = CUSTOM_USERSPACE_REGION_START + (1_
 #[doc(hidden)]
 #[repr(C)]
 pub struct KernelStaticPage {
-    pub version: u64,
+    pub version: AtomicU64,
 
-    // Fields for tsc time conversion from KVM struct pvclock_vcpu_time_info.
-    // See https://www.kernel.org/doc/Documentation/virt/kvm/msr.rst
-    pub tsc_shift: i8,
-    pub tsc_mul: u32,
+    // Motor OS assumes a fixed guest TSC rate for the lifetime of the VM.
+    // Deadlines are raw ticks and moto-rt caches the ticks per second.
+    pub tsc_scale: crate::TscScale,
     pub tsc_in_sec: u64,
-    pub tsc_ts: u64,
-    pub system_time: u64,
+
+    // The kernel refreshes the wall-clock anchor under `version`.
+    pub tsc_ts: AtomicU64,
+    pub system_time: AtomicU64,
 
     // Wallclock base from struct pvclock_wall_clock.
     // See https://www.kernel.org/doc/Documentation/virt/kvm/msr.rst
-    pub base_nsec: u64, // Add this to system_time.
+    pub base_nsec: AtomicU64, // Add this to system_time.
 
     // The kernel's view of system start time.
     pub system_start_time_tsc: u64,
@@ -48,6 +49,24 @@ pub struct KernelStaticPage {
 impl KernelStaticPage {
     pub const PAGE_SIZE: u64 = 4096;
     pub const VADDR: u64 = 0x3F7FFFE00000; // See STATIC_SHARED_PAGE_USER_VADDR in virt.rs in the kernel.
+
+    /// Read one wall-clock generation. The closure may run again if
+    /// publication overlapped its relaxed field loads.
+    #[inline]
+    pub fn read_clock<T>(&self, read: impl Fn(&Self) -> T) -> T {
+        loop {
+            let version = self.version.load(Ordering::Acquire);
+            if version == 0 || version & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let result = read(self);
+            fence(Ordering::Acquire);
+            if self.version.load(Ordering::Relaxed) == version {
+                return result;
+            }
+        }
+    }
 
     #[cfg(feature = "userspace")]
     pub fn get() -> &'static Self {

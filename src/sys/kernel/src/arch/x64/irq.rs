@@ -9,10 +9,7 @@ use core::arch::asm;
 use core::arch::naked_asm;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
-// Note: we use super::serial::write_serial_!() below instead of raw_log!()
-// because raw_log!() grabs a mutex which is not allowed in IRQ context.
-//
-// We also don't use panic!(), because it uses raw_log!().
+// Use direct serial writes in IRQ context. raw_log!() takes a lock.
 
 use super::syscall::kill_current_thread;
 
@@ -108,6 +105,7 @@ macro_rules! push_irq_registers {
         push r14
         push r15
 
+        xor ebp, ebp
         cld
         test dword ptr [rsp + 144], 0x40000
         jz 8f
@@ -375,6 +373,10 @@ pub fn init() {
     }
     idt.load();
 
+    // Exercise IRQ accounting before stats::init() on each CPU.
+    #[cfg(debug_assertions)]
+    test_breakpoint();
+
     use x86::apic::ApicControl;
     let x2apic = X2APIC.set_per_cpu(Box::leak(Box::new(x86::apic::x2apic::X2APIC::new())));
     x2apic.attach();
@@ -388,6 +390,12 @@ pub fn init() {
         }
     }
     // crate::raw_log!("amd64::irq::init() for cpu {} done", cpu);
+}
+
+// A kernel breakpoint returns through the normal IRQ path without a scheduler.
+#[cfg(debug_assertions)]
+pub(crate) fn test_breakpoint() {
+    unsafe { asm!("int3") };
 }
 
 pub fn x2apic() -> &'static mut x86::apic::x2apic::X2APIC {
@@ -543,7 +551,8 @@ pub extern "C" fn irq_handler_inner(rsp: u64, irq_num: u64) {
     #[cfg(debug_assertions)]
     super::validate_kernel_gs();
 
-    crate::xray::stats::kernel_stats().adjust_metric(MetricType::IrqFired, 1);
+    let count = crate::xray::stats::irq_counter();
+    count(MetricType::IrqFired);
     if uspace {
         crate::xray::tracing::trace_irq(irq_num, irq_stack.rip, 1);
     } else {
@@ -577,11 +586,10 @@ pub extern "C" fn irq_handler_inner(rsp: u64, irq_num: u64) {
                 if crate::sched::irq_wake_fast_path_ok() {
                     // An idle CPU was woken to process the wake queue; return
                     // straight to the interrupted thread.
-                    crate::xray::stats::kernel_stats()
-                        .adjust_metric(MetricType::IrqFastReturnWake, 1);
+                    count(MetricType::IrqFastReturnWake);
                 } else {
                     crate::sched::local_wake();
-                    crate::xray::stats::kernel_stats().adjust_metric(MetricType::IrqPreemptWake, 1);
+                    count(MetricType::IrqPreemptWake);
                     ThreadControlBlock::preempt_current_thread_irq(irq_stack); // noreturn, EOIs.
                 }
             } else {
@@ -594,19 +602,17 @@ pub extern "C" fn irq_handler_inner(rsp: u64, irq_num: u64) {
             // Only the first 8 custom vectors have dedicated metrics;
             // IrqFired above counts them all.
             if custom_idx < 8 {
-                crate::xray::stats::kernel_stats()
-                    .adjust_metric(MetricType::from_custom_irq(custom_idx), 1);
+                count(MetricType::from_custom_irq(custom_idx));
             }
             crate::sched::queue_custom_irq_wake(irq_num as u8);
             if uspace {
                 if crate::sched::irq_wake_fast_path_ok() {
                     // An idle CPU was woken to process the wake queue; return
                     // straight to the interrupted thread.
-                    crate::xray::stats::kernel_stats()
-                        .adjust_metric(MetricType::IrqFastReturnWake, 1);
+                    count(MetricType::IrqFastReturnWake);
                 } else {
                     crate::sched::local_wake();
-                    crate::xray::stats::kernel_stats().adjust_metric(MetricType::IrqPreemptWake, 1);
+                    count(MetricType::IrqPreemptWake);
                     ThreadControlBlock::preempt_current_thread_irq(irq_stack); // noreturn, EOIs.
                 }
             } else {
@@ -615,20 +621,18 @@ pub extern "C" fn irq_handler_inner(rsp: u64, irq_num: u64) {
             eoi();
         }
         IRQ_APIC_TIMER => {
-            crate::xray::stats::kernel_stats().adjust_metric(MetricType::IrqTimerFired, 1);
+            count(MetricType::IrqTimerFired);
             // Timer.
             if uspace {
                 if crate::sched::timer_irq_fast_path_ok() {
                     // Nothing else to run on this CPU: re-arm the tick and
                     // return straight to the interrupted thread.
                     crate::sched::rearm_tick_from_irq();
-                    crate::xray::stats::kernel_stats()
-                        .adjust_metric(MetricType::IrqFastReturnTimer, 1);
+                    count(MetricType::IrqFastReturnTimer);
                     eoi();
                 } else {
                     crate::sched::local_wake();
-                    crate::xray::stats::kernel_stats()
-                        .adjust_metric(MetricType::IrqPreemptTimer, 1);
+                    count(MetricType::IrqPreemptTimer);
                     // The preempted thread ends up in
                     // super::syscall::thread_off_cpu_reason(), which then
                     // calls on_timer_irq() to re-arm the tick.
@@ -641,13 +645,13 @@ pub extern "C" fn irq_handler_inner(rsp: u64, irq_num: u64) {
             }
         }
         IRQ_WAKEUP => {
-            crate::xray::stats::kernel_stats().adjust_metric(MetricType::IrqWakeupFired, 1);
+            count(MetricType::IrqWakeupFired);
             crate::sched::on_wake_ipi();
             crate::xray::tracing::trace_irq(irq_num, irq_stack.rip, 2);
             eoi();
         }
         IRQ_TLB_SHOOTDOWN => {
-            crate::xray::stats::kernel_stats().adjust_metric(MetricType::IrqTlbShootdownFired, 1);
+            count(MetricType::IrqTlbShootdownFired);
             // Must be called before shoot_from_irq(), otherwise
             // we will have a deadlock.
             super::tlb::shoot_from_irq();
@@ -729,8 +733,9 @@ pub extern "C" fn page_fault_handler_inner(rsp: u64) {
     let uspace_alternative = irq_stack.cs & 0x3 == 3;
     super::slow_swapgs(uspace_alternative);
 
-    crate::xray::stats::kernel_stats().adjust_metric(MetricType::IrqPfFired, 1);
-    crate::xray::stats::kernel_stats().adjust_metric(MetricType::IrqFired, 1);
+    let count = crate::xray::stats::irq_counter();
+    count(MetricType::IrqPfFired);
+    count(MetricType::IrqFired);
 
     use x86_64::registers::control::Cr2;
     let rip = irq_stack.rip;
@@ -793,6 +798,59 @@ unsafe extern "C" fn page_fault_handler_asm() {
         ",
         pop_irq_registers!(),
         "iretq",
+    );
+}
+
+#[cfg(debug_assertions)]
+#[unsafe(naked)]
+unsafe extern "C" fn probe_pf_handler_asm() {
+    naked_asm!("mov rdx, cr2", "pop rax", "add qword ptr [rsp], 3", "iretq",);
+}
+
+/// Verifies on the calling CPU that reading `vaddr` raises a non-present `#PF`
+/// rather than hitting a stale TLB translation.
+#[cfg(debug_assertions)]
+pub fn assert_unmapped_faults(vaddr: u64) {
+    let probe_addr = vaddr & !0x7;
+    assert!((crate::mm::PAGE_SIZE_SMALL..crate::mm::KERNEL_PHYS_START).contains(&probe_addr));
+
+    // Local non-`nomem` cli/sti act as compiler memory barriers around the IDT swap
+    // (third_party/x86_64 0.14.9 marks interrupts::disable/enable `nomem`).
+    let rflags = super::read_rflags();
+    unsafe { core::arch::asm!("cli", options(nostack)) };
+
+    let idt = IDT.get_per_cpu();
+    let saved = idt.page_fault;
+    unsafe {
+        idt.page_fault
+            .set_handler_addr(x86_64::VirtAddr::new(
+                probe_pf_handler_asm as *const () as usize as u64,
+            ))
+            .set_stack_index(super::gdt::PAGE_FAULT_IST_INDEX);
+    }
+
+    let mut faulted_cr2 = 0_u64;
+    let mut error_code = u64::MAX;
+    unsafe {
+        core::arch::asm!(
+            // 3-byte `mov rcx, qword ptr [rcx]`; probe_pf_handler_asm skips 3 bytes.
+            ".byte 0x48, 0x8b, 0x09",
+            inout("rcx") probe_addr => _,
+            inout("rax") error_code,
+            inout("rdx") faulted_cr2,
+        );
+    }
+
+    idt.page_fault = saved;
+    if (rflags & (1 << 9)) != 0 {
+        unsafe { core::arch::asm!("sti", options(nostack)) };
+    }
+
+    assert_eq!(
+        (faulted_cr2, error_code),
+        (probe_addr, 0),
+        "stale TLB entry at {probe_addr:#x} on cpu {}",
+        super::current_cpu()
     );
 }
 

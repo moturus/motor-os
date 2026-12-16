@@ -4,6 +4,14 @@ use super::*;
 pub(crate) fn run() {
     assert_eq!(system_stats_ref().kernel_pid(), PID_SYSTEM);
     assert_eq!(kernel_stats_ref().kernel_pid(), PID_KERNEL);
+
+    // The same breakpoint used at IDT setup must now be counted on this CPU.
+    let cpu = kernel_stats_ref().get_percpu_stats_entry(current_cpu());
+    let fired = &cpu.metrics[MetricType::IrqFired as usize];
+    let before = fired.load(Ordering::Relaxed);
+    crate::arch::irq::test_breakpoint();
+    assert!(fired.load(Ordering::Relaxed) > before);
+
     let mut children = Children::default();
     for expected in PID_KERNEL + 1..10 {
         let (kernel_pid, user_pid) = allocate_pids_locked(&mut children).unwrap();
@@ -96,20 +104,24 @@ pub(crate) fn run() {
         (PID_SYSTEM, ProcessId::from_u64(PID_SYSTEM)),
         "chain-root".to_owned(),
         false,
-        mem_u.clone(),
-        mem_k.clone(),
+        (mem_u.clone(), mem_k.clone()),
         Weak::new(),
+        PerCpuStats::new(),
     );
     let mut tail = root.clone();
     for i in 0..4096_u64 {
+        // These nodes only exercise unlinking. Full counters would consume
+        // 176 MiB at 64 CPUs and fragment the boot tests' low-memory pool.
         tail = KProcessStats::new_impl(
             Some(tail),
             (10_000 + i, ProcessId::from_u64(PID_KERNEL)),
             String::new(),
             true,
-            mem_u.clone(),
-            mem_k.clone(),
+            (mem_u.clone(), mem_k.clone()),
             Weak::new(),
+            PerCpuStats {
+                data: alloc::vec::Vec::new(),
+            },
         );
     }
     drop(tail);

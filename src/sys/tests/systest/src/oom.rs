@@ -859,6 +859,11 @@ pub fn abort_test() -> ! {
     assert_eq!(metrics.read(metrics.runs, PID_SYSTEM), 0);
     assert_eq!(metrics.read(metrics.kills, PID_SYSTEM), 0);
     println!("oom-abort: READY pid={}", moto_sys::current_pid());
+    // Wait until the host observes READY on serial so sys-tty output cannot
+    // interleave on COM1 with the kernel's raw_log! OOM report.
+    let mut release = [0];
+    std::io::Read::read_exact(&mut std::io::stdin(), &mut release).unwrap();
+    assert!(matches!(release[0], b'\r' | b'\n'));
     pressure.drain_to(256);
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {

@@ -36,14 +36,13 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 
     static PANIC: AtomicBool = AtomicBool::new(false);
 
-    let cpu = crate::arch::apic_cpu_id_32();
-    crate::raw_log!("KERNEL PANIC (cpu: {}): {}", cpu, info);
-
     if PANIC.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        // Logging detailed concurrent panic backtraces do not help.
+        // Only the first CPU writes the panic report.
         loop {}
     }
 
+    let cpu = crate::arch::apic_cpu_id_32();
+    crate::write_serial!("KERNEL PANIC (cpu: {}): {}\n", cpu, info);
     crate::arch::log_backtrace("panic");
 
     crate::arch::kernel_exit()

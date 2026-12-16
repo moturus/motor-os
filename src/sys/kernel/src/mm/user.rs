@@ -311,9 +311,14 @@ impl UserAddressSpace {
         num_pages: u64,
         mapping_options: super::MappingOptions,
     ) -> Result<(), AllocationFailure> {
+        let bytes = num_pages
+            .checked_mul(PAGE_SIZE_SMALL)
+            .filter(|&bytes| bytes > 0)
+            .ok_or(moto_rt::E_INVALID_ARGUMENT)?;
+        self.stats_user_add(bytes)?;
         self.inner
-            .vmem_allocate_user_fixed(vaddr, num_pages, mapping_options)?;
-        Ok(())
+            .vmem_allocate_user_fixed(vaddr, num_pages, mapping_options)
+            .inspect_err(|_| self.stats_user_sub(bytes))
     }
 
     pub(crate) fn map_shared(
@@ -608,17 +613,9 @@ impl UserAddressSpace {
 
     pub fn unmap(&self, addr: u64) -> Result<(), moto_sys::ErrorCode> {
         crate::uspace::pager::unmap(self, addr, || {
-            self.inner.normal_memory.free(addr).map_or_else(
-                |_| {
-                    self.inner.custom_memory.free(addr).map(|sz| {
-                        self.stats_user_sub(sz);
-                    })
-                },
-                |sz| {
-                    self.stats_user_sub(sz);
-                    Ok(())
-                },
-            )
+            let sz = self.inner.free_user(addr)?;
+            self.stats_user_sub(sz);
+            Ok(())
         })
     }
 
@@ -660,11 +657,7 @@ impl UserAddressSpace {
         if executable {
             options |= MappingOptions::EXECUTABLE;
         }
-        self.stats_user_add(num_pages << PAGE_SIZE_SMALL_LOG2)?;
-        self.inner
-            .vmem_allocate_user_fixed(start, num_pages, options)
-            .map(|_| ())
-            .inspect_err(|_| self.stats_user_sub(num_pages << PAGE_SIZE_SMALL_LOG2))
+        self.allocate_user_fixed(start, num_pages, options)
     }
 
     /// Copies each source page into a fresh frame and installs the copies
@@ -832,17 +825,13 @@ impl UserAddressSpace {
             if rbp == 0 {
                 break;
             }
-            let mut val_u64: u64 = 0;
-            let buf: &mut [u8] =
-                unsafe { core::slice::from_raw_parts_mut(&mut val_u64 as *mut _ as *mut u8, 8) };
-            if self.read_from_user_into(rbp + 8, buf).is_err() {
+            // The user copy checks the full range, including overflow and page splits.
+            let mut frame = [0u8; 16];
+            if self.read_from_user_into(rbp, &mut frame).is_err() {
                 break;
             }
-            backtrace.push(val_u64);
-            if self.read_from_user_into(rbp, buf).is_err() {
-                break;
-            }
-            rbp = val_u64;
+            rbp = u64::from_ne_bytes(frame[..8].try_into().unwrap());
+            backtrace.push(u64::from_ne_bytes(frame[8..].try_into().unwrap()));
         }
 
         backtrace
@@ -1358,6 +1347,14 @@ pub fn guarded_heap_self_test() {
     );
     assert!(space.copy_to_user(b"x", lower).is_err());
     assert!(space.read_from_user(upper, 1).is_err());
+    // A split frame needs both words, even if the return address is readable.
+    let rbp = upper - PAGE_SIZE_SMALL - 8;
+    space.copy_to_user(&0u64.to_ne_bytes(), rbp).unwrap();
+    space.copy_to_user(&42u64.to_ne_bytes(), rbp + 8).unwrap();
+    assert_eq!(space.get_backtrace(1, rbp), [1, 42]);
+    for partial in [lower + PAGE_SIZE_SMALL - 8, upper - 8, u64::MAX - 7] {
+        assert_eq!(space.get_backtrace(1, partial), [1]);
+    }
     assert_eq!(descriptors(), descriptors_before + PAGES + 2);
 
     // Lazy: nothing until touched; the guards refuse and never get a
@@ -1503,6 +1500,51 @@ pub fn shared_alloc_cleanup_self_test() {
     other.unmap(untouched.start).unwrap();
     assert_eq!(usage(&space), space_before);
 
+    let invalid = Err(moto_rt::E_INVALID_ARGUMENT.into());
+    for bad_pages in [0, 1_u64 << 52, (1_u64 << 52) + 1, u64::MAX] {
+        assert_eq!(
+            space.allocate_user_fixed(moto_sys::CUSTOM_USERSPACE_REGION_START, bad_pages, options),
+            invalid
+        );
+    }
+    let expected_one_page = (
+        space_before.0 + PAGE_SIZE_SMALL,
+        space_before.1 + PAGE_SIZE_SMALL,
+        space_before.2 + PAGE_SIZE_SMALL,
+        space_before.3 + 1,
+    );
+    for region_end in [
+        moto_sys::USERSPACE_REGION_END,
+        moto_sys::CUSTOM_USERSPACE_REGION_END,
+    ] {
+        assert_eq!(space.allocate_user_fixed(region_end, 1, options), invalid);
+        assert!(space
+            .pin_user_page(region_end, MappingOptions::READABLE)
+            .is_err());
+        assert_eq!(usage(&space), space_before);
+
+        let last_page = region_end - PAGE_SIZE_SMALL;
+        assert_eq!(space.allocate_user_fixed(last_page, 2, options), invalid);
+        space.allocate_user_fixed(last_page, 1, options).unwrap();
+        assert_eq!(usage(&space), expected_one_page);
+        // Overlapping fixed allocation rolls back its tentative charge.
+        assert_eq!(space.allocate_user_fixed(last_page, 1, options), invalid);
+        assert_eq!(usage(&space), expected_one_page);
+        assert!(space
+            .pin_user_page(last_page, MappingOptions::READABLE)
+            .is_ok());
+        space.unmap(last_page).unwrap();
+        assert_eq!(usage(&space), space_before);
+    }
+
+    let prev_max = space.max_memory.swap(space_before.0, Ordering::Relaxed);
+    assert_eq!(
+        space.allocate_user_fixed(moto_sys::CUSTOM_USERSPACE_REGION_START, 1, options),
+        Err(moto_rt::E_OUT_OF_MEMORY.into())
+    );
+    space.max_memory.store(prev_max, Ordering::Relaxed);
+    assert_eq!(usage(&space), space_before);
+
     for start in held {
         peer.unmap(start).unwrap();
     }
@@ -1525,6 +1567,9 @@ pub fn exit_release_self_test() {
 
     let heap = space.alloc_user_heap(PAGES).unwrap();
     space.copy_to_user(b"shared", heap.start).unwrap();
+    space
+        .allocate_user_fixed(moto_sys::CUSTOM_USERSPACE_REGION_START, PAGES, options)
+        .unwrap();
     let lazy = space.alloc_user_lazy(PAGES).unwrap();
     space.fix_pagefault(lazy.start, 6).unwrap();
     let user_stack = space.alloc_user_stack(16).unwrap();
@@ -1548,6 +1593,10 @@ pub fn exit_release_self_test() {
     assert_eq!(space.alloc_user_unmapped(PAGES).map(|_| ()), refused);
     assert_eq!(
         space.allocate_user_fixed(heap.start, PAGES, options),
+        refused
+    );
+    assert_eq!(
+        space.allocate_user_fixed(moto_sys::CUSTOM_USERSPACE_REGION_START, PAGES, options),
         refused
     );
     assert_eq!(
@@ -1787,6 +1836,12 @@ pub fn exhaustion_self_test() {
         space
             .alloc_user_heap(1)
             .map(|_| ())
+            .map_err(moto_sys::ErrorCode::from),
+        Err(oom)
+    );
+    assert_eq!(
+        space
+            .allocate_user_fixed(moto_sys::CUSTOM_USERSPACE_REGION_START, 1, options)
             .map_err(moto_sys::ErrorCode::from),
         Err(oom)
     );

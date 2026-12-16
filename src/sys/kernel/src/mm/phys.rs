@@ -123,7 +123,7 @@ pub(crate) fn oom_runs() -> u64 {
 #[cfg(debug_assertions)]
 fn assert_published_free_pages() {
     assert_eq!(
-        super::virt::get_kernel_static_page_mut()
+        super::virt::get_kernel_static_page()
             .free_pages
             .load(core::sync::atomic::Ordering::Relaxed),
         available_small_pages()
