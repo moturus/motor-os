@@ -2908,7 +2908,7 @@ pub(crate) fn exit_wait_cleanup_self_test() {
         crate::xray::stats::kernel_stats(),
         space,
         mm::PAGE_SIZE_SMALL,
-        0,
+        moto_sys::caps::CAP_IO_MANAGER,
         false,
         String::from("wait-cleanup-self-test"),
     )
@@ -2922,10 +2922,11 @@ pub(crate) fn exit_wait_cleanup_self_test() {
 
     // SAFETY: This test exclusively owns the never-scheduled thread.
     unsafe { utcb::test_thread(&thread) };
+    *thread.status.lock(line!()) = ThreadStatus::Live(LiveThreadStatus::Syscall(0, 0));
+    super::sys_obj::self_test(&thread, proc_obj.clone());
 
     // Simulate a thread in `sys_wait` that registered objects and armed a
     // far-future timer, then was killed before `on_thread_paused` parked it.
-    *thread.status.lock(line!()) = ThreadStatus::Live(LiveThreadStatus::Syscall(0, 0));
     wait_target.add_waiting_thread(&thread, wait_handle);
     thread.add_wait_objects(core::iter::once(WaitObject::new(wait_target.clone())));
     let deadline = Instant::from_u64(u64::MAX - 1);

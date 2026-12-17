@@ -209,7 +209,7 @@ pub(super) fn create(
 
 pub(super) fn get(
     retry: &Retry,
-    requestor: Arc<Process>,
+    requestor: &Arc<Process>,
     url: String,
     requestor_addr: u64,
     page_type: PageType,
@@ -283,7 +283,7 @@ pub(super) fn get(
     let sharee = SysObject::new_owned(
         listener.url.clone(),
         listener.clone(),
-        Arc::downgrade(&requestor),
+        Arc::downgrade(requestor),
     );
     *listener.sharee.lock(line!()) = Arc::downgrade(&sharee);
 
@@ -310,27 +310,21 @@ fn requeue(listener: Arc<Shared>) {
 
 /// Attempts to wake the peer.
 pub(super) fn try_wake(
-    maybe_shared: &Arc<SysObject>,
+    maybe_shared: &SysObject,
     wakee_thread: SysHandle,
     this_cpu: bool,
 ) -> Result<(), ()> {
-    if let Some(shared) = super::sysobject::object_from_sysobject::<Shared>(maybe_shared) {
-        shared.wake_other(maybe_shared.id(), wakee_thread, this_cpu)
-    } else {
-        Err(())
-    }
+    let shared = maybe_shared.owner().downcast_ref::<Shared>().ok_or(())?;
+    shared.wake_other(maybe_shared.id(), wakee_thread, this_cpu)
 }
 
 /// W7: try_wake(wakee_thread = NONE, this_cpu = true), claiming the woken
 /// thread for a direct switch when possible.
 pub(super) fn try_wake_for_switch(
-    maybe_shared: &Arc<SysObject>,
+    maybe_shared: &SysObject,
 ) -> Result<Option<Arc<super::process::Thread>>, ()> {
-    if let Some(shared) = super::sysobject::object_from_sysobject::<Shared>(maybe_shared) {
-        shared.wake_other_for_switch(maybe_shared.id())
-    } else {
-        Err(())
-    }
+    let shared = maybe_shared.owner().downcast_ref::<Shared>().ok_or(())?;
+    shared.wake_other_for_switch(maybe_shared.id())
 }
 
 pub(super) fn has_peer(maybe_shared: &Arc<SysObject>) -> Result<bool, moto_rt::ErrorCode> {

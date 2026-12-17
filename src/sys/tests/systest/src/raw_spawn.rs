@@ -105,14 +105,35 @@ fn test_kill_unstarted_child() {
     println!("raw_spawn::test_kill_unstarted_child PASS");
 }
 
+/// With no kill or second wake, only GET can start the child and let it
+/// fault on the unmapped entry point.
+fn test_get_wakes_main_thread() {
+    let process = create_unstarted("raw-spawn-get-wake", false);
+    assert_eq!(SysCpu::wake(process), Err(moto_rt::E_BAD_HANDLE));
+    assert_eq!(
+        SysCpu::wake_thread(moto_sys::current_thread(), SysHandle::SELF),
+        Err(moto_rt::E_BAD_HANDLE)
+    );
+    let main = SysObj::get(process, SysObj::F_WAKE_PEER, "main_thread").unwrap();
+    wait_exit(process, "raw_spawn::test_get_wakes_main_thread");
+    SysObj::put(main).unwrap();
+    SysObj::put(process).unwrap();
+    println!("raw_spawn::test_get_wakes_main_thread PASS");
+}
+
 /// A kill racing the first wake: whichever the scheduler runs first, the
 /// exit completes, and the start the wake queued must find nothing to do
 /// when it runs after the process is gone with only a thread handle left.
 fn test_kill_racing_a_wake() {
-    for _ in 0..64 {
+    for round in 0..64 {
         let process = create_unstarted("raw-spawn-race", false);
-        let main_thread = SysObj::get(process, 0, "main_thread").unwrap();
-        SysCpu::wake(main_thread).unwrap();
+        let main_thread = if round & 1 == 0 {
+            let mt = SysObj::get(process, 0, "main_thread").unwrap();
+            SysCpu::wake(mt).unwrap();
+            mt
+        } else {
+            SysObj::get(process, SysObj::F_WAKE_PEER, "main_thread").unwrap()
+        };
         SysCpu::kill(process).unwrap();
         wait_exit(process, "raw_spawn::test_kill_racing_a_wake");
         SysObj::put(process).unwrap();
@@ -452,6 +473,7 @@ pub fn run_all_tests() {
     test_requester_refused();
     test_creation_error_codes();
     test_kill_unstarted_child();
+    test_get_wakes_main_thread();
     test_kill_racing_a_wake();
     test_kill_racing_put();
     test_kill_waits_past_unrelated_wakes();

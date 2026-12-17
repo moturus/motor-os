@@ -156,12 +156,13 @@ fn sys_handle_shared(
     };
     let permit = owner.prepare_handle(retry, operation)?;
     let url = moto_sys::url_decode(url);
-    let obj = if op == SysObj::OP_CREATE {
-        super::shared::create(&owner, url, address, page_type, page_num)?
+    if op == SysObj::OP_CREATE {
+        let listener = super::shared::create(&owner, url, address, page_type, page_num)?;
+        Ok(permit.add_endpoint(listener))
     } else {
-        super::shared::get(retry, owner.clone(), url, address, page_type, page_num)?
-    };
-    Ok(permit.add_endpoint(obj))
+        let client = super::shared::get(retry, &owner, url, address, page_type, page_num)?;
+        Ok(permit.add_connected_endpoint(client)?)
+    }
 }
 
 fn sys_handle_get(
@@ -169,9 +170,13 @@ fn sys_handle_get(
     thread: &super::process::Thread,
     parent: SysHandle,
     url: &str,
+    wake_peer: bool,
 ) -> Result<SysHandle, AllocationFailure> {
     match url {
         "capabilities" => {
+            if wake_peer {
+                return Err(moto_rt::E_INVALID_ARGUMENT.into());
+            }
             if parent == SysHandle::SELF {
                 Ok(SysHandle::from_u64(thread.owner().capabilities()))
             } else {
@@ -181,29 +186,25 @@ fn sys_handle_get(
         }
         "main_thread" => {
             let owner = thread.owner();
-            if let Some(process) =
+            let Some(process) =
                 super::sysobject::object_from_handle::<super::process::Process>(&owner, parent)
-            {
-                match process.main_thread() {
-                    None => Err(moto_rt::E_INVALID_ARGUMENT.into()),
-                    Some(mt) => match mt.self_object() {
-                        None => Err(moto_rt::E_INVALID_ARGUMENT.into()),
-                        Some(obj) => {
-                            let permit = owner.prepare_handle(retry, HandleOp::Existing)?;
-                            Ok(permit.add(obj))
-                        }
-                    },
-                }
-            } else {
+            else {
                 log::error!("bad handle");
-                Err(moto_rt::E_INVALID_ARGUMENT.into())
+                return Err(moto_rt::E_INVALID_ARGUMENT.into());
+            };
+            let main = process.main_thread().ok_or(moto_rt::E_INVALID_ARGUMENT)?;
+            let obj = main.self_object().ok_or(moto_rt::E_INVALID_ARGUMENT)?;
+            let permit = owner.prepare_handle(retry, HandleOp::Existing)?;
+            if wake_peer {
+                super::sys_cpu::wake_thread(thread, &main);
             }
+            Ok(permit.add(obj))
         }
         _ => {
             if let Some((prefix, suffix)) = url.split_once(':') {
                 match prefix {
                     "irq_wait" => {
-                        if parent != SysHandle::KERNEL {
+                        if wake_peer || parent != SysHandle::KERNEL {
                             return Err(moto_rt::E_INVALID_ARGUMENT.into());
                         }
                         if let Ok(irq) = suffix.parse::<u8>() {
@@ -224,7 +225,7 @@ fn sys_handle_get(
                         return sys_handle_shared(retry, SysObj::OP_GET, thread, parent, suffix);
                     }
                     "serial_console" => {
-                        if parent != SysHandle::KERNEL {
+                        if wake_peer || parent != SysHandle::KERNEL {
                             return Err(moto_rt::E_INVALID_ARGUMENT.into());
                         }
                         let owner = thread.owner();
@@ -423,20 +424,7 @@ fn try_sys_obj(
                 return Ok(ResultBuilder::ok_2(handle.as_u64(), extra));
             }
 
-            let handle = sys_handle_get(retry, thread, parent, url)?;
-            // A silent client still consumes a listener. Always notify
-            // shared servers so they can authenticate it and refill.
-            if (wake_peer || url.starts_with("shared:"))
-                && super::sys_cpu::do_wake(thread, handle, SysHandle::NONE, false).is_err()
-            {
-                log::warn!(
-                    "{}: failed to wake peer for url '{}'",
-                    thread.debug_name(),
-                    url
-                );
-                sys_handle_put(thread, SysHandle::SELF, handle, 0).unwrap();
-                return Ok(ResultBuilder::invalid_argument());
-            }
+            let handle = sys_handle_get(retry, thread, parent, url, wake_peer)?;
             Ok(ResultBuilder::ok_1(handle.as_u64()))
         }
         SysObj::OP_PUT => {
@@ -484,4 +472,51 @@ fn try_sys_obj(
 
         _ => Ok(ResultBuilder::invalid_argument()),
     }
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn self_test(thread: &super::process::Thread, process: Arc<SysObject>) {
+    use core::sync::atomic::Ordering;
+
+    let owner = thread.owner();
+    let parent = owner.reserve_handle().unwrap().add(process);
+    let retry = Retry::default();
+    let get = |parent, url: &str, wake| sys_handle_get(&retry, thread, parent, url, wake);
+    let invalid = Err(moto_rt::E_INVALID_ARGUMENT.into());
+
+    // CAP_IO_MANAGER is numerically SELF. A capability word must never
+    // reach handle cleanup, where putting SELF would exit this thread.
+    assert_eq!(
+        get(SysHandle::SELF, "capabilities", false),
+        Ok(SysHandle::SELF)
+    );
+    assert_eq!(get(SysHandle::SELF, "capabilities", true), invalid);
+    assert_eq!(get(SysHandle::KERNEL, "irq_wait:64", true), invalid);
+
+    // Supply a usable ring and control page before sys-tty owns the console.
+    let size = moto_sys::kernel_log::KERNEL_LOG_RING_SIZE as u64;
+    let ring = owner
+        .address_space()
+        .alloc_user_heap(size / crate::mm::PAGE_SIZE_SMALL + 1)
+        .unwrap();
+    let console = alloc::format!("serial_console:{}:{}", ring.start, ring.start + size);
+    assert_eq!(get(SysHandle::KERNEL, &console, true), invalid);
+    assert!(!super::serial_console::logging_to_uspace());
+    owner.address_space().unmap(ring.start).unwrap();
+
+    // The fixture's main thread is in a syscall, so its wake stays pending.
+    assert!(!thread.has_pending_wakes());
+    let main = get(parent, "main_thread", true).unwrap();
+    assert_eq!(main.as_u64(), parent.as_u64() + 1);
+    assert!(thread.has_pending_wakes());
+    assert_eq!(thread.diag.syscall_wakes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        thread.diag.last_waker_tid.load(Ordering::Relaxed),
+        thread.tid().as_u64()
+    );
+    assert!(thread.take_wakers().is_empty());
+    owner.put_object(&main).unwrap();
+    owner.put_object(&parent).unwrap();
+
+    crate::raw_log!("sys_obj wake-before-publish tests PASS");
 }

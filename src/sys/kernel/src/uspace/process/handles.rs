@@ -153,6 +153,19 @@ impl HandlePermit<'_> {
         })
     }
 
+    /// Even a silent client consumes a listener. Wake the server before
+    /// publishing so failure drops the permit and endpoint without rollback.
+    pub(in crate::uspace) fn add_connected_endpoint(
+        self,
+        client: Arc<SysObject>,
+    ) -> Result<SysHandle, ErrorCode> {
+        shared::try_wake(&client, SysHandle::NONE, false).map_err(|()| {
+            log::debug!("failed to wake listener for '{}'", client.url());
+            moto_rt::E_INVALID_ARGUMENT
+        })?;
+        Ok(self.add_endpoint(client))
+    }
+
     fn add_wait_object(self, object: WaitObject) -> SysHandle {
         let table = self.0;
         let mut objects = table.objects.lock(line!());
@@ -194,17 +207,38 @@ impl Drop for HandlePermit<'_> {
 pub(crate) fn self_test() {
     use alloc::sync::Weak;
 
-    // A wake before handle insertion must remain pending. Closing the table
-    // releases process-handle ownership even while kernel Arcs remain.
     let live_table = HandleTable::new();
     let peer_table = HandleTable::new();
+
+    // A closed listener must leave no client, permit or even a consumed ID.
+    // Checking the ID also catches publication followed by rollback.
+    let (listener, client) = shared::new_ipc_pair_objects(Weak::new(), Weak::new());
+    shared::on_drop(&listener);
+    let weak_client = Arc::downgrade(&client);
+    assert_eq!(
+        peer_table.reserve().unwrap().add_connected_endpoint(client),
+        Err(moto_rt::E_INVALID_ARGUMENT)
+    );
+    assert!(weak_client.upgrade().is_none());
+    assert_eq!(peer_table.count.load(Ordering::Relaxed), 0);
+    assert!(peer_table.objects.lock(line!()).is_empty());
+    assert_eq!(
+        peer_table.next_id.load(Ordering::Relaxed),
+        HandleTable::MIN_ID
+    );
+
+    // A connect wake before listener handle insertion must remain pending.
+    // Closing the table releases ownership even while kernel Arcs remain.
     let (sharer, sharee) = shared::new_ipc_pair_objects(Weak::new(), Weak::new());
     assert_eq!(sharer.wake_count(), 0);
-    sharer.wake(false);
+    let h_sharee = peer_table
+        .reserve()
+        .unwrap()
+        .add_connected_endpoint(sharee.clone())
+        .unwrap();
     assert_eq!(sharer.wake_count(), 1);
 
     let h_sharer = live_table.reserve().unwrap().add_endpoint(sharer.clone());
-    let h_sharee = peer_table.reserve().unwrap().add_endpoint(sharee.clone());
     assert_eq!(live_table.get(&h_sharer).unwrap().wake_count, 0);
     assert!(!sharer.closed());
     assert!(!sharee.sibling_dropped());

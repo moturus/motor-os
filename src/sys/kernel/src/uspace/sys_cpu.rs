@@ -297,7 +297,7 @@ pub(super) fn sys_wait_impl(curr: &super::process::Thread, args: &SyscallArgs) -
                 Err(err) => Err(err),
             }
         } else {
-            do_wake(curr, wake_target, SysHandle::NONE, false)
+            do_wake(curr, wake_target, SysHandle::NONE)
         };
         if let Err(err) = wake_result {
             match err {
@@ -387,7 +387,15 @@ pub(super) fn sys_wait_impl(curr: &super::process::Thread, args: &SyscallArgs) -
     process_wake_handles(curr, args, next_arg, wait_handles, &wakers, timed_out)
 }
 
-// W7: do_wake(waker, wake_target, SysHandle::NONE, true), but claiming the
+fn record_syscall_wake(waker: &super::process::Thread, thread: &super::process::Thread) {
+    thread.diag.syscall_wakes.fetch_add(1, Ordering::Relaxed);
+    thread
+        .diag
+        .last_waker_tid
+        .store(waker.tid().as_u64(), Ordering::Relaxed);
+}
+
+// W7: do_wake(waker, wake_target, SysHandle::NONE), but claiming the
 // wakee for a direct switch when it is InWait. Ok(Some(_)) = claimed (the
 // caller MUST switch to it or release it); Ok(None) = woken (or nothing to
 // wake) via the normal paths.
@@ -399,85 +407,56 @@ fn do_wake_for_switch(
         if let Ok(claimed) = super::shared::try_wake_for_switch(&obj.sys_object) {
             return Ok(claimed);
         }
+        if let Some(thread) =
+            super::sysobject::object_from_sysobject::<super::process::Thread>(&obj.sys_object)
+        {
+            record_syscall_wake(waker, &thread);
+            return Ok(thread.post_wake_for_switch());
+        }
     }
 
-    if let Some(thread) =
-        super::sysobject::object_from_handle::<super::process::Thread>(&waker.owner(), wake_target)
-    {
-        thread.diag.syscall_wakes.fetch_add(1, Ordering::Relaxed);
-        thread
-            .diag
-            .last_waker_tid
-            .store(waker.tid().as_u64(), Ordering::Relaxed);
-        Ok(thread.post_wake_for_switch())
-    } else {
-        log::debug!(
-            "{}: waker 0x{:x} not found",
-            waker.debug_name(),
-            wake_target.as_u64()
-        );
-        Err(moto_rt::E_BAD_HANDLE)
-    }
+    log::debug!(
+        "{}: waker 0x{:x} not found",
+        waker.debug_name(),
+        wake_target.as_u64()
+    );
+    Err(moto_rt::E_BAD_HANDLE)
 }
 
-pub(super) fn do_wake(
+pub(super) fn wake_thread(waker: &super::process::Thread, thread: &super::process::Thread) {
+    record_syscall_wake(waker, thread);
+    thread.post_wake(false);
+}
+
+fn do_wake(
     waker: &super::process::Thread,
     wake_target: SysHandle,
     wakee_thread: SysHandle,
-    this_cpu: bool,
 ) -> Result<(), ErrorCode> {
-    if wake_target == SysHandle::SELF && wakee_thread != SysHandle::NONE {
-        if let Some(thread) = super::sysobject::object_from_handle::<super::process::Thread>(
-            &waker.owner(),
-            wakee_thread,
-        ) {
-            thread.diag.syscall_wakes.fetch_add(1, Ordering::Relaxed);
-            thread
-                .diag
-                .last_waker_tid
-                .store(waker.tid().as_u64(), Ordering::Relaxed);
-            thread.post_wake(this_cpu);
+    // With SELF, resolve wakee_thread in the caller's table. Otherwise
+    // a specific wakee_thread belongs to the peer of a shared endpoint.
+    let local = wake_target == SysHandle::SELF;
+    let handle = if local { wakee_thread } else { wake_target };
+    if let Some(target) = waker.owner().get_object(&handle) {
+        let obj = &target.sys_object;
+        if !local && super::shared::try_wake(obj, wakee_thread, false).is_ok() {
             return Ok(());
         }
-        log::debug!(
-            "{}: in-process wakee_thread 0x{:x} not found",
-            waker.debug_name(),
-            wakee_thread.as_u64()
-        );
-        return Err(moto_rt::E_BAD_HANDLE);
-    }
-
-    if let Some(obj) = waker.owner().get_object(&wake_target) {
-        if super::shared::try_wake(&obj.sys_object, wakee_thread, this_cpu).is_ok() {
-            return Ok(());
+        if local || wakee_thread == SysHandle::NONE {
+            if let Some(thread) = obj.owner().downcast_ref::<super::process::Thread>() {
+                wake_thread(waker, thread);
+                return Ok(());
+            }
         }
-    } else if wakee_thread != SysHandle::NONE {
-        log::debug!(
-            "{}: wakee thread 0x{:x} not found",
-            waker.debug_name(),
-            wakee_thread.as_u64()
-        );
-        return Err(moto_rt::E_BAD_HANDLE);
     }
 
-    if let Some(thread) =
-        super::sysobject::object_from_handle::<super::process::Thread>(&waker.owner(), wake_target)
-    {
-        thread.diag.syscall_wakes.fetch_add(1, Ordering::Relaxed);
-        thread
-            .diag
-            .last_waker_tid
-            .store(waker.tid().as_u64(), Ordering::Relaxed);
-        thread.post_wake(this_cpu);
-        Ok(())
-    } else {
-        log::debug!(
-            "{}: waker 0x{:x} not found",
-            waker.debug_name(),
-            wake_target.as_u64()
-        );
-        Err(moto_rt::E_BAD_HANDLE)
-    }
+    log::debug!(
+        "{}: waker 0x{:x} (wakee_thread 0x{:x}) not found",
+        waker.debug_name(),
+        wake_target.as_u64(),
+        wakee_thread.as_u64()
+    );
+    Err(moto_rt::E_BAD_HANDLE)
 }
 
 fn sys_wake_impl(waker: &super::process::Thread, args: &SyscallArgs) -> SyscallResult {
@@ -493,7 +472,7 @@ fn sys_wake_impl(waker: &super::process::Thread, args: &SyscallArgs) -> SyscallR
         return ResultBuilder::invalid_argument();
     }
 
-    match do_wake(waker, args.args[0].into(), args.args[1].into(), false) {
+    match do_wake(waker, args.args[0].into(), args.args[1].into()) {
         Ok(()) => ResultBuilder::ok(),
         Err(err) => ResultBuilder::result(err),
     }

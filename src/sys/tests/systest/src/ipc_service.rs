@@ -26,6 +26,7 @@ fn connect_unmapped(url: &str) -> Result<SysHandle, moto_rt::ErrorCode> {
 pub fn run_command(args: &[String]) -> bool {
     match args.get(1).map(String::as_str) {
         Some("test-ipc-service-ownership") => run_tests(),
+        Some("test-get-wake-peer") => test_get_wake_peer(),
         Some("listener-wake-soak") => listener_wake_soak(),
         Some("ipc-service-busy") if args.len() == 3 => {
             assert_eq!(listen(&args[2]).err(), Some(moto_rt::E_INVALID_ARGUMENT));
@@ -332,6 +333,7 @@ pub fn run_tests() {
     test_closed_listeners_freed();
     test_closed_endpoints_keep_name();
     test_dup_races_close();
+    test_get_wake_peer();
     test_listener_pool_closes();
     test_listener_pool_growth();
 }
@@ -464,60 +466,84 @@ fn test_closed_endpoints_keep_name() {
     println!("test_closed_endpoints_keep_name PASS");
 }
 
+struct SharedTestPages {
+    listener_page: u64,
+    client_page: u64,
+    listener_url: String,
+    client_url: String,
+}
+
+impl SharedTestPages {
+    fn new(url: &str) -> Self {
+        use moto_sys::{SysMem, sys_mem::PAGE_SIZE_SMALL};
+        let map = |flags| {
+            SysMem::map(
+                SysHandle::SELF,
+                flags,
+                u64::MAX,
+                u64::MAX,
+                PAGE_SIZE_SMALL,
+                1,
+            )
+            .unwrap()
+        };
+        let encoded = moto_sys::url_encode(url);
+        let shared_url =
+            |addr| format!("shared:url={encoded};address={addr};page_type=small;page_num=1");
+        let listener_page = map(0);
+        let client_page = map(SysMem::F_READABLE | SysMem::F_WRITABLE);
+        Self {
+            listener_page,
+            client_page,
+            listener_url: shared_url(listener_page),
+            client_url: shared_url(client_page),
+        }
+    }
+}
+
+impl Drop for SharedTestPages {
+    fn drop(&mut self) {
+        use moto_sys::SysMem;
+        SysMem::unmap(SysHandle::SELF, 0, u64::MAX, self.listener_page).unwrap();
+        SysMem::unmap(SysHandle::SELF, 0, u64::MAX, self.client_page).unwrap();
+    }
+}
+
+// Spinning starts both syscalls together; yielding keeps one vCPU moving.
+fn wait_for_round(counter: &std::sync::atomic::AtomicUsize, value: usize) {
+    let mut spins = 0;
+    while counter.load(std::sync::atomic::Ordering::Acquire) != value {
+        spins += 1;
+        if spins < 10_000 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
 // Duplicating a listener's only handle while another thread closes it: when
 // the duplicate is created, the listener must stay open and connectable.
 // Both orders are correct, so the test cannot flake. It runs both orders, but
 // the old race window was a few instructions wide and is rarely hit.
 fn test_dup_races_close() {
-    use moto_sys::{SysMem, sys_mem::PAGE_SIZE_SMALL};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     const ROUNDS: usize = 2_000;
-    let url = format!("systest-ipc-dup-{}", std::process::id());
-    let map = |flags| {
-        SysMem::map(
-            SysHandle::SELF,
-            flags,
-            u64::MAX,
-            u64::MAX,
-            PAGE_SIZE_SMALL,
-            1,
-        )
-        .unwrap()
-    };
-    let shared_url = |addr| {
-        let url = moto_sys::url_encode(&url);
-        format!("shared:url={url};address={addr};page_type=small;page_num=1")
-    };
-    let listener_page = map(0);
-    let client_page = map(SysMem::F_READABLE | SysMem::F_WRITABLE);
-    let (listener_url, client_url) = (shared_url(listener_page), shared_url(client_page));
-
-    // Spinning starts both syscalls together; yielding keeps one vCPU moving.
-    let wait_for = |counter: &AtomicUsize, value| {
-        let mut spins = 0;
-        while counter.load(Ordering::Acquire) != value {
-            spins += 1;
-            if spins < 10_000 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
-        }
-    };
+    let pages = SharedTestPages::new(&format!("systest-ipc-dup-{}", std::process::id()));
     let (listener, published, closed) =
         (AtomicU64::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     let mut duplicated = 0;
     std::thread::scope(|scope| {
         scope.spawn(|| {
             for round in 1..=ROUNDS {
-                wait_for(&published, round);
+                wait_for_round(&published, round);
                 SysObj::put(SysHandle::from_u64(listener.load(Ordering::Relaxed))).unwrap();
                 closed.store(round, Ordering::Release);
             }
         });
         for round in 1..=ROUNDS {
-            let handle = SysObj::create(SysHandle::SELF, 0, &listener_url).unwrap();
+            let handle = SysObj::create(SysHandle::SELF, 0, &pages.listener_url).unwrap();
             listener.store(handle.as_u64(), Ordering::Relaxed);
             published.store(round, Ordering::Release);
             // Sweeps the timing so that either call can come first or overlap.
@@ -525,17 +551,129 @@ fn test_dup_races_close() {
                 std::hint::spin_loop();
             }
             let dup = SysObj::dup(handle);
-            wait_for(&closed, round);
+            wait_for_round(&closed, round);
             let Ok(dup) = dup else {
                 continue;
             };
             duplicated += 1;
-            let client = SysObj::get(SysHandle::SELF, 0, &client_url).unwrap();
+            let client = SysObj::get(SysHandle::SELF, 0, &pages.client_url).unwrap();
             SysObj::put(client).unwrap();
             SysObj::put(dup).unwrap();
         }
     });
-    SysMem::unmap(SysHandle::SELF, 0, u64::MAX, listener_page).unwrap();
-    SysMem::unmap(SysHandle::SELF, 0, u64::MAX, client_page).unwrap();
+    drop(pages);
     println!("test_dup_races_close PASS ({duplicated} of {ROUNDS} duplicated)");
+}
+
+// K-18: F_WAKE_PEER must reject non-wakeable URLs and wake shared peers before
+// handle publication so concurrent sibling closes cannot trip rollback panics.
+fn test_get_wake_peer() {
+    use moto_rt::{E_BAD_HANDLE, E_INVALID_ARGUMENT, E_NOT_FOUND, E_NOT_READY, E_OK};
+    use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+
+    const ROUNDS: usize = 1_000;
+    let pages = SharedTestPages::new(&format!("systest-ipc-get-wake-{}", std::process::id()));
+    let listen = || SysObj::create(SysHandle::SELF, 0, &pages.listener_url).unwrap();
+    let connect = |flags| SysObj::get(SysHandle::SELF, flags, &pages.client_url);
+
+    assert_eq!(
+        SysObj::get(SysHandle::SELF, 0, "capabilities")
+            .unwrap()
+            .as_u64(),
+        moto_sys::ProcessStaticPage::get().capabilities
+    );
+    for (parent, url) in [
+        (SysHandle::SELF, "capabilities"),
+        (SysHandle::KERNEL, "irq_wait:64"),
+        (SysHandle::KERNEL, "serial_console:0:0"),
+    ] {
+        assert_eq!(
+            SysObj::get(parent, SysObj::F_WAKE_PEER, url),
+            Err(E_INVALID_ARGUMENT)
+        );
+    }
+    assert_eq!(
+        SysObj::create(SysHandle::SELF, SysObj::F_WAKE_PEER, &pages.listener_url),
+        Err(E_INVALID_ARGUMENT)
+    );
+
+    // Extra flags must leave an otherwise usable listener untouched.
+    let listener = listen();
+    assert_eq!(connect(SysObj::F_WAKE_PEER | 2), Err(E_INVALID_ARGUMENT));
+    assert_eq!(SysObj::is_connected(listener), Ok(false));
+    SysObj::put(connect(0).unwrap()).unwrap();
+    SysObj::put(listener).unwrap();
+
+    let mut closed_by_sibling = 0;
+    let mut listener_errors = 0;
+    for close_client in [true, false] {
+        let target = AtomicU64::new(0);
+        let started = AtomicUsize::new(0);
+        let done = AtomicUsize::new(usize::MAX);
+        let close_status = AtomicU16::new(E_OK);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                done.store(0, Ordering::Release);
+                for round in 1..=ROUNDS {
+                    wait_for_round(&started, round);
+                    let delay = if close_client {
+                        (round % 64) * 32
+                    } else {
+                        (round % 32) * 16
+                    };
+                    for _ in 0..delay {
+                        std::hint::spin_loop();
+                    }
+                    let result = SysObj::put(SysHandle::from_u64(target.load(Ordering::Relaxed)));
+                    close_status.store(result.err().unwrap_or(E_OK), Ordering::Relaxed);
+                    done.store(round, Ordering::Release);
+                }
+            });
+            // Finish thread startup before predicting the next handle.
+            wait_for_round(&done, 0);
+            for round in 1..=ROUNDS {
+                let listener = listen();
+                let handle = if close_client {
+                    listener.as_u64() + 1
+                } else {
+                    listener.as_u64()
+                };
+                target.store(handle, Ordering::Relaxed);
+                started.store(round, Ordering::Release);
+                for _ in 0..round % 16 {
+                    std::hint::spin_loop();
+                }
+                let client = connect(SysObj::F_WAKE_PEER);
+                wait_for_round(&done, round);
+                let status = close_status.load(Ordering::Relaxed);
+                if close_client {
+                    // Closing the predicted handle either misses publication
+                    // or wins the only successful close.
+                    let client = client.unwrap();
+                    assert_eq!(client.as_u64(), handle);
+                    match status {
+                        E_OK => {
+                            assert_eq!(SysObj::put(client), Err(E_BAD_HANDLE));
+                            closed_by_sibling += 1;
+                        }
+                        E_BAD_HANDLE => SysObj::put(client).unwrap(),
+                        err => panic!("unexpected client close error: {err}"),
+                    }
+                    SysObj::put(listener).unwrap();
+                } else {
+                    assert_eq!(status, E_OK);
+                    match client {
+                        Ok(client) => SysObj::put(client).unwrap(),
+                        Err(E_NOT_FOUND | E_NOT_READY | E_INVALID_ARGUMENT) => listener_errors += 1,
+                        Err(err) => panic!("unexpected SysObj::get error: {err}"),
+                    }
+                }
+            }
+        });
+    }
+    assert_eq!(connect(0), Err(E_NOT_FOUND));
+    drop(pages);
+    println!(
+        "test_get_wake_peer PASS ({closed_by_sibling} sibling closes, {listener_errors} listener-close races)"
+    );
 }
