@@ -2283,6 +2283,11 @@ pub fn run() {
         debugger::test_kill_paused();
         return;
     }
+    if args.len() == 2 && args[1] == "test-session-safety" {
+        debugger::test_thread_name_snapshot();
+        debugger::test_session_safety();
+        return;
+    }
     if ipc_service::run_command(&args) {
         return;
     }
@@ -2568,6 +2573,7 @@ pub fn run() {
     process_permissions::test_pid_kill_permissions();
     process_permissions::test_debug_attach_permissions();
     debugger::test_kill_paused();
+    debugger::test_thread_name_snapshot();
     debugger::test_session_safety();
     spawn_wait_kill::test_shared_listener_restart();
     spawn_wait_kill::test_first_calls_at_once();

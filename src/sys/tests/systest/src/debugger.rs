@@ -457,3 +457,82 @@ pub fn test_session_safety() {
 
     println!("debugger::test_session_safety PASS");
 }
+
+/// SELF uses the same kernel snapshot path as an attached debugger, even
+/// when the caller has no permission to attach to another process.
+pub fn test_thread_name_snapshot() {
+    use moto_sys::UserThreadControlBlock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const NAME: &str = "mötör-utcb-thread-name";
+    const LEN: u8 = NAME.len() as u8;
+    const CASES: &[(&[u8], u8, &str)] = &[
+        (NAME.as_bytes(), LEN, NAME),
+        (&[0xff; NAME.len()], LEN, ""),
+        (&[], u8::MAX, ""),
+        (&[0xc3], 1, ""),
+        (&[], 0, ""),
+    ];
+    const BATCHES: usize = 20;
+
+    fn publish(bytes: &[u8], len: u8) {
+        let utcb = UserThreadControlBlock::get_mut();
+        // SAFETY: Only the owner writes its name. Keep intermediate writes
+        // observable by the kernel, including deliberately malformed lengths.
+        unsafe {
+            for (slot, &byte) in utcb.name_bytes[..bytes.len()].iter_mut().zip(bytes) {
+                core::ptr::write_volatile(slot, byte);
+            }
+            core::ptr::write_volatile(&raw mut utcb.name_len, len);
+        }
+    }
+
+    let tid = AtomicU64::new(0);
+    let phase = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            tid.store(UserThreadControlBlock::this_thread_tid(), Ordering::Release);
+            for &(bytes, len, _) in CASES {
+                publish(bytes, len);
+                phase.wait();
+                phase.wait(); // Hold this state until the reader checks it.
+            }
+            for _ in 0..BATCHES {
+                phase.wait();
+                for _ in 0..1000 {
+                    for &(bytes, len, _) in CASES {
+                        publish(bytes, len);
+                    }
+                }
+                assert!(moto_sys::current_cpu() < moto_sys::num_cpus());
+            }
+            phase.wait(); // Stay alive through the last read.
+        });
+
+        let check = |expected: Option<&str>| {
+            let tid = tid.load(Ordering::Acquire);
+            let data = SysRay::dbg_get_thread_data_v1(SysHandle::SELF, tid).unwrap();
+            assert_eq!(data.tid, tid);
+            let name = data.thread_name();
+            if let Some(expected) = expected {
+                assert_eq!(name, expected);
+            }
+            assert!(name.chars().all(|c| c.is_ascii_graphic() || c == 'ö'));
+            assert!(data.name_bytes[name.len()..].iter().all(|&b| b == 0));
+        };
+        for &(_, _, expected) in CASES {
+            phase.wait();
+            check(Some(expected));
+            phase.wait();
+        }
+        // Require progress from both threads between batches, even on one CPU.
+        for _ in 0..BATCHES {
+            phase.wait();
+            for _ in 0..100 {
+                check(None);
+            }
+        }
+        phase.wait();
+    });
+    println!("debugger::test_thread_name_snapshot PASS");
+}

@@ -6,6 +6,7 @@
 #![allow(internal_features)]
 #![feature(abi_x86_interrupt)]
 #![feature(alloc_error_handler)]
+#![feature(atomic_volatile)]
 #![feature(core_intrinsics)]
 #![feature(get_mut_unchecked)]
 

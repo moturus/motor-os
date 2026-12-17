@@ -1,13 +1,16 @@
 // Userspace process.
 
 mod handles;
+mod utcb;
 
 #[cfg(debug_assertions)]
 pub(crate) fn self_test() {
     handles::self_test();
+    utcb::self_test();
     thread_status_self_test();
 }
 use handles::{HandlePermit, HandleTable};
+use utcb::UtcbPtr;
 
 use super::oom::wait::{HandleOp, Retry};
 use super::sys_ray_dbg::DebugSession;
@@ -33,7 +36,6 @@ use core::assert_matches;
 use core::sync::atomic::*;
 use moto_sys::ErrorCode;
 use moto_sys::SysHandle;
-use moto_sys::UserThreadControlBlock;
 
 // W7 direct switch: when a thread hands its CPU directly to a claimed
 // wakee (wait_and_switch), its own park bookkeeping (on_thread_paused)
@@ -1211,7 +1213,7 @@ pub struct Thread {
     status: SpinLock<ThreadStatus>,
     tcb: ThreadControlBlock,
     user_tcb_user_addr: u64, // *mut UserThreadControlBlock in the user address space.
-    user_tcb_kernel_addr: AtomicU64, // *mut UserThreadControlBlock in the kernel address space.
+    user_tcb: UtcbPtr,
     // Set once at start and taken at cleanup, both under the status lock.
     user_tcb_page: core::cell::Cell<Option<crate::mm::user::PinnedUserPage>>,
 
@@ -1265,8 +1267,6 @@ impl Thread {
     #[cfg(not(debug_assertions))]
     const DEFAULT_KERNEL_STACK_SIZE_PAGES: u64 = 4; // +2 are added as guards.
 
-    const USER_TCB_GUARD: u64 = 0xdead_f00b_a4ba_22cd; // Whatever.
-
     fn new(
         owner: Arc<Process>,
         handles: (HandlePermit<'_>, HandlePermit<'_>),
@@ -1275,8 +1275,7 @@ impl Thread {
         thread_entry_point: u64,
         thread_arg: u64,
     ) -> Arc<Self> {
-        let user_tcb_user_addr =
-            (user_stack.stack_top() - core::mem::size_of::<UserThreadControlBlock>() as u64) & !15;
+        let user_tcb_user_addr = utcb::stack_addr(user_stack.stack_top());
         let capabilities = owner.capabilities();
         let self_ = Arc::new_cyclic(|this| Self {
             tid: ThreadId::new(),
@@ -1289,7 +1288,7 @@ impl Thread {
                 capabilities,
             ),
             user_tcb_user_addr,
-            user_tcb_kernel_addr: AtomicU64::new(0),
+            user_tcb: UtcbPtr::new(),
             user_tcb_page: core::cell::Cell::new(None),
             this: this.clone(),
             self_object: None,
@@ -1369,21 +1368,15 @@ impl Thread {
         self.user_tcb_user_addr
     }
 
-    // The page remains pinned while the thread is running or status is locked.
-    fn user_tcb(&self) -> *mut UserThreadControlBlock {
-        self.user_tcb_kernel_addr.load(Ordering::Relaxed) as *mut UserThreadControlBlock
-    }
-
     /// # Safety
     /// The caller must own the running thread with its user TCB initialized.
     pub unsafe fn set_user_cpu(&self, cpu: uCpus) {
-        (*self.user_tcb())
-            .current_cpu
-            .store(cpu as u32, Ordering::Relaxed);
+        self.user_tcb.set_current_cpu(cpu);
     }
 
     fn check_user_tcb_guard(&self) -> Result<(), ()> {
-        if unsafe { (*self.user_tcb()).guard } == Self::USER_TCB_GUARD {
+        // SAFETY: Called on syscall entry while this thread is live on-CPU with a pinned UTCB.
+        if unsafe { self.user_tcb.check_guard() } {
             Ok(())
         } else {
             log::info!(
@@ -1639,7 +1632,7 @@ impl Thread {
         self.affined_to.load(Ordering::Relaxed) as uCpus
     }
 
-    fn init_user_tcb(&self) {
+    fn init_user_tcb(&self, _status: &LockGuard<'_, ThreadStatus>) {
         let pinned = self
             .owner()
             .address_space
@@ -1648,25 +1641,11 @@ impl Thread {
                 mm::MappingOptions::READABLE | mm::MappingOptions::WRITABLE,
             )
             .unwrap();
-        self.user_tcb_kernel_addr
-            .store(pinned.kernel_addr(), Ordering::Relaxed);
+        let kernel_addr = core::ptr::without_provenance_mut(pinned.kernel_addr() as usize);
         self.user_tcb_page.set(Some(pinned));
-
-        unsafe {
-            let user_tcb = &mut *self.user_tcb();
-            user_tcb.guard = Self::USER_TCB_GUARD;
-            user_tcb.kernel_version = 2; // v2: added libc_tcb.
-            user_tcb.user_version = 0;
-            user_tcb.self_handle = self.self_handle.as_u64();
-            user_tcb.self_tid = self.tid.as_u64();
-            user_tcb.stack_guard = Self::USER_TCB_GUARD;
-            user_tcb.tls = 0;
-            user_tcb.current_cpu.store(0, Ordering::Relaxed);
-            user_tcb.reserved0 = [0; 3];
-            user_tcb.name_len = 0;
-            user_tcb.name_bytes = [0; 32];
-            user_tcb.libc_tcb = 0;
-        }
+        // SAFETY: `user_tcb_page` pins the aligned UTCB page until `cleanup()`
+        // clears `self.user_tcb` under `self.status`.
+        unsafe { self.user_tcb.init(kernel_addr, self.self_handle, self.tid) };
     }
 
     // Never returns.
@@ -1821,7 +1800,7 @@ impl Thread {
                 return;
             }
 
-            self.init_user_tcb();
+            self.init_user_tcb(&status);
             self.record_cpu();
             *status = ThreadStatus::Live(LiveThreadStatus::Running);
         }
@@ -2268,13 +2247,10 @@ impl Thread {
                 }
             }
 
-            if let Some(utcb) = unsafe { self.user_tcb().as_ref() } {
-                let name_bytes = utcb.get_thread_name().as_bytes();
-                thread_data.name_len = name_bytes.len() as u8;
-                if !name_bytes.is_empty() {
-                    thread_data.name_bytes[0..name_bytes.len()].copy_from_slice(name_bytes);
-                }
-            }
+            // SAFETY: `self.status` is locked, keeping `user_tcb_page` pinned until
+            // `cleanup()` clears `self.user_tcb` under the same lock.
+            thread_data.name_len =
+                unsafe { self.user_tcb.copy_thread_name(&mut thread_data.name_bytes) };
         }
 
         // See the WakeDiag doc: rates from two dumps taken seconds apart.
@@ -2489,7 +2465,7 @@ impl Thread {
         }
         let user_tcb_page = {
             let _status = self.status.lock(line!());
-            self.user_tcb_kernel_addr.store(0, Ordering::Relaxed);
+            self.user_tcb.clear();
             self.user_tcb_page.take()
         };
         self.owner()
@@ -2944,6 +2920,9 @@ pub(crate) fn exit_wait_cleanup_self_test() {
     let wait_target = SysObject::new(Arc::new(String::from("test:wait-cleanup")));
     let wait_handle = SysHandle::from_u64(0x55);
 
+    // SAFETY: This test exclusively owns the never-scheduled thread.
+    unsafe { utcb::test_thread(&thread) };
+
     // Simulate a thread in `sys_wait` that registered objects and armed a
     // far-future timer, then was killed before `on_thread_paused` parked it.
     *thread.status.lock(line!()) = ThreadStatus::Live(LiveThreadStatus::Syscall(0, 0));
@@ -2971,6 +2950,8 @@ pub(crate) fn exit_wait_cleanup_self_test() {
 
     assert_eq!(thread.timer_id.load(Ordering::Acquire), 0);
     assert_eq!(crate::sched::this_cpu_next_timer_deadline(), None);
+    assert!(thread.user_tcb.raw().is_null());
+    assert_eq!(thread.get_thread_data().thread_name(), "");
     assert!(!wait_target.has_waiting_threads());
     assert_eq!(Arc::strong_count(&wait_target), 1);
     assert_eq!(thread.sys_wait_objects.lock(line!()).capacity(), 0);
