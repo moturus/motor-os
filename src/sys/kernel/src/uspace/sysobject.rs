@@ -112,14 +112,14 @@ impl Drop for SysObject {
 }
 
 impl SysObject {
-    pub fn new_owned(
+    fn init(
         url: Arc<String>,
         owner: Arc<dyn Any + Sync + Send>,
         process_owner: Weak<Process>,
-    ) -> Arc<Self> {
+    ) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-        Arc::new(Self {
+        Self {
             waiting_threads: SpinLock::new(WaitingThreads::Empty),
             wake_queue_intrusive_ptr: AtomicU64::new(0),
             wake_queue_ptr_guard: AtomicBool::new(false),
@@ -133,7 +133,34 @@ impl SysObject {
             sibling_dropped: AtomicBool::new(false),
             done: AtomicBool::new(false),
             wake_pending: AtomicBool::new(false),
-        })
+        }
+    }
+
+    pub fn new_owned(
+        url: Arc<String>,
+        owner: Arc<dyn Any + Sync + Send>,
+        process_owner: Weak<Process>,
+    ) -> Arc<Self> {
+        Arc::new(Self::init(url, owner, process_owner))
+    }
+
+    pub(super) fn new_cyclic<T, F>(
+        url: Arc<String>,
+        process_owner: Weak<Process>,
+        make_owner: F,
+    ) -> (Arc<Self>, Arc<T>)
+    where
+        T: Any + Sync + Send,
+        F: FnOnce(&Weak<Self>) -> Arc<T>,
+    {
+        let mut owner = None;
+        let object = Arc::new_cyclic(|me| {
+            let created = make_owner(me);
+            let any: Arc<dyn Any + Sync + Send> = created.clone();
+            owner = Some(created);
+            Self::init(url, any, process_owner)
+        });
+        (object, owner.unwrap())
     }
 
     pub fn new(url: Arc<String>) -> Arc<Self> {

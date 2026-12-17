@@ -2923,6 +2923,7 @@ pub(crate) fn exit_wait_cleanup_self_test() {
     // SAFETY: This test exclusively owns the never-scheduled thread.
     unsafe { utcb::test_thread(&thread) };
     *thread.status.lock(line!()) = ThreadStatus::Live(LiveThreadStatus::Syscall(0, 0));
+    super::shared::self_test(&proc);
     super::sys_obj::self_test(&thread, proc_obj.clone());
 
     // Simulate a thread in `sys_wait` that registered objects and armed a

@@ -33,6 +33,28 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 impl Shared {
+    fn new_sharer(
+        page_type: PageType,
+        page_num: u16,
+        owner_addr: u64,
+        url: Arc<String>,
+        service_owner: Weak<Process>,
+        process_owner: Weak<Process>,
+    ) -> (Arc<Self>, Arc<SysObject>) {
+        let (sharer, shared) = SysObject::new_cyclic(url.clone(), process_owner, |me| {
+            Arc::new(Self {
+                page_type,
+                page_num,
+                owner_addr,
+                owner: service_owner,
+                url,
+                sharer: me.clone(),
+                sharee: SpinLock::new(Weak::new()),
+            })
+        });
+        (shared, sharer)
+    }
+
     fn wake_other(&self, wakee_id: u64, wakee_thread: SysHandle, this_cpu: bool) -> Result<(), ()> {
         if let Some(sharer) = self.sharer.upgrade() {
             if sharer.id() == wakee_id {
@@ -185,25 +207,17 @@ pub(super) fn create(
     }
 
     // Only registered endpoints may run service-name cleanup on drop.
-    let self_ = Arc::new(Shared {
+    let (shared, sharer) = Shared::new_sharer(
         page_type,
         page_num,
         owner_addr,
-        url: url.clone(),
-        owner: process_owner,
-        sharer: Weak::default(),
-        sharee: SpinLock::new(Weak::default()),
-    });
-
-    let sharer = SysObject::new_owned(url.clone(), self_.clone(), Arc::downgrade(owner));
-    // Safe because we just constructed self_ and all references to it are here.
-    unsafe {
-        let ptr = Arc::as_ptr(&self_) as usize as *mut Shared;
-        (*ptr).sharer = Arc::downgrade(&sharer);
-    }
+        url,
+        process_owner.clone(),
+        process_owner,
+    );
 
     service.endpoints += 1;
-    service.pending.insert(sharer.id(), self_);
+    service.pending.insert(sharer.id(), shared);
     Ok(sharer)
 }
 
@@ -388,23 +402,9 @@ pub(super) fn new_ipc_pair_objects(
     process2: Weak<Process>,
 ) -> (Arc<SysObject>, Arc<SysObject>) {
     let url = IPC_PAIR_URL.clone();
-    let mut shared = Arc::new(Shared {
-        page_type: PageType::Unknown,
-        page_num: 0,
-        owner_addr: 0,
-        url: url.clone(),
-        owner: Weak::new(), // Unnamed pairs have no service owner.
-        sharer: Weak::new(),
-        sharee: SpinLock::new(Weak::new()),
-    });
-
-    let obj1 = SysObject::new_owned(url.clone(), shared.clone(), process1);
-
-    // Safety: nobody else uses shared yet.
-    unsafe {
-        Arc::get_mut_unchecked(&mut shared).sharer = Arc::downgrade(&obj1);
-    }
-
+    // Unnamed pairs have no service owner.
+    let (shared, obj1) =
+        Shared::new_sharer(PageType::Unknown, 0, 0, url.clone(), Weak::new(), process1);
     let obj2 = SysObject::new_owned(url, shared.clone(), process2);
     *shared.sharee.lock(line!()) = Arc::downgrade(&obj2);
     (obj1, obj2)
@@ -458,4 +458,53 @@ pub(super) fn create_ipc_pair(
     );
 
     Ok((permit1.add_endpoint(obj1), permit2.add_endpoint(obj2)))
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn self_test(owner: &Arc<Process>) {
+    assert!(LISTENERS.lock(line!()).is_empty());
+
+    // Named listener: cyclic `sharer` weak pointer upgrades while live and
+    // matches `SysObject` pointer identity during `Drop` to release the name.
+    let url = String::from("self-test-cyclic-listener");
+    let listener = create(owner, url.clone(), 0, PageType::SmallPage, 1).unwrap();
+    let listener_shared = listener.owner().downcast_ref::<Shared>().unwrap();
+    assert!(core::ptr::eq(
+        listener_shared.sharer.as_ptr(),
+        Arc::as_ptr(&listener)
+    ));
+    assert!(Arc::ptr_eq(
+        &listener_shared.sharer.upgrade().unwrap(),
+        &listener
+    ));
+    assert_eq!(LISTENERS.lock(line!()).get(&url).unwrap().endpoints, 1);
+    drop(listener);
+    assert!(LISTENERS.lock(line!()).is_empty());
+
+    // Unnamed IPC pair: both endpoints share one `Shared` allocation and
+    // drop-time `sharer` pointer identity notifies `sharee`.
+    let (ep1, ep2) = new_ipc_pair_objects(Weak::new(), Weak::new());
+    let s1 = ep1.owner().downcast_ref::<Shared>().unwrap();
+    let s2 = ep2.owner().downcast_ref::<Shared>().unwrap();
+    assert!(core::ptr::eq(s1, s2));
+    assert!(core::ptr::eq(s1.sharer.as_ptr(), Arc::as_ptr(&ep1)));
+    assert!(Arc::ptr_eq(&s1.sharer.upgrade().unwrap(), &ep1));
+    assert!(Arc::ptr_eq(
+        &s1.sharee.lock(line!()).upgrade().unwrap(),
+        &ep2
+    ));
+    assert_eq!(try_wake(&ep1, SysHandle::NONE, false), Ok(()));
+    assert_eq!(ep2.wake_count(), 1);
+    assert_eq!(try_wake(&ep2, SysHandle::NONE, false), Ok(()));
+    assert_eq!(ep1.wake_count(), 1);
+    drop(ep1);
+    assert!(ep2.sibling_dropped());
+    assert_eq!(ep2.wake_count(), 2);
+
+    let (ep1, ep2) = new_ipc_pair_objects(Weak::new(), Weak::new());
+    drop(ep2);
+    assert!(ep1.sibling_dropped());
+    assert_eq!(ep1.wake_count(), 1);
+
+    crate::raw_log!("shared cyclic endpoint tests PASS");
 }

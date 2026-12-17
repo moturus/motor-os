@@ -8,7 +8,6 @@
 #![feature(alloc_error_handler)]
 #![feature(atomic_volatile)]
 #![feature(core_intrinsics)]
-#![feature(get_mut_unchecked)]
 
 // #[macro_use]
 extern crate alloc;

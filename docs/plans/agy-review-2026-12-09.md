@@ -156,10 +156,10 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 - **Mechanism**. `OP_GET` treated the capability mask as a handle when `F_WAKE_PEER` was set. A failed wake led to a rollback that could panic or exit the caller if the mask equalled `SysHandle::SELF`. For real handles, a sibling could close the newly published handle before the wake or rollback.
 - **Fix**. `OP_GET` rejects `F_WAKE_PEER` for capabilities, IRQs and the serial console. `HandlePermit::add_connected_endpoint` always wakes the listener before publishing a client handle. A failed wake drops the endpoint and permit without consuming an ID. For `main_thread`, the kernel reserves a handle, wakes the resolved thread if requested, then publishes the handle. The handle-table and `sys_obj` self-tests check these paths, and `systest` exercises concurrent closes and child startup in `ipc_service` and `raw_spawn`.
 
-#### K-19. [MEDIUM] IPC pair construction lacks a complete safety argument for `Arc::get_mut_unchecked`
-- **Locations**: `src/sys/kernel/src/uspace/shared.rs:392-416`, `src/sys/kernel/src/uspace/sysobject.rs:115-136`.
-- **Mechanism**: `new_ipc_pair_objects` gives the first endpoint an `Arc<dyn Any + Send + Sync>` pointing to the same allocation as the local `Arc<Shared>`. It then uses `Arc::get_mut_unchecked` to set `Shared::sharer`. The safety comment explains why no other code accesses the allocation during this write. It leaves the [requirement that all pointers have the same inner type](https://doc.rust-lang.org/alloc/sync/struct.Arc.html#method.get_mut_unchecked) unaddressed.
-- **Fix**: Construct the first `SysObject` with `Arc::new_cyclic` so its weak reference can initialize `Shared::sharer` before the owner is shared. Use the same constructor for named listeners to remove the raw pointer write in `shared::create`.
+#### K-19. [FIXED] [MEDIUM] IPC pair construction lacks a complete safety argument for `Arc::get_mut_unchecked`
+- **Locations**: `src/sys/kernel/src/uspace/shared.rs`; `src/sys/kernel/src/uspace/sysobject.rs`; `src/sys/kernel/src/main.rs`.
+- **Mechanism**: `new_ipc_pair_objects` gave the first endpoint an `Arc<dyn Any + Send + Sync>` pointing to the same allocation as the local `Arc<Shared>`, then used `Arc::get_mut_unchecked` to set `Shared::sharer` (violating `Arc::get_mut_unchecked`'s requirement that all pointers to the allocation share the same inner type `T`), while `shared::create` mutated `Shared::sharer` through a raw pointer cast from `Arc::as_ptr`.
+- **Fix**: Added `SysObject::new_cyclic` (wrapping `Arc::new_cyclic`) and `Shared::new_sharer` so `Shared::sharer` is initialized directly from the cyclic `Weak<SysObject>` before the `Arc<Shared>` owner is shared, removing both unsafe writes and the kernel's `#![feature(get_mut_unchecked)]` gate. Exercised in `uspace::shared::self_test`.
 
 ---
 
