@@ -69,7 +69,27 @@ fn default_config() {
 #[test]
 fn shipped_configs_parse() {
     let text = include_str!("../../../../img_files/motor-os-base/user/cfg/sshd.toml");
-    assert!(!read("shipped", text).unwrap().gateway_ports());
+    let config = read("shipped", text).unwrap();
+    assert!(!config.gateway_ports());
+    assert!(config.is_default());
+}
+
+#[test]
+fn host_key_warning_tracks_the_public_key_across_comment_changes() {
+    use russh::keys::ssh_key::{Algorithm, LineEnding, PrivateKey};
+
+    let mut config: toml::Value = toml::from_str(CONFIG).unwrap();
+    let mut key = PrivateKey::from_openssh(config["host_key"].as_str().unwrap()).unwrap();
+    key.set_comment("new comment");
+    let replacement = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    for (key, expected) in [(key, true), (replacement, false)] {
+        config["host_key"] = key.to_openssh(LineEnding::LF).unwrap().to_string().into();
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(
+            read("host-fingerprint", &text).unwrap().is_default(),
+            expected
+        );
+    }
 }
 
 #[test]

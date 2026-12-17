@@ -127,15 +127,20 @@ fn registry(users: &[(&str, &str)]) -> String {
     text
 }
 
+fn shipped_key() -> PublicKey {
+    let line = SHIPPED_KEYS
+        .lines()
+        .find(|line| line.starts_with("ssh-ed25519 "))
+        .unwrap();
+    PublicKey::from_openssh(line).unwrap()
+}
+
 #[test]
 fn shipped_files_hold_the_test_credentials_and_nothing_else_authenticates() {
     let fixture = Fixture::new();
     fixture.write_users(SHIPPED_USERS);
     fixture.write_keys("motor", SHIPPED_KEYS);
-    let test_key = PublicKey::from_openssh(
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMqjlUjeBcqvHyy+RvVL54pfyK7vj5kAkJRt+qLlZWPH",
-    )
-    .unwrap();
+    let test_key = shipped_key();
     assert_eq!(
         fixture.store.check_password("motor", "vroomvroom"),
         Verdict {
@@ -154,6 +159,67 @@ fn shipped_files_hold_the_test_credentials_and_nothing_else_authenticates() {
     assert!(!fixture.key("motor", &new_key()));
     assert!(!fixture.password("other", "vroomvroom"));
     assert!(!fixture.key("other", &test_key));
+}
+
+#[test]
+fn shipped_password_record_warns_even_on_key_checks_and_failed_logins() {
+    let fixture = Fixture::new();
+    fixture.write_users(SHIPPED_USERS);
+    let denied = Verdict {
+        accepted: false,
+        shipped_credentials: true,
+    };
+    assert_eq!(fixture.store.check_password("motor", "wrong"), denied);
+    assert_eq!(fixture.store.check_key("motor", &new_key()), denied);
+}
+
+#[test]
+fn a_new_salt_requires_a_successful_password_check_to_warn() {
+    let fixture = Fixture::new();
+    fixture.write_users(&registry(&[("alice", "vroomvroom"), ("bob", "other")]));
+    assert_eq!(
+        fixture.store.check_password("alice", "wrong"),
+        Verdict::default()
+    );
+    assert_eq!(
+        fixture.store.check_key("alice", &new_key()),
+        Verdict::default()
+    );
+    assert_eq!(
+        fixture.store.check_password("bob", "vroomvroom"),
+        Verdict::default()
+    );
+    assert_eq!(
+        fixture.store.check_password("alice", "vroomvroom"),
+        Verdict {
+            accepted: true,
+            shipped_credentials: true
+        }
+    );
+}
+
+#[test]
+fn only_a_listed_test_key_triggers_the_key_warning() {
+    let fixture = Fixture::new();
+    fixture.write_users("version = 1\n[users.alice]\n");
+    let other = new_key();
+    let test_key = shipped_key();
+    fixture.write_keys(
+        "alice",
+        format!("{}\n{} comment\n", line(&other), line(&test_key)),
+    );
+    assert_eq!(
+        fixture.store.check_key("alice", &other),
+        Verdict {
+            accepted: true,
+            shipped_credentials: true
+        }
+    );
+    fixture.write_keys("alice", line(&other));
+    assert_eq!(
+        fixture.store.check_key("alice", &test_key),
+        Verdict::default()
+    );
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use russh::keys::PublicKey;
 use russh::keys::ssh_key::public::KeyData;
+use russh::keys::ssh_key::{Fingerprint, HashAlg};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -20,9 +21,12 @@ const MAX_KEYS: usize = 1024;
 const MAX_KEY_LINE_BYTES: usize = 16 * 1024;
 const PASSWORD_HASH_BYTES: usize = 32;
 
-const SHIPPED_PASSWORD: &str = "vroomvroom";
-const SHIPPED_KEY: &str =
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMqjlUjeBcqvHyy+RvVL54pfyK7vj5kAkJRt+qLlZWPH";
+const SHIPPED_KEY_FINGERPRINT: &str = "SHA256:QjUth4wQQlthvU2SJsXvY+s2b5cQn8/bcAwwTN1dZK4";
+// SHA-256 of the decoded salt followed by the decoded password hash in users.toml.
+const SHIPPED_RECORD_SHA256: &str =
+    "b36c9048898f93096be2c208a0fad785176a261b56263934d1d2bf8ed105208b";
+const SHIPPED_PASSWORD_SHA256: &str =
+    "e6b1788eef13c5833cea0678e7b986c973f8e88ff07013909a1a365e8353563a";
 
 /// The outcome of one check. A denial is the default, and failures read as one.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -124,6 +128,16 @@ impl Record {
         hasher.update(password.as_bytes());
         expected.as_slice() == hasher.finalize().as_slice()
     }
+
+    fn has_shipped_password_record(&self) -> bool {
+        let Some(hash) = &self.password_hash else {
+            return false;
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(&self.salt);
+        hasher.update(hash);
+        hex::encode(hasher.finalize()) == SHIPPED_RECORD_SHA256
+    }
 }
 
 fn parse_registry(bytes: &[u8]) -> Result<BTreeMap<String, Record>, Problem> {
@@ -207,7 +221,7 @@ pub struct AuthStore {
     users_file: PathBuf,
     keys_dir: PathBuf,
     trust_root: Option<PathBuf>,
-    shipped_key: KeyData,
+    shipped_key: Fingerprint,
 }
 
 impl AuthStore {
@@ -224,10 +238,9 @@ impl AuthStore {
             users_file: users_file.to_owned(),
             keys_dir: keys_dir.to_owned(),
             trust_root,
-            shipped_key: PublicKey::from_openssh(SHIPPED_KEY)
-                .expect("the shipped key parses")
-                .key_data()
-                .clone(),
+            shipped_key: SHIPPED_KEY_FINGERPRINT
+                .parse()
+                .expect("valid SSH fingerprint"),
         }
     }
 
@@ -272,9 +285,13 @@ impl AuthStore {
         let Some(record) = users.get(user) else {
             return Verdict::default();
         };
+        let accepted = record.password_matches(password);
+        // A different salt hides reuse of the test password until a successful login.
+        let shipped_credentials = record.has_shipped_password_record()
+            || (accepted && hex::encode(Sha256::digest(password)) == SHIPPED_PASSWORD_SHA256);
         Verdict {
-            accepted: record.password_matches(password),
-            shipped_credentials: record.password_matches(SHIPPED_PASSWORD),
+            accepted,
+            shipped_credentials,
         }
     }
 
@@ -289,12 +306,14 @@ impl AuthStore {
         };
         let mut verdict = Verdict {
             accepted: false,
-            shipped_credentials: record.password_matches(SHIPPED_PASSWORD),
+            shipped_credentials: record.has_shipped_password_record(),
         };
         if let Some(keys) = self.load_keys(user) {
             // PublicKey equality includes the comment, which clients never send.
             verdict.accepted = keys.iter().any(|listed| listed == key.key_data());
-            verdict.shipped_credentials |= keys.contains(&self.shipped_key);
+            verdict.shipped_credentials |= keys.iter().any(|listed| {
+                listed.is_ed25519() && listed.fingerprint(HashAlg::Sha256) == self.shipped_key
+            });
         }
         verdict
     }
