@@ -1,7 +1,10 @@
 use std::sync::atomic::Ordering;
 
 pub fn test_remote_page_validation() {
-    use moto_sdk::ipc::io_channel::{IoPage, Msg, connect, listen};
+    use moto_sdk::async_runtime::AsFuture;
+    use moto_sdk::ipc::io_channel::{
+        ClientConnection, IoPage, Msg, QUEUE_SIZE, ServerConnection, connect, listen,
+    };
     moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
         let listener = listen("systest_remote_page_validation");
         let (client, mut client_rx) = connect("systest_remote_page_validation").unwrap();
@@ -38,6 +41,89 @@ pub fn test_remote_page_validation() {
                 assert_eq!(page.bytes()[0], 42);
             }
         }
+
+        // Synchronous ClientConnection and ServerConnection enforce the same pool boundary.
+        let mut raw_server = ServerConnection::create("systest_raw_conn_remote_page").unwrap();
+        let raw_client = ClientConnection::connect("systest_raw_conn_remote_page").unwrap();
+        raw_server.wait_handle().as_future().await.unwrap();
+        raw_server.accept().unwrap();
+
+        let message = |index| {
+            let mut msg = Msg::new();
+            msg.payload.shared_pages_mut()[0] = index;
+            msg
+        };
+        for _ in 0..QUEUE_SIZE {
+            raw_client.send(Msg::new()).unwrap();
+            raw_server.send(Msg::new()).unwrap();
+        }
+        let client_idx = IoPage::into_u16(raw_client.alloc_page(1).unwrap());
+        let server_idx = IoPage::into_u16(raw_server.alloc_page(1).unwrap());
+        assert_eq!(
+            raw_client.send_with_owned_page(message(server_idx), server_idx),
+            Err(moto_rt::Error::InvalidArgument)
+        );
+        assert_eq!(
+            raw_server.send_with_owned_page(message(client_idx), client_idx),
+            Err(moto_rt::Error::InvalidArgument)
+        );
+        assert!(!raw_client.may_alloc_page(1));
+        assert!(!raw_server.may_alloc_page(1));
+        assert_eq!(
+            raw_client.send_with_owned_page(message(client_idx), client_idx),
+            Err(moto_rt::Error::NotReady)
+        );
+        assert_eq!(
+            raw_server.send_with_owned_page(message(server_idx), server_idx),
+            Err(moto_rt::Error::NotReady)
+        );
+        assert!(raw_client.may_alloc_page(1));
+        assert!(raw_server.may_alloc_page(1));
+        for _ in 0..QUEUE_SIZE {
+            raw_server.recv().unwrap();
+            raw_client.recv().unwrap();
+        }
+
+        let client_page = raw_client.alloc_page(1).unwrap();
+        client_page.bytes_mut()[0] = 0x11;
+        let client_idx = IoPage::into_u16(client_page);
+        let server_page = raw_server.alloc_page(1).unwrap();
+        server_page.bytes_mut()[0] = 0x22;
+        let server_idx = IoPage::into_u16(server_page);
+        raw_client
+            .send_with_owned_page(message(client_idx), client_idx)
+            .unwrap();
+        raw_server
+            .send_with_owned_page(message(server_idx), server_idx)
+            .unwrap();
+        let client_idx = raw_server.recv().unwrap().payload.shared_pages()[0];
+        let server_idx = raw_client.recv().unwrap().payload.shared_pages()[0];
+
+        for invalid in [client_idx, 64, (1 << 15) | 64, u16::MAX] {
+            assert!(matches!(
+                raw_client.get_remote_page(invalid),
+                Err(moto_rt::Error::InvalidArgument)
+            ));
+        }
+        for invalid in [server_idx, 64, (1 << 15) | 64, u16::MAX] {
+            assert!(matches!(
+                raw_server.get_remote_page(invalid),
+                Err(moto_rt::Error::InvalidArgument)
+            ));
+        }
+        assert!(!raw_client.may_alloc_page(1));
+        assert!(!raw_server.may_alloc_page(1));
+
+        assert_eq!(
+            raw_server.get_remote_page(client_idx).unwrap().bytes()[0],
+            0x11
+        );
+        assert_eq!(
+            raw_client.get_remote_page(server_idx).unwrap().bytes()[0],
+            0x22
+        );
+        assert!(raw_client.may_alloc_page(1));
+        assert!(raw_server.may_alloc_page(1));
     });
     println!("----- io_channel::test_remote_page_validation PASS");
 }
@@ -101,7 +187,9 @@ pub fn test_canceled_page_send() {
         msg.payload.shared_pages_mut()[0] = index;
         sender.send_with_owned_page(msg, index).await.unwrap();
         let received = client.recv().unwrap();
-        let page = client.get_page(received.payload.shared_pages()[0]).unwrap();
+        let page = client
+            .get_remote_page(received.payload.shared_pages()[0])
+            .unwrap();
         assert_eq!(page.bytes()[0], 42);
         drop(page);
         drop(sender.alloc_page(1).await.unwrap());
@@ -371,7 +459,9 @@ fn test_page_alloc() {
             assert_eq!(msg.id, 1);
 
             // This is the page that will be deallocated.
-            let page = receiver.get_page(msg.payload.shared_pages()[0]).unwrap();
+            let page = receiver
+                .get_remote_page(msg.payload.shared_pages()[0])
+                .unwrap();
 
             assert_eq!(1, step_synchronizer_receiver.fetch_add(1, Ordering::AcqRel));
             assert_eq!(page.bytes()[0], 42);
@@ -529,7 +619,11 @@ fn test_remote_page_free_preserves_other_waiters() {
             let (_sender, mut receiver) = listener.await.unwrap();
             let msg = receiver.recv().await.unwrap();
             let mut pages = (0..3)
-                .map(|idx| receiver.get_page(msg.payload.shared_pages()[idx]).unwrap())
+                .map(|idx| {
+                    receiver
+                        .get_remote_page(msg.payload.shared_pages()[idx])
+                        .unwrap()
+                })
                 .collect::<Vec<_>>();
             server_stage.store(1, Ordering::Release);
 
@@ -630,78 +724,45 @@ fn test_remote_page_free_preserves_other_waiters() {
     println!("----- io_channel::test_remote_page_free_preserves_other_waiters PASS");
 }
 
-// Verifies the io_channel error handler (set_error_handler) fires -- instead of
-// a panic -- when a page is double-freed. This is the mechanism sys-io will use
-// to drop a client that names an already-recovered page in two TX messages. We
-// reproduce the double free locally by building two IoPages over one allocated
-// page (as the server does recovering a client-named page twice) and dropping
-// both: the second free reports the page as not-in-use, which must reach the
-// handler rather than crash the process.
 fn test_error_handler_on_double_free() {
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use moto_sdk::ipc::io_channel::{self, ChannelError, IoPage, Msg};
+    use std::sync::atomic::AtomicU64;
 
-    static CALLED: AtomicBool = AtomicBool::new(false);
     static REMOTE: AtomicU64 = AtomicU64::new(0);
 
-    fn on_error(remote: moto_sys::SysHandle, error: moto_sdk::ipc::io_channel::ChannelError) {
-        assert!(matches!(
-            error,
-            moto_sdk::ipc::io_channel::ChannelError::FreeingUnusedPage { .. }
-        ));
-        REMOTE.store(u64::from(remote), Ordering::SeqCst);
-        CALLED.store(true, Ordering::SeqCst);
-    }
-    moto_sdk::ipc::io_channel::set_error_handler(on_error);
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let listener = io_channel::listen("systest_err_handler");
+        let (client, _rx) = io_channel::connect("systest_err_handler").unwrap();
+        let (server, mut receiver) = listener.await.unwrap();
+        let idx = IoPage::into_u16(client.alloc_page(1).await.unwrap());
+        let mut msg = Msg::new();
+        msg.payload.shared_pages_mut()[0] = idx;
+        client.send_with_owned_page(msg, idx).await.unwrap();
+        let idx = receiver.recv().await.unwrap().payload.shared_pages()[0];
 
-    // A server that accepts and holds the connection, so the client's recovered
-    // pages carry a live remote handle (the client the handler would drop).
-    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
-    let (accepted_tx, accepted_rx) = std::sync::mpsc::sync_channel(0);
-    let server = std::thread::spawn(move || {
-        moto_sdk::async_runtime::LocalRuntime::new().block_on(async move {
-            let listener = moto_sdk::ipc::io_channel::listen("systest_err_handler");
-            started_tx.send(()).unwrap();
-            let (_sender, mut receiver) = listener.await.unwrap();
-            accepted_tx.send(()).unwrap();
-            let _ = receiver.recv().await; // Hold until the client signals done.
+        // Only the second drop should report the peer that supplied the page.
+        let first = receiver.get_remote_page(idx).unwrap();
+        let second = receiver.get_remote_page(idx).unwrap();
+        io_channel::set_error_handler(|remote, error| {
+            assert!(matches!(
+                error,
+                ChannelError::FreeingUnusedPage {
+                    page_idx: 0,
+                    server_page: false
+                }
+            ));
+            assert_eq!(REMOTE.swap(u64::from(remote), Ordering::SeqCst), 0);
         });
+        drop(first);
+        assert_eq!(REMOTE.load(Ordering::SeqCst), 0);
+        drop(second);
+        assert!(client.may_alloc_page(1));
+        assert_eq!(
+            REMOTE.load(Ordering::SeqCst),
+            u64::from(server.remote_handle())
+        );
+        io_channel::set_error_handler(|_, error| panic!("unexpected channel error: {error:?}"));
     });
-    started_rx.recv().unwrap();
-
-    let client = std::thread::spawn(move || {
-        moto_sdk::async_runtime::LocalRuntime::new().block_on(async move {
-            let (sender, _receiver) =
-                moto_sdk::ipc::io_channel::connect("systest_err_handler").unwrap();
-            accepted_rx.recv().unwrap();
-
-            // into_u16 disarms this owner's Drop and leaves the shared in-use
-            // bit set, so both get_page handles free the same page on drop.
-            let page = sender.alloc_page(u64::MAX).await.unwrap();
-            let idx = moto_sdk::ipc::io_channel::IoPage::into_u16(page);
-            let p1 = sender.get_page(idx).unwrap();
-            let p2 = sender.get_page(idx).unwrap();
-
-            drop(p1); // First free: the page was in use -> cleared, no error.
-            drop(p2); // Second free: not in use -> the handler fires (no panic).
-
-            let mut done = moto_sdk::ipc::io_channel::Msg::new();
-            done.id = 1;
-            let _ = sender.send(done).await; // Release the server.
-        });
-    });
-
-    let _ = client.join();
-    let _ = server.join();
-
-    assert!(
-        CALLED.load(Ordering::SeqCst),
-        "error handler was not called"
-    );
-    assert_ne!(
-        0,
-        REMOTE.load(Ordering::SeqCst),
-        "handler got no remote handle"
-    );
     println!("----- io_channel::test_error_handler_on_double_free PASS");
 }
 

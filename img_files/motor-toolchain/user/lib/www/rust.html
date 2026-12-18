@@ -534,6 +534,15 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   shim in the mlibc fork). See
   <a href="https://github.com/moturus/motor-os/blob/main/docs/crates.md"><code>docs/crates.md</code></a>
   for module layout and dependency rules.</li>
+  <li><strong>Unpublished SDK channel changes.</strong> The in-tree SDK removes
+  <code>get_page</code> and requires a new compatibility range at publication.
+  Use <code>get_remote_page</code> once per page received from the peer. For one
+  unpublished local page, use <code>send_with_owned_page</code> on
+  <code>Sender</code>, <code>ClientConnection</code>, or <code>ServerConnection</code>.
+  Failure or cancellation before publication releases the page, including
+  a synchronous <code>NotReady</code>. Once published, the peer owns the page
+  even if its wake fails. Allocate a fresh page before trying again.
+  The wire format is unchanged.</li>
 </ul>
 
 <h2>C and C++</h2>

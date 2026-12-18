@@ -238,7 +238,7 @@ pub fn get_mounts_resp_encode(id: u64, mount: &MountInfo, next: u32, page: IoPag
 pub fn get_mounts_resp_decode(msg: Msg, sender: &Sender) -> Result<(MountInfo, u32)> {
     msg.status()?;
     // Recover the page before validation so malformed records also release it.
-    let page = sender.get_page(msg.payload.shared_pages()[SINGLE_PAGE_SLOT])?;
+    let page = sender.get_remote_page(msg.payload.shared_pages()[SINGLE_PAGE_SLOT])?;
     let next = msg.payload.args_64()[0]
         .try_into()
         .map_err(|_| moto_rt::Error::InvalidData)?;
@@ -280,7 +280,7 @@ pub fn stat_msg_encode(parent_id: u128, fname: &str, io_page: IoPage) -> Msg {
 pub fn stat_msg_decode(msg: Msg, sender: &Sender) -> Result<(u128, String)> {
     let parent_id = msg.payload.arg_128();
     let io_page_idx = msg.payload.shared_pages()[SINGLE_PAGE_SLOT];
-    let io_page = sender.get_page(io_page_idx)?;
+    let io_page = sender.get_remote_page(io_page_idx)?;
 
     let bytes = io_page.bytes();
     let fname_len: usize = u16::from_ne_bytes(bytes[0..2].try_into().unwrap()) as usize;
@@ -368,12 +368,14 @@ pub fn create_with_permissions_msg_decode(
     msg: Msg,
     sender: &Sender,
 ) -> Result<(u128, crate::async_fs::EntryKind, String, [u8; 3])> {
+    // Recover the donated page before validating payload fields so malformed
+    // requests do not leak a channel page slot.
+    let (parent_id, name) = stat_msg_decode(msg, sender)?;
     let bytes = msg.payload.args_8();
     let kind = bytes[16]
         .try_into()
         .map_err(|_| moto_rt::Error::InvalidData)?;
     let permissions = [bytes[17], bytes[18], bytes[19]];
-    let (parent_id, name) = stat_msg_decode(msg, sender)?;
     Ok((parent_id, kind, name, permissions))
 }
 
@@ -400,22 +402,16 @@ pub fn empty_resp_encode(msg_id: u64, status: Result<()>) -> Msg {
     resp
 }
 
-/// Free the io_pages a request donated, without decoding the request.
-///
-/// A handler releases donated pages by decoding them; a request refused
-/// before its handler runs (see sys-io's memory-pressure gate) has no such
-/// decode, and would leak one channel page slot per refusal. Allocation-free:
-/// each recovered page is dropped in place. An out-of-range index is left
-/// alone -- the decoders reject such a request the same way, and there is
-/// nothing to free.
+/// Release donated pages without allocating when a request is refused
+/// before its handler runs. Only visit slots defined by the request layout.
 pub fn release_donated_pages(msg: &Msg, sender: &Sender) {
-    let release = |page_idx: u16| {
-        if let Ok(page) = sender.get_page(page_idx) {
-            core::mem::drop(page);
-        }
-    };
-
+    let indices = msg.payload.shared_pages();
     match msg.command {
+        CMD_WRITE if msg.flags != 0 => {
+            if let Some(count) = write_multi_page_count(msg.payload.args_64()[2], msg.flags) {
+                sender.release_remote_pages(&indices[..count]);
+            }
+        }
         CMD_STAT
         | CMD_STAT_PATH
         | CMD_CREATE_FILE
@@ -423,25 +419,9 @@ pub fn release_donated_pages(msg: &Msg, sender: &Sender) {
         | CMD_CREATE_WITH_PERMISSIONS
         | CMD_MOVE_ENTRY
         | CMD_MOVE_NOREPLACE
-        | CMD_SPAWN => {
-            release(msg.payload.shared_pages()[SINGLE_PAGE_SLOT]);
-        }
-        CMD_WRITE => {
-            // `flags` distinguishes the two request formats; the multi-page
-            // one carries its pages in shared_pages[0..num_pages], with the
-            // count derived from the untrusted (offset, len) by the same
-            // bounds as the decoder.
-            if msg.flags == 0 {
-                release(msg.payload.shared_pages()[SINGLE_PAGE_SLOT]);
-                return;
-            }
-            let Some(num_pages) = write_multi_page_count(msg.payload.args_64()[2], msg.flags)
-            else {
-                return;
-            };
-            for idx in 0..num_pages {
-                release(msg.payload.shared_pages()[idx]);
-            }
+        | CMD_SPAWN
+        | CMD_WRITE => {
+            let _ = sender.get_remote_page(indices[SINGLE_PAGE_SLOT]);
         }
         _ => (),
     }
@@ -462,7 +442,7 @@ pub fn write_msg_encode(file_id: u128, offset: u64, len: u16, io_page: IoPage) -
 pub fn write_msg_decode(msg: Msg, sender: &Sender) -> Result<(u128, u64, u16, IoPage)> {
     let file_id = msg.payload.arg_128();
     let io_page_idx = msg.payload.shared_pages()[SINGLE_PAGE_SLOT];
-    let io_page = sender.get_page(io_page_idx)?;
+    let io_page = sender.get_remote_page(io_page_idx)?;
 
     let offset = msg.handle;
     let len = msg.payload.args_16()[10];
@@ -527,13 +507,7 @@ pub fn write_multi_msg_decode(msg: Msg, sender: &Sender) -> Result<(u128, u64, u
     // recovering pages.
     let num_pages = write_multi_page_count(offset, len).ok_or(moto_rt::Error::InvalidArgument)?;
 
-    let mut pages = Vec::with_capacity(num_pages);
-    for idx in 0..num_pages {
-        // Note: pages already recovered are dropped (freed) if a later
-        // get_page fails; see read_multi_resp_decode.
-        pages.push(sender.get_page(msg.payload.shared_pages()[idx])?);
-    }
-
+    let pages = sender.get_remote_pages(&msg.payload.shared_pages()[..num_pages])?;
     Ok((file_id, offset, len, pages))
 }
 
@@ -616,19 +590,15 @@ pub fn read_multi_resp_decode(msg: Msg, receiver: &Sender) -> Result<(u32, Vec<I
 
     let total_len = msg.flags & READ_RESP_LEN_MASK;
     let num_pages = (msg.flags >> READ_RESP_PAGES_SHIFT) as usize;
-    if num_pages > READ_MAX_PAGES || total_len as usize > READ_MAX_BYTES {
+    if num_pages > READ_MAX_PAGES {
         return Err(moto_rt::Error::InvalidData);
     }
-
-    let mut pages = Vec::with_capacity(num_pages);
-    for idx in 0..num_pages {
-        // Note: pages already recovered are dropped (freed) if a later
-        // get_page fails; the failed message's remaining pages leak, but a
-        // bad page index means channel corruption, matching the single-page
-        // decode's behavior.
-        pages.push(receiver.get_page(msg.payload.shared_pages()[idx])?);
+    let indices = &msg.payload.shared_pages()[..num_pages];
+    if total_len as usize > num_pages * PAGE_SIZE {
+        receiver.release_remote_pages(indices);
+        return Err(moto_rt::Error::InvalidData);
     }
-
+    let pages = receiver.get_remote_pages(indices)?;
     Ok((total_len, pages))
 }
 
@@ -667,7 +637,7 @@ pub fn read_resp_decode(msg: Msg, receiver: &Sender) -> Result<(u16, IoPage)> {
     msg.status()?;
 
     let io_page_idx = msg.payload.shared_pages()[SINGLE_PAGE_SLOT];
-    let io_page = receiver.get_page(io_page_idx)?;
+    let io_page = receiver.get_remote_page(io_page_idx)?;
     let len = msg.payload.args_16()[10];
 
     Ok((len, io_page))
@@ -712,7 +682,7 @@ pub fn metadata_resp_decode(msg: Msg, receiver: &Sender) -> Result<crate::async_
     msg.status()?;
 
     let io_page_idx = msg.payload.shared_pages()[SINGLE_PAGE_SLOT];
-    let io_page = receiver.get_page(io_page_idx)?;
+    let io_page = receiver.get_remote_page(io_page_idx)?;
 
     let mut metadata = crate::async_fs::Metadata::zeroed();
     // Safety: see metadata_resp_encode above.
@@ -881,9 +851,12 @@ pub fn get_name_resp_decode(msg: Msg, receiver: &Sender) -> Result<String> {
     msg.status()?;
 
     let io_page_idx = msg.payload.shared_pages()[SINGLE_PAGE_SLOT];
-    let io_page = receiver.get_page(io_page_idx)?;
+    let io_page = receiver.get_remote_page(io_page_idx)?;
     let len = msg.payload.args_16()[10];
-    let name = &io_page.bytes()[..(len as usize)];
+    let name = io_page
+        .bytes()
+        .get(..(len as usize))
+        .ok_or(moto_rt::Error::InvalidData)?;
     let name = str::from_utf8(name).map_err(|_| moto_rt::Error::InvalidData)?;
 
     use alloc::borrow::ToOwned;
@@ -929,7 +902,7 @@ pub fn move_entry_req_decode(msg: Msg, sender: &Sender) -> Result<(u128, u128, S
     let entry_id = msg.get_long_handle();
     let new_parent_id = msg.payload.arg_128();
     let io_page_idx = msg.payload.shared_pages()[SINGLE_PAGE_SLOT];
-    let io_page = sender.get_page(io_page_idx)?;
+    let io_page = sender.get_remote_page(io_page_idx)?;
 
     let bytes = io_page.bytes();
     let fname_len: usize = u16::from_ne_bytes(bytes[0..2].try_into().unwrap()) as usize;
@@ -1016,7 +989,7 @@ pub fn spawn_msg_encode(req: &SpawnRequest, io_page: IoPage) -> Msg {
 }
 
 pub fn spawn_msg_decode(msg: Msg, sender: &Sender) -> Result<SpawnRequest> {
-    let io_page = sender.get_page(msg.payload.shared_pages()[SINGLE_PAGE_SLOT])?;
+    let io_page = sender.get_remote_page(msg.payload.shared_pages()[SINGLE_PAGE_SLOT])?;
     let bytes = io_page.bytes();
     let word = |idx: usize| u64::from_ne_bytes(bytes[idx * 8..idx * 8 + 8].try_into().unwrap());
     let detached = match word(1) {

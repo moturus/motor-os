@@ -249,7 +249,9 @@ impl RawVsockListener {
         );
         assert_eq!(rx.handle, accepted.handle);
         assert_eq!(rx.payload.args_64()[1], 5);
-        let page = accept_rx.get_page(rx.payload.shared_pages()[0]).unwrap();
+        let page = accept_rx
+            .get_remote_page(rx.payload.shared_pages()[0])
+            .unwrap();
         assert_eq!(&page.bytes()[..5], b"early");
         drop(page);
 
@@ -671,7 +673,9 @@ pub fn run_vsock_exit_accept_child(port: u32, peer_port: u32, idle: bool) -> ! {
         );
         assert_eq!(rx.handle, accepted.handle);
         assert_eq!(rx.payload.args_64()[1], 1);
-        let claimed_rx = receiver.get_page(rx.payload.shared_pages()[0]).unwrap();
+        let claimed_rx = receiver
+            .get_remote_page(rx.payload.shared_pages()[0])
+            .unwrap();
         assert_eq!(claimed_rx.bytes()[0], b'r');
 
         let tx_page = sender
@@ -2379,12 +2383,8 @@ fn test_udp_binding_invalidation() {
     println!("net_driver::test_udp_binding_invalidation PASS");
 }
 
-/// The vsock tests of the standard image: the wire codecs, then discovery on
-/// a guest with a NIC and no vsock device. They expect the topology and the
-/// capabilities the test harness provides (`MOTOR_OS_CAPS=0x3cc`), so the
-/// suite runs them only when started with `--vsock`.
-pub fn run_vsock_tests() {
-    crate::vsock::run_wire_tests();
+/// Requires the test harness's standard image with a NIC and no vsock device.
+pub fn test_vsock_discovery_on_standard_image() {
     test_vsock_discovery_inner("absent", true);
 }
 

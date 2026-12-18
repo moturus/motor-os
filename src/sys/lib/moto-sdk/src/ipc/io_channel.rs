@@ -185,6 +185,7 @@ impl Msg {
 pub const QUEUE_SIZE: u64 = 64;
 const QUEUE_MASK: u64 = QUEUE_SIZE - 1;
 pub const CHANNEL_PAGE_COUNT: usize = 64;
+const _: () = assert!(CHANNEL_PAGE_COUNT <= u64::BITS as usize);
 
 /// What a channel operation detected about the peer's misbehavior. Reported to
 /// the installed [`ChannelErrorHandler`]; the enum leaves room for other error
@@ -230,6 +231,41 @@ fn error_handler() -> Option<ChannelErrorHandler> {
 enum EndpointType {
     Client,
     Server,
+}
+
+impl EndpointType {
+    fn peer(self) -> Self {
+        match self {
+            Self::Client => Self::Server,
+            Self::Server => Self::Client,
+        }
+    }
+
+    fn subchannel(self, mask: u64) -> SubChannel {
+        match self {
+            Self::Client => SubChannel::Client(mask),
+            Self::Server => SubChannel::Server(mask),
+        }
+    }
+
+    fn page_flag(self) -> u16 {
+        match self {
+            Self::Client => 0,
+            Self::Server => 1 << 15,
+        }
+    }
+
+    fn decode_page(self, index: u16) -> Result<RawIoPage> {
+        // Strip the expected flag. A pool mismatch leaves the high bit set.
+        let page_idx = index ^ self.page_flag();
+        if usize::from(page_idx) >= CHANNEL_PAGE_COUNT {
+            return Err(moto_rt::Error::InvalidArgument);
+        }
+        Ok(RawIoPage {
+            page_idx,
+            s_type: self,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -445,7 +481,8 @@ impl RawChannel {
         };
 
         let bit = 1u64 << raw_page.page_idx;
-        if (bitmap.fetch_xor(bit, Ordering::AcqRel) & bit) == 0 {
+        // A second release must leave the slot free even if the handler returns.
+        if (bitmap.fetch_and(!bit, Ordering::AcqRel) & bit) == 0 {
             // The page was not in use: a double free. Report it rather than
             // panicking here, where the offending connection is unknown --
             // IoPage::drop routes it to the installed error handler or panics.
@@ -850,8 +887,13 @@ impl Drop for IoPage {
 }
 
 impl IoPage {
-    const SERVER_FLAG: u16 = 1 << 15;
-    const _FOO: () = assert!((CHANNEL_PAGE_COUNT as u16) < Self::SERVER_FLAG);
+    fn new(raw_page: RawIoPage, raw_channel: &'static RawChannel, wake: PageWake) -> Self {
+        Self {
+            raw_page,
+            raw_channel,
+            wake,
+        }
+    }
 
     pub fn bytes(&self) -> &[u8] {
         self.raw_channel.page_bytes(self.raw_page).unwrap()
@@ -861,46 +903,13 @@ impl IoPage {
         self.raw_channel.page_bytes(self.raw_page).unwrap()
     }
 
-    /// Consumes the `IoPage`, returning an opaque number.
-    ///
-    /// To avoid a memory leak the number must be converted back to an `IoPage` using
-    /// [`IoPage::from_u16`].
-    ///
+    /// Transfer a page into a message. The peer must recover it exactly once
+    /// with `get_remote_page`. For a single page, use `send_with_owned_page`
+    /// to reclaim it if the message is never published.
     pub fn into_u16(mut val: Self) -> u16 {
-        let res = match val.raw_page.s_type {
-            EndpointType::Client => val.raw_page.page_idx,
-            EndpointType::Server => val.raw_page.page_idx | Self::SERVER_FLAG,
-        };
+        let res = val.raw_page.page_idx | val.raw_page.s_type.page_flag();
         val.raw_page.page_idx = u16::MAX;
         res
-    }
-
-    /// Constructs an `IoPage` from an opaque number.
-    ///
-    /// The number must have been previously returned by a call to
-    /// [`IoPage::into_u16`][into_u16].
-    ///
-    fn from_u16(val: u16, raw_channel: &'static RawChannel, remote_handle: SysHandle) -> Self {
-        debug_assert!(((val & !Self::SERVER_FLAG) as usize) < CHANNEL_PAGE_COUNT);
-        match val & Self::SERVER_FLAG {
-            0 => Self {
-                raw_page: RawIoPage {
-                    page_idx: val,
-                    s_type: EndpointType::Client,
-                },
-                raw_channel,
-                wake: PageWake::Remote(remote_handle),
-            },
-            Self::SERVER_FLAG => Self {
-                raw_page: RawIoPage {
-                    page_idx: val & !Self::SERVER_FLAG,
-                    s_type: EndpointType::Server,
-                },
-                raw_channel,
-                wake: PageWake::Remote(remote_handle),
-            },
-            _ => unreachable!(),
-        }
     }
 }
 
@@ -1031,6 +1040,16 @@ impl ClientConnection {
         Ok(())
     }
 
+    /// Send once with the live, unpublished client page encoded in `msg`.
+    /// On failure (including `NotReady`) the page is released. Do not retry
+    /// the message with that index.
+    pub fn send_with_owned_page(&self, msg: Msg, page_idx: u16) -> Result<()> {
+        let page = self.get_local_page(page_idx)?;
+        self.send(msg)?;
+        IoPage::into_u16(page);
+        Ok(())
+    }
+
     // See dequeue() in mpmc.cc.
     pub fn recv(&self) -> Result<Msg> {
         let raw_channel = self.raw_channel();
@@ -1084,28 +1103,15 @@ impl ClientConnection {
     }
 
     pub fn alloc_page(&self, subchannel_mask: u64) -> Result<IoPage> {
-        let mut first_attempt = true;
-
-        loop {
-            if let Ok(raw_page) = self
-                .raw_channel()
-                .alloc_page(SubChannel::Client(subchannel_mask))
-            {
-                self.raw_channel().clear_client_page_wait(subchannel_mask);
-                return Ok(IoPage {
-                    raw_page,
-                    raw_channel: self.raw_channel(),
-                    wake: PageWake::None,
-                });
-            } else {
-                if first_attempt {
-                    self.raw_channel().set_client_page_wait(subchannel_mask);
-                    first_attempt = false;
-                } else {
-                    return Err(moto_rt::Error::NotReady);
-                }
-            }
-        }
+        let channel = self.raw_channel();
+        let subchannel = SubChannel::Client(subchannel_mask);
+        let page = channel.alloc_page(subchannel).or_else(|_| {
+            // Recheck after registering so a concurrent free cannot be missed.
+            channel.set_client_page_wait(subchannel_mask);
+            channel.alloc_page(subchannel)
+        })?;
+        channel.clear_client_page_wait(subchannel_mask);
+        Ok(IoPage::new(page, channel, PageWake::None))
     }
 
     pub fn may_alloc_page(&self, subchannel_mask: u64) -> bool {
@@ -1113,16 +1119,21 @@ impl ClientConnection {
             .may_alloc_page(SubChannel::Client(subchannel_mask))
     }
 
-    pub fn get_page(&self, page_idx: u16) -> Result<IoPage> {
-        if page_idx & !IoPage::SERVER_FLAG >= (CHANNEL_PAGE_COUNT as u16) {
-            Err(moto_rt::Error::InvalidArgument)
-        } else {
-            Ok(IoPage::from_u16(
-                page_idx,
-                self.raw_channel(),
-                self.server_handle(),
-            ))
-        }
+    /// Recover only a page supplied by the server, never one from the client pool.
+    pub fn get_remote_page(&self, index: u16) -> Result<IoPage> {
+        Ok(IoPage::new(
+            EndpointType::Server.decode_page(index)?,
+            self.raw_channel(),
+            PageWake::Remote(self.server_handle()),
+        ))
+    }
+
+    pub(crate) fn get_local_page(&self, index: u16) -> Result<IoPage> {
+        Ok(IoPage::new(
+            EndpointType::Client.decode_page(index)?,
+            self.raw_channel(),
+            PageWake::None,
+        ))
     }
 
     fn raw_channel(&self) -> &'static RawChannel {
@@ -1216,11 +1227,7 @@ impl ServerConnection {
 
     // See dequeue() in mpmc.cc.
     pub fn recv(&self) -> Result<Msg> {
-        if self.status != ServerStatus::Connected {
-            return Err(moto_rt::Error::InvalidArgument);
-        }
-
-        let raw_channel = self.raw_channel();
+        let raw_channel = self.raw_channel()?;
 
         let mut slot: &MsgSlot;
         let mut pos = raw_channel.client_queue_tail.load(Ordering::Relaxed);
@@ -1256,11 +1263,7 @@ impl ServerConnection {
 
     // See enqueue() in mpmc.cc.
     pub fn send(&self, msg: Msg) -> Result<()> {
-        if self.status != ServerStatus::Connected {
-            return Err(moto_rt::Error::InvalidArgument);
-        }
-
-        let raw_channel = self.raw_channel();
+        let raw_channel = self.raw_channel()?;
 
         let mut slot: &MsgSlot;
         let mut pos = raw_channel.server_queue_head.load(Ordering::Relaxed);
@@ -1293,6 +1296,20 @@ impl ServerConnection {
         // the slot exclusively.
         unsafe { *slot.msg.get() = msg };
         slot.stamp.store(pos + 1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Send once with the live, unpublished server page encoded in `msg`.
+    /// On failure (including `NotReady`) the page is released. Do not retry
+    /// the message with that index.
+    pub fn send_with_owned_page(&self, msg: Msg, page_idx: u16) -> Result<()> {
+        let page = IoPage::new(
+            EndpointType::Server.decode_page(page_idx)?,
+            self.raw_channel()?,
+            PageWake::None,
+        );
+        self.send(msg)?;
+        IoPage::into_u16(page);
         Ok(())
     }
 
@@ -1344,59 +1361,46 @@ impl ServerConnection {
     }
 
     pub fn alloc_page(&self, subchannel_mask: u64) -> Result<IoPage> {
-        if let Ok(raw_page) = self
-            .raw_channel()
-            .alloc_page(SubChannel::Server(subchannel_mask))
-        {
-            Ok(IoPage {
-                raw_page,
-                raw_channel: self.raw_channel(),
-                wake: PageWake::None,
-            })
-        } else {
-            Err(moto_rt::Error::NotReady)
-        }
+        let channel = self.raw_channel()?;
+        let page = channel.alloc_page(SubChannel::Server(subchannel_mask))?;
+        Ok(IoPage::new(page, channel, PageWake::None))
     }
 
     pub fn may_alloc_page(&self, subchannel_mask: u64) -> bool {
         self.raw_channel()
-            .may_alloc_page(SubChannel::Server(subchannel_mask))
+            .is_ok_and(|channel| channel.may_alloc_page(SubChannel::Server(subchannel_mask)))
     }
 
-    pub fn get_page(&self, page_idx: u16) -> Result<IoPage> {
-        if page_idx & !IoPage::SERVER_FLAG >= (CHANNEL_PAGE_COUNT as u16) {
-            Err(moto_rt::Error::InvalidArgument)
-        } else {
-            Ok(IoPage::from_u16(
-                page_idx,
-                self.raw_channel(),
-                SysHandle::NONE,
-            ))
-        }
+    /// Recover only a page supplied by the client, never one from the server pool.
+    pub fn get_remote_page(&self, index: u16) -> Result<IoPage> {
+        Ok(IoPage::new(
+            EndpointType::Client.decode_page(index)?,
+            self.raw_channel()?,
+            PageWake::Remote(self.wait_handle()),
+        ))
     }
 
-    fn raw_channel(&self) -> &'static RawChannel {
-        #[cfg(debug_assertions)]
-        unsafe {
-            self.raw_channel.as_ref().unwrap()
+    fn raw_channel(&self) -> Result<&'static RawChannel> {
+        if self.status != ServerStatus::Connected {
+            return Err(moto_rt::Error::InvalidArgument);
         }
-
-        #[cfg(not(debug_assertions))]
-        unsafe {
-            self.raw_channel.as_ref().unwrap_unchecked()
-        }
+        // Safety: accept verified the mapping. A failed accept can leave
+        // the pointer null, and a new listener is still unmapped.
+        Ok(unsafe { &*self.raw_channel })
     }
 
     pub fn dump_state(&self) {
-        self.raw_channel().dump_state()
+        if let Ok(channel) = self.raw_channel() {
+            channel.dump_state()
+        }
     }
 
     pub fn client_queue_full(&self) -> bool {
-        self.raw_channel().client_queue_full()
+        self.raw_channel().is_ok_and(RawChannel::client_queue_full)
     }
 
     pub fn server_queue_full(&self) -> bool {
-        self.raw_channel().server_queue_full()
+        self.raw_channel().is_ok_and(RawChannel::server_queue_full)
     }
 }
 
@@ -1418,20 +1422,24 @@ impl Drop for IoChannelImpl {
 
 impl IoChannelImpl {
     fn get_remote_page(&self, index: u16) -> Result<IoPage> {
-        let flag = match self.endpoint_type {
-            EndpointType::Client => IoPage::SERVER_FLAG,
-            EndpointType::Server => 0,
-        };
-        if index & IoPage::SERVER_FLAG != flag
-            || (index & !IoPage::SERVER_FLAG) as usize >= CHANNEL_PAGE_COUNT
-        {
-            return Err(moto_rt::Error::InvalidArgument);
-        }
-        Ok(IoPage::from_u16(
-            index,
+        let page = self.endpoint_type.peer().decode_page(index)?;
+        Ok(self.remote_page(page))
+    }
+
+    fn local_page(&self, page: RawIoPage) -> IoPage {
+        IoPage::new(
+            page,
             self.raw_channel(),
-            self.remote_handle,
-        ))
+            PageWake::Local(self.page_waiters.clone()),
+        )
+    }
+
+    fn remote_page(&self, page: RawIoPage) -> IoPage {
+        IoPage::new(
+            page,
+            self.raw_channel(),
+            PageWake::Remote(self.remote_handle),
+        )
     }
 
     #[inline]
@@ -1539,6 +1547,34 @@ impl Sender {
         self.inner.get_remote_page(index)
     }
 
+    // The caller has bounded the list using the message layout. Even after
+    // an error we own every distinct peer page in it, including the suffix.
+    fn for_each_remote_page(&self, indices: &[u16], mut take: impl FnMut(IoPage)) -> Result<()> {
+        let owner = self.inner.endpoint_type.peer();
+        let mut seen = 0_u64;
+        let mut result = Ok(());
+        for &index in indices {
+            match owner.decode_page(index) {
+                Ok(page) if seen & (1 << page.page_idx) == 0 => {
+                    seen |= 1 << page.page_idx;
+                    take(self.inner.remote_page(page));
+                }
+                _ => result = Err(moto_rt::Error::InvalidArgument),
+            }
+        }
+        result
+    }
+
+    pub(crate) fn get_remote_pages(&self, indices: &[u16]) -> Result<Vec<IoPage>> {
+        let mut pages = Vec::with_capacity(indices.len());
+        self.for_each_remote_page(indices, |page| pages.push(page))?;
+        Ok(pages)
+    }
+
+    pub(crate) fn release_remote_pages(&self, indices: &[u16]) {
+        let _ = self.for_each_remote_page(indices, drop);
+    }
+
     // See enqueue() in mpmc.cc.
     fn try_send(&self, msg: Msg) -> Result<()> {
         let raw_channel = self.raw_channel();
@@ -1582,37 +1618,46 @@ impl Sender {
         Ok(())
     }
 
-    /// Send a message owning one of this sender's pages. Reclaim the page
-    /// if sending fails or is canceled, including before the first poll.
-    /// `page_idx` must be the live page encoded in `msg`, not yet published.
+    /// Send a message with the live, unpublished local page encoded in `msg`.
+    /// Failure or cancellation before publication releases the page, even
+    /// before the first poll. A later wake error leaves the page in the queue.
     pub fn send_with_owned_page(
         &self,
         msg: Msg,
         page_idx: u16,
     ) -> impl core::future::Future<Output = Result<()>> + '_ {
-        let expected_flag = match self.inner.endpoint_type {
-            EndpointType::Client => 0,
-            EndpointType::Server => IoPage::SERVER_FLAG,
-        };
-        let page = if page_idx & IoPage::SERVER_FLAG != expected_flag {
-            Err(moto_rt::Error::InvalidArgument)
-        } else {
-            self.get_page(page_idx).map(|mut page| {
-                // A canceled send frees our own page, so local allocators
-                // must wake even if the peer is not draining the channel.
-                page.wake = PageWake::Local(self.inner.page_waiters.clone());
-                page
-            })
-        };
+        // Create the guard before returning the future so even an unpolled
+        // cancellation wakes local allocators.
+        let page = self
+            .inner
+            .endpoint_type
+            .decode_page(page_idx)
+            .map(|page| self.inner.local_page(page));
         async move {
             let page = page?;
-            self.send(msg).await?;
+            self.enqueue(msg).await?;
+            // The peer can already consume the page, even if waking it fails.
             IoPage::into_u16(page);
-            Ok(())
+            self.wake_receiver()
         }
     }
 
     pub async fn send(&self, msg: Msg) -> Result<()> {
+        self.enqueue(msg).await?;
+        self.wake_receiver()
+    }
+
+    fn wake_receiver(&self) -> Result<()> {
+        if self
+            .raw_channel()
+            .should_wake_receiver(self.inner.endpoint_type)
+        {
+            moto_sys::SysCpu::wake(self.inner.remote_handle)?;
+        }
+        Ok(())
+    }
+
+    async fn enqueue(&self, msg: Msg) -> Result<()> {
         use crate::async_runtime::AsFuture;
 
         match self.inner.endpoint_type {
@@ -1653,16 +1698,7 @@ impl Sender {
                     }
                     wait_flag_set = false;
                 }
-                Err(err) => return Err(err),
-                Ok(()) => {
-                    if self
-                        .raw_channel()
-                        .should_wake_receiver(self.inner.endpoint_type)
-                    {
-                        moto_sys::SysCpu::wake(self.inner.remote_handle)?;
-                    }
-                    return Ok(());
-                }
+                result => return result,
             }
         }
     }
@@ -1671,28 +1707,14 @@ impl Sender {
     /// nature (the peer frees pages concurrently); use for stats/heuristics.
     pub fn may_alloc_page(&self, subchannel_mask: u64) -> bool {
         self.raw_channel()
-            .may_alloc_page(match self.inner.endpoint_type {
-                EndpointType::Client => SubChannel::Client(subchannel_mask),
-                EndpointType::Server => SubChannel::Server(subchannel_mask),
-            })
+            .may_alloc_page(self.inner.endpoint_type.subchannel(subchannel_mask))
     }
 
     fn try_alloc_page(&self, subchannel_mask: u64) -> Result<IoPage> {
-        if let Ok(raw_page) = self
-            .raw_channel()
-            .alloc_page(match self.inner.endpoint_type {
-                EndpointType::Client => SubChannel::Client(subchannel_mask),
-                EndpointType::Server => SubChannel::Server(subchannel_mask),
-            })
-        {
-            Ok(IoPage {
-                raw_page,
-                raw_channel: self.raw_channel(),
-                wake: PageWake::Local(self.inner.page_waiters.clone()),
-            })
-        } else {
-            Err(moto_rt::Error::NotReady)
-        }
+        let subchannel = self.inner.endpoint_type.subchannel(subchannel_mask);
+        Ok(self
+            .inner
+            .local_page(self.raw_channel().alloc_page(subchannel)?))
     }
 
     pub async fn alloc_page(&self, subchannel_mask: u64) -> Result<IoPage> {
@@ -1719,10 +1741,7 @@ impl Sender {
 
     /// Atomically reserves `count` pages, waiting until all are available.
     pub async fn alloc_pages(&self, count: usize, subchannel_mask: u64) -> Result<Vec<IoPage>> {
-        let subchannel = match self.inner.endpoint_type {
-            EndpointType::Client => SubChannel::Client(subchannel_mask),
-            EndpointType::Server => SubChannel::Server(subchannel_mask),
-        };
+        let subchannel = self.inner.endpoint_type.subchannel(subchannel_mask);
         match self.raw_channel().alloc_pages(subchannel, count) {
             Err(moto_rt::Error::NotReady) => {}
             Err(err) => return Err(err),
@@ -1748,24 +1767,8 @@ impl Sender {
     fn wrap_pages(&self, raw_pages: Vec<RawIoPage>) -> Vec<IoPage> {
         raw_pages
             .into_iter()
-            .map(|raw_page| IoPage {
-                raw_page,
-                raw_channel: self.raw_channel(),
-                wake: PageWake::Local(self.inner.page_waiters.clone()),
-            })
+            .map(|page| self.inner.local_page(page))
             .collect()
-    }
-
-    pub fn get_page(&self, page_idx: u16) -> Result<IoPage> {
-        if (page_idx & !IoPage::SERVER_FLAG) >= (CHANNEL_PAGE_COUNT as u16) {
-            Err(moto_rt::Error::InvalidArgument)
-        } else {
-            Ok(IoPage::from_u16(
-                page_idx,
-                self.raw_channel(),
-                self.inner.remote_handle,
-            ))
-        }
     }
 }
 
@@ -1985,18 +1988,6 @@ impl Receiver {
     pub async fn recv(&mut self) -> Result<Msg> {
         core::future::poll_fn(|cx| self.poll_recv(cx)).await
     }
-
-    pub fn get_page(&self, page_idx: u16) -> Result<IoPage> {
-        if (page_idx & !IoPage::SERVER_FLAG) >= (CHANNEL_PAGE_COUNT as u16) {
-            Err(moto_rt::Error::InvalidArgument)
-        } else {
-            Ok(IoPage::from_u16(
-                page_idx,
-                self.raw_channel(),
-                self.inner.remote_handle,
-            ))
-        }
-    }
 }
 
 pub fn connect(url: &str) -> Result<(Sender, Receiver)> {
@@ -2085,5 +2076,62 @@ pub fn listen(url: &str) -> impl Future<Output = Result<(Sender, Receiver)>> {
         };
 
         Ok((sender, receiver))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_error_does_not_reclaim_a_published_page() {
+        crate::async_runtime::LocalRuntime::new().block_on(async {
+            let listener = listen("sdk_page_wake_error");
+            let (client, _rx) = connect("sdk_page_wake_error").unwrap();
+            let (server, requests) = listener.await.unwrap();
+            server
+                .raw_channel()
+                .set_server_waiting(WaitType::WaitingToRecv);
+            drop((server, requests));
+
+            let index = IoPage::into_u16(client.alloc_page(1).await.unwrap());
+            let mut msg = Msg::new();
+            msg.payload.shared_pages_mut()[0] = index;
+            assert_eq!(
+                client.send_with_owned_page(msg, index).await,
+                Err(moto_rt::Error::BadHandle)
+            );
+            assert!(client.raw_channel().has_msg(EndpointType::Server));
+            assert!(!client.may_alloc_page(1));
+        });
+    }
+
+    #[test]
+    fn server_requires_accept() {
+        fn check_disconnected(server: &ServerConnection) {
+            let invalid = moto_rt::Error::InvalidArgument;
+            assert_eq!(server.get_remote_page(0).err(), Some(invalid));
+            assert_eq!(server.alloc_page(1).err(), Some(invalid));
+            assert_eq!(
+                server.send_with_owned_page(Msg::new(), 1 << 15),
+                Err(invalid)
+            );
+            assert_eq!(server.send(Msg::new()), Err(invalid));
+            assert_eq!(server.recv().err(), Some(invalid));
+            assert!(!server.may_alloc_page(1));
+            assert!(!server.client_queue_full());
+            assert!(!server.server_queue_full());
+        }
+
+        let mut server = ServerConnection::create("sdk_server_requires_accept").unwrap();
+        check_disconnected(&server);
+        let client = ClientConnection::connect("sdk_server_requires_accept").unwrap();
+        // Simulate a stale queue so accept discards the mapping.
+        client
+            .raw_channel()
+            .server_queue_head
+            .store(1, Ordering::Relaxed);
+        assert_eq!(server.accept(), Err(moto_rt::Error::BadHandle));
+        check_disconnected(&server);
     }
 }

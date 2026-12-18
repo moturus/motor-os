@@ -942,6 +942,40 @@ fn udp_close_does_not_overtake_tx_test() {
     println!("-- udp_close_does_not_overtake_tx_test() PASS");
 }
 
+fn test_udp_close_with_full_staging_queue() {
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let (client, driver_task) = crate::net_harness::host_channel().await;
+        let local = "127.0.0.1:0".parse().unwrap();
+        let bind = || NativeUdpSocket::bind_reserved(client.try_reserve().unwrap(), &local, None);
+        let empty = bind().await.unwrap();
+        let data = bind().await.unwrap();
+        let destination = "127.0.0.1:9".parse().unwrap();
+
+        // Both sockets share one driver. Without yielding to it, fill staging
+        // without using pages so the next datagram stays on each socket.
+        for _ in 0..io_channel::CHANNEL_PAGE_COUNT {
+            assert_eq!(empty.try_send_to(&[], &destination), Ok(0));
+        }
+        let free = || data.with_tx_pages_exhausted_for_test(|| {});
+        let all = free();
+        assert!(all > 0);
+        assert_eq!(data.try_send_to(b"x", &destination), Ok(1));
+        assert_eq!(free(), all - 1);
+        data.close();
+        assert_eq!(free(), all);
+
+        // The first socket owns slot zero. An empty datagram must leave it held.
+        empty.with_tx_pages_exhausted_for_test(|| {
+            assert_eq!(empty.try_send_to(&[], &destination), Ok(0));
+            empty.close();
+            assert_eq!(empty.with_tx_pages_exhausted_for_test(|| {}), 0);
+        });
+        drop((empty, data));
+        crate::net_harness::drain_host_channel(client, driver_task).await;
+    });
+    println!("-- test_udp_close_with_full_staging_queue() PASS");
+}
+
 fn recv_raw(connection: &io_channel::ClientConnection) -> io_channel::Msg {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
@@ -1005,6 +1039,7 @@ fn send_valid_fragment(
 }
 
 pub(crate) fn run_malformed_fragment_child(kind: &str) {
+    use moto_sdk::sys_io::api_net;
     use std::io::Write;
 
     let connection = io_channel::ClientConnection::connect("sys-io").unwrap();
@@ -1021,9 +1056,25 @@ pub(crate) fn run_malformed_fragment_child(kind: &str) {
     let other_destination = "127.0.0.1:10".parse().unwrap();
     let full = io_channel::PAGE_SIZE as u16;
 
+    // Keep a real RX page live so the test distinguishes admission failure
+    // from a later attempt to release an unused slot.
+    let rx = if kind == "server_page" {
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = api_net::get_socket_addr(&response.payload);
+        assert_eq!(sender.send_to(b"packet", local).unwrap(), 6);
+        let msg = recv_raw(&connection);
+        assert_eq!(msg.command, api_net::NetCmd::UdpSocketTxRx as u16);
+        assert_eq!(msg.handle, socket_id);
+        let page = connection
+            .get_remote_page(msg.payload.shared_pages()[11])
+            .unwrap();
+        assert_eq!(&page.bytes()[..6], b"packet");
+        Some((msg, page))
+    } else {
+        None
+    };
     match kind {
-        "empty" => {}
-        "terminal" | "short" => {}
+        "empty" | "terminal" | "short" | "server_page" => {}
         "skip" | "address" => send_valid_fragment(&connection, socket_id, 1, destination),
         "too_many" | "too_long" => {
             for fragment_id in 1..16 {
@@ -1046,6 +1097,11 @@ pub(crate) fn run_malformed_fragment_child(kind: &str) {
             let tail = moto_rt::net::MAX_UDP_PAYLOAD - 15 * io_channel::PAGE_SIZE + 1;
             send_fragment(&connection, socket_id, u16::MAX, tail as u16, destination);
         }
+        "server_page" => {
+            let mut msg = rx.as_ref().unwrap().0;
+            api_net::put_socket_addr(&mut msg.payload, &destination);
+            connection.send(msg).unwrap();
+        }
         _ => unreachable!(),
     }
 
@@ -1055,13 +1111,21 @@ pub(crate) fn run_malformed_fragment_child(kind: &str) {
 
 fn malformed_udp_fragments_only_kill_the_client() {
     for kind in [
-        "empty", "terminal", "short", "skip", "address", "too_many", "too_long",
+        "empty",
+        "terminal",
+        "short",
+        "skip",
+        "address",
+        "too_many",
+        "too_long",
+        "server_page",
     ] {
         let mut child = crate::subcommand::spawn();
         child.malformed_udp_fragment(kind);
-        assert!(
-            !child.wait().unwrap().success(),
-            "sys-io accepted malformed UDP fragment kind {kind}"
+        assert_eq!(
+            child.wait().unwrap().code(),
+            Some(-1),
+            "UDP fragment {kind}"
         );
     }
 
@@ -1104,6 +1168,7 @@ pub fn run_all_tests() {
     test_udp_tx_progresses_after_page_free();
     udp_rebind_after_close_test();
     udp_close_does_not_overtake_tx_test();
+    test_udp_close_with_full_staging_queue();
     malformed_udp_fragments_only_kill_the_client();
     println!("UDP tests PASS");
 }

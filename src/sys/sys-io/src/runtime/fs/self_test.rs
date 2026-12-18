@@ -10,6 +10,7 @@ pub(super) const TESTS: &[crate::self_test::SelfTest] = &[
     ("fs::quarantined_unlock", quarantined_unlock),
     ("fs::flush_after_error", flush_after_error),
     ("fs::dhcp_snapshot", dhcp_snapshot),
+    ("fs::remote_page_pool_isolation", remote_page_pool_isolation),
 ];
 
 fn dhcp_snapshot() -> std::result::Result<(), String> {
@@ -859,4 +860,148 @@ fn records() -> std::result::Result<(), String> {
         Err(moto_rt::Error::InvalidArgument)
     );
     Ok(())
+}
+
+fn remote_page_pool_isolation() -> std::result::Result<(), String> {
+    use crate::self_test::{st_assert, st_assert_eq};
+    use moto_sdk::ipc::io_channel::{IoPage, Msg};
+
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let runtime = runtime().map_err(|err| err.to_string())?;
+        let listener = io_channel::listen("sys-io-fs-pool-isolation-test");
+        let (client, mut responses) = io_channel::connect("sys-io-fs-pool-isolation-test").unwrap();
+        let (server, _requests) = listener.await.unwrap();
+        let server = runtime.channel_budget.admit_fs(server).ok().unwrap();
+
+        // Hold server slot 0 (`0x8000`) live while forged client requests name it.
+        let held_server = server.alloc_page(1).await.unwrap();
+        held_server.bytes_mut().fill(0xa5);
+        st_assert!(!server.may_alloc_page(1));
+        let forged_server_idx = 1_u16 << 15;
+
+        let mut next_id = 0_u64;
+        for (can_write, can_spawn) in [(true, true), (false, false)] {
+            for cmd in [
+                api_fs::CMD_STAT,
+                api_fs::CMD_STAT_PATH,
+                api_fs::CMD_CREATE_FILE,
+                api_fs::CMD_CREATE_DIR,
+                api_fs::CMD_CREATE_WITH_PERMISSIONS,
+                api_fs::CMD_WRITE,
+                api_fs::CMD_MOVE_ENTRY,
+                api_fs::CMD_MOVE_NOREPLACE,
+                api_fs::CMD_SPAWN,
+            ] {
+                next_id += 1;
+                let mut msg = Msg::new();
+                msg.id = next_id;
+                msg.command = cmd;
+                msg.payload.args_8_mut()[16] = EntryKind::File as u8;
+                msg.payload.shared_pages_mut()[api_fs::SINGLE_PAGE_SLOT] = forged_server_idx;
+                on_msg(
+                    msg,
+                    server.clone(),
+                    runtime.clone(),
+                    Role::None,
+                    can_write,
+                    can_spawn,
+                )
+                .await;
+                let expected = if (!can_write && !api_fs::is_read_command(cmd))
+                    || (!can_spawn && cmd == api_fs::CMD_SPAWN)
+                {
+                    moto_rt::Error::NotAllowed
+                } else {
+                    moto_rt::Error::InvalidArgument
+                };
+                st_assert_eq!(responses.recv().await.unwrap().status(), Err(expected));
+                st_assert!(!server.may_alloc_page(1));
+                st_assert!(held_server.bytes().iter().all(|&b| b == 0xa5));
+            }
+
+            // Multi-page CMD_WRITE: reclaim valid client prefix without freeing held server slot 0.
+            let donated = client.alloc_page(1).await.unwrap();
+            next_id += 1;
+            let mut multi = Msg::new();
+            multi.id = next_id;
+            multi.command = api_fs::CMD_WRITE;
+            multi.flags = (io_channel::PAGE_SIZE + 16) as u32;
+            multi.payload.shared_pages_mut()[0] = IoPage::into_u16(donated);
+            multi.payload.shared_pages_mut()[1] = forged_server_idx;
+            on_msg(
+                multi,
+                server.clone(),
+                runtime.clone(),
+                Role::None,
+                can_write,
+                can_spawn,
+            )
+            .await;
+            let expected = if can_write {
+                moto_rt::Error::InvalidArgument
+            } else {
+                moto_rt::Error::NotAllowed
+            };
+            st_assert_eq!(responses.recv().await.unwrap().status(), Err(expected));
+            st_assert!(client.may_alloc_page(1));
+            st_assert!(!server.may_alloc_page(1));
+            st_assert!(held_server.bytes().iter().all(|&b| b == 0xa5));
+        }
+
+        // Malformed `EntryKind` on `CMD_CREATE_WITH_PERMISSIONS` must still release the donated page.
+        let donated = client.alloc_page(1).await.unwrap();
+        let mut bad_kind = api_fs::create_with_permissions_msg_encode(
+            0,
+            EntryKind::File,
+            "leaf",
+            RolePermissions::all(AccessPermissions::Rw),
+            donated,
+        );
+        bad_kind.id = next_id + 1;
+        bad_kind.payload.args_8_mut()[16] = 0xff;
+        on_msg(
+            bad_kind,
+            server.clone(),
+            runtime.clone(),
+            Role::None,
+            true,
+            true,
+        )
+        .await;
+        st_assert_eq!(
+            responses.recv().await.unwrap().status(),
+            Err(moto_rt::Error::InvalidData)
+        );
+        st_assert!(client.may_alloc_page(1));
+
+        // Client response decoders must reject client-pool indices and oversized `get_name` lengths.
+        let held_client = client.alloc_page(1).await.unwrap();
+        held_client.bytes_mut().fill(0x5a);
+        let mut forged_resp = Msg::new();
+        forged_resp.status = moto_rt::E_OK;
+        forged_resp.flags = 16 | (1 << 20);
+        forged_resp.payload.shared_pages_mut()[0] = 0;
+        forged_resp.payload.shared_pages_mut()[api_fs::SINGLE_PAGE_SLOT] = 0;
+        st_assert!(api_fs::read_resp_decode(forged_resp, &client).is_err());
+        st_assert!(api_fs::read_multi_resp_decode(forged_resp, &client).is_err());
+        st_assert!(api_fs::metadata_resp_decode(forged_resp, &client).is_err());
+        st_assert!(api_fs::get_name_resp_decode(forged_resp, &client).is_err());
+        st_assert!(api_fs::get_mounts_resp_decode(forged_resp, &client).is_err());
+        st_assert!(!client.may_alloc_page(1));
+        st_assert!(held_client.bytes().iter().all(|&b| b == 0x5a));
+
+        let bad_name_page = server.alloc_page(2).await.unwrap();
+        let mut bad_name_resp = api_fs::get_name_resp_encode(1, "ok", bad_name_page);
+        bad_name_resp.payload.args_16_mut()[10] = (io_channel::PAGE_SIZE + 1) as u16;
+        st_assert_eq!(
+            api_fs::get_name_resp_decode(bad_name_resp, &client),
+            Err(moto_rt::Error::InvalidData)
+        );
+        st_assert!(server.may_alloc_page(2));
+
+        drop((held_client, held_server));
+        st_assert!(client.may_alloc_page(1));
+        st_assert!(server.may_alloc_page(1));
+        Ok(())
+    })
 }

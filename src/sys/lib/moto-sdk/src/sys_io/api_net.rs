@@ -351,23 +351,16 @@ pub(crate) fn stream_tx_multi_decode(
     msg: &io_channel::Msg,
     sender: &io_channel::Sender,
 ) -> moto_rt::Result<(alloc::vec::Vec<io_channel::IoPage>, u32)> {
-    let total_len = msg.flags;
+    let indices = stream_tx_multi_indices(msg).ok_or(moto_rt::Error::InvalidArgument)?;
+    Ok((sender.get_remote_pages(indices)?, msg.flags))
+}
 
-    // The length comes from an untrusted client; bound it before recovering
-    // pages.
-    if total_len == 0 || total_len as usize > TCP_TX_MAX_BYTES {
-        return Err(moto_rt::Error::InvalidArgument);
+pub(crate) fn stream_tx_multi_indices(msg: &io_channel::Msg) -> Option<&[u16]> {
+    let len = msg.flags as usize;
+    if !(1..=TCP_TX_MAX_BYTES).contains(&len) {
+        return None;
     }
-
-    let num_pages = (total_len as usize).div_ceil(io_channel::PAGE_SIZE);
-    let mut pages = alloc::vec::Vec::with_capacity(num_pages);
-    for idx in 0..num_pages {
-        // Note: pages already recovered are dropped (freed) if a later
-        // get_page fails.
-        pages.push(sender.get_page(msg.payload.shared_pages()[idx])?);
-    }
-
-    Ok((pages, total_len))
+    Some(&msg.payload.shared_pages()[..len.div_ceil(io_channel::PAGE_SIZE)])
 }
 
 pub fn tcp_stream_rx_msg(

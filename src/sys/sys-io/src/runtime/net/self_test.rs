@@ -17,6 +17,10 @@ pub(super) const TESTS: &[SelfTest] = &[
         "net::removal_with_pending_replies",
         removal_with_pending_replies,
     ),
+    (
+        "net::remote_page_pool_isolation",
+        remote_page_pool_isolation,
+    ),
 ];
 
 pub(super) fn runtime() -> std::result::Result<NetRuntime, String> {
@@ -347,6 +351,150 @@ fn listener_expansion_can_roll_back() -> std::result::Result<(), String> {
         runtime.remove_device(boot).await;
         runtime.on_connection_done(handle).await;
         st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        Ok(())
+    })
+}
+
+fn remote_page_pool_isolation() -> std::result::Result<(), String> {
+    use moto_sdk::ipc::io_channel::IoPage;
+    use moto_sdk::sys_io::api_vsock;
+
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let listener = io_channel::listen("sys_io_net_pool_isolation_self_test");
+        let (client, mut client_rx) =
+            io_channel::connect("sys_io_net_pool_isolation_self_test").unwrap();
+        let (sender, _server_rx) = listener.await.unwrap();
+        let sender = runtime.channel_budget.admit_net(sender).ok().unwrap();
+        let handle = sender.remote_handle();
+        runtime.inner.borrow_mut().clients.insert(
+            handle,
+            ClientConnection::new(
+                sender.clone(),
+                moto_sys::caps::CAP_NET | moto_sys::caps::CAP_VSOCK,
+            ),
+        );
+        runtime.stats.active_clients.set(1);
+
+        // Hold server slot 0 (`0x8000`) live across forged TCP, UDP, and vsock TX requests.
+        let held_server = sender.alloc_page(1).await.unwrap();
+        held_server.bytes_mut().fill(0xc3);
+        st_assert!(!sender.may_alloc_page(1));
+        let forged_server_idx = 1_u16 << 15;
+
+        // 1. Single- and multi-page TcpStreamTx.
+        let mut tcp_single = Msg::new();
+        tcp_single.command = NetCmd::TcpStreamTx as u16;
+        tcp_single.handle = 0xdead;
+        tcp_single.payload.shared_pages_mut()[0] = forged_server_idx;
+        tcp_single.payload.args_64_mut()[1] = 16;
+        st_assert_eq!(
+            MotoSocket::tcp_tx(&runtime, tcp_single, &sender)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        st_assert!(!sender.may_alloc_page(1));
+
+        let donated = client.alloc_page(1).await.unwrap();
+        let tcp_multi = api_net::tcp_stream_tx_multi_msg(
+            0xdead,
+            &[IoPage::into_u16(donated), forged_server_idx],
+            (io_channel::PAGE_SIZE + 8) as u32,
+            0,
+        );
+        st_assert_eq!(
+            MotoSocket::tcp_tx(&runtime, tcp_multi, &sender)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        st_assert!(client.may_alloc_page(1));
+        st_assert!(!sender.may_alloc_page(1));
+
+        // 2. Undeliverable UdpSocketTxRx (live-socket forged page kill is covered
+        // across processes in `systest::udp` so `SysCpu::kill_remote` targets a child).
+        let mut udp_msg =
+            api_net::udp_socket_tx_rx_empty_msg(0xbeef, &"127.0.0.1:9".parse().unwrap());
+        udp_msg.payload.args_16_mut()[10] = 6;
+        udp_msg.payload.shared_pages_mut()[11] = forged_server_idx;
+        MotoSocket::udp_tx(&runtime, udp_msg, &sender)
+            .await
+            .unwrap();
+        st_assert!(!sender.may_alloc_page(1));
+        st_assert!(held_server.bytes().iter().all(|&b| b == 0xc3));
+
+        // 3. Single- and multi-page VsockStreamTx (authorized and CAP_VSOCK-denied).
+        let mut vsock_single = Msg::new();
+        vsock_single.id = 1;
+        vsock_single.command = NetCmd::VsockStreamTx as u16;
+        vsock_single.handle = 0xdead;
+        vsock_single.payload.shared_pages_mut()[0] = forged_server_idx;
+        vsock_single.payload.args_64_mut()[1] = 16;
+        runtime.on_vsock_msg(vsock_single, sender.clone()).await;
+        st_assert_eq!(
+            client_rx.recv().await.unwrap().status(),
+            Err(moto_rt::Error::InvalidArgument)
+        );
+        st_assert!(!sender.may_alloc_page(1));
+
+        let donated = client.alloc_page(1).await.unwrap();
+        let mut vsock_multi = api_vsock::stream_tx_multi_msg(
+            0xdead,
+            &[IoPage::into_u16(donated), forged_server_idx],
+            (io_channel::PAGE_SIZE + 8) as u32,
+            0,
+        );
+        vsock_multi.id = 2;
+        runtime.on_vsock_msg(vsock_multi, sender.clone()).await;
+        st_assert_eq!(
+            client_rx.recv().await.unwrap().status(),
+            Err(moto_rt::Error::InvalidArgument)
+        );
+        st_assert!(client.may_alloc_page(1));
+        st_assert!(!sender.may_alloc_page(1));
+
+        // Without CAP_VSOCK, both single- and multi-page VsockStreamTx refusals
+        // must release valid client pages without touching held server pages.
+        runtime
+            .inner
+            .borrow_mut()
+            .clients
+            .get_mut(&handle)
+            .unwrap()
+            .capabilities = moto_sys::caps::CAP_NET;
+        let donated = client.alloc_page(1).await.unwrap();
+        let mut denied_single = api_vsock::stream_tx_msg(0xdead, donated, 4, 0);
+        denied_single.id = 3;
+        runtime.on_vsock_msg(denied_single, sender.clone()).await;
+        st_assert_eq!(
+            client_rx.recv().await.unwrap().status(),
+            Err(moto_rt::Error::NotAllowed)
+        );
+        st_assert!(client.may_alloc_page(1));
+
+        let donated = client.alloc_page(1).await.unwrap();
+        let mut denied_multi = api_vsock::stream_tx_multi_msg(
+            0xdead,
+            &[IoPage::into_u16(donated), forged_server_idx],
+            (io_channel::PAGE_SIZE + 8) as u32,
+            0,
+        );
+        denied_multi.id = 4;
+        runtime.on_vsock_msg(denied_multi, sender.clone()).await;
+        st_assert_eq!(
+            client_rx.recv().await.unwrap().status(),
+            Err(moto_rt::Error::NotAllowed)
+        );
+        st_assert!(client.may_alloc_page(1));
+        st_assert!(!sender.may_alloc_page(1));
+        st_assert!(held_server.bytes().iter().all(|&b| b == 0xc3));
+
+        drop(held_server);
+        st_assert!(sender.may_alloc_page(1));
+        runtime.on_connection_done(handle).await;
         Ok(())
     })
 }

@@ -114,6 +114,16 @@ kernel implementations. (The validation record for the forwarding work that
 accompanied these releases lives in git history before `c020a16a`, which
 removed `docs/plans/russhd-forwarding.md`.)
 
+### Unpublished SDK channel changes
+
+The in-tree `moto-sdk` removes `get_page` from channel endpoints. This requires
+a new compatibility range at publication. Use `get_remote_page` once per page
+received from the peer. For one unpublished local page, use
+`send_with_owned_page` on `Sender`, `ClientConnection`, or `ServerConnection`.
+Failure or cancellation before publication releases the page, including a
+synchronous `NotReady`. Once published, the peer owns the page even if its
+wake fails. Allocate a fresh page before trying again. The wire format is unchanged.
+
 ### Not yet published: moto-sys 0.4.1
 
 `moto-sys 0.4.1` adds `stats::ProcessInfoV2`, which is `ProcessInfoV1` plus

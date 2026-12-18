@@ -581,9 +581,12 @@ fn test_page_codec() {
     use moto_sdk::ipc::io_channel::{IoPage, PAGE_SIZE};
 
     moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
-        let (sender, _receiver) = moto_sdk::ipc::io_channel::connect("sys-io").unwrap();
+        let listener = moto_sdk::ipc::io_channel::listen("systest_vsock_page_codec");
+        let (client, _client_rx) =
+            moto_sdk::ipc::io_channel::connect("systest_vsock_page_codec").unwrap();
+        let (server, _server_rx) = listener.await.unwrap();
 
-        let page = sender.alloc_page(u64::MAX).await.unwrap();
+        let page = client.alloc_page(u64::MAX).await.unwrap();
         page.bytes_mut()[..4].copy_from_slice(b"tx-1");
         let tx = api_vsock::stream_tx_msg(0x22, page, 4, 0x1234);
         assert_eq!(tx.command, NetCmd::VsockStreamTx as u16);
@@ -592,11 +595,15 @@ fn test_page_codec() {
         assert_eq!(tx.payload.args_64()[1], 4);
         assert_eq!(tx.payload.args_64()[2], 0x1234);
         let page_id = tx.payload.shared_pages()[0];
-        let page = sender.get_page(page_id).unwrap();
+        assert_eq!(
+            client.get_remote_page(page_id).err(),
+            Some(moto_rt::Error::InvalidArgument)
+        );
+        let page = server.get_remote_page(page_id).unwrap();
         assert_eq!(&page.bytes()[..4], b"tx-1");
         drop(page);
 
-        let page = sender.alloc_page(u64::MAX).await.unwrap();
+        let page = server.alloc_page(u64::MAX).await.unwrap();
         page.bytes_mut()[0] = 0x5a;
         let rx = api_vsock::stream_rx_msg(0x33, page, 1, 0x5678);
         assert_eq!(rx.command, NetCmd::VsockStreamRx as u16);
@@ -604,13 +611,19 @@ fn test_page_codec() {
         assert_eq!(rx.flags, 0);
         assert_eq!(rx.payload.args_64()[1], 1);
         assert_eq!(rx.payload.args_64()[2], 0x5678);
-        let page = sender.get_page(rx.payload.shared_pages()[0]).unwrap();
+        assert_eq!(
+            server.get_remote_page(rx.payload.shared_pages()[0]).err(),
+            Some(moto_rt::Error::InvalidArgument)
+        );
+        let page = client
+            .get_remote_page(rx.payload.shared_pages()[0])
+            .unwrap();
         assert_eq!(page.bytes()[0], 0x5a);
         drop(page);
 
         assert_eq!(api_vsock::STREAM_TX_MAX_PAGES, 8);
         assert_eq!(api_vsock::STREAM_TX_MAX_BYTES, 8 * PAGE_SIZE);
-        let pages = sender.alloc_pages(2, u64::MAX).await.unwrap();
+        let pages = client.alloc_pages(2, u64::MAX).await.unwrap();
         pages[0].bytes_mut()[0] = 0xa1;
         pages[1].bytes_mut()[0] = 0xb2;
         let page_ids = pages.into_iter().map(IoPage::into_u16).collect::<Vec<_>>();
@@ -627,22 +640,26 @@ fn test_page_codec() {
         let mut invalid = multi;
         invalid.command = NetCmd::TcpStreamTx as u16;
         assert_eq!(
-            api_vsock::stream_tx_multi_decode(&invalid, &sender).err(),
+            api_vsock::stream_tx_multi_decode(&invalid, &server).err(),
             Some(moto_rt::Error::InvalidArgument)
         );
         invalid.command = NetCmd::VsockStreamTx as u16;
         invalid.flags = 0;
         assert_eq!(
-            api_vsock::stream_tx_multi_decode(&invalid, &sender).err(),
+            api_vsock::stream_tx_multi_decode(&invalid, &server).err(),
             Some(moto_rt::Error::InvalidArgument)
         );
         invalid.flags = api_vsock::STREAM_TX_MAX_BYTES as u32 + 1;
         assert_eq!(
-            api_vsock::stream_tx_multi_decode(&invalid, &sender).err(),
+            api_vsock::stream_tx_multi_decode(&invalid, &server).err(),
+            Some(moto_rt::Error::InvalidArgument)
+        );
+        assert_eq!(
+            api_vsock::stream_tx_multi_decode(&multi, &client).err(),
             Some(moto_rt::Error::InvalidArgument)
         );
 
-        let (pages, decoded_len) = api_vsock::stream_tx_multi_decode(&multi, &sender).unwrap();
+        let (pages, decoded_len) = api_vsock::stream_tx_multi_decode(&multi, &server).unwrap();
         assert_eq!(decoded_len, total_len);
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].bytes()[0], 0xa1);

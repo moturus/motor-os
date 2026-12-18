@@ -257,6 +257,9 @@ fn main() -> std::io::Result<()> {
         .into_bytes();
         response.extend_from_slice(&body);
         stream.write_all(&response)?;
+        // Hand the queued bytes to sys-io before the last request lets
+        // this helper exit and stop its network driver.
+        stream.shutdown(std::net::Shutdown::Write)?;
     }
     Ok(())
 }

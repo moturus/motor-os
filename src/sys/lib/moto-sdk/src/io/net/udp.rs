@@ -141,7 +141,7 @@ impl UdpSocket {
             // An empty datagram carries no page, and page index 0 is a real
             // page, so the size is what says whether there is one to return.
             if msg.payload.args_16()[10] != 0 {
-                let _ = self.channel.get_page(msg.payload.shared_pages()[11]);
+                let _ = self.channel.get_local_page(msg.payload.shared_pages()[11]);
             }
         }
         tx_queue.clear();
@@ -522,13 +522,15 @@ impl UdpSocket {
                 if self.is_closed() {
                     drop(rx_queue);
                     if msg.payload.args_16()[10] != 0 {
-                        let _ = self.channel().get_page(msg.payload.shared_pages()[11]);
+                        let _ = self
+                            .channel()
+                            .get_remote_page(msg.payload.shared_pages()[11]);
                     }
                     return;
                 }
                 let notify = {
                     rx_queue
-                        .push_back(msg, |idx| self.channel().get_page(idx))
+                        .push_back(msg, |idx| self.channel().get_remote_page(idx))
                         .unwrap();
 
                     self.purge_foreign_have_datagram(&mut rx_queue)
@@ -655,17 +657,19 @@ impl UdpSocket {
         self.process_incoming_msg(api_net::udp_socket_tx_rx_empty_msg(self.handle, &source));
     }
 
-    /// Run a test while this socket has no allocatable TX pages.
+    /// Run a test with all available TX pages held and return their count.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
-    pub fn with_tx_pages_exhausted_for_test(&self, f: impl FnOnce()) {
+    pub fn with_tx_pages_exhausted_for_test(&self, f: impl FnOnce()) -> usize {
         let mut pages = alloc::vec::Vec::new();
         while let Ok(page) = self.channel().alloc_page(self.subchannel_mask) {
             pages.push(page);
         }
+        let count = pages.len();
         f();
         drop(pages);
         self.channel().wake_waiters_for_test();
+        count
     }
 }
 

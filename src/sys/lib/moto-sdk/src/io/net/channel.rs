@@ -2337,7 +2337,7 @@ impl NetChannel {
                 // Get the page so that it is properly dropped.
                 let sz = msg.payload.args_16()[10];
                 if sz != 0 {
-                    let _ = self.conn.get_page(msg.payload.shared_pages()[11]);
+                    let _ = self.conn.get_remote_page(msg.payload.shared_pages()[11]);
                 }
             }
             api_net::NetCmd::UdpSocketTxRxAck | api_net::NetCmd::EvtUdpSocketInvalidated => {}
@@ -2368,8 +2368,14 @@ impl NetChannel {
         self.conn.may_alloc_page(subchannel_mask)
     }
 
-    pub fn get_page(&self, page_idx: u16) -> Result<io_channel::IoPage, u16> {
-        self.conn.get_page(page_idx).map_err(|err| err.into())
+    pub(super) fn get_remote_page(&self, page_idx: u16) -> Result<io_channel::IoPage, u16> {
+        self.conn
+            .get_remote_page(page_idx)
+            .map_err(|err| err.into())
+    }
+
+    pub(super) fn get_local_page(&self, page_idx: u16) -> Result<io_channel::IoPage, u16> {
+        self.conn.get_local_page(page_idx).map_err(|err| err.into())
     }
 }
 
@@ -2441,7 +2447,9 @@ fn claim_stream_rx_page(
     let sz = msg.payload.args_64()[1] as usize;
     assert!(sz <= io_channel::PAGE_SIZE);
     if sz > 0 {
-        let page = channel.get_page(msg.payload.shared_pages()[0]).unwrap();
+        let page = channel
+            .get_remote_page(msg.payload.shared_pages()[0])
+            .unwrap();
         f(page, sz);
     }
 }

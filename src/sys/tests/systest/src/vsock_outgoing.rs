@@ -853,7 +853,9 @@ async fn run_pending_shutdowns(control: &VsockStream) {
     assert_eq!(rx.command, api_net::NetCmd::VsockStreamRx as u16);
     assert_eq!(rx.handle, handle);
     assert_eq!(rx.payload.args_64()[1], 1);
-    let page = receiver.get_page(rx.payload.shared_pages()[0]).unwrap();
+    let page = receiver
+        .get_remote_page(rx.payload.shared_pages()[0])
+        .unwrap();
     assert_eq!(page.bytes()[0], b'r');
     drop(page);
 

@@ -2233,7 +2233,7 @@ impl MotoSocket {
         // api_net::tcp_stream_tx_multi_msg.
         let mut pages: Vec<(moto_sdk::ipc::io_channel::IoPage, usize)> = if msg.flags == 0 {
             let page_idx = msg.payload.shared_pages()[0];
-            let Ok(page) = sender.get_page(page_idx) else {
+            let Ok(page) = sender.get_remote_page(page_idx) else {
                 return Err(ErrorKind::InvalidInput.into());
             };
 

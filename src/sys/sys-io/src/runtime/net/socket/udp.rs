@@ -491,7 +491,7 @@ impl MotoSocket {
         sender: &moto_sdk::ipc::io_channel::Sender,
     ) {
         if msg.payload.args_16()[10] != 0 {
-            let _io_page = sender.get_page(msg.payload.shared_pages()[11]);
+            let _io_page = sender.get_remote_page(msg.payload.shared_pages()[11]);
         }
         runtime
             .stats
@@ -531,10 +531,9 @@ impl MotoSocket {
 
         let fragment_id = msg.payload.args_16()[9];
         let fragment_size = msg.payload.args_16()[10];
-        let admission_dropped = match udp_state
-            .tx_queue
-            .push_back(msg, |idx| sender.get_page(idx).map_err(|err| err.into()))
-        {
+        let admission_dropped = match udp_state.tx_queue.push_back(msg, |idx| {
+            sender.get_remote_page(idx).map_err(|err| err.into())
+        }) {
             Ok(dropped) => dropped,
             Err(_) => {
                 if let Ok(pid) = moto_sys::SysObj::get_pid(sender.remote_handle()) {

@@ -2589,10 +2589,11 @@ pub fn run() {
     test_writable_executable_elf_rejected();
     std::thread::sleep(Duration::new(1, 10_000_000));
     test_rt_mutex();
+    vsock::run_wire_tests();
     if vsock_tests {
-        net_driver::run_vsock_tests();
+        net_driver::test_vsock_discovery_on_standard_image();
     } else {
-        println!("vsock tests: skipped (run with --vsock under the test harness)");
+        println!("vsock discovery skipped (run with --vsock under the test harness)");
     }
     net_driver::run_all_tests();
     tcp::run_all_tests();

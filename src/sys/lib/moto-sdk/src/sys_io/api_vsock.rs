@@ -499,6 +499,18 @@ pub fn stream_tx_multi_decode(
     api_net::stream_tx_multi_decode(msg, sender)
 }
 
+/// Release donated pages without allocating when a vsock request is refused.
+pub fn release_donated_pages(msg: &io_channel::Msg, sender: &io_channel::Sender) {
+    if msg.command != NetCmd::VsockStreamTx as u16 {
+        return;
+    }
+    if msg.flags == 0 {
+        let _ = sender.get_remote_page(msg.payload.shared_pages()[0]);
+    } else if let Some(indices) = api_net::stream_tx_multi_indices(msg) {
+        sender.release_remote_pages(indices);
+    }
+}
+
 pub fn stream_rx_msg(
     handle: u64,
     io_page: io_channel::IoPage,

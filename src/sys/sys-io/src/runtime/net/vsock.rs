@@ -461,7 +461,10 @@ impl NetRuntime {
                 NetCmd::VsockListenerDrop => self.vsock_listener_drop(msg, &sender).await,
                 _ => unreachable!(),
             },
-            Err(err) => Err(err),
+            Err(err) => {
+                api_vsock::release_donated_pages(&msg, &sender);
+                Err(err)
+            }
         };
         if let Err(error) = result {
             if command == NetCmd::VsockListenerDrop && msg.id == 0 {
@@ -768,7 +771,7 @@ impl NetRuntime {
 
     fn vsock_tx(&self, msg: io_channel::Msg, sender: &ClientSender) -> Result<(), moto_rt::Error> {
         let mut pages = if msg.flags == 0 {
-            let page = sender.get_page(msg.payload.shared_pages()[0])?;
+            let page = sender.get_remote_page(msg.payload.shared_pages()[0])?;
             let len = usize::try_from(msg.payload.args_64()[1])
                 .map_err(|_| moto_rt::Error::InvalidArgument)?;
             if len == 0 || len > io_channel::PAGE_SIZE {
