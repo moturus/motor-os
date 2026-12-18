@@ -331,3 +331,195 @@ pub fn test_tls_current_on_drop() {
     assert_eq!(CURRENT_DTOR_CALLS.load(Ordering::Relaxed), 2);
     println!("test_tls_current_on_drop PASS");
 }
+
+struct ReentrantTlsCtx {
+    dtor_keys: [usize; 64],
+    plain_keys: [usize; 20],
+    plain_values: [usize; 20],
+    last_key: usize,
+    round1_calls: AtomicU32,
+    round2_calls: AtomicU32,
+    last_calls: AtomicU32,
+}
+
+struct DtorPayload {
+    ctx: *const ReentrantTlsCtx,
+    key: usize,
+    tag: usize,
+    round: u32,
+}
+
+impl ReentrantTlsCtx {
+    // TLS takes *mut u8. These values stay read-only in the parent until join.
+    fn plain_ptr(&self, idx: usize) -> *mut u8 {
+        (&raw const self.plain_values[idx]).cast_mut().cast()
+    }
+
+    fn assert_plain_keys(&self, initialized: usize) {
+        for (idx, &key) in self.plain_keys[..initialized].iter().enumerate() {
+            let p = unsafe { moto_rt::tls::get(key) };
+            assert_eq!(p, self.plain_ptr(idx));
+            assert_eq!(unsafe { *p.cast::<usize>() }, idx + 1000);
+        }
+        for &key in &self.plain_keys[initialized..] {
+            assert!(unsafe { moto_rt::tls::get(key) }.is_null());
+        }
+    }
+}
+
+unsafe extern "C" fn reentrant_round_dtor(raw: *mut u8) {
+    let mut payload = unsafe { Box::from_raw(raw.cast::<DtorPayload>()) };
+    let ctx = unsafe { &*payload.ctx };
+
+    // Own key was cleared before the destructor ran.
+    assert!(unsafe { moto_rt::tls::get(payload.key) }.is_null());
+
+    if payload.round == 1 && payload.tag == 0 {
+        // Only the first plain key was populated before exit; inserting the
+        // remaining 19 here grows the live map and forces B-tree node splits
+        // inside `tls::set` during destructor execution.
+        ctx.assert_plain_keys(1);
+        for (idx, &pkey) in ctx.plain_keys.iter().enumerate().skip(1) {
+            unsafe { moto_rt::tls::set(pkey, ctx.plain_ptr(idx)) };
+        }
+    }
+    ctx.assert_plain_keys(ctx.plain_keys.len());
+
+    // Churn the thread's allocator cache (including realloc growth) inside the destructor.
+    let mut grown = Vec::new();
+    for n in 0..32u64 {
+        grown.push(n);
+    }
+    assert_eq!(grown.len(), 32);
+    let mut scratch: Vec<Vec<u64>> = (0..16).map(|n| vec![n as u64; (n % 8) + 1]).collect();
+    scratch.retain(|v| v[0] & 1 == 0);
+    drop((grown, scratch));
+
+    if payload.round == 1 {
+        ctx.round1_calls.fetch_add(1, Ordering::Relaxed);
+        let tag = payload.tag;
+        if tag < 16 {
+            payload.round = 2;
+            let raw_again = Box::into_raw(payload).cast::<u8>();
+            unsafe { moto_rt::tls::set(ctx.dtor_keys[tag], raw_again) };
+        }
+    } else {
+        assert_eq!(payload.round, 2);
+        ctx.round2_calls.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+unsafe extern "C" fn reentrant_last_dtor(raw: *mut u8) {
+    let payload = unsafe { Box::from_raw(raw.cast::<DtorPayload>()) };
+    let ctx = unsafe { &*payload.ctx };
+    assert_eq!(payload.tag, 999);
+    assert!(unsafe { moto_rt::tls::get(ctx.last_key) }.is_null());
+    assert_eq!(ctx.round1_calls.load(Ordering::Relaxed), 32);
+    assert_eq!(ctx.round2_calls.load(Ordering::Relaxed), 16);
+    ctx.assert_plain_keys(ctx.plain_keys.len());
+    ctx.last_calls.fetch_add(1, Ordering::Relaxed);
+}
+
+fn current_utcb_tls() -> u64 {
+    let fsbase: usize;
+    unsafe {
+        core::arch::asm!("rdfsbase {}", out(reg) fsbase, options(nostack, preserves_flags));
+        let utcb = fsbase as *const moto_sys::UserThreadControlBlock;
+        (&raw const (*utcb).tls).read()
+    }
+}
+
+extern "C" fn reentrant_tls_worker(arg: u64) {
+    let ctx = unsafe { &*(arg as usize as *const ReentrantTlsCtx) };
+
+    // A raw runtime thread enters with no ThreadBlock (`tls == 0`), and
+    // reading or clearing an unset key must not allocate one.
+    assert_eq!(current_utcb_tls(), 0);
+    assert!(unsafe { moto_rt::tls::get(ctx.dtor_keys[0]) }.is_null());
+    unsafe { moto_rt::tls::set(ctx.dtor_keys[0], core::ptr::null_mut()) };
+    assert_eq!(current_utcb_tls(), 0);
+
+    // Populate 1 plain key + 64 dtor keys (> BTreeMap node capacity 11)
+    // starting from `tls == 0` so `set` allocates the ThreadBlock and splits
+    // multiple B-tree nodes re-entering the thread's allocator cache. The
+    // remaining 19 plain keys are inserted inside the first exit destructor.
+    unsafe { moto_rt::tls::set(ctx.plain_keys[0], ctx.plain_ptr(0)) };
+    assert_ne!(current_utcb_tls(), 0);
+
+    let mut payloads = [core::ptr::null_mut::<DtorPayload>(); 64];
+    for (idx, &key) in ctx.dtor_keys.iter().enumerate() {
+        let p = Box::into_raw(Box::new(DtorPayload {
+            ctx,
+            key,
+            tag: idx,
+            round: 1,
+        }));
+        payloads[idx] = p;
+        unsafe { moto_rt::tls::set(key, p.cast::<u8>()) };
+    }
+
+    // Verify provenance-preserving round-trip reads and writes across all 64 keys.
+    for (idx, &key) in ctx.dtor_keys.iter().enumerate() {
+        let got = unsafe { moto_rt::tls::get(key) }.cast::<DtorPayload>();
+        assert_eq!(got, payloads[idx]);
+        assert_eq!(unsafe { (*got).tag }, idx);
+    }
+
+    // Remove 32 keys via `set(..., null)` to force B-tree node merges and
+    // deallocations while holding the TLS map borrow, freeing their payloads.
+    for idx in 32..64 {
+        unsafe {
+            moto_rt::tls::set(ctx.dtor_keys[idx], core::ptr::null_mut());
+            assert!(moto_rt::tls::get(ctx.dtor_keys[idx]).is_null());
+            drop(Box::from_raw(payloads[idx]));
+        }
+    }
+    assert_eq!(ctx.round1_calls.load(Ordering::Relaxed), 0);
+
+    // Register LAST_KEY_SLOT (0) and leave 32 dtor keys + 1 plain key live;
+    // the first destructor adds the other 19 plain keys (splitting B-tree
+    // nodes), later rounds merge nodes, and final teardown drops a multi-node
+    // map after detaching `tls` and releasing the thread cache.
+    let last_payload = Box::into_raw(Box::new(DtorPayload {
+        ctx,
+        key: ctx.last_key,
+        tag: 999,
+        round: 1,
+    }));
+    unsafe {
+        moto_rt::tls::set(0, std::ptr::without_provenance_mut(ctx.last_key));
+        moto_rt::tls::set(ctx.last_key, last_payload.cast::<u8>());
+    }
+}
+
+pub fn test_tls_reentrant_alloc_and_dtors() {
+    let ctx = ReentrantTlsCtx {
+        dtor_keys: core::array::from_fn(|_| moto_rt::tls::create(Some(reentrant_round_dtor))),
+        plain_keys: core::array::from_fn(|_| moto_rt::tls::create(None)),
+        plain_values: core::array::from_fn(|idx| idx + 1000),
+        last_key: moto_rt::tls::create(Some(reentrant_last_dtor)),
+        round1_calls: AtomicU32::new(0),
+        round2_calls: AtomicU32::new(0),
+        last_calls: AtomicU32::new(0),
+    };
+
+    let handle = moto_rt::thread::spawn(
+        reentrant_tls_worker,
+        256 * 1024,
+        (&raw const ctx) as usize as u64,
+    )
+    .unwrap();
+    moto_rt::thread::join(handle).unwrap();
+
+    assert_eq!(ctx.round1_calls.load(Ordering::Acquire), 32);
+    assert_eq!(ctx.round2_calls.load(Ordering::Acquire), 16);
+    assert_eq!(ctx.last_calls.load(Ordering::Acquire), 1);
+
+    unsafe {
+        for key in ctx.dtor_keys.into_iter().chain(ctx.plain_keys) {
+            moto_rt::tls::destroy(key);
+        }
+        moto_rt::tls::destroy(ctx.last_key);
+    }
+    println!("test_tls_reentrant_alloc_and_dtors PASS");
+}

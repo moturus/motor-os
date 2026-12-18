@@ -305,10 +305,38 @@ Other callers can supply zero-sized layouts. The vDSO now rejects those
 allocations and resizes before calling `GlobalAlloc`. The direct ABI tests
 also check that a refused resize preserves the old allocation.
 
-#### RT-3. [CRITICAL] Reentrant `&'static mut ThreadBlock` Aliasing UB Across Heap-Allocating TLS Map Operations
-- **Locations**: `src/sys/lib/rt.vdso/src/rt_tls.rs:22-93, 109-123, 165-195, 220-235`.
-- **Mechanism**: `rt_tls.rs` holds `&'static mut ThreadBlock` live across `block.map.insert`, `remove`, and `clear`, which allocate/deallocate through `CachedAlloc` and re-entrantly access `ThreadBlock.cache` on the exact same `ThreadBlock` instance.
-- **Fix**: Eliminate `&'static mut ThreadBlock` across calls that can invoke the global allocator by separating `cache` and `map` behind `Cell`/`UnsafeCell` interior mutability.
+#### RT-3. [FIXED] [CRITICAL] Reentrant `&'static mut ThreadBlock` Aliasing UB Across Heap-Allocating TLS Map Operations
+
+`rt_tls.rs` held `&'static mut ThreadBlock` across `BTreeMap` edits (`insert`,
+`remove`, and `clear`) that allocated and freed through `CachedAlloc`,
+re-entering `ThreadBlock.cache` on the same instance, and exposed `'static`
+references to per-thread blocks freed on thread exit.
+
+`ThreadBlock` now holds a `RefCell<BTreeMap<Key, *mut u8>>` alongside
+`Cache4K`. The runtime accesses the fields separately through raw pointers.
+`with_thread_cache` scopes each cache borrow. Allocations and resizes can
+create a block and fall back to the shared allocator on OOM. Frees never
+create one. Thread exit looks up the block once, releases each map borrow
+before calling a destructor, and clears `utcb.tls` before releasing the
+cache and dropping the block. `systest::tls::test_tls_reentrant_alloc_and_dtors`
+exercises map growth, removal and destructor re-entry.
+
+#### RT-3.1. [HIGH] Safe `UserThreadControlBlock::get` / `get_mut` `'static` Reference Accessors Alias Runtime and Kernel UTCB Mutations
+- **Locations**: `src/sys/lib/moto-sys/src/shared_mem.rs:141-221`; `src/sys/lib/moto-sys/src/{lib.rs:60-64, syscalls.rs:71-75}`; `src/sys/lib/moto-sdk/src/mpmc/utils.rs:13-15`; `src/sys/tests/systest/src/{debugger.rs:479, memory.rs:205,236, subcommand.rs:381}`.
+
+Both safe accessors return `'static` references to the calling thread's UTCB,
+which can be unmapped when the thread exits. Even `get()` calls `get_mut()`,
+so a second lookup can create an exclusive reference while the first
+reference is still live. Runtime writes to `tls`, `name_len`, `name_bytes`
+or `libc_tcb` also conflict with a live shared reference to the UTCB.
+
+The kernel updates `current_cpu` atomically. Its `AtomicU32` type permits
+these updates while a shared reference is live. An exclusive reference to
+the whole UTCB still conflicts with an independent kernel write.
+
+Replace the reference accessors with a raw pointer obtained via `rdfsbase`
+and accessors that return individual fields by value. Use raw field writes
+in `set_current_thread_name`.
 
 #### RT-4. [HIGH] Unchecked Offset/Size Arithmetic Wraparound in `moto_sdk::ipc::sync::RawChannel`
 - **Locations**: `src/sys/lib/moto-sdk/src/ipc/sync.rs:81-146`.

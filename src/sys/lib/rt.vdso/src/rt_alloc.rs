@@ -1,6 +1,8 @@
 use core::alloc::{GlobalAlloc, Layout};
 use moto_sys::{SysMem, sys_mem::PAGE_SIZE_SMALL};
 
+use super::rt_tls::with_thread_cache;
+
 const PAGE_4K: usize = PAGE_SIZE_SMALL as usize;
 
 struct BackEndAllocator;
@@ -64,14 +66,12 @@ unsafe impl GlobalAlloc for BackEndAllocator {
 
 static BACK_END: BackEndAllocator = BackEndAllocator;
 
-/// The process allocator. Every thread that has allocated holds a private
-/// cache in its thread block (see `rt_tls`), which the global allocator
-/// below consults; the runtime's own bookkeeping uses `FRUSA` directly.
+/// The process allocator. The runtime allocates thread blocks directly
+/// from FRUSA so creating a thread's cache cannot recurse into CachedAlloc.
 pub(crate) static FRUSA: frusa::Frusa4K = frusa::Frusa4K::new(&BACK_END);
 
-/// `FRUSA` through the calling thread's cache. A thread gets its block on
-/// its first allocation; until then, and for the block itself, the shared
-/// path serves.
+/// Use the calling thread's cache when available. Only allocations and
+/// resizes can create one.
 struct CachedAlloc;
 
 #[global_allocator]
@@ -79,24 +79,24 @@ static GLOBAL: CachedAlloc = CachedAlloc;
 
 unsafe impl GlobalAlloc for CachedAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        match super::rt_tls::thread_cache() {
+        with_thread_cache::<true, _>(|cache| match cache {
             Some(cache) => unsafe { FRUSA.alloc_cached(cache, layout) },
             None => unsafe { FRUSA.alloc(layout) },
-        }
+        })
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        match super::rt_tls::existing_thread_cache() {
+        with_thread_cache::<false, _>(|cache| match cache {
             Some(cache) => unsafe { FRUSA.dealloc_cached(cache, ptr, layout) },
             None => unsafe { FRUSA.dealloc(ptr, layout) },
-        }
+        })
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        match super::rt_tls::thread_cache() {
+        with_thread_cache::<true, _>(|cache| match cache {
             Some(cache) => unsafe { FRUSA.realloc_cached(cache, ptr, layout, new_size) },
             None => unsafe { FRUSA.realloc(ptr, layout, new_size) },
-        }
+        })
     }
 }
 

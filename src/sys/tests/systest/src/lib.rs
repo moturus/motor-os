@@ -2556,6 +2556,7 @@ pub fn run() {
     tls::test_tls_exit_last_key();
     tls::test_tls_set_no_dtor();
     tls::test_tls_current_on_drop();
+    tls::test_tls_reentrant_alloc_and_dtors();
     test_caps(false);
     temp_dir::test_child_temp_dir();
     test_liveness();
