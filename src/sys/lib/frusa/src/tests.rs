@@ -5,6 +5,7 @@ use std::time::Duration;
 use std::vec::Vec;
 
 use crate::block::Block;
+use crate::lists::ShardList;
 use crate::sync::{ReaderShard, RwLock, SHARDS, SpinLock};
 
 thread_local! {
@@ -420,7 +421,27 @@ unsafe impl GlobalAlloc for BackEndAllocator {
 
 static BACK_END: BackEndAllocator = BackEndAllocator {};
 
-const PAGE: usize = 4096;
+use crate::PAGE_4K as PAGE;
+
+#[test]
+fn layout_class_respects_both_limits_before_rounding() {
+    for (size, align, small, large) in [
+        (1, 1, Some(16), Some(16)),
+        (8, 8, Some(16), Some(16)),
+        (17, 64, Some(64), Some(64)),
+        (2049, 16, Some(PAGE), Some(PAGE)),
+        (PAGE, PAGE, Some(PAGE), Some(PAGE)),
+        (PAGE + 1, PAGE, None, Some(2 * PAGE)),
+        (1, 2 * PAGE, None, None),
+        (1 << 20, PAGE, None, Some(1 << 20)),
+        ((1 << 20) + 1, PAGE, None, None),
+        (isize::MAX as usize, 1, None, None),
+    ] {
+        let layout = Layout::from_size_align(size, align).unwrap();
+        assert_eq!(Frusa::<9>::sz_from_layout(&layout), small);
+        assert_eq!(Frusa::<17>::sz_from_layout(&layout), large);
+    }
+}
 
 #[test]
 fn test_init() {
@@ -458,10 +479,12 @@ fn test_init() {
 }
 
 fn fill_and_check(ptr: *mut u8, size: usize) {
-    let buf = unsafe { core::slice::from_raw_parts_mut(ptr, size) };
-    for (idx, byte) in buf.iter_mut().enumerate() {
-        *byte = (idx % 251) as u8;
+    assert!(!ptr.is_null());
+    for idx in 0..size {
+        unsafe { ptr.add(idx).write((idx % 251) as u8) };
     }
+    // Only form a byte slice once every byte is initialized.
+    let buf = unsafe { core::slice::from_raw_parts(ptr, size) };
     for (idx, byte) in buf.iter().enumerate() {
         assert_eq!((idx % 251) as u8, *byte);
     }
@@ -507,6 +530,11 @@ fn basic_test_2m() {
 #[test]
 fn realloc_keeps_the_slot_within_a_class() {
     let frusa: Frusa4K = Frusa4K::new(&BACK_END);
+    let tiny = Layout::from_size_align(4, 4).unwrap();
+    let tiny_ptr = unsafe { frusa.alloc(tiny) };
+    assert_eq!(unsafe { frusa.realloc(tiny_ptr, tiny, 12) }, tiny_ptr);
+    unsafe { frusa.dealloc(tiny_ptr, Layout::from_size_align(12, 4).unwrap()) };
+
     let layout = Layout::from_size_align(40, 8).unwrap();
     let ptr = unsafe { frusa.alloc(layout) };
     fill_and_check(ptr, 40);
@@ -1586,7 +1614,7 @@ fn private_block_fast_paths_take_no_guard() {
     // on the stack.
     let extra = unsafe { frusa.alloc_cached(&cache, layout) };
     let before = crate::guards_taken();
-    let limit = Frusa::<9>::free_list_limit(9) as usize;
+    let limit = ShardList::limit(9) as usize;
     for ptr in &again[..limit] {
         unsafe { frusa.dealloc_cached(&cache, *ptr, layout) };
     }
@@ -1657,7 +1685,7 @@ fn shard_lists_are_bounded_per_class() {
     let frusa: Frusa4K = Frusa4K::new(&BACK_END);
     let cache = Cache4K::new();
     for (size, limit) in [(16usize, 64u32), (256, 64), (512, 32), (2048, 8), (4096, 4)] {
-        assert_eq!(Frusa::<9>::free_list_limit(size.ilog2()), limit);
+        assert_eq!(ShardList::limit(size.ilog2()), limit);
         let layout = Layout::from_size_align(size, 8).unwrap();
         let ptrs: Vec<*mut u8> = (0..limit as usize + 3)
             .map(|_| unsafe { frusa.alloc_cached(&cache, layout) })
@@ -1835,6 +1863,75 @@ fn a_busy_list_is_skipped() {
 }
 
 #[test]
+fn list_accepts_uninitialized_slots_with_colliding_filter_bits() {
+    // Fill most of a list with uninitialized slots, then push an uninitialized
+    // slot whose filter bits are already all set so `check_absent` runs.
+    let mut storage = std::vec![core::mem::MaybeUninit::<u128>::uninit(); 8192];
+    let base = storage.as_mut_ptr().cast::<u8>();
+    let list = ShardList::new();
+    for idx in 0..56 {
+        assert!(list.push(unsafe { base.add(idx * 16) }, 4));
+    }
+    let collision = (56..8192)
+        .map(|idx| unsafe { base.add(idx * 16) })
+        .find(|&slot| list.filter_hits_for_test(slot))
+        .expect("56 listed slots should produce a Bloom filter collision within 8192 slots");
+    assert!(list.push(collision, 4));
+    assert_eq!(list.pop(4), collision);
+    for idx in (0..56).rev() {
+        assert_eq!(list.pop(4), unsafe { base.add(idx * 16) });
+    }
+    assert!(list.pop(4).is_null());
+}
+
+#[test]
+#[should_panic(expected = "FRUSA: double free")]
+fn popping_a_bucket_collision_preserves_duplicate_detection_below_the_head() {
+    // Only 6 * 64 = 384 filter bits exist, so 385 slots guarantee an overlap
+    // by the pigeonhole principle regardless of ASLR base address.
+    let mut storage = std::vec![core::mem::MaybeUninit::<u128>::uninit(); 386];
+    let base = storage.as_mut_ptr().cast::<u8>();
+    let mut first_for_bit = [[core::ptr::null_mut::<u8>(); 64]; 6];
+    let mut pair = None;
+    for idx in 0..385 {
+        let slot = unsafe { base.add(idx * 16) };
+        let (word, mask) = ShardList::probe_for_test(slot);
+        let bit = mask.trailing_zeros() as usize;
+        if !first_for_bit[word][bit].is_null() {
+            pair = Some((first_for_bit[word][bit], slot));
+            break;
+        }
+        first_for_bit[word][bit] = slot;
+    }
+    let (a, collision) = pair.expect("385 slots must collide in 384 filter bits");
+    let b = unsafe { base.add(385 * 16) };
+    let list = ShardList::new();
+    assert!(list.push(a, 4));
+    assert!(list.push(b, 4));
+    assert!(list.push(collision, 4));
+    assert_eq!(list.pop(4), collision);
+    list.push(a, 4);
+}
+
+#[test]
+#[should_panic(expected = "FRUSA: double free")]
+fn a_double_free_through_a_full_list_panics() {
+    // At 16 KiB (`limit == 1`), a single listed slot already fills the list;
+    // freeing it again must catch the duplicate instead of falling through to
+    // the block bitmap while the slot remains linked on the shard list.
+    let frusa = Frusa2M::new(&BACK_END);
+    let cache = Cache2M::new();
+    let layout = Layout::from_size_align(16384, 8).unwrap();
+    let ptr = unsafe { frusa.alloc_cached(&cache, layout) };
+    unsafe { frusa.dealloc_cached(&cache, ptr, layout) };
+    assert_eq!(
+        frusa.inner.list(frusa.inner.slab_for_sz(16384), 0).len(),
+        ShardList::limit(14)
+    );
+    unsafe { frusa.dealloc_cached(&cache, ptr, layout) };
+}
+
+#[test]
 #[should_panic(expected = "double free")]
 fn a_double_free_through_a_list_panics() {
     let frusa: Frusa4K = Frusa4K::new(&BACK_END);
@@ -1876,4 +1973,173 @@ fn frusa_2m_keeps_no_list_above_16_kib() {
     frusa.inner.check_invariants();
     let stats = frusa.stats();
     assert_eq!(stats.in_use, stats.in_use_metadata);
+}
+
+/// Hands out odd 4 KiB pages (`addr % 8192 == 4096`) whenever `align <= 4096`,
+/// and counts over-aligned (`align > 4096`) requests forwarded directly to it.
+struct Odd4KBackend {
+    live_bytes: AtomicUsize,
+    overaligned_calls: AtomicUsize,
+    overaligned_live: AtomicUsize,
+}
+
+unsafe impl GlobalAlloc for Odd4KBackend {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.align() > PAGE {
+            self.overaligned_calls.fetch_add(1, Ordering::Relaxed);
+            let ptr = unsafe { std::alloc::System.alloc(layout) };
+            if !ptr.is_null() {
+                self.live_bytes.fetch_add(layout.size(), Ordering::Relaxed);
+                self.overaligned_live.fetch_add(1, Ordering::Relaxed);
+            }
+            return ptr;
+        }
+        let raw_layout = Layout::from_size_align(layout.size() + 2 * PAGE, 2 * PAGE).unwrap();
+        let raw = unsafe { std::alloc::System.alloc(raw_layout) };
+        if raw.is_null() {
+            return core::ptr::null_mut();
+        }
+        self.live_bytes.fetch_add(layout.size(), Ordering::Relaxed);
+        let odd = unsafe { raw.add(PAGE) };
+        assert_eq!(odd as usize & (2 * PAGE - 1), PAGE);
+        odd
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        self.live_bytes.fetch_sub(layout.size(), Ordering::Relaxed);
+        if layout.align() > PAGE {
+            self.overaligned_live.fetch_sub(1, Ordering::Relaxed);
+            unsafe { std::alloc::System.dealloc(ptr, layout) };
+            return;
+        }
+        assert_eq!(ptr as usize & (2 * PAGE - 1), PAGE);
+        let raw_layout = Layout::from_size_align(layout.size() + 2 * PAGE, 2 * PAGE).unwrap();
+        unsafe { std::alloc::System.dealloc(ptr.sub(PAGE), raw_layout) };
+    }
+}
+
+#[test]
+fn odd_4k_backend_and_overaligned_forwarding() {
+    let odd_backend: &'static Odd4KBackend = Box::leak(Box::new(Odd4KBackend {
+        live_bytes: AtomicUsize::new(0),
+        overaligned_calls: AtomicUsize::new(0),
+        overaligned_live: AtomicUsize::new(0),
+    }));
+    let frusa2m = Frusa2M::new(odd_backend);
+    let cache2m = Cache2M::new();
+
+    // Two 8 KiB frees populate a 2-slot ShardList link on an odd-4K batch;
+    // popping them, reallocating across internal classes and backend sizes,
+    // and growing >= 2 MiB batches must never request > 4K alignment.
+    let l8k = Layout::from_size_align(8192, 4096).unwrap();
+    let a = unsafe { frusa2m.alloc_cached(&cache2m, l8k) };
+    let b = unsafe { frusa2m.alloc_cached(&cache2m, l8k) };
+    assert!(!a.is_null() && !b.is_null());
+    fill_and_check(a, 8192);
+    fill_and_check(b, 8192);
+    unsafe {
+        frusa2m.dealloc_cached(&cache2m, a, l8k);
+        frusa2m.dealloc_cached(&cache2m, b, l8k);
+    }
+    assert_eq!(
+        frusa2m.inner.list(frusa2m.inner.slab_for_sz(8192), 0).len(),
+        2
+    );
+    let b2 = unsafe { frusa2m.alloc_cached(&cache2m, l8k) };
+    let a2 = unsafe { frusa2m.alloc_cached(&cache2m, l8k) };
+    assert_eq!((b2, a2), (b, a));
+    unsafe {
+        frusa2m.dealloc_cached(&cache2m, a2, l8k);
+        frusa2m.dealloc_cached(&cache2m, b2, l8k);
+    }
+
+    let mut cur_sz = 5000usize;
+    let mut cur =
+        unsafe { frusa2m.alloc_cached(&cache2m, Layout::from_size_align(cur_sz, PAGE).unwrap()) };
+    fill_and_check(cur, cur_sz);
+    for next_sz in [7000usize, 12000, 2 << 20, 8192] {
+        let next = unsafe {
+            frusa2m.realloc_cached(
+                &cache2m,
+                cur,
+                Layout::from_size_align(cur_sz, PAGE).unwrap(),
+                next_sz,
+            )
+        };
+        assert!(!next.is_null() && (next as usize & (PAGE - 1)) == 0);
+        if next_sz == 7000 {
+            assert_eq!(next, cur);
+        }
+        for i in 0..cur_sz.min(next_sz).min(5000) {
+            assert_eq!(unsafe { *next.add(i) }, (i % 251) as u8);
+        }
+        cur = next;
+        cur_sz = next_sz;
+    }
+    unsafe {
+        frusa2m.dealloc_cached(
+            &cache2m,
+            cur,
+            Layout::from_size_align(cur_sz, PAGE).unwrap(),
+        );
+    }
+    assert_eq!(odd_backend.overaligned_calls.load(Ordering::Relaxed), 0);
+
+    // Requests with `align > 4096` must bypass internal slabs in both Frusa2M
+    // and Frusa4K (shared, cached, and realloc paths).
+    let frusa4k = Frusa4K::new(odd_backend);
+    let cache4k = Cache4K::new();
+    let baseline_2m = frusa2m.stats().in_use;
+
+    for align in [8192usize, 65536, 1 << 20, 2 << 20] {
+        for size in [64usize, 4096, 65536] {
+            let layout = Layout::from_size_align(size, align).unwrap();
+
+            let p1 = unsafe { frusa2m.alloc(layout) };
+            assert!(!p1.is_null() && (p1 as usize & (align - 1)) == 0);
+            assert_eq!(frusa2m.stats().in_use, baseline_2m);
+            fill_and_check(p1, size);
+            let grown = unsafe { frusa2m.realloc(p1, layout, size + 4096) };
+            assert!(!grown.is_null() && (grown as usize & (align - 1)) == 0);
+            for i in 0..size {
+                assert_eq!(unsafe { *grown.add(i) }, (i % 251) as u8);
+            }
+            unsafe {
+                frusa2m.dealloc(grown, Layout::from_size_align(size + 4096, align).unwrap());
+            }
+
+            let p2 = unsafe { frusa2m.alloc_cached(&cache2m, layout) };
+            assert!(!p2.is_null() && (p2 as usize & (align - 1)) == 0);
+            fill_and_check(p2, size);
+            let shrunk = unsafe { frusa2m.realloc_cached(&cache2m, p2, layout, 32) };
+            assert!(!shrunk.is_null() && (shrunk as usize & (align - 1)) == 0);
+            for i in 0..32 {
+                assert_eq!(unsafe { *shrunk.add(i) }, (i % 251) as u8);
+            }
+            unsafe {
+                frusa2m.dealloc_cached(
+                    &cache2m,
+                    shrunk,
+                    Layout::from_size_align(32, align).unwrap(),
+                );
+            }
+
+            let p3 = unsafe { frusa4k.alloc_cached(&cache4k, layout) };
+            assert!(!p3.is_null() && (p3 as usize & (align - 1)) == 0);
+            unsafe { frusa4k.dealloc_cached(&cache4k, p3, layout) };
+        }
+    }
+    assert!(odd_backend.overaligned_calls.load(Ordering::Relaxed) >= 4 * 3 * 5);
+
+    frusa2m.release_cache(&cache2m);
+    frusa2m.reclaim();
+    frusa2m.inner.check_invariants();
+    frusa4k.release_cache(&cache4k);
+    frusa4k.reclaim();
+    frusa4k.inner.check_invariants();
+    assert_eq!(odd_backend.overaligned_live.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        odd_backend.live_bytes.load(Ordering::Relaxed),
+        frusa2m.stats().allocated_metadata + frusa4k.stats().allocated_metadata
+    );
 }

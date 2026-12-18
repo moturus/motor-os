@@ -283,15 +283,27 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 
 ### 1.3 Userspace Runtime, SDK & Core Services (`rt.vdso`, `moto-sdk`, `moto-rt`, `strobe`, `sys-tty`, `sys-init`, `dns-resolver`)
 
-#### RT-1. [CRITICAL] `rt.vdso` `BackEndAllocator` Ignores `layout.align() > 4096` (Alignment UB on 64 KiB `VirtioIoBuf` and `Frusa2M`)
-- **Locations**: `src/sys/lib/rt.vdso/src/rt_alloc.rs:7-27, 44-65`; `src/sys/lib/frusa/src/lib.rs:534-537, 601-608`; `src/sys/lib/moto-sdk/src/iobuf/mod.rs:36-42`.
-- **Mechanism**: `BackEndAllocator::alloc` ignores `layout.align()` and calls `SysMem::alloc(4096, ...)`, returning 4 KiB-aligned pointers for over-aligned layouts — hit live in `sys-io` on every 64 KiB TSO buffer `VirtioIoBuf::new_from_size_align(65536)` (`Layout::from_size_align(65536, 65536)`) and in `Frusa2M::batch_layout` (`align = 2 MiB`).
-- **Fix**: Support `layout.align() > 4096` in `BackEndAllocator` (or allocate an aligned subrange) and cap `IoBuf` / `Frusa2M` batch layouts to their actual page alignment requirements (`4096`).
+#### RT-1. [FIXED] [CRITICAL] Process allocator ignored alignment above 4 KiB
 
-#### RT-2. [HIGH] Zero-Sized `GlobalAlloc::alloc` UB on Empty DNS Lookup Responses
-- **Locations**: `src/sys/lib/rt.vdso/src/net/rt_net.rs:149-151`; `src/sys/lib/moto-rt/src/net.rs:561-566`.
-- **Mechanism**: When `dns-resolver` returns `Ok(vec![])` (0 addresses), `rt_net::dns_lookup` calls `alloc(Layout::from_size_align(0, ...))` (violating `GlobalAlloc::alloc`'s non-zero size precondition) and `moto_rt::net::lookup_host` likewise passes size 0 to `dealloc`.
-- **Fix**: Guard `addresses.is_empty()` in `rt_net::dns_lookup` (returning `count = 0, ptr = null` without calling `alloc`) and skip `dealloc` when `count == 0` (*vet any `moto-rt` change per `AGENTS.md` Note 4*).
+`rt.vdso` requested ordinary pages even when a caller needed stronger alignment.
+The 64 KiB TSO buffers in `sys-io` were one such caller. The unused `Frusa2M`
+variant requested 2 MiB alignment for batches serving classes above 4 KiB
+and depended on its backend honoring that request.
+
+The process backend now reserves an aligned subrange and records the original
+mapping base for free. FRUSA uses page-aligned batches and forwards requests
+with larger alignment. Both SDK size-aligned constructors preserve their
+contract. The network pool uses `VirtioIoBuf::new_for_dma` to cap alignment
+at one page. The FRUSA and SDK tests and `systest::memory::test_overaligned_alloc`
+exercise these paths.
+
+#### RT-2. [FIXED] [HIGH] Zero-sized requests at the vDSO allocator boundary
+
+The original DNS example cannot reach this boundary. In `moto-dns`,
+`Client::lookup` already rejects an empty success with `ProtocolError::Count`.
+Other callers can supply zero-sized layouts. The vDSO now rejects those
+allocations and resizes before calling `GlobalAlloc`. The direct ABI tests
+also check that a refused resize preserves the old allocation.
 
 #### RT-3. [CRITICAL] Reentrant `&'static mut ThreadBlock` Aliasing UB Across Heap-Allocating TLS Map Operations
 - **Locations**: `src/sys/lib/rt.vdso/src/rt_tls.rs:22-93, 109-123, 165-195, 220-235`.

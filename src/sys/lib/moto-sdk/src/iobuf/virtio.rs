@@ -12,12 +12,24 @@ pub struct VirtioIoBuf {
 }
 
 impl VirtioIoBuf {
-    pub fn new_from_size_align(layout_size_align: usize) -> Option<Self> {
-        InnerBuf::new_from_size_align(layout_size_align).map(|inner| Self {
+    /// A zeroed buffer aligned to its power-of-two capacity.
+    pub fn new_from_size_align(size: usize) -> Option<Self> {
+        InnerBuf::new_from_size_align(size).map(Self::from_inner)
+    }
+
+    /// A zeroed DMA buffer aligned to its power-of-two capacity up to one
+    /// page. Larger buffers start on a page boundary and use per-page DMA.
+    pub fn new_for_dma(size: usize) -> Option<Self> {
+        let align = size.min(moto_sys::sys_mem::PAGE_SIZE_SMALL as usize);
+        InnerBuf::with_alignment(size, align).map(Self::from_inner)
+    }
+
+    fn from_inner(inner: InnerBuf) -> Self {
+        Self {
             inner,
             phys_addr: 0.into(),
             phys_pages: core::cell::RefCell::new(Vec::new()),
-        })
+        }
     }
 
     #[allow(clippy::len_without_is_empty)]
@@ -110,5 +122,22 @@ impl AsRef<VirtioIoBuf> for VirtioIoBuf {
 impl AsMut<VirtioIoBuf> for VirtioIoBuf {
     fn as_mut(&mut self) -> &mut Self {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_dma_buffers_cap_alignment_at_one_page() {
+        for size in [2048usize, 4096, 8192, 65536] {
+            let buf = VirtioIoBuf::new_from_size_align(size).unwrap();
+            assert_eq!(buf.inner.layout.align(), size);
+            let dma = VirtioIoBuf::new_for_dma(size).unwrap();
+            assert_eq!(dma.inner.layout.align(), size.min(4096));
+            assert_eq!(dma.capacity(), size);
+            assert!(AsRef::<[u8]>::as_ref(&dma).iter().all(|&b| b == 0));
+        }
     }
 }

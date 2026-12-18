@@ -10,21 +10,25 @@
 //!
 //! The list runs through the slots themselves: word 0 holds the next slot's
 //! address XOR the slot's own address shifted right by 12, so a stale or
-//! overwritten link is unlikely to decode to a usable pointer; word 1 holds
-//! the list's key, which flags a double free. Slots are at least 16 bytes,
-//! so both words fit.
+//! overwritten link is unlikely to decode to a usable pointer. Word 1 holds
+//! the touched membership word from before this push. Both fit the smallest
+//! slot.
 
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use crate::sync::SpinLock;
+
+const MEMBER_WORDS: usize = 6;
 
 /// One list on its own cache line.
 #[repr(align(64))]
 pub(crate) struct ShardList {
     lock: SpinLock,
+    len: AtomicU32,
     /// Written under `lock`; read without it only as a hint.
     head: AtomicPtr<u8>,
-    len: AtomicU32,
+    /// Blocked Bloom filter over listed slots (six 64-bit buckets).
+    members: [AtomicUsize; MEMBER_WORDS],
 }
 
 const _: () = assert!(core::mem::size_of::<ShardList>() == 64);
@@ -33,18 +37,52 @@ impl ShardList {
     pub const fn new() -> Self {
         Self {
             lock: SpinLock::new(),
-            head: AtomicPtr::new(core::ptr::null_mut()),
             len: AtomicU32::new(0),
+            head: AtomicPtr::new(core::ptr::null_mut()),
+            members: [const { AtomicUsize::new(0) }; MEMBER_WORDS],
         }
     }
 
-    /// The word a listed slot carries to flag a double free.
-    fn key(&self) -> usize {
-        self as *const Self as usize ^ 0x5FEE_1157_0000_0000
+    /// At most 64 slots or 16 KiB per list. Larger classes keep none.
+    pub fn limit(entry_sz_log2: u32) -> u32 {
+        ((16 * 1024) >> entry_sz_log2).min(64)
     }
 
-    fn next_of(slot: *mut u8) -> *mut u8 {
-        (unsafe { *(slot as *const usize) } ^ (slot as usize >> 12)) as *mut u8
+    #[inline(always)]
+    fn hash(slot: *mut u8) -> usize {
+        let idx = (slot as usize) >> 4;
+        (idx ^ (idx >> 24)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    #[inline(always)]
+    fn probe(slot: *mut u8) -> (usize, usize) {
+        let h = Self::hash(slot);
+        let word = ((h >> 58) * MEMBER_WORDS) >> 6;
+        let mask = (1usize << ((h >> 52) & 63))
+            | (1usize << ((h >> 46) & 63))
+            | (1usize << ((h >> 40) & 63))
+            | (1usize << ((h >> 34) & 63));
+        (word, mask)
+    }
+
+    fn next_of(slot: *mut u8, entry_sz_log2: u32) -> *mut u8 {
+        let next = unsafe { *slot.cast::<usize>() } ^ (slot as usize >> 12);
+        let align = (1usize << entry_sz_log2).min(crate::PAGE_4K);
+        assert!(next & (align - 1) == 0, "FRUSA: corrupted free list");
+        next as *mut u8
+    }
+
+    // A filter hit requires an exact check. Read only links we wrote when
+    // listing a slot, never the incoming allocation's uninitialized bytes.
+    #[cold]
+    fn check_absent(&self, slot: *mut u8, entry_sz_log2: u32, len: u32) {
+        let mut cur = self.head.load(Ordering::Relaxed);
+        for _ in 0..len {
+            assert!(!cur.is_null(), "FRUSA: corrupted free list");
+            assert_ne!(cur, slot, "FRUSA: double free");
+            cur = Self::next_of(cur, entry_sz_log2);
+        }
+        assert!(cur.is_null(), "FRUSA: corrupted free list");
     }
 
     /// Takes the most recently pushed slot, or null when the list is empty
@@ -62,47 +100,47 @@ impl ShardList {
         if slot.is_null() {
             return slot;
         }
-        let next = Self::next_of(slot);
-        assert!(
-            next as usize & ((1usize << entry_sz_log2) - 1) == 0,
-            "FRUSA: corrupted free list"
-        );
-        unsafe { *(slot as *mut usize).add(1) = 0 };
+        let next = Self::next_of(slot, entry_sz_log2);
+        let (word, _) = Self::probe(slot);
+        // Restoring the bucket snapshot preserves bits set by older slots.
+        let previous = unsafe { *slot.cast::<usize>().add(1) };
+        self.members[word].store(previous, Ordering::Relaxed);
         self.head.store(next, Ordering::Relaxed);
         self.len
             .store(self.len.load(Ordering::Relaxed) - 1, Ordering::Relaxed);
         slot
     }
 
-    /// Lists `slot` unless the list holds `limit` slots already or is
-    /// busy. Returns whether it did.
+    /// Lists `slot` unless the list is full or busy. Returns whether it did.
     #[inline(always)]
-    pub fn push(&self, slot: *mut u8, limit: u32) -> bool {
-        if self.len.load(Ordering::Relaxed) >= limit {
+    pub fn push(&self, slot: *mut u8, entry_sz_log2: u32) -> bool {
+        let limit = Self::limit(entry_sz_log2);
+        if limit == 0 {
+            return false;
+        }
+        let (word, mask) = Self::probe(slot);
+        if self.len.load(Ordering::Relaxed) >= limit
+            && self.members[word].load(Ordering::Relaxed) & mask != mask
+        {
             return false;
         }
         let Some(_guard) = self.lock.try_lock() else {
             return false;
         };
         let len = self.len.load(Ordering::Relaxed);
+        let members = self.members[word].load(Ordering::Relaxed);
+        if members & mask == mask {
+            self.check_absent(slot, entry_sz_log2, len);
+        }
         if len >= limit {
             return false;
         }
-        let words = slot as *mut usize;
-        let key = self.key();
-        if unsafe { *words.add(1) } == key {
-            // The key can survive in a slot that was handed out and never
-            // written; a slot that is still on the list is a double free.
-            let mut cur = self.head.load(Ordering::Relaxed);
-            while !cur.is_null() {
-                assert!(cur != slot, "FRUSA: double free");
-                cur = Self::next_of(cur);
-            }
-        }
+        let words = slot.cast::<usize>();
         unsafe {
-            *words = self.head.load(Ordering::Relaxed) as usize ^ (slot as usize >> 12);
-            *words.add(1) = key;
+            words.write(self.head.load(Ordering::Relaxed) as usize ^ (slot as usize >> 12));
+            words.add(1).write(members);
         }
+        self.members[word].store(members | mask, Ordering::Relaxed);
         self.head.store(slot, Ordering::Relaxed);
         self.len.store(len + 1, Ordering::Relaxed);
         true
@@ -116,5 +154,16 @@ impl ShardList {
     #[cfg(test)]
     pub fn hold_for_test(&self) -> crate::sync::SpinGuard<'_> {
         self.lock.lock()
+    }
+
+    #[cfg(test)]
+    pub fn filter_hits_for_test(&self, slot: *mut u8) -> bool {
+        let (word, mask) = Self::probe(slot);
+        self.members[word].load(Ordering::Relaxed) & mask == mask
+    }
+
+    #[cfg(test)]
+    pub fn probe_for_test(slot: *mut u8) -> (usize, usize) {
+        Self::probe(slot)
     }
 }

@@ -1,32 +1,68 @@
 use core::alloc::{GlobalAlloc, Layout};
-struct BackEndAllocator {}
+use moto_sys::{SysMem, sys_mem::PAGE_SIZE_SMALL};
 
-unsafe impl Send for BackEndAllocator {}
-unsafe impl Sync for BackEndAllocator {}
+const PAGE_4K: usize = PAGE_SIZE_SMALL as usize;
+
+struct BackEndAllocator;
 
 pub fn sys_alloc(size: usize) -> *mut u8 {
-    const PAGE_4K: u64 = 1 << 12;
-    assert_eq!(moto_sys::sys_mem::PAGE_SIZE_SMALL, PAGE_4K);
-
-    let alloc_size = moto_sys::align_up(size as u64, PAGE_4K);
-    if let Ok(start) = moto_sys::SysMem::alloc(PAGE_4K, alloc_size >> 12) {
-        start as usize as *mut u8
-    } else {
-        core::ptr::null_mut()
+    let Some(alloc_size) = size.checked_next_multiple_of(PAGE_4K) else {
+        return core::ptr::null_mut();
+    };
+    if alloc_size == 0 {
+        return core::ptr::null_mut();
     }
+    SysMem::alloc(PAGE_SIZE_SMALL, (alloc_size / PAGE_4K) as u64).unwrap_or(0) as *mut u8
 }
 
 unsafe impl GlobalAlloc for BackEndAllocator {
-    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        sys_alloc(layout.size())
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let align = layout.align();
+        if align <= PAGE_4K {
+            return sys_alloc(layout.size());
+        }
+
+        // `SysMem::alloc` returns 4 KiB-aligned segments and `SysMem::free`
+        // requires the exact segment start. Reserve `align` extra bytes so the
+        // next `align` boundary strictly above `raw` leaves at least one 4 KiB
+        // page before `aligned` for the saved base. Since `align` is a page
+        // multiple, sys_alloc can round the combined request once.
+        let Some(alloc_size) = layout.size().checked_add(align) else {
+            return core::ptr::null_mut();
+        };
+        let raw = sys_alloc(alloc_size);
+        if raw.is_null() {
+            return core::ptr::null_mut();
+        }
+
+        let raw_addr = raw as usize;
+        debug_assert_eq!(raw_addr & (PAGE_4K - 1), 0);
+        let aligned_addr = (raw_addr + align) & !(align - 1);
+        debug_assert!(aligned_addr - raw_addr >= PAGE_4K);
+        debug_assert!(aligned_addr - raw_addr <= align);
+        debug_assert!(aligned_addr + layout.size() <= raw_addr + alloc_size);
+
+        let aligned = raw.with_addr(aligned_addr);
+        unsafe { (aligned as *mut usize).sub(1).write(raw_addr) };
+        aligned
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: core::alloc::Layout) {
-        moto_sys::SysMem::free(ptr as usize as u64).unwrap()
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let raw_addr = if layout.align() <= PAGE_4K {
+            ptr as usize
+        } else {
+            debug_assert!(!ptr.is_null());
+            debug_assert_eq!(ptr as usize & (layout.align() - 1), 0);
+            let raw_addr = unsafe { (ptr as *const usize).sub(1).read() };
+            debug_assert_eq!(raw_addr & (PAGE_4K - 1), 0);
+            debug_assert!(raw_addr < ptr as usize && (ptr as usize - raw_addr) <= layout.align());
+            raw_addr
+        };
+        SysMem::free(raw_addr as u64).unwrap();
     }
 }
 
-static BACK_END: BackEndAllocator = BackEndAllocator {};
+static BACK_END: BackEndAllocator = BackEndAllocator;
 
 /// The process allocator. Every thread that has allocated holds a private
 /// cache in its thread block (see `rt_tls`), which the global allocator
@@ -103,45 +139,55 @@ pub(crate) async fn reclaim_resident() {
     }
 }
 
+// Layout accepts zero-sized blocks. GlobalAlloc requires a nonzero size,
+// including the new size of a realloc.
+fn allocation_layout(size: u64, align: u64) -> Option<Layout> {
+    if size == 0 {
+        return None;
+    }
+    Layout::from_size_align(size as usize, align as usize).ok()
+}
+
 pub unsafe extern "C" fn alloc(size: u64, align: u64) -> u64 {
     if align == 0 {
         sys_alloc(size as usize) as usize as u64
     } else {
-        unsafe {
-            GLOBAL.alloc(Layout::from_size_align(size as usize, align as usize).unwrap()) as usize
-                as u64
-        }
+        let Some(layout) = allocation_layout(size, align) else {
+            return 0;
+        };
+        unsafe { GLOBAL.alloc(layout) as usize as u64 }
     }
 }
 
 pub unsafe extern "C" fn alloc_zeroed(size: u64, align: u64) -> u64 {
-    unsafe {
-        GLOBAL.alloc_zeroed(Layout::from_size_align(size as usize, align as usize).unwrap())
-            as usize as u64
+    if align == 0 {
+        sys_alloc(size as usize) as usize as u64
+    } else {
+        let Some(layout) = allocation_layout(size, align) else {
+            return 0;
+        };
+        unsafe { GLOBAL.alloc_zeroed(layout) as usize as u64 }
     }
 }
 
 pub unsafe extern "C" fn dealloc(ptr: u64, size: u64, align: u64) {
-    if size == 0 && align == 0 {
-        moto_sys::SysMem::free(ptr).unwrap();
+    if align == 0 {
+        SysMem::free(ptr).unwrap();
         return;
     }
-    unsafe {
-        GLOBAL.dealloc(
-            ptr as usize as *mut u8,
-            Layout::from_size_align(size as usize, align as usize).unwrap(),
-        )
-    }
+    let layout = allocation_layout(size, align).expect("invalid deallocation layout");
+    unsafe { GLOBAL.dealloc(ptr as *mut u8, layout) }
 }
 
 pub unsafe extern "C" fn realloc(ptr: u64, size: u64, align: u64, new_size: u64) -> u64 {
-    unsafe {
-        GLOBAL.realloc(
-            ptr as usize as *mut u8,
-            Layout::from_size_align(size as usize, align as usize).unwrap(),
-            new_size as usize,
-        ) as usize as u64
+    // Raw mappings (align == 0) have no allocation layout and cannot resize.
+    let Some(layout) = allocation_layout(size, align) else {
+        return 0;
+    };
+    if allocation_layout(new_size, align).is_none() {
+        return 0;
     }
+    unsafe { GLOBAL.realloc(ptr as usize as *mut u8, layout, new_size as usize) as usize as u64 }
 }
 
 pub extern "C" fn release_handle(handle: u64) -> moto_rt::ErrorCode {

@@ -243,8 +243,181 @@ fn test_user_stack_unmap_refused() {
     println!("test_user_stack_unmap_refused PASS");
 }
 
+fn test_overaligned_alloc() {
+    use core::alloc::Layout;
+    use core::sync::atomic::Ordering;
+    use moto_rt::RtVdsoVtable;
+    use moto_sdk::iobuf::{IoBuf, VirtioIoBuf};
+
+    let fill = |ptr: *mut u8, len: usize, tag: u8| unsafe {
+        let mut off = 0;
+        while off < len {
+            *ptr.add(off) = tag.wrapping_add((off >> 12) as u8);
+            off += PAGE_SIZE_SMALL as usize;
+        }
+        *ptr.add(len - 1) = tag ^ 0x5a;
+    };
+    let check = |ptr: *const u8, len: usize, tag: u8| unsafe {
+        assert_eq!(*ptr.add(len - 1), tag ^ 0x5a);
+        let mut off = 0;
+        while off + 1 < len {
+            assert_eq!(*ptr.add(off), tag.wrapping_add((off >> 12) as u8));
+            off += PAGE_SIZE_SMALL as usize;
+        }
+    };
+
+    let vtable = RtVdsoVtable::get();
+    let vdso_alloc: unsafe extern "C" fn(u64, u64) -> u64 =
+        unsafe { core::mem::transmute(vtable.alloc.load(Ordering::Relaxed) as usize as *const ()) };
+    let vdso_alloc_zeroed: unsafe extern "C" fn(u64, u64) -> u64 = unsafe {
+        core::mem::transmute(vtable.alloc_zeroed.load(Ordering::Relaxed) as usize as *const ())
+    };
+    let vdso_realloc: unsafe extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe {
+        core::mem::transmute(vtable.realloc.load(Ordering::Relaxed) as usize as *const ())
+    };
+    let vdso_dealloc: unsafe extern "C" fn(u64, u64, u64) = unsafe {
+        core::mem::transmute(vtable.dealloc.load(Ordering::Relaxed) as usize as *const ())
+    };
+
+    let one_pass = || {
+        let mut tag = 1u8;
+        // Free per-alignment batch so small-RAM guests stay well within quota
+        // while still interleaving 1-page spacers across aligned/unaligned bases.
+        for align in [8192usize, 16384, 65536, 262144, 1 << 20, 2 << 20] {
+            let mut spacers = Vec::new();
+            let mut held = Vec::new();
+            for size in [1usize, 64, 4096, 4097, 65536, (1 << 20) + 4096] {
+                if align >= (2 << 20) && size > 65536 {
+                    continue;
+                }
+                spacers.push(SysMem::alloc(PAGE_SIZE_SMALL, 1).unwrap());
+                let layout = Layout::from_size_align(size, align).unwrap();
+                let ptr = unsafe { std::alloc::alloc(layout) };
+                assert!(!ptr.is_null(), "alloc({size}, {align}) returned null");
+                assert_eq!(ptr as usize & (align - 1), 0);
+                fill(ptr, size, tag);
+                held.push((ptr, layout, tag));
+                tag = tag.wrapping_add(3);
+            }
+            for (ptr, layout, expected_tag) in held {
+                check(ptr, layout.size(), expected_tag);
+                unsafe { std::alloc::dealloc(ptr, layout) };
+            }
+            for addr in spacers {
+                SysMem::free(addr).unwrap();
+            }
+        }
+
+        // Exercise the Rust global allocator through growth and shrinkage.
+        let zlayout = Layout::from_size_align(12288, 65536).unwrap();
+        let zptr = unsafe { std::alloc::alloc_zeroed(zlayout) };
+        assert!(!zptr.is_null() && (zptr as usize & 65535) == 0);
+        assert!(
+            unsafe { core::slice::from_raw_parts(zptr, 12288) }
+                .iter()
+                .all(|&b| b == 0)
+        );
+        unsafe { std::alloc::dealloc(zptr, zlayout) };
+
+        let (mut rsize, ralign) = (33usize, 65536usize);
+        let mut rptr =
+            unsafe { std::alloc::alloc(Layout::from_size_align(rsize, ralign).unwrap()) };
+        assert!(!rptr.is_null() && (rptr as usize & (ralign - 1)) == 0);
+        unsafe { rptr.write_bytes(0x3c, rsize) };
+        for next_size in [8192usize, 131072, 19] {
+            let old_layout = Layout::from_size_align(rsize, ralign).unwrap();
+            let next_ptr = unsafe { std::alloc::realloc(rptr, old_layout, next_size) };
+            assert!(!next_ptr.is_null() && (next_ptr as usize & (ralign - 1)) == 0);
+            assert!(
+                unsafe { core::slice::from_raw_parts(next_ptr, rsize.min(next_size)) }
+                    .iter()
+                    .all(|&b| b == 0x3c)
+            );
+            if next_size > rsize {
+                unsafe { next_ptr.add(rsize).write_bytes(0x3c, next_size - rsize) };
+            }
+            rptr = next_ptr;
+            rsize = next_size;
+        }
+        unsafe { std::alloc::dealloc(rptr, Layout::from_size_align(rsize, ralign).unwrap()) };
+
+        // The vDSO must leave its own allocation intact on every failed resize.
+        unsafe {
+            let ptr = vdso_alloc(33, 65536);
+            assert_ne!(ptr, 0);
+            assert_eq!(ptr & 65535, 0);
+            (ptr as *mut u8).write_bytes(0x3c, 33);
+            for bad_new in [0, u64::MAX, (isize::MAX as u64) - 15, 1u64 << 41] {
+                assert_eq!(vdso_realloc(ptr, 33, 65536, bad_new), 0);
+                assert_eq!(
+                    core::slice::from_raw_parts(ptr as *const u8, 33),
+                    &[0x3c; 33]
+                );
+            }
+            vdso_dealloc(ptr, 33, 65536);
+
+            for (size, align) in [
+                (0, 0),
+                (0, 16),
+                (0, 65536),
+                (64, 3),
+                (isize::MAX as u64, 4096),
+                (u64::MAX, 0),
+            ] {
+                assert_eq!(vdso_alloc(size, align), 0);
+                assert_eq!(vdso_alloc_zeroed(size, align), 0);
+            }
+
+            // Raw mappings are released by base address alone.
+            let raw = vdso_alloc_zeroed(4096, 0);
+            assert_ne!(raw, 0);
+            assert_eq!(*(raw as *const u64), 0);
+            *(raw as *mut u64) = 0x1122_3344_5566_7788;
+            assert_eq!(vdso_realloc(raw, 4096, 0, 8192), 0);
+            assert_eq!(*(raw as *const u64), 0x1122_3344_5566_7788);
+            vdso_dealloc(raw, 0, 0);
+        }
+
+        // The general constructor preserves size alignment. The network
+        // pool needs only page alignment, even for a 64 KiB packet.
+        let mut iobuf = IoBuf::new_from_size_align(65536).unwrap();
+        assert_eq!(iobuf.raw_ptr() as usize & 65535, 0);
+        assert!(AsRef::<[u8]>::as_ref(&iobuf).iter().all(|&b| b == 0));
+        AsMut::<[u8]>::as_mut(&mut iobuf)[0] = 0x11;
+        AsMut::<[u8]>::as_mut(&mut iobuf)[65535] = 0x22;
+        drop(iobuf);
+        let mut vbuf = VirtioIoBuf::new_for_dma(65536).unwrap();
+        assert_eq!(vbuf.raw_ptr() as usize & (PAGE_SIZE_SMALL as usize - 1), 0);
+        AsMut::<[u8]>::as_mut(&mut vbuf)[65535] = 0x44;
+    };
+
+    // Ask the vDSO directly so the compiler cannot elide the allocation.
+    for huge in [
+        Layout::from_size_align(4096, 1 << 41).unwrap(),
+        Layout::from_size_align(4096, 1 << 62).unwrap(),
+        Layout::from_size_align((isize::MAX as usize) - 8191, 8192).unwrap(),
+    ] {
+        assert_eq!(
+            unsafe { vdso_alloc(huge.size() as u64, huge.align() as u64) },
+            0
+        );
+    }
+
+    one_pass();
+    let used_before = used_pages();
+    one_pass();
+    let used_after = used_pages();
+    assert!(
+        used_after <= used_before + DRIFT_TOLERANCE_PAGES,
+        "pool drifted across overaligned allocations: {used_before} -> {used_after} pages used"
+    );
+
+    println!("test_overaligned_alloc PASS");
+}
+
 pub fn run_all_tests() {
     test_mapping_boundaries();
+    test_overaligned_alloc();
     test_frame_churn();
     test_map_error_codes();
     test_user_stack_unmap_refused();

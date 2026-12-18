@@ -142,7 +142,7 @@ impl BufCache {
                 buf.set_len(size);
                 buf
             })
-            .or_else(|| VirtioIoBuf::new_from_size_align(size))
+            .or_else(|| VirtioIoBuf::new_for_dma(size))
     }
 
     fn push_buf(&self, buf: VirtioIoBuf) {
@@ -1781,7 +1781,7 @@ pub(crate) mod self_test {
 
         for _ in 0..2 {
             st_assert!(queue.reserve());
-            let packet = VirtioIoBuf::new_from_size_align(BIG_BUF_SIZE)
+            let packet = VirtioIoBuf::new_for_dma(BIG_BUF_SIZE)
                 .ok_or_else(|| "could not allocate TX self-test buffer".to_owned())?;
             queue.push_packet(packet, 0);
         }

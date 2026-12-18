@@ -7,23 +7,24 @@ the two users wire it in, and how it is tested and measured.
 
 ## 1. Overview and constraints
 
-Requests are rounded to a power-of-two class, `max(next_power_of_two(size),
-align)`, with 16 bytes the smallest class. `Frusa4K` has nine classes, 16 B
-to 4 KiB; `Frusa2M` has seventeen, to 1 MiB, and has no user in the
-repository. Anything larger goes straight to the backend. A block is 64
-slots of one class with a 64-bit usage bitmap; a slab is one class.
+For requests aligned up to 4 KiB, round the larger of size and alignment
+up to a power of two, with 16 bytes the smallest class.
+`Frusa4K` has nine classes, 16 B to 4 KiB; `Frusa2M` has seventeen, to 1 MiB,
+and has no user in the repository. Anything larger, or aligned above 4 KiB,
+goes straight to the backend. A block is 64 slots of one class with a 64-bit
+usage bitmap; a slab is one class.
 
-The design keeps no per-allocation header, no mandatory preallocation, no
-permanent runtime instrumentation, and no allocator dependency; has no
+The slabs keep no per-allocation header, no mandatory preallocation, no
+permanent runtime instrumentation, and no allocator dependency; have no
 thread-local dependency (the per-thread cache is owned and passed in by the
-caller, so the kernel and tests work without one); initializes lazily with
-no boot-time work; and holds no lock across a backend call, so a backend may
+caller, so the kernel and tests work without one); initialize lazily with
+no boot-time work; and hold no lock across a backend call, so a backend may
 allocate from the allocator it backs and a thread killed in a syscall leaves
 no sibling spinning.
 
-Backend contract: a request with 4 KiB alignment returns 4 KiB-aligned
-memory. Both in-tree backends hand out 4 KiB pages; the crate checks it
-with a debug assertion and relies on no larger alignment.
+FRUSA asks for 4 KiB alignment on its own batches and checks it with a
+debug assertion. A request forwarded directly to the backend retains the
+caller's original size and alignment.
 
 ## 2. Data structures
 
@@ -63,15 +64,19 @@ address half and loads one descriptor after the search. Reader shards are
 initialization; a thread counts itself in the shard the caller names,
 normally its CPU, so readers on different CPUs never write the same line.
 
-Free lists: `SHARDS` lists per data slab (`ShardList`, one cache line each:
-a spinlock, a head pointer, and a count), allocated at initialization beside
-the reader shards. A list holds slots of its class that were freed by a
-thread on that shard and are marked in use in their blocks. The list runs
-through the slots themselves: word 0 is the next slot's address XOR the
-slot's own address shifted right by 12, so a stale or overwritten link
-rarely decodes to a usable pointer and a misaligned one panics; word 1 is
-the list's key, which flags a double free. A list holds at most
-`min(64, 16 KiB / slot size)` slots; classes above 16 KiB keep none.
+Each data slab has `SHARDS` free lists allocated beside the reader shards.
+Each `ShardList` fits a spinlock, count, head pointer and six-word blocked
+Bloom filter in one cache line. Listed slots remain marked in use in their
+blocks. Word 0 of each slot holds the next address XOR the slot's own
+address shifted right by 12. A misaligned decoded link panics. A list holds
+at most `min(64, 16 KiB / slot size)` slots. Classes above 16 KiB keep none.
+
+A free cannot read the incoming slot's contents, which may be uninitialized.
+Instead, the list hashes the slot address to one of its six filter words and
+a four-bit mask in that word. When all four bits are already set, push does
+a bounded search for the exact pointer under the list lock and panics on a
+duplicate. Push saves the touched filter word's previous value in word 1 and
+sets the mask; pop restores that word, preserving bits set by older slots.
 
 Invariants: the index holds exactly the live descriptors of the batch list
 in strictly increasing `data` order, read under the read guard and written
@@ -187,8 +192,8 @@ stack under `partial_lock` with `owner` set to this cache, and retry. Then,
 with no lock held, take from the other shards' lists in turn. Only then
 grow. Classes above 2 KiB have no private block: their tiers are the shard's
 list, the shared path, the other lists, growth. A listed slot is served as
-is; every slot of class `k` is `2^k`-aligned, so any layout that maps to the
-class fits.
+is; every slot of class `k` is `min(2^k, 4 KiB)`-aligned, so any layout that
+maps to the class fits.
 
 Free, in tiers: if the pointer lies in the thread's current block of that
 class, flip the bit and return; the block is owned, so its descriptor is
@@ -223,6 +228,15 @@ sets its shard from `current_cpu` on every call; a thread without a block
 uses the shared path, and frees never create one. The backend is `SysMem`
 pages; a housekeeping resident calls `reclaim()` every five seconds when the
 slack exceeds 1 MiB, or a page while free physical memory is below 4 MiB.
+
+For alignment above 4 KiB, the process backend adds the alignment to the
+requested size before rounding to pages. It returns the next aligned address
+strictly above the segment base. This leaves at least one page before the
+payload, even when the base is already aligned. The word immediately before
+the payload holds the original segment base required by `SysMem::free`.
+The vDSO rejects empty allocation requests and empty resizes. A failed
+resize leaves the old block live. Alignment zero denotes a raw mapping,
+which can be allocated and freed by base address only.
 
 ## 7. The kernel heap
 
@@ -287,22 +301,23 @@ producer/consumer pair. A host harness with the same workloads compares the
 crate's shared and cached paths against glibc over a common page backend; it
 lives outside the repository.
 
-Measured on the host (i9-10885H, release builds) and on Motor OS (release
+Measured on the host (i7-11800H, release builds) and on Motor OS (release
 image, QEMU with 4 vCPUs on the same host), nanoseconds per alloc+free pair,
 one thread unless noted, per thread where several:
 
 | Workload                                        | glibc, host | frusa, host | frusa, Motor OS |
 |-------------------------------------------------|------------:|------------:|----------------:|
-| fixed 64 B                                      |           6 |          21 |              30 |
-| fixed 64 B, 8 threads (4 on Motor OS)           |          10 |          19 |              30 |
-| fixed 4 KiB, 8 threads (4 on Motor OS)          |          37 |          22 |              30 |
-| random 16 B to 4 KiB, 8 threads (4 on Motor OS) |    18 to 26 |          86 |        53 to 56 |
-| FIFO queue of 64 x 64 B                         |         7.5 |          25 |              31 |
-| ring of 4,096 live, random sizes, 1 thread      |          49 |          43 |              60 |
-| ring, 8 threads (4 on Motor OS)                 |          55 |         123 |             135 |
-| free 262K x 64 B in random order, per free      |          82 |          85 |               - |
+| fixed 64 B                                      |         4.4 |          15 |              19 |
+| fixed 64 B, 8 threads (4 on Motor OS)           |         4.7 |          17 |        20 to 30 |
+| fixed 4 KiB, 8 threads (4 on Motor OS)          |          29 |          17 |        20 to 41 |
+| random 16 B to 4 KiB, 1 thread                  |          11 |          18 |              23 |
+| random 16 B to 4 KiB, 8 threads (4 on Motor OS) |          13 |          29 |              28 |
+| FIFO queue of 64 x 64 B                         |         4.2 |          16 |              22 |
+| ring of 4,096 live, random sizes, 1 thread      |          26 |          25 |              33 |
+| ring, 8 threads (4 on Motor OS)                 |          28 |          78 |              59 |
+| free 262K x 64 B in random order, per free      |          58 |          66 |               - |
 
-On Motor OS the temporaries row is about 9 ns above the host: the vDSO entry
+On Motor OS the temporaries row is about 4 ns above the host: the vDSO entry
 path (vtable call, layout re-validation, shard store), the largest fixed
 cost per operation. glibc leads on that row by the two locked instructions
 of the bitmap path against none.

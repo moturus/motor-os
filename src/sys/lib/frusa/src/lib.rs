@@ -124,8 +124,8 @@ impl Frusa4K {
     }
 }
 
-/// An allocator that manages allocations up to 1M and uses the fallback
-/// allocator for the rest.
+/// Manages allocations up to 1 MiB with alignment up to 4 KiB and uses
+/// the fallback allocator for the rest.
 pub struct Frusa2M {
     inner: Frusa<17>,
 }
@@ -223,12 +223,12 @@ unsafe impl<const SLABS: usize> Send for Frusa<SLABS> {}
 unsafe impl<const SLABS: usize> Sync for Frusa<SLABS> {}
 
 const LOCKED_MARKER: usize = 1;
+const PAGE_4K: usize = 4096;
 
 impl<const SLABS: usize> Frusa<SLABS> {
     const MIN_SIZE: usize = 16;
     const MAX_SIZE: usize = 1 << (SLABS + 3);
     const METADATA_SZ: usize = 64; // Full cache line to avoid false sharing.
-    const PAGE_4K: usize = 4096;
     const PAGE_2M: usize = 2 * 1024 * 1024;
 
     pub const fn new(fallback_allocator: &'static dyn GlobalAlloc) -> Self {
@@ -237,7 +237,7 @@ impl<const SLABS: usize> Frusa<SLABS> {
         assert!(core::mem::size_of::<usize>() == 8);
         assert!(Self::MAX_SIZE <= (1 << 30));
         // The slab table and the first block's own descriptor share a page.
-        assert!((SLABS + 1) * Self::METADATA_SZ <= Self::PAGE_4K);
+        assert!((SLABS + 1) * Self::METADATA_SZ <= PAGE_4K);
 
         Self {
             fallback_allocator,
@@ -276,9 +276,9 @@ impl<const SLABS: usize> Frusa<SLABS> {
     // ---- guards ----
 
     fn shards_layout() -> Layout {
-        let bytes = ((SLABS + 1) * SHARDS * core::mem::size_of::<ReaderShard>())
-            .next_multiple_of(Self::PAGE_4K);
-        Layout::from_size_align(bytes, Self::PAGE_4K).unwrap()
+        let bytes =
+            ((SLABS + 1) * SHARDS * core::mem::size_of::<ReaderShard>()).next_multiple_of(PAGE_4K);
+        Layout::from_size_align(bytes, PAGE_4K).unwrap()
     }
 
     fn shards_of(&self, slab: &Slab) -> &[ReaderShard] {
@@ -290,9 +290,8 @@ impl<const SLABS: usize> Frusa<SLABS> {
     // ---- free lists ----
 
     fn lists_layout() -> Layout {
-        let bytes =
-            (SLABS * SHARDS * core::mem::size_of::<ShardList>()).next_multiple_of(Self::PAGE_4K);
-        Layout::from_size_align(bytes, Self::PAGE_4K).unwrap()
+        let bytes = (SLABS * SHARDS * core::mem::size_of::<ShardList>()).next_multiple_of(PAGE_4K);
+        Layout::from_size_align(bytes, PAGE_4K).unwrap()
     }
 
     /// The free list of `slab`'s class for `shard`. Data slabs only.
@@ -301,14 +300,6 @@ impl<const SLABS: usize> Frusa<SLABS> {
         debug_assert!(!base.is_null());
         debug_assert!((slab.table_idx as usize) < SLABS);
         unsafe { &*base.add(slab.table_idx as usize * SHARDS + shard as usize % SHARDS) }
-    }
-
-    /// Bytes one list of one class may hold; a list is also capped at 64
-    /// slots, and classes above 16 KiB keep none.
-    const FREE_LIST_BYTES: usize = 16 * 1024;
-
-    fn free_list_limit(entry_sz_log2: u32) -> u32 {
-        ((Self::FREE_LIST_BYTES >> entry_sz_log2) as u32).min(64)
     }
 
     /// A slot from any other shard's list, or null. The tier before
@@ -430,12 +421,12 @@ impl<const SLABS: usize> Frusa<SLABS> {
     /// One page from the backend, set up as a metadata block whose first
     /// entry is its own descriptor. Not yet linked into the slab.
     fn alloc_metadata_page(&self) -> *mut Block {
-        let layout = Layout::from_size_align(Self::PAGE_4K, Self::PAGE_4K).unwrap();
+        let layout = Layout::from_size_align(PAGE_4K, PAGE_4K).unwrap();
         let page = unsafe { self.fallback_allocator.alloc(layout) };
         if page.is_null() {
             return core::ptr::null_mut();
         }
-        debug_assert_eq!(page as usize & (Self::PAGE_4K - 1), 0, "backend alignment");
+        debug_assert_eq!(page as usize & (PAGE_4K - 1), 0, "backend alignment");
         let block = page as *mut Block;
         unsafe {
             (*block).init(Self::METADATA_SZ.ilog2(), 0, 1, page);
@@ -451,13 +442,13 @@ impl<const SLABS: usize> Frusa<SLABS> {
         self.write_lock(meta);
         if !meta.partial_head.load(Ordering::Acquire).is_null() {
             self.write_unlock(meta);
-            let layout = Layout::from_size_align(Self::PAGE_4K, Self::PAGE_4K).unwrap();
+            let layout = Layout::from_size_align(PAGE_4K, PAGE_4K).unwrap();
             unsafe { self.fallback_allocator.dealloc(block as *mut u8, layout) };
             return;
         }
         meta.link_batch(block, block);
         meta.stack_push(block);
-        meta.bytes_total.fetch_add(Self::PAGE_4K, Ordering::Relaxed);
+        meta.bytes_total.fetch_add(PAGE_4K, Ordering::Relaxed);
         self.write_unlock(meta);
     }
 
@@ -481,7 +472,7 @@ impl<const SLABS: usize> Frusa<SLABS> {
     /// The owner of a descriptor is the page it lives in.
     fn dealloc_metadata(&self, ptr: *mut u8) {
         let meta = &self.metadata_slab;
-        let block = ((ptr as usize) & !(Self::PAGE_4K - 1)) as *mut Block;
+        let block = ((ptr as usize) & !(PAGE_4K - 1)) as *mut Block;
         self.read_lock(meta, 0);
         unsafe {
             assert!((*block).data == block as *mut u8, "FRUSA: bad metadata ptr");
@@ -522,8 +513,7 @@ impl<const SLABS: usize> Frusa<SLABS> {
     }
 
     fn slab_for_sz(&self, sz: usize) -> &Slab {
-        debug_assert!(sz.is_power_of_two());
-        let sz = sz.max(Self::MIN_SIZE);
+        debug_assert!(sz.is_power_of_two() && sz >= Self::MIN_SIZE);
 
         let order: usize = sz.ilog2() as usize - 4;
         debug_assert!(order < SLABS);
@@ -532,8 +522,11 @@ impl<const SLABS: usize> Frusa<SLABS> {
     }
 
     fn sz_from_layout(layout: &Layout) -> Option<usize> {
-        let sz = layout.size().next_power_of_two().max(layout.align());
-        if sz <= Self::MAX_SIZE { Some(sz) } else { None }
+        let size = layout.size().max(layout.align());
+        if size > Self::MAX_SIZE || layout.align() > PAGE_4K {
+            return None;
+        }
+        Some(size.max(Self::MIN_SIZE).next_power_of_two())
     }
 
     fn alloc_from_slab(&self, slab: &Slab, shard: u32) -> *mut u8 {
@@ -584,31 +577,26 @@ impl<const SLABS: usize> Frusa<SLABS> {
     /// small pieces.
     fn batch_bytes(slab: &Slab) -> usize {
         let block = slab.block_size();
-        if block > Self::PAGE_4K * 64 {
+        if block > PAGE_4K * 64 {
             return block.max(Self::PAGE_2M);
         }
         let total = slab.bytes_total.load(Ordering::Relaxed);
-        let tier = if total < 8 * Self::PAGE_4K {
-            Self::PAGE_4K
-        } else if total < 256 * Self::PAGE_4K {
-            8 * Self::PAGE_4K
+        let tier = if total < 8 * PAGE_4K {
+            PAGE_4K
+        } else if total < 256 * PAGE_4K {
+            8 * PAGE_4K
         } else {
-            64 * Self::PAGE_4K
+            64 * PAGE_4K
         };
         block.max(tier)
     }
 
     fn batch_layout(bytes: usize) -> Layout {
-        let align = if bytes < Self::PAGE_2M {
-            Self::PAGE_4K
-        } else {
-            Self::PAGE_2M
-        };
-        Layout::from_size_align(bytes, align).unwrap()
+        Layout::from_size_align(bytes, PAGE_4K).unwrap()
     }
 
     fn index_layout(cap: usize) -> Layout {
-        Layout::from_size_align(cap * slab::INDEX_ENTRY_BYTES, Self::PAGE_4K).unwrap()
+        Layout::from_size_align(cap * slab::INDEX_ENTRY_BYTES, PAGE_4K).unwrap()
     }
 
     /// Adds a batch to `slab`. Everything is allocated with no lock held;
@@ -624,7 +612,7 @@ impl<const SLABS: usize> Frusa<SLABS> {
         if data.is_null() {
             return Err(());
         }
-        debug_assert_eq!(data as usize & (Self::PAGE_4K - 1), 0, "backend alignment");
+        debug_assert_eq!(data as usize & (PAGE_4K - 1), 0, "backend alignment");
 
         let mut first: *mut Block = core::ptr::null_mut();
         let mut last: *mut Block = core::ptr::null_mut();
@@ -757,7 +745,7 @@ impl<const SLABS: usize> Frusa<SLABS> {
             }
         }
         // Then this CPU's list. Every slot of the class is aligned to its
-        // size, so a listed slot fits any layout that maps to the class.
+        // size up to `PAGE_4K`, so a listed slot fits any layout of the class.
         let slot = self.list(slab, shard).pop(slab.entry_sz_log2);
         if !slot.is_null() {
             return slot;
@@ -845,8 +833,10 @@ impl<const SLABS: usize> Frusa<SLABS> {
         }
         // Then this CPU's list, whichever block and thread the slot came
         // from: the slot stays marked in use, so nothing shared changes.
-        let limit = Self::free_list_limit(slab.entry_sz_log2);
-        if limit != 0 && self.list(slab, cache.shard.get()).push(ptr, limit) {
+        if self
+            .list(slab, cache.shard.get())
+            .push(ptr, slab.entry_sz_log2)
+        {
             return;
         }
         self.dealloc_to_slab(slab, ptr, cache.shard.get());
@@ -907,7 +897,7 @@ impl<const SLABS: usize> Frusa<SLABS> {
         self.read_lock(slab, 0);
         let slack = slab.bytes_total.load(Ordering::Relaxed) - slab.in_use_bytes();
         self.read_unlock(slab, 0);
-        if slack < Self::PAGE_4K {
+        if slack < PAGE_4K {
             return;
         }
         if !self.try_write_lock(slab) {

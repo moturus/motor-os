@@ -434,9 +434,11 @@ shaping of the pool, and the kernel's virtual layout are in <a href="https://git
 
 <h2>The allocator</h2>
 <p>Every process's heap, and the kernel's own heap, is <code>frusa</code>, a no-std
-allocator written for Motor OS. Requests up to 4 KiB are rounded to a power-of-two size
-class and served from 64-slot blocks, each tracked by one bitmap; larger requests map pages
-directly. A thread keeps one private block per class for its temporaries, freed objects
+allocator written for Motor OS. Requests with size and alignment up to 4 KiB are rounded
+to a power-of-two class and served from 64-slot blocks, each tracked by one bitmap.
+Larger requests map pages directly. For alignments above 4 KiB the process allocator
+reserves extra space and saves the mapping base just before the aligned payload.
+A thread keeps one private block per small class for its temporaries, freed objects
 wait on short per-CPU lists, and a pointer is located by a binary search over an
 address-sorted index, so no operation walks the heap and no lock is held across a request
 to the kernel. Memory goes back to the kernel on demand: the runtime returns idle pages
