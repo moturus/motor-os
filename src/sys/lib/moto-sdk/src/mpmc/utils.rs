@@ -11,5 +11,5 @@ pub(crate) fn sleep_until(deadline: Option<Instant>) {
 /// Returns the id of the current thread.
 #[inline]
 pub fn current_thread_id() -> SysHandle {
-    SysHandle::from_u64(moto_sys::UserThreadControlBlock::get().self_handle)
+    moto_sys::current_thread()
 }

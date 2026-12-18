@@ -161,6 +161,11 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 - **Mechanism**: `new_ipc_pair_objects` gave the first endpoint an `Arc<dyn Any + Send + Sync>` pointing to the same allocation as the local `Arc<Shared>`, then used `Arc::get_mut_unchecked` to set `Shared::sharer` (violating `Arc::get_mut_unchecked`'s requirement that all pointers to the allocation share the same inner type `T`), while `shared::create` mutated `Shared::sharer` through a raw pointer cast from `Arc::as_ptr`.
 - **Fix**: Added `SysObject::new_cyclic` (wrapping `Arc::new_cyclic`) and `Shared::new_sharer` so `Shared::sharer` is initialized directly from the cyclic `Weak<SysObject>` before the `Arc<Shared>` owner is shared, removing both unsafe writes and the kernel's `#![feature(get_mut_unchecked)]` gate. Exercised in `uspace::shared::self_test`.
 
+#### K-20. [HIGH] Safe `UserAddressSpace::process_static_page_mut(&self) -> &'static mut ProcessStaticPage` Aliasing UB Across Concurrent Thread Spawns/Exits and Userspace Readers
+- **Locations**: `src/sys/kernel/src/mm/virt.rs:1177-1187, 1278-1287`; `src/sys/kernel/src/mm/user.rs:239-241`; `src/sys/kernel/src/uspace/process.rs:284-286, 864-867, 1352-1356`.
+- **Mechanism**: `process_static_page_mut` is a safe `&self` method returning `&'static mut ProcessStaticPage` over a per-process physical frame freed in `release_user_memory` (with only a `debug_assert_ne!(0, phys_addr)` guarding `phys_addr == 0`, which in release builds maps to physical address `0` at `PAGING_DIRECT_MAP_OFFSET`). While `Process::new` (`process.rs:284-286`) writes `pid` and `capabilities` before threads start, `Thread::new` (`process.rs:1352-1356`) and `Process::on_thread_exited` (`process.rs:864-867`) call `process_static_page_mut().active_threads.fetch_add/sub(1, Ordering::Relaxed)` unsynchronized across CPUs while user threads concurrently hold `ProcessStaticPage::get() -> &'static ProcessStaticPage`, creating aliasing `&mut ProcessStaticPage` references in Ring 0.
+- **Fix**: Initialize immutable `ProcessStaticPage` fields (`version`, `pid`, `capabilities`) once before publishing the shared page (or via an exclusive `&mut` init path during `Process` construction), replace `process_static_page_mut` with a lifetime-bound `&ProcessStaticPage` accessor (asserting `phys_addr != 0` unconditionally) for `active_threads` atomic updates, and add a kernel self-test.
+
 ---
 
 ### 1.2 `sys-io`, Netstack, Storage & VirtIO (`src/sys/sys-io`, `motor-fs`, `virtio-async`, `moto-sdk::sys_io`)
@@ -321,22 +326,16 @@ before calling a destructor, and clears `utcb.tls` before releasing the
 cache and dropping the block. `systest::tls::test_tls_reentrant_alloc_and_dtors`
 exercises map growth, removal and destructor re-entry.
 
-#### RT-3.1. [HIGH] Safe `UserThreadControlBlock::get` / `get_mut` `'static` Reference Accessors Alias Runtime and Kernel UTCB Mutations
-- **Locations**: `src/sys/lib/moto-sys/src/shared_mem.rs:141-221`; `src/sys/lib/moto-sys/src/{lib.rs:60-64, syscalls.rs:71-75}`; `src/sys/lib/moto-sdk/src/mpmc/utils.rs:13-15`; `src/sys/tests/systest/src/{debugger.rs:479, memory.rs:205,236, subcommand.rs:381}`.
+#### RT-3.1. [FIXED] [HIGH] Safe `UserThreadControlBlock::get` / `get_mut` `'static` Reference Accessors Alias Runtime and Kernel UTCB Mutations
 
-Both safe accessors return `'static` references to the calling thread's UTCB,
-which can be unmapped when the thread exits. Even `get()` calls `get_mut()`,
-so a second lookup can create an exclusive reference while the first
-reference is still live. Runtime writes to `tls`, `name_len`, `name_bytes`
-or `libc_tcb` also conflict with a live shared reference to the UTCB.
-
-The kernel updates `current_cpu` atomically. Its `AtomicU32` type permits
-these updates while a shared reference is live. An exclusive reference to
-the whole UTCB still conflicts with an independent kernel write.
-
-Replace the reference accessors with a raw pointer obtained via `rdfsbase`
-and accessors that return individual fields by value. Use raw field writes
-in `set_current_thread_name`.
+Motor OS userspace now uses `UserThreadControlBlock::raw_ptr()` and by-value
+accessors in place of `get`, `get_mut`, and `get_thread_name`. Host builds
+retain the layout and exclude live UTCB access. `set_current_thread_name`
+checks the byte length before reading FS.base and uses volatile field writes
+ordered by release fences. Kernel snapshots remain best effort (K-17).
+Host tests check the API boundary and oversized rejection before lookup.
+The live Motor OS test verifies that the same TLS value survives each
+accepted and rejected name update.
 
 #### RT-4. [HIGH] Unchecked Offset/Size Arithmetic Wraparound in `moto_sdk::ipc::sync::RawChannel`
 - **Locations**: `src/sys/lib/moto-sdk/src/ipc/sync.rs:81-146`.

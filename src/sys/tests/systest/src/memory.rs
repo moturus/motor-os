@@ -202,7 +202,7 @@ fn test_user_stack_unmap_refused() {
     let worker = std::thread::Builder::new()
         .stack_size(STACK_PAGES * PAGE_SIZE_SMALL as usize)
         .spawn(move || {
-            let utcb_addr = UserThreadControlBlock::get() as *const _ as u64;
+            let utcb_addr = UserThreadControlBlock::raw_ptr().addr() as u64;
             let top_page = utcb_addr & !(PAGE_SIZE_SMALL - 1);
             let stack_start = top_page - (STACK_PAGES as u64) * PAGE_SIZE_SMALL;
             unsafe { ((stack_start + PAGE_SIZE_SMALL) as *mut u64).write_volatile(0x55aa) };
@@ -233,7 +233,7 @@ fn test_user_stack_unmap_refused() {
     worker.join().unwrap();
 
     // Main thread's default stack (254 pages + 2 guards = 256-page segment).
-    let main_utcb = UserThreadControlBlock::get() as *const _ as u64;
+    let main_utcb = UserThreadControlBlock::raw_ptr().addr() as u64;
     let main_stack_start = (main_utcb & !(PAGE_SIZE_SMALL - 1)) - 254 * PAGE_SIZE_SMALL;
     assert_eq!(
         SysMem::unmap(SysHandle::SELF, 0, u64::MAX, main_stack_start),

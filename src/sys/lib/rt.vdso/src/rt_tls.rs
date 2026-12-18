@@ -4,6 +4,7 @@ use core::cell::RefCell;
 use core::sync::atomic::*;
 use moto_rt::spinlock::SpinLock;
 use moto_rt::tls::Key;
+use moto_sys::UserThreadControlBlock;
 
 pub type Dtor = unsafe extern "C" fn(*mut u8);
 
@@ -30,25 +31,13 @@ struct ThreadBlock {
 }
 
 #[inline(always)]
-fn utcb() -> *mut moto_sys::UserThreadControlBlock {
-    let fsbase: usize;
-    // SAFETY: The kernel sets FS.base to this thread's pinned UTCB before
-    // entering userspace, and userspace never modifies FS.base.
-    unsafe {
-        core::arch::asm!("rdfsbase {}", out(reg) fsbase, options(nostack, preserves_flags));
-    }
-    debug_assert_ne!(fsbase, 0);
-    fsbase as *mut moto_sys::UserThreadControlBlock
-}
-
-#[inline(always)]
-fn read_block(tcb: *mut moto_sys::UserThreadControlBlock) -> *mut ThreadBlock {
+fn read_block(tcb: *mut UserThreadControlBlock) -> *mut ThreadBlock {
     let tls = unsafe { (&raw const (*tcb).tls).read() } as usize;
     core::ptr::with_exposed_provenance_mut(tls)
 }
 
 #[cold]
-fn try_init_block(tcb: *mut moto_sys::UserThreadControlBlock) -> *mut ThreadBlock {
+fn try_init_block(tcb: *mut UserThreadControlBlock) -> *mut ThreadBlock {
     // Allocate the block itself from the shared path, never through the
     // cache it is about to hold.
     let block =
@@ -67,7 +56,7 @@ fn try_init_block(tcb: *mut moto_sys::UserThreadControlBlock) -> *mut ThreadBloc
 }
 
 #[inline(always)]
-fn get_or_init_block(tcb: *mut moto_sys::UserThreadControlBlock) -> *mut ThreadBlock {
+fn get_or_init_block(tcb: *mut UserThreadControlBlock) -> *mut ThreadBlock {
     let block = read_block(tcb);
     if block.is_null() {
         try_init_block(tcb)
@@ -82,7 +71,7 @@ fn get_or_init_block(tcb: *mut moto_sys::UserThreadControlBlock) -> *mut ThreadB
 pub(crate) fn with_thread_cache<const CREATE: bool, R>(
     f: impl FnOnce(Option<&frusa::Cache4K>) -> R,
 ) -> R {
-    let tcb = utcb();
+    let tcb = UserThreadControlBlock::raw_ptr();
     let block = if CREATE {
         get_or_init_block(tcb)
     } else {
@@ -112,7 +101,7 @@ pub unsafe extern "C" fn create(dtor: u64) -> Key {
 
 /// Runtime impl of ```fn set(key: Key, value: *mut u8)```
 pub unsafe extern "C" fn set(key: Key, value: *mut u8) {
-    let tcb = utcb();
+    let tcb = UserThreadControlBlock::raw_ptr();
     let block = if value.is_null() {
         let block = read_block(tcb);
         if block.is_null() {
@@ -137,7 +126,7 @@ pub unsafe extern "C" fn set(key: Key, value: *mut u8) {
 
 /// Runtime impl of ```fn get(key: Key) -> *mut u8```
 pub unsafe extern "C" fn get(key: Key) -> *mut u8 {
-    let block = read_block(utcb());
+    let block = read_block(UserThreadControlBlock::raw_ptr());
     if block.is_null() {
         return core::ptr::null_mut();
     }
@@ -217,7 +206,7 @@ fn run_last_dtor(map_cell: &RefCell<PerThreadMap>) -> bool {
 /// Only the exiting thread may tear down its block, with no outstanding
 /// borrows of the map or cache. Destructors must not re-enter teardown.
 pub(super) unsafe fn on_thread_exiting() {
-    let tcb = utcb();
+    let tcb = UserThreadControlBlock::raw_ptr();
     let block = read_block(tcb);
     if block.is_null() {
         return;

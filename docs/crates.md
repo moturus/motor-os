@@ -124,15 +124,21 @@ Failure or cancellation before publication releases the page, including a
 synchronous `NotReady`. Once published, the peer owns the page even if its
 wake fails. Allocate a fresh page before trying again. The wire format is unchanged.
 
-### Not yet published: moto-sys 0.4.1
+### Not yet published: moto-sys
 
-`moto-sys 0.4.1` adds `stats::ProcessInfoV2`, which is `ProcessInfoV1` plus
-the capability mask, and `SysRay::list_processes_v2()`, which calls version 2
-of the process list query. `ProcessInfoV1` keeps its 56-byte layout and
-version 1 of the query still returns it, so programs built against 0.3.2 and
-0.4.0 run unchanged. The addition is compatible, so the version stays in the
-0.4 range.
+In-tree `moto-sys` (`0.4.1` in `Cargo.toml` until publication) adds
+`stats::ProcessInfoV2`, which is `ProcessInfoV1` plus the capability mask, and
+`SysRay::list_processes_v2()`, which calls version 2 of the process list query.
+`ProcessInfoV1` keeps its 56-byte layout and version 1 of the query still
+returns it, so programs built against 0.3.2 and 0.4.0 run unchanged.
 
-Crates in `src/sys` use 0.4.1 by path. `moto-sdk` still names `moto-sys 0.4.0`
-as its floor, and crates outside `src/sys` stay on the published versions:
-none of them needs the new record.
+It also removes `UserThreadControlBlock::get`, `get_mut`, and `get_thread_name`.
+Use `this_thread_handle`, `this_thread_tid`, and `current_cpu` for individual
+values. For a thread name, use `thread_name()` on the snapshot returned by
+`SysRay::dbg_get_thread_data_v1`. Only Motor OS userspace exposes the live
+UTCB accessors, including `raw_ptr()`, and `set_current_thread_name`.
+
+Crates in `src/sys` use the in-tree crate by path. The SDK still names
+`moto-sys 0.4.0` as its floor. At publication, give `moto-sys` a new
+compatibility range, then update the SDK dependency and publish `moto-sdk`
+in a new compatibility range too, since it re-exports `moto_sys` as `sys`.

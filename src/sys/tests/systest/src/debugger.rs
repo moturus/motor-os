@@ -476,14 +476,17 @@ pub fn test_thread_name_snapshot() {
     const BATCHES: usize = 20;
 
     fn publish(bytes: &[u8], len: u8) {
-        let utcb = UserThreadControlBlock::get_mut();
+        assert!(bytes.len() <= moto_sys::MAX_THREAD_NAME_LEN);
+        let utcb = UserThreadControlBlock::raw_ptr();
         // SAFETY: Only the owner writes its name. Keep intermediate writes
-        // observable by the kernel, including deliberately malformed lengths.
+        // observable by the kernel, including deliberately malformed lengths,
+        // without forming a reference to the live UTCB.
         unsafe {
-            for (slot, &byte) in utcb.name_bytes[..bytes.len()].iter_mut().zip(bytes) {
-                core::ptr::write_volatile(slot, byte);
+            let dst = (&raw mut (*utcb).name_bytes).cast::<u8>();
+            for (i, &byte) in bytes.iter().enumerate() {
+                dst.add(i).write_volatile(byte);
             }
-            core::ptr::write_volatile(&raw mut utcb.name_len, len);
+            (&raw mut (*utcb).name_len).write_volatile(len);
         }
     }
 

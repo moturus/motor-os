@@ -543,6 +543,14 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   a synchronous <code>NotReady</code>. Once published, the peer owns the page
   even if its wake fails. Allocate a fresh page before trying again.
   The wire format is unchanged.</li>
+  <li><strong>Unpublished <code>moto-sys</code> UTCB changes.</strong> In-tree
+  <code>moto-sys</code> removes <code>UserThreadControlBlock::get</code>,
+  <code>get_mut</code>, and <code>get_thread_name</code>. Use the by-value
+  accessors or read the name from a <code>SysRay::dbg_get_thread_data_v1</code>
+  snapshot. Only Motor OS userspace exposes live UTCB accessors, including
+  <code>raw_ptr()</code>, and <code>set_current_thread_name</code>. Both
+  <code>moto-sys</code> and the SDK that re-exports it need new compatibility
+  ranges at publication.</li>
 </ul>
 
 <h2>C and C++</h2>

@@ -421,12 +421,7 @@ unsafe extern "C" fn reentrant_last_dtor(raw: *mut u8) {
 }
 
 fn current_utcb_tls() -> u64 {
-    let fsbase: usize;
-    unsafe {
-        core::arch::asm!("rdfsbase {}", out(reg) fsbase, options(nostack, preserves_flags));
-        let utcb = fsbase as *const moto_sys::UserThreadControlBlock;
-        (&raw const (*utcb).tls).read()
-    }
+    unsafe { (&raw const (*moto_sys::UserThreadControlBlock::raw_ptr()).tls).read() }
 }
 
 extern "C" fn reentrant_tls_worker(arg: u64) {

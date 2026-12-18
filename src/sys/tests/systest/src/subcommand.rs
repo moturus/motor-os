@@ -378,7 +378,10 @@ fn do_command(cmd: String) {
                 }
                 "utcb_guard" => {
                     arm();
-                    moto_sys::UserThreadControlBlock::get_mut().guard = 0;
+                    unsafe {
+                        (&raw mut (*moto_sys::UserThreadControlBlock::raw_ptr()).guard)
+                            .write_volatile(0);
+                    }
                     SysCpu::exit_process(0);
                 }
                 other => panic!("unknown user_fault kind: {other}"),

@@ -56,16 +56,16 @@ pub fn url_decode(encoded: &str) -> String {
     cols.replace("&amp;", "&")
 }
 
-#[cfg(feature = "userspace")]
+#[cfg(all(target_os = "motor", feature = "userspace"))]
+#[inline]
 pub fn current_cpu() -> u32 {
-    shared_mem::UserThreadControlBlock::get()
-        .current_cpu
-        .load(core::sync::atomic::Ordering::Relaxed)
+    UserThreadControlBlock::current_cpu()
 }
 
-#[cfg(feature = "userspace")]
+#[cfg(all(target_os = "motor", feature = "userspace"))]
+#[inline]
 pub fn current_thread() -> SysHandle {
-    shared_mem::UserThreadControlBlock::this_thread_handle()
+    UserThreadControlBlock::this_thread_handle()
 }
 
 #[cfg(feature = "userspace")]
