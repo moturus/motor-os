@@ -163,11 +163,12 @@ pub(crate) fn require_workspace(root: &Path) -> Result<()> {
     let root = std::fs::canonicalize(root)?;
     if !root.starts_with("/none") {
         return Err(Error::failure(format!(
-            "workspace `{}` cannot be built as None",
+            "Lorry runs builds with the None role, which cannot write to `{}`",
             root.display()
         ))
         .with_help(
-            "put the workspace under /none, with sources readable and its root writable by None",
+            "move the workspace under /none/ and make sure None can write to the workspace \
+             directory and read the source files",
         ));
     }
     for path in root.ancestors() {

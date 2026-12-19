@@ -104,16 +104,25 @@ fn main() { check(); }
             assert_eq!(access(Path::new("/user/tmp")), before);
             assert_eq!(access(&outside), Access::Rx);
             assert_eq!(access(&outside.join("src/main.rs")), Access::R);
-            let output = p
-                .command(&["build", "--offline"])
-                .current_dir(&outside)
-                .output()
-                .unwrap();
-            assert!(!output.status.success());
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("cannot be built as None"),
-                "{output:?}"
-            );
+            let workspace = fs::canonicalize(&outside).unwrap();
+            let denied = format!("cannot write to `{}`", workspace.display());
+            for verb in ["build", "fetch"] {
+                let output = p
+                    .command(&[verb, "--offline"])
+                    .current_dir(&outside)
+                    .output()
+                    .unwrap();
+                assert!(!output.status.success(), "{verb}: {output:?}");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                for expected in [
+                    "Lorry runs builds with the None role",
+                    &denied,
+                    "move the workspace under /none/",
+                    "None can write to the workspace directory",
+                ] {
+                    assert!(stderr.contains(expected), "{verb}: {stderr}");
+                }
+            }
             fs::remove_dir_all(outside).unwrap();
         }
     }
