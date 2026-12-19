@@ -3,7 +3,12 @@
 The userspace SDK for [Motor OS](https://github.com/moturus/motor-os) services
 and applications: IPC, async I/O, networking, filesystems, logging and metrics.
 
-Applications depend on `moto-sdk = "0.2"`. On Motor OS, the default `std`
+Registry applications use the published `moto-sdk = "0.2"`. The in-tree
+SDK is 0.3.0, currently unpublished. It replaces channel endpoint
+`get_page` with `get_remote_page` for received pages. Use
+`send_with_owned_page` to send a locally allocated page.
+
+On Motor OS, the default `std`
 feature provides `moto_sdk::rt` and `moto_sdk::sys` re-exports of the runtime
 and system crates used by the SDK. A subset of the filesystem and buffer
 APIs is also available on Unix for host tools and tests.

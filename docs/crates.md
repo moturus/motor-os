@@ -116,8 +116,10 @@ removed `docs/plans/russhd-forwarding.md`.)
 
 ### Unpublished SDK channel changes
 
-The in-tree `moto-sdk` removes `get_page` from channel endpoints. This requires
-a new compatibility range at publication. Use `get_remote_page` once per page
+The in-tree `moto-sdk 0.3.0` removes `get_page` from channel endpoints.
+Registry consumers stay on their published versions. The in-tree imager and
+`motor-fs 0.2.0` use the new SDK by path and require Motor FS version 2.
+Use `get_remote_page` once per page
 received from the peer. For one unpublished local page, use
 `send_with_owned_page` on `Sender`, `ClientConnection`, or `ServerConnection`.
 Failure or cancellation before publication releases the page, including a

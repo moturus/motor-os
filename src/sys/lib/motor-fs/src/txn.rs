@@ -22,16 +22,13 @@
 
 use crate::{
     BlockNo, DirEntryBlock, EntryIdInternal, INLINE_CAPACITY, INLINE_DATA_OFFSET,
-    MAX_BLOCKS_IN_TXN, MotorFs, Superblock, dir_entry,
+    MAX_BLOCKS_IN_TXN, MAX_FILE_SIZE, MotorFs, Superblock, dir_entry,
 };
 use moto_sdk::async_fs::{
     AccessPermissions, AsyncBlockDevice, BLOCK_SIZE, EntryKind, Role, RolePermissions, Timestamp,
     block_cache::{BlockCache, CachedBlock},
 };
 use std::io::{ErrorKind, Result};
-
-/// Max number of blocks a single transaction may touch.
-const TXN_CACHE_SIZE: usize = 16;
 
 #[cfg(test)]
 thread_local! {
@@ -72,7 +69,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> FsHandle<'a, BD> {
 /// "atomically", i.e. either all or nothing.
 pub struct Txn<'a, BD: AsyncBlockDevice + 'static> {
     fs: FsHandle<'a, BD>,
-    txn_cache: micromap::Map<BlockNo, CachedBlock, TXN_CACHE_SIZE>,
+    txn_cache: micromap::Map<BlockNo, CachedBlock, MAX_BLOCKS_IN_TXN>,
     read_only: bool,
 }
 
@@ -109,7 +106,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         self.fs.fs()
     }
 
-    async fn commit(mut self) -> Result<()> {
+    pub(crate) async fn commit(mut self) -> Result<()> {
         log::trace!("{}:{} do a proper txn", file!(), line!());
 
         let Txn {
@@ -144,13 +141,40 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         }
     }
 
-    /// Unlike get_block() above, get_txn_block() ensures the block is part of the transaction,
-    /// i.e. will be saved in Txn::commit().
+    pub(crate) fn new_mut(fs: &'a mut MotorFs<BD>) -> Self {
+        Self {
+            fs: FsHandle::Exclusive(fs),
+            txn_cache: micromap::Map::new(),
+            read_only: false,
+        }
+    }
+
+    // Neither reserved blocks nor the journal can be tree children.
+    pub(crate) fn check_tree_block(&self, block: BlockNo) -> Result<()> {
+        if !(2..self.block_cache().pinned_blocks_start()).contains(&block.as_u64()) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    // Check capacity before obtaining a new block, especially before clearing
+    // one. Every dirty block must be tracked so an aborted transaction can undo it.
+    fn check_capacity(&self) -> Result<()> {
+        if self.txn_cache.len() == MAX_BLOCKS_IN_TXN {
+            return Err(std::io::Error::other(
+                "Motor FS transaction block limit exceeded",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Track this block so any changes are included in the commit.
     pub async fn get_block(&mut self, block_no: BlockNo) -> std::io::Result<CachedBlock> {
         if let Some(block) = self.txn_cache.get(&block_no) {
             return Ok(block.clone());
         }
 
+        self.check_capacity()?;
         let block = self.block_cache().get_block(block_no.as_u64()).await?;
         self.txn_cache.insert(block_no, block.clone());
 
@@ -165,18 +189,19 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         self.block_cache().get_block(block_no.as_u64()).await
     }
 
-    pub fn get_empty_block_mut(&mut self, block_no: BlockNo) -> CachedBlock {
+    pub fn get_empty_block_mut(&mut self, block_no: BlockNo) -> Result<CachedBlock> {
         assert!(!self.read_only);
 
         if let Some(txn_block) = self.txn_cache.get_mut(&block_no) {
             txn_block.block_mut().clear();
-            return txn_block.clone();
+            return Ok(txn_block.clone());
         }
 
+        self.check_capacity()?;
         let block = self.block_cache().get_empty_block(block_no.as_u64());
         self.txn_cache.insert(block_no, block.clone());
 
-        block
+        Ok(block)
     }
 
     pub async fn do_create_entry_txn(
@@ -191,16 +216,19 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
             file!(),
             line!()
         );
-        let mut txn = Self {
-            fs: FsHandle::Exclusive(fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
+        let mut txn = Txn::new_mut(fs);
 
         let hash = DirEntryBlock::get_hash(&mut txn, parent_id, filename).await?;
 
         let entry_id = Superblock::allocate_entry(&mut txn).await?;
-        DirEntryBlock::init_child_entry(&mut txn, parent_id, entry_id, kind, filename, permissions);
+        DirEntryBlock::init_child_entry(
+            &mut txn,
+            parent_id,
+            entry_id,
+            kind,
+            filename,
+            permissions,
+        )?;
         DirEntryBlock::link_child_block(&mut txn, parent_id.block_no, entry_id.block_no, hash)
             .await?;
         DirEntryBlock::increment_dir_size(&mut txn, parent_id).await?;
@@ -218,11 +246,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         target: Role,
         access: AccessPermissions,
     ) -> Result<()> {
-        let mut txn = Self {
-            fs: FsHandle::Exclusive(fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
+        let mut txn = Txn::new_mut(fs);
 
         let entry_block = txn.get_block(entry_id.block_no).await?.clone();
         dir_entry!(entry_block).validate_entry(entry_id)?;
@@ -280,11 +304,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
     ) -> Result<()> {
         log::trace!("{}:{} - delete entry: {entry_id:?}", file!(), line!());
 
-        let mut txn = Self {
-            fs: FsHandle::Exclusive(fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
+        let mut txn = Txn::new_mut(fs);
 
         DirEntryBlock::delete_entry(&mut txn, entry_id).await?;
         txn.commit().await
@@ -305,11 +325,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
             file!(),
             line!()
         );
-        let mut txn = Self {
-            fs: FsHandle::Exclusive(fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
+        let mut txn = Txn::new_mut(fs);
 
         // Delete the target entry, if present (and not empty). This internal
         // existence check uses the unenforced lookup: the move is already gated
@@ -378,15 +394,6 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         offset: u64,
         buf: &[u8],
     ) -> Result<usize> {
-        // For now, cross-block writes are not supported.
-
-        // Block "hash" is the offset of the start of the block.
-        let block_start = offset & !(BLOCK_SIZE as u64 - 1);
-        if (offset + (buf.len() as u64)) > (block_start + (BLOCK_SIZE as u64)) {
-            log::debug!("MotorFs::write() error: cross-block writes are not supported (yet?).");
-            return Err(ErrorKind::InvalidInput.into());
-        }
-
         let block = fs.block_cache().get_block(file_id.block_no()).await?;
         dir_entry!(block).validate_entry(file_id)?;
         if dir_entry!(block).metadata().kind() != EntryKind::File {
@@ -394,16 +401,29 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         }
         let prev_file_size = dir_entry!(block).metadata().size;
         drop(block);
+        if prev_file_size > MAX_FILE_SIZE {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        // An empty write at aligned EOF has no last byte and owns no block.
+        if buf.is_empty() {
+            return Ok(0);
+        }
 
+        let block_start = offset & !(BLOCK_SIZE as u64 - 1);
+        let new_file_size = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(ErrorKind::InvalidInput)?;
+        if new_file_size - block_start > BLOCK_SIZE as u64 {
+            log::debug!("MotorFs::write() error: cross-block writes are not supported (yet?).");
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if new_file_size > MAX_FILE_SIZE {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
         let block_key = block_start / (BLOCK_SIZE as u64);
-        let new_file_size = offset + (buf.len() as u64);
         let final_size = prev_file_size.max(new_file_size);
 
-        let mut txn = Self {
-            fs: FsHandle::Exclusive(fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
+        let mut txn = Txn::new_mut(fs);
 
         // Inline path: the file fits in its entry block both before and after the
         // write, so the data lives in the entry block, not a tree.
@@ -469,6 +489,12 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         }
         let prev_size = dir_entry!(block).metadata().size;
         drop(block);
+        if prev_size > MAX_FILE_SIZE {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        if new_size > MAX_FILE_SIZE {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
         if new_size == prev_size {
             return Ok(());
         }
@@ -493,11 +519,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         prev_size: u64,
         new_size: u64,
     ) -> Result<()> {
-        let mut txn = Txn {
-            fs: FsHandle::Exclusive(&mut *fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
+        let mut txn = Txn::new_mut(fs);
         {
             let mut entry_block = txn.get_block(file_id.block_no).await?;
             let mut entry_ref = entry_block.block_mut();
@@ -518,11 +540,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         prev_size: u64,
         new_size: u64,
     ) -> Result<()> {
-        let mut txn = Txn {
-            fs: FsHandle::Exclusive(&mut *fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
+        let mut txn = Txn::new_mut(fs);
         DirEntryBlock::convert_inline_to_tree(&mut txn, file_id, prev_size).await?;
         DirEntryBlock::set_file_size_in_entry(&mut txn, file_id.block_no, new_size).await?;
         txn.commit().await
@@ -549,7 +567,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         // No intermediate committed state has size <= cap with a populated tree,
         // and it walks nothing -- so do it directly.
         if new_size == 0 {
-            return Self::resize_tree(fs, file_id, prev_size, 0).await;
+            return Self::do_large_truncate(fs, file_id, prev_size, 0).await;
         }
 
         // Phase 1: drop everything above the first data block, if there is more
@@ -573,41 +591,31 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         file_id: EntryIdInternal,
         new_size: u64,
     ) -> Result<()> {
-        let mut txn = Txn {
-            fs: FsHandle::Exclusive(&mut *fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
+        let mut txn = Txn::new_mut(fs);
 
-        // The surviving bytes: data block key 0, or zeros if it is a hole.
-        let mut data = vec![0u8; new_size as usize];
-        if let Some(block0) =
-            DirEntryBlock::data_block_at_key(&mut txn, file_id.block_no, 0).await?
-        {
-            let block = txn.get_block(block0).await?;
-            data.copy_from_slice(&block.block().as_bytes()[..new_size as usize]);
-        }
-
-        // Every block below the root (the thin spine plus data block 0). The file
-        // spans at most one data block here, so this is at most a few blocks.
-        let mut to_free: Vec<BlockNo> = Vec::new();
-        crate::bplus_tree::RootNode::collect_blocks_below(&mut txn, file_id.block_no, &mut to_free)
-            .await?;
+        // The spine ends in data block 0, or is empty for a hole.
+        const _: () = assert!(crate::bplus_tree::MAX_TREE_LEVELS + 2 <= MAX_BLOCKS_IN_TXN);
+        let to_free = crate::bplus_tree::RootNode::inline_spine(&mut txn, file_id.block_no).await?;
         let freed_count = to_free.len() as u64;
-        debug_assert!(
-            freed_count < MAX_BLOCKS_IN_TXN as u64,
-            "collapse_to_inline: sub-tree too large: {freed_count}"
-        );
+        let data = match to_free.last() {
+            Some(&block) => Some(txn.get_block(block).await?),
+            None => None,
+        };
 
         // Rewrite the entry as inline: clear the data region and lay down the
         // surviving bytes (the old tree root lived in this region).
         {
             let mut entry_block = txn.get_block(file_id.block_no).await?;
             let mut entry_ref = entry_block.block_mut();
-            let bytes = entry_ref.as_bytes_mut();
-            bytes[INLINE_DATA_OFFSET..].fill(0);
-            bytes[INLINE_DATA_OFFSET..INLINE_DATA_OFFSET + new_size as usize]
-                .copy_from_slice(&data);
+            if DirEntryBlock::from_block(&entry_ref).blocks_in_use() != freed_count + 1 {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let bytes = &mut entry_ref.as_bytes_mut()[INLINE_DATA_OFFSET..];
+            bytes.fill(0);
+            if let Some(block) = data {
+                bytes[..new_size as usize]
+                    .copy_from_slice(&block.block().as_bytes()[..new_size as usize]);
+            }
         }
         // The file now occupies just its entry block.
         DirEntryBlock::set_file_size_in_entry(&mut txn, file_id.block_no, new_size).await?;
@@ -632,107 +640,47 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         prev_size: u64,
         new_size: u64,
     ) -> Result<()> {
-        let last_block_start = prev_size & !(BLOCK_SIZE as u64 - 1);
-        let last_block_key = last_block_start / (BLOCK_SIZE as u64);
-
-        // Case (c): a truncation that drops more than one data block (i.e. the
-        // last surviving block starts at least a full block below the old last
-        // block). The tree may be up to four levels deep and a single txn may
-        // only touch a bounded number of blocks, so this is done across several
-        // transactions and is handled separately, before the single-txn cases.
-        if new_size < prev_size && (new_size + (BLOCK_SIZE as u64)) <= last_block_start {
-            return Self::do_large_truncate(fs, file_id, new_size).await;
+        debug_assert!(prev_size > INLINE_CAPACITY && new_size > INLINE_CAPACITY);
+        let old_blocks = prev_size.div_ceil(BLOCK_SIZE as u64);
+        let new_blocks = new_size.div_ceil(BLOCK_SIZE as u64);
+        if old_blocks > new_blocks + 1 {
+            return Self::do_large_truncate(fs, file_id, prev_size, new_size).await;
         }
 
-        let mut txn = Txn {
-            fs: FsHandle::Exclusive(&mut *fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
-
-        DirEntryBlock::set_file_size_in_entry(&mut txn, file_id.block_no, new_size).await?;
-
-        // The trivial case: just bump the size var.
-        if new_size > prev_size {
-            return txn.commit().await;
-        }
-
-        // Three cases:
-        // (a) truncation within the last data block, nothing to deallocate
-        //     - zero out the truncated bytes
-        // (b) a single (the last one) data block to deallocate
-        //     - deallocate the last block
-        //     - zero out truncated bytes on the new last block, if needed
-        // (c) many blocks to deallocate
-        //     - handled by do_large_truncate above
-
-        if last_block_start < new_size {
-            // Case (a): no data blocks to drop.
-            let Some(data_block_no) =
-                DirEntryBlock::data_block_at_key(&mut txn, file_id.block_no, last_block_key)
-                    .await?
-            else {
-                // Nothing to see here.
-                return txn.commit().await;
-            };
-
-            // Zero out truncated bytes.
-            let new_end = (new_size - last_block_start) as usize;
-            let old_end = (prev_size - last_block_start) as usize;
-            let mut data_block = txn.get_block(data_block_no).await?;
-            data_block.block_mut().as_bytes_mut()[new_end..old_end].fill(0);
-
-            return txn.commit().await;
-        }
-
-        if (new_size + (BLOCK_SIZE as u64)) > last_block_start {
-            // Case (b): only the last block needs dropping.
-            if let Some(data_block_no) =
-                DirEntryBlock::data_block_at_key(&mut txn, file_id.block_no, last_block_key).await?
-            {
-                DirEntryBlock::unlink_child_block(
-                    &mut txn,
-                    file_id.block_no,
-                    data_block_no,
-                    last_block_key,
-                )
+        let mut txn = Txn::new_mut(fs);
+        if old_blocks > new_blocks
+            && let Some(data) =
+                DirEntryBlock::data_block_at_key(&mut txn, file_id.block_no, old_blocks - 1).await?
+        {
+            DirEntryBlock::remove_data_block(&mut txn, file_id.block_no, data, old_blocks - 1)
                 .await?;
-
-                DirEntryBlock::decrement_blocks_in_use(&mut txn, file_id.block_no, 1).await?;
-                Superblock::free_single_block(&mut txn, data_block_no).await?;
-            };
-
-            // Zero out truncated bytes in the new last block.
-            let last_block_start = new_size & !(BLOCK_SIZE as u64 - 1);
-            let last_block_key = last_block_start / (BLOCK_SIZE as u64);
-            let Some(data_block_no) =
-                DirEntryBlock::data_block_at_key(&mut txn, file_id.block_no, last_block_key)
-                    .await?
-            else {
-                // Nothing to see here.
-                return txn.commit().await;
-            };
-
-            // Zero out truncated bytes.
-            let new_end = (new_size - last_block_start) as usize;
-            let mut data_block = txn.get_block(data_block_no).await?;
-            data_block.block_mut().as_bytes_mut()[new_end..].fill(0);
-
-            return txn.commit().await;
         }
-
-        // Every shrink case that reaches here was handled above, and case (c)
-        // returned early, so this point is unreachable.
-        log::error!("resize_tree: unexpected fall-through");
-        Err(ErrorKind::InvalidInput.into())
+        txn.finish_tree_resize(file_id.block_no, prev_size, new_size)
+            .await
     }
 
-    /// Handles a truncation that drops more than one data block (resize case (c)).
-    ///
-    /// The B+ tree is at most four levels deep, and a single transaction may only
-    /// touch a bounded number of blocks, so the right-most stale branches are
-    /// chopped off one tree level per transaction, walking from the root down to
-    /// the data (leaf) level.
+    // Commit the exact EOF together with any partial-block clearing. A shrink
+    // within the same block only needs to clear bytes up to the old EOF.
+    async fn finish_tree_resize(
+        mut self,
+        file: BlockNo,
+        prev_size: u64,
+        new_size: u64,
+    ) -> Result<()> {
+        let key = new_size / BLOCK_SIZE as u64;
+        let start = (new_size % BLOCK_SIZE as u64) as usize;
+        if new_size < prev_size
+            && start != 0
+            && let Some(data) = DirEntryBlock::data_block_at_key(&mut self, file, key).await?
+        {
+            let end = (prev_size - key * BLOCK_SIZE as u64).min(BLOCK_SIZE as u64) as usize;
+            self.get_block(data).await?.block_mut().as_bytes_mut()[start..end].fill(0);
+        }
+        DirEntryBlock::set_file_size_in_entry(&mut self, file, new_size).await?;
+        self.commit().await
+    }
+
+    /// Drops stale branches one level per transaction, including truncate-to-zero.
     ///
     /// The recorded file size is *not* set to `new_size` up front: instead each
     /// chopping transaction lowers it in step with the branches it removes (see
@@ -744,6 +692,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
     async fn do_large_truncate(
         fs: &mut MotorFs<BD>,
         file_id: EntryIdInternal,
+        prev_size: u64,
         new_size: u64,
     ) -> Result<()> {
         // Every block whose key is at or above this holds only data above new_size.
@@ -756,65 +705,33 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         let blocks_below_root = {
             let entry_block = fs.block_cache().get_block(file_id.block_no()).await?;
             let total = DirEntryBlock::from_block(&entry_block.block()).blocks_in_use();
-            total - 1
+            total.checked_sub(1).ok_or(ErrorKind::InvalidData)?
         };
 
-        // Chop the right-most stale branches level by level, root first. The tree
-        // is at most four levels deep, so at most four iterations are needed; the
-        // last one chops off data blocks, completing the resize.
-        let mut node_block_no = file_id.block_no;
-        let mut is_root = true;
-        let mut subtree_total = Some(blocks_below_root);
-        for _step in 0..4 {
+        // Stop only when the last transaction has no child left to visit.
+        // A malformed path must not fall through to the final EOF update.
+        let mut path = [BlockNo::null(); crate::bplus_tree::MAX_TREE_LEVELS];
+        let mut next = Some((file_id.block_no, Some(blocks_below_root)));
+        for level in 0.. {
             #[cfg(test)]
-            if _step >= TRUNCATE_MAX_STEPS.with(|c| c.get()) {
-                // Test hook: bail out as if the machine crashed mid-truncation.
-                return Ok(());
+            if level == TRUNCATE_MAX_STEPS.with(|c| c.get()) {
+                return Err(ErrorKind::Interrupted.into());
             }
-            match Self::truncate_right_txn(
-                &mut *fs,
-                file_id.block_no,
-                node_block_no,
-                is_root,
-                first_stale_key,
-                subtree_total,
-            )
-            .await?
-            {
-                Some((child, child_total)) => {
-                    node_block_no = child;
-                    is_root = false;
-                    subtree_total = child_total;
-                }
-                None => break,
+            let Some((node, total)) = next else {
+                break;
+            };
+            if level == path.len() || path[..level].contains(&node) {
+                return Err(ErrorKind::InvalidData.into());
             }
+            path[level] = node;
+            next =
+                Self::truncate_right_txn(fs, file_id.block_no, node, level, first_stale_key, total)
+                    .await?;
         }
 
-        // Final transaction: pin the recorded size to exactly new_size and, if
-        // new_size is not block-aligned, zero out the stale tail of the last
-        // surviving data block. The size is set unconditionally here (not only in
-        // the unaligned case) so that the aligned and sparse paths also land on
-        // exactly new_size regardless of how far the per-level shrinking above
-        // got.
-        let mut txn = Txn {
-            fs: FsHandle::Exclusive(&mut *fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
-        DirEntryBlock::set_file_size_in_entry(&mut txn, file_id.block_no, new_size).await?;
-        if new_size & (BLOCK_SIZE as u64 - 1) != 0 {
-            let last_block_start = new_size & !(BLOCK_SIZE as u64 - 1);
-            let last_block_key = last_block_start / (BLOCK_SIZE as u64);
-
-            if let Some(data_block_no) =
-                DirEntryBlock::data_block_at_key(&mut txn, file_id.block_no, last_block_key).await?
-            {
-                let new_end = (new_size - last_block_start) as usize;
-                let mut data_block = txn.get_block(data_block_no).await?;
-                data_block.block_mut().as_bytes_mut()[new_end..].fill(0);
-            }
-        }
-        txn.commit().await
+        Txn::new_mut(fs)
+            .finish_tree_resize(file_id.block_no, prev_size, new_size)
+            .await
     }
 
     /// Chops off the right-most stale branches at a single tree level, in one
@@ -826,21 +743,18 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         fs: &mut MotorFs<BD>,
         file_block_no: BlockNo,
         node_block_no: BlockNo,
-        is_root: bool,
+        level: usize,
         first_stale_key: u64,
         subtree_total: Option<u64>,
     ) -> Result<Option<(BlockNo, Option<u64>)>> {
-        let mut txn = Txn {
-            fs: FsHandle::Exclusive(fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
+        let mut txn = Txn::new_mut(fs);
 
-        let next = if is_root {
+        let next = if level == 0 {
             crate::bplus_tree::RootNode::truncate_right(
                 &mut txn,
                 node_block_no,
                 file_block_no,
+                level,
                 first_stale_key,
                 subtree_total,
             )
@@ -850,6 +764,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
                 &mut txn,
                 node_block_no,
                 file_block_no,
+                level,
                 first_stale_key,
                 subtree_total,
             )
@@ -870,11 +785,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
 
         let block_key = offset / (BLOCK_SIZE as u64);
 
-        let mut txn = Self {
-            fs: FsHandle::Exclusive(fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
+        let mut txn = Txn::new_mut(fs);
 
         // let data_block_no = DirEntryBlock::data_block_at_key(&mut txn, file_id.block_no, block_key)
         //     .await?
@@ -887,31 +798,8 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
             crate::bplus_tree::RootNode::test_log_tree(&mut txn, file_id.block_no).await?;
             panic!("\n\n");
         };
-        let sb_block = txn.get_block(BlockNo::from_u64(0)).await?;
-        let free_blocks_prev = sb_block
-            .block()
-            .get_at_offset::<Superblock>(0)
-            .free_blocks();
-
-        DirEntryBlock::unlink_child_block(&mut txn, file_id.block_no, data_block_no, block_key)
+        DirEntryBlock::remove_data_block(&mut txn, file_id.block_no, data_block_no, block_key)
             .await?;
-
-        let free_blocks_now = sb_block
-            .block()
-            .get_at_offset::<Superblock>(0)
-            .free_blocks();
-
-        DirEntryBlock::decrement_blocks_in_use(
-            &mut txn,
-            file_id.block_no,
-            free_blocks_now - free_blocks_prev + 1,
-        )
-        .await?;
-
-        Superblock::free_single_block(&mut txn, data_block_no).await?;
-
-        // log::debug!("removed block {block_key}");
-        // crate::bplus_tree::RootNode::test_log_tree(&mut txn, file_id.block_no).await?;
 
         txn.commit().await
     }
@@ -956,11 +844,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         permissions: RolePermissions,
         authority: ExactPermissionAuthority,
     ) -> Result<()> {
-        let mut txn = Self {
-            fs: FsHandle::Exclusive(fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
+        let mut txn = Txn::new_mut(fs);
 
         let entry_block = txn.get_block(entry_id.block_no).await?.clone();
         dir_entry!(entry_block).validate_entry(entry_id)?;
@@ -1016,11 +900,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
             return Err(ErrorKind::PermissionDenied.into());
         }
 
-        let mut txn = Self {
-            fs: FsHandle::Exclusive(fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
-        };
+        let mut txn = Txn::new_mut(fs);
 
         let mut entry_block = txn.get_block(entry_id.block_no).await?;
         dir_entry!(entry_block).validate_entry(entry_id)?;

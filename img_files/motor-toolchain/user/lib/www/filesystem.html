@@ -444,6 +444,9 @@ default configuration, the cap is guest RAM rounded down to 16 MiB, minus 16 MiB
 free physical memory, after reclaiming unused cached blocks and checking again; reads,
 stat, list, sparse resize, and delete remain allowed. A large explicit capacity does not
 reserve RAM, and sparse logical length and holes do not consume data storage.</p>
+<p>Use Motor FS version 2 for the root and every additional Motor FS mount.
+Version 1 disks are rejected. Create fresh images with the matching imager
+and keep any older disks separate.</p>
 <p>Existing Motor OS filesystems on other MBR slots or virtio-block devices can be mounted
 at boot too:</p>
 <pre><code>[[mount]]

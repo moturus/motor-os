@@ -16,6 +16,9 @@ use std::io::ErrorKind;
 use std::io::Result;
 
 #[cfg(test)]
+mod tests;
+
+#[cfg(test)]
 thread_local! {
     /// Test instrumentation: counts how many tree nodes
     /// [`Node::count_subtree_blocks`] visits, so tests can assert that a
@@ -29,6 +32,16 @@ thread_local! {
 // Note: because root nodes and non-root nodes have different orders,
 // we need to have min keys less than half the root node order, to avoid complexity.
 const BTREE_NODE_MIN_KEYS: usize = BTREE_ROOT_ORDER / 2 - 5; // = 108
+
+// A file has at most `MAX_FILE_BLOCKS` (2^41) block keys. Growing a seventh
+// level by splitting would require more keys than that, even at minimum
+// occupancy. Truncation may leave a thinner tree, but cannot increase height.
+pub(crate) const MAX_TREE_LEVELS: usize = 6;
+const _: () = assert!(
+    (BTREE_ROOT_ORDER as u128 - 1)
+        * (BTREE_NODE_MIN_KEYS as u128).pow((MAX_TREE_LEVELS - 1) as u32)
+        >= crate::MAX_FILE_BLOCKS as u128
+);
 
 #[derive(Clone, Copy, Pod)]
 #[repr(C, align(8))]
@@ -148,11 +161,43 @@ impl<const ORDER: usize> Node<ORDER> {
         }
     }
 
+    /// Finds the slot in an internal node whose routing range covers `key`.
+    fn route_pos(&self, key: u64) -> Result<usize> {
+        let num_keys = usize::from(self.num_keys);
+        if num_keys == 0 || num_keys > ORDER {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        match self.kv[..num_keys].binary_search_by_key(&key, |kv| kv.key) {
+            Ok(pos) => Ok(pos),
+            Err(0) => Err(ErrorKind::InvalidData.into()),
+            Err(pos) => Ok(pos - 1),
+        }
+    }
+
+    fn find_child_pos(&self, child_block_no: BlockNo, child_key: u64) -> Result<usize> {
+        let pos = self.route_pos(child_key)?;
+        if self.kv[pos].child_block_no != child_block_no {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(pos)
+    }
+
     /// Get the (key, block_no) of the first child, if any.
     pub async fn first_child<BD: AsyncBlockDevice + 'static>(
         txn: &mut Txn<'_, BD>,
         this_block_no: BlockNo,
     ) -> Result<Option<KV>> {
+        Self::first_child_at(txn, this_block_no, 0).await
+    }
+
+    async fn first_child_at<BD: AsyncBlockDevice + 'static>(
+        txn: &mut Txn<'_, BD>,
+        this_block_no: BlockNo,
+        level: usize,
+    ) -> Result<Option<KV>> {
+        if level >= MAX_TREE_LEVELS {
+            return Err(ErrorKind::InvalidData.into());
+        }
         let block = txn.get_block(this_block_no).await?;
 
         let child_block_no = {
@@ -165,18 +210,24 @@ impl<const ORDER: usize> Node<ORDER> {
             }
 
             if this.num_keys == 0 {
-                return Ok(None);
+                return if this.is_leaf() {
+                    Ok(None)
+                } else {
+                    Err(ErrorKind::InvalidData.into())
+                };
             }
 
+            let kv = this.kv[0];
+            txn.check_tree_block(kv.child_block_no)?;
             if this.is_leaf() {
-                return Ok(Some(this.kv[0]));
+                return Ok(Some(kv));
             }
 
-            this.kv[0].child_block_no
+            kv.child_block_no
         };
 
         // Recursive call (modulo ORDER).
-        Box::pin(NonRootNode::first_child(txn, child_block_no)).await
+        Box::pin(NonRootNode::first_child_at(txn, child_block_no, level + 1)).await
     }
 
     pub async fn first_child_with_key<BD: AsyncBlockDevice + 'static>(
@@ -198,9 +249,21 @@ impl<const ORDER: usize> Node<ORDER> {
         this_block_no: BlockNo,
         key: u64,
     ) -> Result<(Option<BlockNo>, BlockNo)> {
+        Self::first_child_with_key_and_leaf_at(txn, this_block_no, key, 0).await
+    }
+
+    async fn first_child_with_key_and_leaf_at<BD: AsyncBlockDevice + 'static>(
+        txn: &mut Txn<'_, BD>,
+        this_block_no: BlockNo,
+        key: u64,
+        level: usize,
+    ) -> Result<(Option<BlockNo>, BlockNo)> {
+        if level >= MAX_TREE_LEVELS {
+            return Err(ErrorKind::InvalidData.into());
+        }
         let block = txn.get_block(this_block_no).await?;
 
-        let (child_block_no, key) = {
+        let child_block_no = {
             let block_ref = block.block();
             let node = block_ref.get_at_offset::<Self>(Self::offset_in_block());
 
@@ -209,38 +272,34 @@ impl<const ORDER: usize> Node<ORDER> {
                 return Err(ErrorKind::InvalidData.into());
             }
 
-            if node.num_keys == 0 {
-                return Ok((None, this_block_no));
-            }
-
             if node.is_leaf() {
+                if node.num_keys == 0 {
+                    return Ok((None, this_block_no));
+                }
                 return match node.kv[..(node.num_keys as usize)]
                     .binary_search_by_key(&key, |kv| kv.key)
                 {
-                    Ok(pos) => Ok((Some(node.kv[pos].child_block_no), this_block_no)),
+                    Ok(pos) => {
+                        let child = node.kv[pos].child_block_no;
+                        txn.check_tree_block(child)?;
+                        Ok((Some(child), this_block_no))
+                    }
                     Err(_) => Ok((None, this_block_no)),
                 };
             }
 
-            // This is not a leaf -> go one step down.
-            let pos =
-                match node.kv[..(node.num_keys as usize)].binary_search_by_key(&key, |kv| kv.key) {
-                    Ok(pos) => pos,
-                    Err(pos) => {
-                        assert!(pos > 0);
-                        pos - 1
-                    }
-                };
-
+            let pos = node.route_pos(key)?;
             let child_block_no = node.kv[pos].child_block_no;
-            (child_block_no, key)
+            txn.check_tree_block(child_block_no)?;
+            child_block_no
         };
 
         // Recursive call (modulo ORDER).
-        Box::pin(NonRootNode::first_child_with_key_and_leaf(
+        Box::pin(NonRootNode::first_child_with_key_and_leaf_at(
             txn,
             child_block_no,
             key,
+            level + 1,
         ))
         .await
     }
@@ -260,6 +319,20 @@ impl<const ORDER: usize> Node<ORDER> {
         old_child: BlockNo,
         new_child: BlockNo,
     ) -> Result<()> {
+        Self::replace_link_at(txn, this_block_no, key, old_child, new_child, 0).await
+    }
+
+    async fn replace_link_at<BD: AsyncBlockDevice + 'static>(
+        txn: &mut Txn<'_, BD>,
+        this_block_no: BlockNo,
+        key: u64,
+        old_child: BlockNo,
+        new_child: BlockNo,
+        level: usize,
+    ) -> Result<()> {
+        if level >= MAX_TREE_LEVELS {
+            return Err(ErrorKind::InvalidData.into());
+        }
         // Find the key: either this node is a leaf holding it, or we learn which
         // child to descend into. Read in its own scope so no borrow is held
         // across the recursive await below.
@@ -271,28 +344,29 @@ impl<const ORDER: usize> Node<ORDER> {
                 log::error!("Bad B+ Tree Node {}.", this_block_no.as_u64());
                 return Err(ErrorKind::InvalidData.into());
             }
-            let pos =
-                match node.kv[..(node.num_keys as usize)].binary_search_by_key(&key, |kv| kv.key) {
-                    Ok(pos) => pos,
-                    Err(pos) => {
-                        if node.is_leaf() {
-                            log::error!("replace_link: key {key} not found");
-                            return Err(ErrorKind::NotFound.into());
-                        }
-                        assert!(pos > 0);
-                        pos - 1
-                    }
-                };
-            (node.is_leaf(), pos, node.kv[pos].child_block_no)
+            let pos = if node.is_leaf() {
+                node.kv[..(node.num_keys as usize)]
+                    .binary_search_by_key(&key, |kv| kv.key)
+                    .map_err(|_| {
+                        log::error!("replace_link: key {key} not found");
+                        std::io::Error::from(ErrorKind::NotFound)
+                    })?
+            } else {
+                node.route_pos(key)?
+            };
+            let child_block_no = node.kv[pos].child_block_no;
+            txn.check_tree_block(child_block_no)?;
+            (node.is_leaf(), pos, child_block_no)
         };
 
         if !is_leaf {
-            return Box::pin(NonRootNode::replace_link(
+            return Box::pin(NonRootNode::replace_link_at(
                 txn,
                 child_block_no,
                 key,
                 old_child,
                 new_child,
+                level + 1,
             ))
             .await;
         }
@@ -331,6 +405,19 @@ impl<const ORDER: usize> Node<ORDER> {
         this_offset: usize,
         key: u64,
     ) -> Result<Option<BlockNo>> {
+        Self::next_child_at(txn, this_block_no, this_offset, key, 0).await
+    }
+
+    async fn next_child_at<BD: AsyncBlockDevice + 'static>(
+        txn: &mut Txn<'_, BD>,
+        this_block_no: BlockNo,
+        this_offset: usize,
+        key: u64,
+        level: usize,
+    ) -> Result<Option<BlockNo>> {
+        if level >= MAX_TREE_LEVELS {
+            return Err(ErrorKind::InvalidData.into());
+        }
         // Inspect this node and decide where to go, dropping the borrow before
         // any recursive await. Leaf and empty/error cases return outright; the
         // internal case yields the child to descend into plus the next child as
@@ -345,45 +432,57 @@ impl<const ORDER: usize> Node<ORDER> {
                 return Err(ErrorKind::InvalidData.into());
             }
             let num_keys = this.num_keys as usize;
-            if num_keys == 0 {
-                return Ok(None);
-            }
 
             if this.is_leaf() {
+                if num_keys == 0 {
+                    return Ok(None);
+                }
                 // The first key strictly greater than `key`, if any, is in this
                 // same leaf.
                 let pos = this.kv[..num_keys].partition_point(|kv| kv.key <= key);
-                return Ok((pos < num_keys).then(|| this.kv[pos].child_block_no));
+                let Some(kv) = (pos < num_keys).then(|| this.kv[pos]) else {
+                    return Ok(None);
+                };
+                txn.check_tree_block(kv.child_block_no)?;
+                return Ok(Some(kv.child_block_no));
             }
 
             // Internal node: descend into the child whose range covers `key`,
             // remembering the next child (its left-most entry is the successor if
             // `key`'s own subtree has none).
-            let pos = match this.kv[..num_keys].binary_search_by_key(&key, |kv| kv.key) {
-                Ok(pos) => pos,
-                Err(pos) => {
-                    assert!(pos > 0);
-                    pos - 1
-                }
+            let pos = this.route_pos(key)?;
+            let child = this.kv[pos].child_block_no;
+            txn.check_tree_block(child)?;
+            let sibling = if pos + 1 < num_keys {
+                let sib = this.kv[pos + 1].child_block_no;
+                txn.check_tree_block(sib)?;
+                Some(sib)
+            } else {
+                None
             };
-            (
-                this.kv[pos].child_block_no,
-                (pos + 1 < num_keys).then(|| this.kv[pos + 1].child_block_no),
-            )
+            (child, sibling)
         };
 
         // Successor within `key`'s own subtree?
-        if let Some(found) =
-            Box::pin(NonRootNode::next_child(txn, child, BTREE_NODE_OFFSET, key)).await?
+        if let Some(found) = Box::pin(NonRootNode::next_child_at(
+            txn,
+            child,
+            BTREE_NODE_OFFSET,
+            key,
+            level + 1,
+        ))
+        .await?
         {
             return Ok(Some(found));
         }
 
         // Otherwise it is the left-most entry of the next subtree, if any.
         match sibling {
-            Some(sibling) => Ok(Box::pin(NonRootNode::first_child(txn, sibling))
-                .await?
-                .map(|kv| kv.child_block_no)),
+            Some(sibling) => Ok(
+                Box::pin(NonRootNode::first_child_at(txn, sibling, level + 1))
+                    .await?
+                    .map(|kv| kv.child_block_no),
+            ),
             None => Ok(None),
         }
     }
@@ -431,16 +530,7 @@ impl<const ORDER: usize> Node<ORDER> {
             this.num_keys = split_pos as u8;
             core::mem::drop(this_block_ref);
 
-            // Update the right block.
-            // TODO: the code below is very similar to a piece in split_root().
-            let mut right_block = txn.get_empty_block_mut(right_block_no);
-            let mut right_block_ref = right_block.block_mut();
-            let right_node = right_block_ref.get_mut_at_offset::<NonRootNode>(BTREE_NODE_OFFSET);
-
-            right_node.num_keys = (ORDER - split_pos) as u8;
-            right_node.kind = leaf_flag;
-            right_node.kv[..(right_node.num_keys as usize)]
-                .clone_from_slice(&kv_entries[split_pos..]);
+            NonRootNode::init_block(txn, right_block_no, leaf_flag, &kv_entries[split_pos..])?;
 
             right_key
         };
@@ -496,12 +586,19 @@ impl<const ORDER: usize> Node<ORDER> {
         parent_node_block_no: BlockNo,
         level: u8,
     ) -> Result<()> {
+        if usize::from(level) >= MAX_TREE_LEVELS {
+            return Err(ErrorKind::InvalidData.into());
+        }
         let node_block = txn.get_block(node_block_no).await?;
 
         let child_block_no = {
             // We explicitly drop node_block_ref below. Clippy is reporting false positives.
             let node_block_ref = node_block.block();
             let node = node_block_ref.get_at_offset::<Self>(Self::offset_in_block());
+            if usize::from(node.num_keys) > ORDER {
+                log::error!("Bad B+ Tree Node {}.", node_block_no.as_u64());
+                return Err(ErrorKind::InvalidData.into());
+            }
 
             if node.is_full() {
                 core::mem::drop(node_block_ref);
@@ -518,16 +615,10 @@ impl<const ORDER: usize> Node<ORDER> {
             }
 
             // This is not a leaf -> go one step down.
-            let pos =
-                match node.kv[..(node.num_keys as usize)].binary_search_by_key(&key, |kv| kv.key) {
-                    Ok(pos) => pos,
-                    Err(pos) => {
-                        assert!(pos > 0);
-                        pos - 1
-                    }
-                };
-
-            node.kv[pos].child_block_no
+            let pos = node.route_pos(key)?;
+            let child_block_no = node.kv[pos].child_block_no;
+            txn.check_tree_block(child_block_no)?;
+            child_block_no
         };
 
         // Recursive call (modulo ORDER).
@@ -553,23 +644,24 @@ impl<const ORDER: usize> Node<ORDER> {
         parent_node_block_no: BlockNo,
         level: u8,
     ) -> Result<Option<(u64, BlockNo)>> {
+        if usize::from(level) >= MAX_TREE_LEVELS {
+            return Err(ErrorKind::InvalidData.into());
+        }
         let block = txn.get_block(this_block_no).await?;
         let block_ref = block.block();
         let this = block_ref.get_at_offset::<Self>(Self::offset_in_block());
-
-        let pos = match this.kv[..(this.num_keys as usize)].binary_search_by_key(&key, |kv| kv.key)
-        {
-            Ok(pos) => pos,
-            Err(pos) => {
-                if pos == 0 {
-                    log::error!("node_delete_link(): not found");
-                    return Err(ErrorKind::NotFound.into());
-                }
-                pos - 1
-            }
-        };
+        if usize::from(this.num_keys) > ORDER {
+            log::error!("Bad B+ Tree Node {}.", this_block_no.as_u64());
+            return Err(ErrorKind::InvalidData.into());
+        }
 
         if this.is_leaf() {
+            let pos = this.kv[..(this.num_keys as usize)]
+                .binary_search_by_key(&key, |kv| kv.key)
+                .map_err(|_| {
+                    log::error!("node_delete_link(): not found");
+                    std::io::Error::from(ErrorKind::NotFound)
+                })?;
             if this.kv[pos].child_block_no != block_no_to_delete {
                 log::error!(
                     "Node::delete_link(): bad link: {} vs {}.",
@@ -590,26 +682,33 @@ impl<const ORDER: usize> Node<ORDER> {
 
             this_mut.num_keys -= 1;
 
-            if !this_mut.is_root() && (usize::from(this_mut.num_keys) < BTREE_NODE_MIN_KEYS) {
-                core::mem::drop(block_ref);
-
-                return NonRootNode::fix_node_underflow(
-                    txn,
-                    this_block_no,
-                    parent_node_block_no,
-                    level,
-                )
-                .await;
+            if !this_mut.is_root() {
+                if this_mut.num_keys == 0 {
+                    core::mem::drop(block_ref);
+                    return Ok(Some((key, this_block_no)));
+                }
+                if usize::from(this_mut.num_keys) < BTREE_NODE_MIN_KEYS {
+                    core::mem::drop(block_ref);
+                    return NonRootNode::fix_node_underflow(
+                        txn,
+                        this_block_no,
+                        parent_node_block_no,
+                        level,
+                    )
+                    .await;
+                }
             }
             return Ok(None);
         }
 
         // Need to go down.
+        let pos = this.route_pos(key)?;
         let child_block_no = this.kv[pos].child_block_no;
+        txn.check_tree_block(child_block_no)?;
         core::mem::drop(block_ref);
 
         // Recursive call (modulo ORDER).
-        if let Some((key, node_block_no)) = Box::pin(NonRootNode::node_delete_link(
+        if let Some((expired_key, node_block_no)) = Box::pin(NonRootNode::node_delete_link(
             txn,
             child_block_no,
             key,
@@ -619,48 +718,56 @@ impl<const ORDER: usize> Node<ORDER> {
         ))
         .await?
         {
-            // log::debug!(
-            //     "node_delete_link: block {} at key {key} and level {} has expired",
-            //     node_block_no.as_u64(),
-            //     level + 1
-            // );
-
-            // Remove {key, node_block_no} from this.
+            // Remove {expired_key, node_block_no} from this.
             let mut block = txn.get_block(this_block_no).await?;
             let mut block_ref = block.block_mut();
             let this_mut = block_ref.get_mut_at_offset::<Self>(Self::offset_in_block());
-
-            let pos = match this_mut.kv[..(this_mut.num_keys as usize)]
-                .binary_search_by_key(&key, |kv| kv.key)
-            {
-                Ok(pos) => pos,
-                Err(pos) => {
-                    assert!(pos > 0);
-                    pos - 1
-                }
-            };
+            let first_key = this_mut.kv[0].key;
+            // A child whose keys lie outside its routing range names another slot.
+            let pos = this_mut
+                .find_child_pos(node_block_no, expired_key)
+                .inspect_err(|_| {
+                    log::error!(
+                        "node_delete_link(): {} is not at key {expired_key} in {}.",
+                        node_block_no.as_u64(),
+                        this_block_no.as_u64()
+                    );
+                })?;
 
             for idx in pos..((this_mut.num_keys - 1) as usize) {
                 this_mut.kv[idx] = this_mut.kv[idx + 1];
             }
 
             this_mut.num_keys -= 1;
+            let is_root = this_mut.is_root();
+            let remaining = usize::from(this_mut.num_keys);
+            if remaining == 0 && is_root {
+                this_mut.kind = Self::KIND_ROOT | Self::KIND_LEAF;
+            }
+            let new_first_child = (pos == 0 && remaining > 0).then(|| {
+                this_mut.kv[0].key = first_key;
+                this_mut.kv[0].child_block_no
+            });
+            core::mem::drop(block_ref);
 
             Superblock::free_single_block(txn, node_block_no).await?;
+            if let Some(first_child) = new_first_child {
+                NonRootNode::lower_leftmost_internal_keys(txn, first_child, first_key).await?;
+            }
 
-            // We don't bother fixing root node underflow here. We let the number
-            // of root children go down to one, and then if the child underflows,
-            // we just copy it into the parent.
-            if !this_mut.is_root() && (usize::from(this_mut.num_keys) < BTREE_NODE_MIN_KEYS) {
-                core::mem::drop(block_ref);
-
-                return NonRootNode::fix_node_underflow(
-                    txn,
-                    this_block_no,
-                    parent_node_block_no,
-                    level,
-                )
-                .await;
+            if !is_root {
+                if remaining == 0 {
+                    return Ok(Some((key, this_block_no)));
+                }
+                if remaining < BTREE_NODE_MIN_KEYS {
+                    return NonRootNode::fix_node_underflow(
+                        txn,
+                        this_block_no,
+                        parent_node_block_no,
+                        level,
+                    )
+                    .await;
+                }
             }
             Ok(None)
         } else {
@@ -689,20 +796,10 @@ impl<const ORDER: usize> Node<ORDER> {
         let this = block_ref.get_at_offset::<Self>(Self::offset_in_block());
         // Normal deletes only ever underflow a node to exactly MIN - 1 keys, but
         // draining an under-full (truncated) tree can present nodes with far
-        // fewer keys, so this is `<` rather than `==`.
+        // fewer keys, so this is `<` rather than `==`. Empty nodes are unlinked
+        // directly by `node_delete_link` before reaching here.
         let num_keys = this.num_keys as usize;
-        debug_assert!(num_keys < BTREE_NODE_MIN_KEYS);
-
-        if num_keys == 0 {
-            // An empty node only arises while draining an under-full tree, and
-            // only as the sole child of its parent (otherwise it would have
-            // borrowed/merged with a sibling before emptying). Move it up.
-            drop(block_ref);
-            drop(block);
-            assert_eq!(level, 1);
-            RootNode::assimilate_single_child(txn, parent_node_block_no, this_block_no).await?;
-            return Ok(None);
-        }
+        assert!(num_keys > 0 && num_keys < BTREE_NODE_MIN_KEYS);
 
         let this_first_key = this.kv[0].key;
         let this_last_key = this.kv[num_keys - 1].key;
@@ -790,10 +887,13 @@ impl<const ORDER: usize> Node<ORDER> {
             }
         }
 
-        // Nothing worked. This means that this node is the only child of a root node.
-        // Just move things up.
-        assert_eq!(level, 1);
-        RootNode::assimilate_single_child(txn, parent_node_block_no, this_block_no).await?;
+        // No sibling exists in the parent (`parent.num_keys == 1`). Only the root
+        // may assimilate its sole child and reduce tree height; an under-full
+        // internal spine node at `level > 1` keeps its child so all leaves stay
+        // at the same depth.
+        if level == 1 {
+            RootNode::assimilate_single_child(txn, parent_node_block_no, this_block_no).await?;
+        }
         Ok(None)
     }
 
@@ -803,22 +903,31 @@ impl<const ORDER: usize> Node<ORDER> {
         child_block_no: BlockNo,
         child_left_key: u64,
     ) -> Result<bool> {
-        let left_sibling = Self::get_left_child(txn, block_no, child_left_key).await?;
+        let left_sibling =
+            Self::get_left_child(txn, block_no, child_block_no, child_left_key).await?;
         if left_sibling.is_null() {
             return Ok(false);
         }
 
-        let (kv, new_key) = {
+        let (kv, new_key, sibling_kind) = {
             let mut sibling_block = txn.get_block(left_sibling).await?;
             let sibling_ref = sibling_block.block();
             let sibling = sibling_ref.get_at_offset::<NonRootNode>(NonRootNode::offset_in_block());
-            if sibling.num_keys as usize <= BTREE_NODE_MIN_KEYS {
+            let sibling_keys = usize::from(sibling.num_keys);
+            if sibling_keys > NonRootNode::order() || sibling.is_root() {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            if sibling_keys <= BTREE_NODE_MIN_KEYS {
                 return Ok(false);
             }
 
             // Extract the last element from the left sibling.
-            let kv = sibling.kv[(sibling.num_keys as usize) - 1];
+            let kv = sibling.kv[sibling_keys - 1];
             let new_key = kv.key;
+            if new_key >= child_left_key {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let sibling_kind = sibling.kind;
 
             drop(sibling_ref);
             let mut sibling_ref = sibling_block.block_mut();
@@ -826,7 +935,7 @@ impl<const ORDER: usize> Node<ORDER> {
                 sibling_ref.get_mut_at_offset::<NonRootNode>(NonRootNode::offset_in_block());
             sibling.num_keys -= 1;
 
-            (kv, new_key)
+            (kv, new_key, sibling_kind)
         };
 
         {
@@ -834,6 +943,9 @@ impl<const ORDER: usize> Node<ORDER> {
             let mut child_block = txn.get_block(child_block_no).await?;
             let mut block_ref = child_block.block_mut();
             let this = block_ref.get_mut_at_offset::<NonRootNode>(NonRootNode::offset_in_block());
+            if this.kind != sibling_kind || this.is_root() {
+                return Err(ErrorKind::InvalidData.into());
+            }
             this.kv[this.num_keys as usize] = kv;
 
             this.num_keys += 1;
@@ -852,16 +964,21 @@ impl<const ORDER: usize> Node<ORDER> {
         child_block_no: BlockNo,
         child_right_key: u64,
     ) -> Result<bool> {
-        let right_sibling = Self::get_right_child(txn, block_no, child_right_key).await?;
+        let right_sibling =
+            Self::get_right_child(txn, block_no, child_block_no, child_right_key).await?;
         if right_sibling.is_null() {
             return Ok(false);
         }
 
-        let (kv, old_key, new_key) = {
+        let (kv, old_key, new_key, sibling_kind) = {
             let mut sibling_block = txn.get_block(right_sibling).await?;
             let sibling_ref = sibling_block.block();
             let sibling = sibling_ref.get_at_offset::<NonRootNode>(NonRootNode::offset_in_block());
-            if sibling.num_keys as usize <= BTREE_NODE_MIN_KEYS {
+            let sibling_keys = usize::from(sibling.num_keys);
+            if sibling_keys > NonRootNode::order() || sibling.is_root() {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            if sibling_keys <= BTREE_NODE_MIN_KEYS {
                 return Ok(false);
             }
 
@@ -869,15 +986,19 @@ impl<const ORDER: usize> Node<ORDER> {
             let kv = sibling.kv[0];
             let old_key = kv.key;
             let new_key = sibling.kv[1].key;
+            if child_right_key >= old_key || old_key >= new_key {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let sibling_kind = sibling.kind;
 
             drop(sibling_ref);
             let mut sibling_ref = sibling_block.block_mut();
             let sibling =
                 sibling_ref.get_mut_at_offset::<NonRootNode>(NonRootNode::offset_in_block());
-            sibling.kv[..(sibling.num_keys as usize)].rotate_left(1);
+            sibling.kv[..sibling_keys].rotate_left(1);
             sibling.num_keys -= 1;
 
-            (kv, old_key, new_key)
+            (kv, old_key, new_key, sibling_kind)
         };
 
         {
@@ -885,6 +1006,9 @@ impl<const ORDER: usize> Node<ORDER> {
             let mut child_block = txn.get_block(child_block_no).await?;
             let mut block_ref = child_block.block_mut();
             let this = block_ref.get_mut_at_offset::<NonRootNode>(NonRootNode::offset_in_block());
+            if this.kind != sibling_kind || this.is_root() {
+                return Err(ErrorKind::InvalidData.into());
+            }
 
             this.kv[this.num_keys as usize] = kv;
             this.num_keys += 1;
@@ -907,94 +1031,55 @@ impl<const ORDER: usize> Node<ORDER> {
         let mut parent_ref = parent_block.block_mut();
         let parent = parent_ref.get_mut_at_offset::<Self>(Self::offset_in_block());
 
-        let child_pos = match parent.kv[..(parent.num_keys as usize)]
-            .binary_search_by_key(&old_key, |kv| kv.key)
+        let child_pos = parent.find_child_pos(child_block_no, old_key)?;
+        let num_keys = usize::from(parent.num_keys);
+        if (child_pos > 0 && parent.kv[child_pos - 1].key >= new_key)
+            || (child_pos + 1 < num_keys && new_key >= parent.kv[child_pos + 1].key)
         {
-            Ok(pos) => pos,
-            Err(pos) => {
-                assert!(pos > 0);
-                pos - 1
-            }
-        };
-        assert!(child_pos < (parent.num_keys as usize));
-        assert_eq!(child_block_no, parent.kv[child_pos].child_block_no);
+            return Err(ErrorKind::InvalidData.into());
+        }
 
         parent.kv[child_pos].key = new_key;
 
         Ok(())
     }
 
-    /// Return the block number of the child to the left of the key specified (if any).
+    /// Return the block number of the child to the left of `child_block_no` (if any).
     async fn get_left_child<BD: AsyncBlockDevice + 'static>(
         txn: &mut Txn<'_, BD>,
         block_no: BlockNo,
+        child_block_no: BlockNo,
         child_key: u64,
     ) -> Result<BlockNo> {
-        if child_key == 0 {
-            return Ok(BlockNo::null());
-        }
-
         let block = txn.get_block(block_no).await?;
         let block_ref = block.block();
         let this = block_ref.get_at_offset::<Self>(Self::offset_in_block());
-
-        let child_pos = match this.kv[..(this.num_keys as usize)]
-            .binary_search_by_key(&child_key, |kv| kv.key)
-        {
-            Ok(pos) => pos,
-            Err(pos) => {
-                if pos == 0 {
-                    return Ok(BlockNo::null());
-                } else {
-                    pos - 1
-                }
-            }
-        };
-
-        assert!(child_pos < (this.num_keys as usize));
-
+        let child_pos = this.find_child_pos(child_block_no, child_key)?;
         if child_pos == 0 {
-            Ok(BlockNo::null())
-        } else {
-            // log::error!(
-            //     "get_left_child: key: {child_key} pos {child_pos}\nkv[{}] = {}:{} kv[{}] = {}:{}",
-            //     child_pos - 1,
-            //     this.kv[child_pos - 1].key,
-            //     this.kv[child_pos - 1].child_block_no.as_u64(),
-            //     child_pos,
-            //     this.kv[child_pos].key,
-            //     this.kv[child_pos].child_block_no.as_u64()
-            // );
-            Ok(this.kv[child_pos - 1].child_block_no)
+            return Ok(BlockNo::null());
         }
+        let sib = this.kv[child_pos - 1].child_block_no;
+        txn.check_tree_block(sib)?;
+        Ok(sib)
     }
 
-    /// Return the block number of the child to the right of the key specified (if any).
+    /// Return the block number of the child to the right of `child_block_no` (if any).
     async fn get_right_child<BD: AsyncBlockDevice + 'static>(
         txn: &mut Txn<'_, BD>,
         block_no: BlockNo,
+        child_block_no: BlockNo,
         child_key: u64,
     ) -> Result<BlockNo> {
-        if child_key == u64::MAX {
-            return Ok(BlockNo::null());
-        }
-
         let block = txn.get_block(block_no).await?;
         let block_ref = block.block();
         let this = block_ref.get_at_offset::<Self>(Self::offset_in_block());
-
-        let child_pos = match this.kv[..(this.num_keys as usize)]
-            .binary_search_by_key(&(child_key + 1), |kv| kv.key)
-        {
-            Ok(pos) => pos,
-            Err(pos) => pos,
-        };
-
-        if child_pos >= (this.num_keys as usize) {
-            Ok(BlockNo::null())
-        } else {
-            Ok(this.kv[child_pos].child_block_no)
+        let child_pos = this.find_child_pos(child_block_no, child_key)?;
+        if child_pos + 1 >= usize::from(this.num_keys) {
+            return Ok(BlockNo::null());
         }
+        let sib = this.kv[child_pos + 1].child_block_no;
+        txn.check_tree_block(sib)?;
+        Ok(sib)
     }
 
     #[allow(clippy::await_holding_refcell_ref)]
@@ -1004,7 +1089,8 @@ impl<const ORDER: usize> Node<ORDER> {
         child_block_no: BlockNo,
         child_left_key: u64,
     ) -> Result<Option<(u64, BlockNo)>> {
-        let left_sibling = Self::get_left_child(txn, block_no, child_left_key).await?;
+        let left_sibling =
+            Self::get_left_child(txn, block_no, child_block_no, child_left_key).await?;
         if left_sibling.is_null() {
             return Ok(None);
         }
@@ -1038,19 +1124,15 @@ impl<const ORDER: usize> Node<ORDER> {
         let this_keys = this.num_keys as usize;
         assert!(sibling_keys + this_keys <= NonRootNode::order());
 
-        if sibling.kv[sibling_keys - 1].key >= this.kv[0].key {
-            log::error!(
-                "merge left: bad keys: {} >= {}",
-                sibling.kv[sibling_keys - 1].key,
-                this.kv[0].key
-            );
+        if sibling_keys == 0
+            || this.kind != sibling.kind
+            || this.is_root()
+            || sibling.is_root()
+            || sibling.kv[sibling_keys - 1].key >= this.kv[0].key
+        {
+            log::error!("merge left: invalid sibling/child state");
             return Err(ErrorKind::InvalidData.into());
         }
-
-        // Some assertions.
-        assert_eq!(this.kind, sibling.kind);
-        assert!(!this.is_root());
-        assert!(!sibling.is_root());
 
         // Copy the keys over.
         sibling.kv[sibling_keys..(sibling_keys + this_keys)]
@@ -1067,7 +1149,8 @@ impl<const ORDER: usize> Node<ORDER> {
         child_block_no: BlockNo,
         child_right_key: u64,
     ) -> Result<Option<(u64, BlockNo)>> {
-        let right_sibling = Self::get_right_child(txn, block_no, child_right_key).await?;
+        let right_sibling =
+            Self::get_right_child(txn, block_no, child_block_no, child_right_key).await?;
         if right_sibling.is_null() {
             return Ok(None);
         }
@@ -1099,16 +1182,14 @@ impl<const ORDER: usize> Node<ORDER> {
         let sibling_keys = sibling.num_keys as usize;
         let this_keys = this.num_keys as usize;
         assert!(this_keys + sibling_keys <= NonRootNode::order());
-        assert_eq!(this.kind, sibling.kind);
-        assert!(!this.is_root());
-        assert!(!sibling.is_root());
 
-        if this.kv[this_keys - 1].key >= sibling.kv[0].key {
-            log::error!(
-                "merge right: bad keys: {} >= {}",
-                this.kv[this_keys - 1].key,
-                sibling.kv[0].key
-            );
+        if sibling_keys == 0
+            || this.kind != sibling.kind
+            || this.is_root()
+            || sibling.is_root()
+            || this.kv[this_keys - 1].key >= sibling.kv[0].key
+        {
+            log::error!("merge right: invalid sibling/child state");
             return Err(ErrorKind::InvalidData.into());
         }
 
@@ -1120,6 +1201,27 @@ impl<const ORDER: usize> Node<ORDER> {
         Ok(Some((sibling.kv[0].key, right_sibling)))
     }
 
+    fn only_child(&self) -> Result<BlockNo> {
+        if self.num_keys != 1 || self.kv[0].key != 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(self.kv[0].child_block_no)
+    }
+
+    fn truncate_node(block: &moto_sdk::async_fs::Block) -> Result<&Self> {
+        let node = block.get_at_offset::<Self>(Self::offset_in_block());
+        let root = ORDER == BTREE_ROOT_ORDER;
+        if node.kind & !(Self::KIND_ROOT | Self::KIND_LEAF) != 0
+            || node.is_root() != root
+            || node.num_keys as usize > ORDER
+            || (node.num_keys == 0 && !(root && node.is_leaf()))
+            || (!root && block.get_at_offset::<BlockHeader>(0).block_type()? != BlockType::TreeNode)
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(node)
+    }
+
     /// Counts the total number of blocks (tree nodes plus data blocks) occupied
     /// by the subtree rooted at `node_block_no`, including the node itself.
     ///
@@ -1128,82 +1230,33 @@ impl<const ORDER: usize> Node<ORDER> {
     async fn count_subtree_blocks<BD: AsyncBlockDevice + 'static>(
         txn: &mut Txn<'_, BD>,
         node_block_no: BlockNo,
+        level: usize,
     ) -> Result<u64> {
+        if level >= MAX_TREE_LEVELS {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        txn.check_tree_block(node_block_no)?;
         #[cfg(test)]
         COUNT_SUBTREE_VISITS.with(|c| c.set(c.get() + 1));
 
-        let block = txn.get_block_untracked(node_block_no).await?;
-        let (is_leaf, num_keys, children) = {
+        let children: Vec<BlockNo> = {
+            let block = txn.get_block_untracked(node_block_no).await?;
             let block_ref = block.block();
-            let node = block_ref.get_at_offset::<NonRootNode>(BTREE_NODE_OFFSET);
-            let num_keys = node.num_keys as usize;
-            if num_keys > BTREE_NODE_ORDER {
-                log::error!("Bad B+ Tree Node {}.", node_block_no.as_u64());
-                return Err(ErrorKind::InvalidData.into());
+            let node = NonRootNode::truncate_node(&block_ref)?;
+            if node.is_leaf() {
+                return Ok(1 + u64::from(node.num_keys));
             }
-            let is_leaf = node.is_leaf();
-            let children: Vec<BlockNo> = if is_leaf {
-                Vec::new()
-            } else {
-                node.kv[..num_keys]
-                    .iter()
-                    .map(|kv| kv.child_block_no)
-                    .collect()
-            };
-            (is_leaf, num_keys, children)
-        };
-
-        if is_leaf {
-            // This (leaf) node block, plus its data-block children.
-            return Ok(1 + num_keys as u64);
-        }
-
-        let mut total = 1u64; // This node.
-        for child in children {
-            total += Box::pin(NonRootNode::count_subtree_blocks(txn, child)).await?;
-        }
-        Ok(total)
-    }
-
-    /// Appends every block strictly below this node -- all descendant tree nodes
-    /// and all data blocks -- to `out`. The node at `this_block_no` itself is not
-    /// included (for a file that is the entry/root block, which is kept).
-    ///
-    /// Reads untracked. Intended for collapsing a *small* tree (a file reduced to
-    /// at most one data block) into inline storage, where the caller then frees
-    /// exactly these blocks; it must not be called on a large tree.
-    pub(crate) async fn collect_blocks_below<BD: AsyncBlockDevice + 'static>(
-        txn: &mut Txn<'_, BD>,
-        this_block_no: BlockNo,
-        out: &mut Vec<BlockNo>,
-    ) -> Result<()> {
-        let (is_leaf, children) = {
-            let block = txn.get_block_untracked(this_block_no).await?;
-            let block_ref = block.block();
-            let node = block_ref.get_at_offset::<Self>(Self::offset_in_block());
-            let num_keys = node.num_keys as usize;
-            if num_keys > ORDER {
-                log::error!("Bad B+ Tree Node {}.", this_block_no.as_u64());
-                return Err(ErrorKind::InvalidData.into());
-            }
-            let children: Vec<BlockNo> = node.kv[..num_keys]
+            node.kv[..usize::from(node.num_keys)]
                 .iter()
                 .map(|kv| kv.child_block_no)
-                .collect();
-            (node.is_leaf(), children)
+                .collect()
         };
 
-        if is_leaf {
-            // Children are data blocks.
-            out.extend(children);
-        } else {
-            // Children are tree nodes: collect each and recurse below it.
-            for child in children {
-                out.push(child);
-                Box::pin(NonRootNode::collect_blocks_below(txn, child, out)).await?;
-            }
+        let mut total = 1u64;
+        for child in children {
+            total += Box::pin(NonRootNode::count_subtree_blocks(txn, child, level + 1)).await?;
         }
-        Ok(())
+        Ok(total)
     }
 
     /// Pulls a spare container block off the *right* spine of the subtree rooted
@@ -1228,26 +1281,24 @@ impl<const ORDER: usize> Node<ORDER> {
     async fn take_spare_block<BD: AsyncBlockDevice + 'static>(
         txn: &mut Txn<'_, BD>,
         branch: BlockNo,
+        level: usize,
     ) -> Result<SpareBlock> {
         // Descend the right-most spine to a leaf, recording the path so we can
         // walk back up if the leaf cannot spare a data block. The tree is at most
         // a few levels deep; the bound also guards a corrupted (cyclic) tree.
-        let mut path: Vec<BlockNo> = Vec::with_capacity(8);
+        let mut path = Vec::with_capacity(MAX_TREE_LEVELS - level);
         let mut node_no = branch;
-        let leaf_num_keys = loop {
-            if path.len() >= 8 {
-                log::error!("take_spare_block: spine too deep from {}", branch.as_u64());
+        let (leaf_num_keys, data_block_no) = loop {
+            txn.check_tree_block(node_no)?;
+            if level + path.len() >= MAX_TREE_LEVELS || path.contains(&node_no) {
+                log::error!("take_spare_block: invalid path from {}", branch.as_u64());
                 return Err(ErrorKind::InvalidData.into());
             }
             let (is_leaf, num_keys, rightmost_child) = {
                 let block = txn.get_block_untracked(node_no).await?;
                 let block_ref = block.block();
-                let node = block_ref.get_at_offset::<NonRootNode>(BTREE_NODE_OFFSET);
+                let node = NonRootNode::truncate_node(&block_ref)?;
                 let num_keys = node.num_keys as usize;
-                if num_keys == 0 || num_keys > BTREE_NODE_ORDER {
-                    log::error!("take_spare_block: bad node {}", node_no.as_u64());
-                    return Err(ErrorKind::InvalidData.into());
-                }
                 (
                     node.is_leaf(),
                     num_keys,
@@ -1256,21 +1307,22 @@ impl<const ORDER: usize> Node<ORDER> {
             };
             path.push(node_no);
             if is_leaf {
-                break num_keys;
+                txn.check_tree_block(rightmost_child)?;
+                if path.contains(&rightmost_child) {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+                break (num_keys, rightmost_child);
             }
             node_no = rightmost_child;
         };
         let leaf_no = *path.last().unwrap();
 
-        // TODO: carefully review the rest of the fn below: feels off.
-        //
         // Common case: the right-most leaf has a data block to spare. Detach its
         // right-most data block and hand it over; the leaf stays valid.
         if leaf_num_keys >= 2 {
             let mut leaf_block = txn.get_block(leaf_no).await?;
             let mut leaf_ref = leaf_block.block_mut();
             let leaf = leaf_ref.get_mut_at_offset::<NonRootNode>(BTREE_NODE_OFFSET);
-            let data_block_no = leaf.kv[leaf_num_keys - 1].child_block_no;
             leaf.num_keys = (leaf_num_keys - 1) as u8;
             return Ok(SpareBlock {
                 block: data_block_no,
@@ -1282,11 +1334,6 @@ impl<const ORDER: usize> Node<ORDER> {
         // The right-most leaf holds a single data block: take the leaf node
         // itself. Free its lone data block, then detach the leaf from its parent,
         // freeing each ancestor that the detach leaves empty.
-        let data_block_no = {
-            let block = txn.get_block_untracked(leaf_no).await?;
-            let block_ref = block.block();
-            block_ref.get_at_offset::<NonRootNode>(BTREE_NODE_OFFSET).kv[0].child_block_no
-        };
         Superblock::free_single_block(txn, data_block_no).await?;
         let mut freed = 1u64;
 
@@ -1347,6 +1394,7 @@ impl<const ORDER: usize> Node<ORDER> {
         branches: &[KV],
         is_leaf: bool,
         blocks_under: u64,
+        level: usize,
     ) -> Result<()> {
         let leaf_flag = if is_leaf { Self::KIND_LEAF } else { 0 };
         let n = branches.len();
@@ -1380,9 +1428,10 @@ impl<const ORDER: usize> Node<ORDER> {
                 // An internal chop hands us subtree roots, all of which must hang
                 // under the orphan. Source the container(s) from the chopped-off
                 // forest by walking the right spine (see take_spare_block).
-                let spare = Self::take_spare_block(txn, branches[n - 1].child_block_no).await?;
+                let spare =
+                    Self::take_spare_block(txn, branches[n - 1].child_block_no, level + 1).await?;
                 let mut freed = spare.freed;
-                let under: &[KV] = if spare.consumed_branch {
+                let mut under: &[KV] = if spare.consumed_branch {
                     &branches[..n - 1]
                 } else {
                     branches
@@ -1392,45 +1441,45 @@ impl<const ORDER: usize> Node<ORDER> {
                     // The whole chopped forest was a single thin residue chain that
                     // collapsed into the spare block; there is nothing left to hang
                     // under an orphan, so just free that block too.
-                    debug_assert_eq!(freed + 1, blocks_under);
+                    if freed + 1 != blocks_under {
+                        return Err(ErrorKind::InvalidData.into());
+                    }
                     return Superblock::free_single_block(txn, spare.block).await;
                 }
 
                 let mid = if under.len() > BTREE_ROOT_ORDER {
                     // The orphan root holds at most BTREE_ROOT_ORDER children, so a
                     // wider forest needs an intermediate node. Source it from the
-                    // left-most branch, which is never on the (possibly under-full)
-                    // right spine and so always has a leaf with a data block to
-                    // spare.
+                    // left-most branch (which may itself collapse if it had only one
+                    // surviving data block, still leaving >= BTREE_ROOT_ORDER branches).
                     log::debug!(
                         "orphan_branches: {} branches need an intermediate node",
                         under.len()
                     );
-                    let mid_spare = Self::take_spare_block(txn, under[0].child_block_no).await?;
-                    debug_assert_eq!(mid_spare.freed, 0);
-                    debug_assert!(!mid_spare.consumed_branch);
+                    let mid_spare =
+                        Self::take_spare_block(txn, under[0].child_block_no, level + 1).await?;
+                    if mid_spare.consumed_branch {
+                        under = &under[1..];
+                    }
                     freed += mid_spare.freed;
                     Some(mid_spare.block)
                 } else {
                     None
                 };
 
-                (spare.block, mid, under, blocks_under - freed)
+                (
+                    spare.block,
+                    mid,
+                    under,
+                    blocks_under
+                        .checked_sub(freed)
+                        .ok_or(ErrorKind::InvalidData)?,
+                )
             };
 
         if let Some(mid_no) = mid_no {
-            {
-                let mut mid_block = txn.get_empty_block_mut(mid_no);
-                let mut mid_ref = mid_block.block_mut();
-                mid_ref
-                    .get_mut_at_offset::<BlockHeader>(0)
-                    .set_block_type(BlockType::TreeNode);
-                let mid = mid_ref.get_mut_at_offset::<NonRootNode>(BTREE_NODE_OFFSET);
-                mid.num_keys = under.len() as u8;
-                mid.kind = leaf_flag;
-                mid.kv[..under.len()].clone_from_slice(under);
-            }
-            let mut entry_block = txn.get_empty_block_mut(entry_no);
+            NonRootNode::init_block(txn, mid_no, leaf_flag, under)?;
+            let mut entry_block = txn.get_empty_block_mut(entry_no)?;
             let mut entry_ref = entry_block.block_mut();
             let bh = entry_ref.get_mut_at_offset::<BlockHeader>(0);
             bh.set_block_type(BlockType::FileEntry);
@@ -1443,7 +1492,7 @@ impl<const ORDER: usize> Node<ORDER> {
                 child_block_no: mid_no,
             };
         } else {
-            let mut entry_block = txn.get_empty_block_mut(entry_no);
+            let mut entry_block = txn.get_empty_block_mut(entry_no)?;
             let mut entry_ref = entry_block.block_mut();
             let bh = entry_ref.get_mut_at_offset::<BlockHeader>(0);
             bh.set_block_type(BlockType::FileEntry);
@@ -1482,32 +1531,58 @@ impl<const ORDER: usize> Node<ORDER> {
         txn: &mut Txn<'_, BD>,
         this_block_no: BlockNo,
         file_block_no: BlockNo,
+        level: usize,
         first_stale_key: u64,
         subtree_total: Option<u64>,
     ) -> Result<Option<(BlockNo, Option<u64>)>> {
+        txn.check_tree_block(this_block_no)?;
         let block = txn.get_block(this_block_no).await?;
-        let (is_leaf, cut, chopped, survivors) = {
+        let (is_leaf, cut, chopped, next, stale_first) = {
             let block_ref = block.block();
-            let this = block_ref.get_at_offset::<Self>(Self::offset_in_block());
+            let this = Self::truncate_node(&block_ref)?;
             let num_keys = this.num_keys as usize;
-            if num_keys > ORDER {
-                log::error!("Bad B+ Tree Node {}.", this_block_no.as_u64());
-                return Err(ErrorKind::InvalidData.into());
-            }
             let is_leaf = this.is_leaf();
             // Keys are sorted, so `cut` splits live (< first_stale_key) from stale.
             let cut = this.kv[..num_keys].partition_point(|kv| kv.key < first_stale_key);
+            let next = (!is_leaf && cut > 0).then(|| this.kv[cut - 1].child_block_no);
+            if let Some(child) = next {
+                txn.check_tree_block(child)?;
+                if child == file_block_no || child == this_block_no {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+            }
+            for kv in &this.kv[cut..num_keys] {
+                txn.check_tree_block(kv.child_block_no)?;
+                if kv.child_block_no == file_block_no
+                    || kv.child_block_no == this_block_no
+                    || kv.key >= crate::MAX_FILE_BLOCKS
+                {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+            }
+            // Every internal node's `kv[0].key` matches its routing key in the
+            // parent (`< first_stale_key`), so a node below the root is wholly
+            // stale only when it is a leaf whose blocks all lie past a sparse
+            // hole. Such a leaf keeps its first block here, to stay linked;
+            // the ordinary delete at the end removes that block and the leaf.
+            let stale_first = (cut == 0 && this_block_no != file_block_no).then(|| this.kv[0]);
+            if stale_first.is_some() && !is_leaf {
+                log::error!(
+                    "truncate_right: stale internal node {}",
+                    this_block_no.as_u64()
+                );
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let cut = cut + usize::from(stale_first.is_some());
             let chopped: Vec<KV> = this.kv[cut..num_keys].to_vec();
-            let survivors: Vec<BlockNo> =
-                this.kv[..cut].iter().map(|kv| kv.child_block_no).collect();
-            (is_leaf, cut, chopped, survivors)
+            (is_leaf, cut, chopped, next, stale_first)
         };
 
         // `subtree_total` of the child we descend into, propagated to the next
         // level when we learn it for free (i.e. when we walk the surviving side).
         let mut next_subtree_total: Option<u64> = None;
 
-        if !chopped.is_empty() {
+        if let Some(first_chopped) = chopped.first() {
             // Count the blocks that are about to leave this file, walking whichever
             // side (surviving or chopped) is smaller.
             let blocks_under = if is_leaf {
@@ -1518,9 +1593,17 @@ impl<const ORDER: usize> Node<ORDER> {
                 // walk it and derive the chopped count by subtraction. This is the
                 // win for truncate-to-zero (cut == 0, nothing to walk) and small
                 // truncations (only the thin surviving spine is walked).
+                let survivors: Vec<BlockNo> = block
+                    .block()
+                    .get_at_offset::<Self>(Self::offset_in_block())
+                    .kv[..cut]
+                    .iter()
+                    .map(|kv| kv.child_block_no)
+                    .collect();
                 let mut survivors_count = 0u64;
                 for (idx, child) in survivors.iter().enumerate() {
-                    let sub = Box::pin(NonRootNode::count_subtree_blocks(txn, *child)).await?;
+                    let sub =
+                        Box::pin(NonRootNode::count_subtree_blocks(txn, *child, level + 1)).await?;
                     survivors_count += sub;
                     // The last survivor is the child we descend into next; its
                     // blocks (minus the child node itself) are that level's total.
@@ -1528,23 +1611,25 @@ impl<const ORDER: usize> Node<ORDER> {
                         next_subtree_total = Some(sub - 1);
                     }
                 }
-                debug_assert!(
-                    survivors_count <= total,
-                    "survivors {survivors_count} exceed subtree total {total}"
-                );
-                total - survivors_count
+                total
+                    .checked_sub(survivors_count)
+                    .ok_or(ErrorKind::InvalidData)?
             } else {
                 // The chopped side is the smaller one (or no total is known): walk
                 // it directly. The descend child's total stays unknown.
                 let mut total = 0u64;
                 for kv in &chopped {
-                    total +=
-                        Box::pin(NonRootNode::count_subtree_blocks(txn, kv.child_block_no)).await?;
+                    total += Box::pin(NonRootNode::count_subtree_blocks(
+                        txn,
+                        kv.child_block_no,
+                        level + 1,
+                    ))
+                    .await?;
                 }
                 total
             };
 
-            Self::orphan_branches(txn, &chopped, is_leaf, blocks_under).await?;
+            Self::orphan_branches(txn, &chopped, is_leaf, blocks_under, level).await?;
 
             // Detach the chopped branches from this node.
             {
@@ -1565,30 +1650,24 @@ impl<const ORDER: usize> Node<ORDER> {
             DirEntryBlock::decrement_blocks_in_use(txn, file_block_no, blocks_under).await?;
 
             // Lower the recorded file size in step with the chop: every block
-            // from `chopped[0].key` onward has just left the file, so nothing
+            // from `first_chopped.key` onward has just left the file, so nothing
             // survives at or above that key. Doing this here, atomically with the
             // detach, keeps the recorded size from ever dropping below the file's
             // surviving extent at a committed step, so a crash mid-truncation can
             // never leave stale data reachable above EOF (e.g. once the file is
             // grown again). `do_large_truncate` pins the exact final size at the
             // end.
-            let surviving_extent = chopped[0].key * (BLOCK_SIZE as u64);
+            let surviving_extent = first_chopped.key * (BLOCK_SIZE as u64);
             DirEntryBlock::set_file_size_in_entry(txn, file_block_no, surviving_extent).await?;
         }
-
-        // A leaf chops data blocks directly: there is nothing deeper. An empty
-        // cut means the whole node was stale, so no surviving child remains.
-        if is_leaf || cut == 0 {
-            return Ok(None);
+        if let Some(first) = stale_first {
+            // Unlinks the emptied leaf through its parent.
+            DirEntryBlock::remove_data_block(txn, file_block_no, first.child_block_no, first.key)
+                .await?;
+            let surviving_extent = first.key * (BLOCK_SIZE as u64);
+            DirEntryBlock::set_file_size_in_entry(txn, file_block_no, surviving_extent).await?;
         }
-
-        let next = {
-            let block = txn.get_block(this_block_no).await?;
-            let block_ref = block.block();
-            let this = block_ref.get_at_offset::<Self>(Self::offset_in_block());
-            this.kv[cut - 1].child_block_no
-        };
-        Ok(Some((next, next_subtree_total)))
+        Ok(next.map(|child| (child, next_subtree_total)))
     }
 
     #[allow(unused)]
@@ -1633,7 +1712,97 @@ impl<const ORDER: usize> Node<ORDER> {
     }
 }
 
+impl NonRootNode {
+    fn init_block<BD: AsyncBlockDevice + 'static>(
+        txn: &mut Txn<'_, BD>,
+        block_no: BlockNo,
+        kind: u8,
+        kvs: &[KV],
+    ) -> Result<()> {
+        assert!(kvs.len() <= BTREE_NODE_ORDER);
+        debug_assert_eq!(kind & !Self::KIND_LEAF, 0);
+        let mut block = txn.get_empty_block_mut(block_no)?;
+        let mut block_ref = block.block_mut();
+        block_ref
+            .get_mut_at_offset::<BlockHeader>(0)
+            .set_block_type(BlockType::TreeNode);
+        let node = block_ref.get_mut_at_offset::<Self>(BTREE_NODE_OFFSET);
+        node.num_keys = kvs.len() as u8;
+        node.kind = kind;
+        node.kv[..kvs.len()].clone_from_slice(kvs);
+        Ok(())
+    }
+
+    /// Lowers `kv[0].key` down the left-most internal spine of `node_block_no`
+    /// when a parent promotes a former right child into slot 0.
+    async fn lower_leftmost_internal_keys<BD: AsyncBlockDevice + 'static>(
+        txn: &mut Txn<'_, BD>,
+        mut node_block_no: BlockNo,
+        lower_key: u64,
+    ) -> Result<()> {
+        for _ in 1..MAX_TREE_LEVELS {
+            txn.check_tree_block(node_block_no)?;
+            let (is_leaf, cur_key, first_child) = {
+                let block = txn.get_block_untracked(node_block_no).await?;
+                let block_ref = block.block();
+                let node = Self::truncate_node(&block_ref)?;
+                (node.is_leaf(), node.kv[0].key, node.kv[0].child_block_no)
+            };
+            if is_leaf {
+                return Ok(());
+            }
+            if lower_key > cur_key {
+                log::error!("lower_leftmost_internal_keys: {lower_key} > {cur_key}");
+                return Err(ErrorKind::InvalidData.into());
+            }
+            if lower_key < cur_key {
+                let mut block = txn.get_block(node_block_no).await?;
+                let mut block_ref = block.block_mut();
+                let node = block_ref.get_mut_at_offset::<Self>(BTREE_NODE_OFFSET);
+                node.kv[0].key = lower_key;
+            }
+            node_block_no = first_child;
+        }
+        log::error!("lower_leftmost_internal_keys: spine too deep");
+        Err(ErrorKind::InvalidData.into())
+    }
+}
+
 impl RootNode {
+    /// After truncation to at most one block, the only possible path is
+    /// through key 0 to data block 0. An empty leaf root represents a hole.
+    pub(crate) async fn inline_spine<BD: AsyncBlockDevice + 'static>(
+        txn: &mut Txn<'_, BD>,
+        file: BlockNo,
+    ) -> Result<Vec<BlockNo>> {
+        let mut path = Vec::with_capacity(MAX_TREE_LEVELS);
+        let mut current = file;
+        for level in 0..MAX_TREE_LEVELS {
+            let block = txn.get_block_untracked(current).await?;
+            let block_ref = block.block();
+            let (leaf, child) = if level == 0 {
+                let node = Self::truncate_node(&block_ref)?;
+                if node.num_keys == 0 {
+                    return Ok(path);
+                }
+                (node.is_leaf(), node.only_child()?)
+            } else {
+                let node = NonRootNode::truncate_node(&block_ref)?;
+                (node.is_leaf(), node.only_child()?)
+            };
+            txn.check_tree_block(child)?;
+            if child == file || path.contains(&child) {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            path.push(child);
+            if leaf {
+                return Ok(path);
+            }
+            current = child;
+        }
+        Err(ErrorKind::InvalidData.into())
+    }
+
     async fn split_root<BD: AsyncBlockDevice + 'static>(
         txn: &mut Txn<'_, BD>,
         root_block_no: BlockNo,
@@ -1656,13 +1825,6 @@ impl RootNode {
         let right_key = root_entries[split_pos].key;
         let leaf_flag = root.kind & Self::KIND_LEAF;
 
-        // log::debug!(
-        //     "split_root(): root: {} key: {right_key} left: {} right: {}",
-        //     root_block_no.as_u64(),
-        //     left_block_no.as_u64(),
-        //     right_block_no.as_u64()
-        // );
-
         // Update root.
         root.kind &= !Self::KIND_LEAF;
         root.num_keys = 2;
@@ -1673,30 +1835,8 @@ impl RootNode {
 
         core::mem::drop(root_block_ref);
 
-        // Update the left block.
-        let mut left_block = txn.get_empty_block_mut(left_block_no);
-        let mut left_block_ref = left_block.block_mut();
-
-        let bh = left_block_ref.get_mut_at_offset::<BlockHeader>(0);
-        bh.set_block_type(crate::BlockType::TreeNode);
-
-        let left_node = left_block_ref.get_mut_at_offset::<NonRootNode>(BTREE_NODE_OFFSET);
-
-        left_node.num_keys = split_pos as u8;
-        left_node.kind = leaf_flag;
-        left_node.kv[..split_pos].clone_from_slice(&root_entries[..split_pos]);
-
-        core::mem::drop(left_block_ref);
-
-        // Update the right block.
-        let mut right_block = txn.get_empty_block_mut(right_block_no);
-        let mut right_block_ref = right_block.block_mut();
-        let right_node = right_block_ref.get_mut_at_offset::<NonRootNode>(BTREE_NODE_OFFSET);
-
-        right_node.num_keys = (BTREE_ROOT_ORDER - split_pos) as u8;
-        right_node.kind = leaf_flag;
-        right_node.kv[..(right_node.num_keys as usize)]
-            .clone_from_slice(&root_entries[split_pos..]);
+        NonRootNode::init_block(txn, left_block_no, leaf_flag, &root_entries[..split_pos])?;
+        NonRootNode::init_block(txn, right_block_no, leaf_flag, &root_entries[split_pos..])?;
 
         Ok(())
     }
@@ -1749,6 +1889,8 @@ impl RootNode {
         assert_eq!(root.num_keys as usize, 1);
         assert!(!root.is_leaf());
         assert!(root.is_root());
+        assert_eq!(root.kv[0].child_block_no, child_block_no);
+        let root_first_key = root.kv[0].key;
 
         // Get the child.
         let child_block = txn.get_block(child_block_no).await?;
@@ -1757,19 +1899,27 @@ impl RootNode {
         // A normal collapse moves a child of min - 1 keys, but draining an
         // under-full tree can collapse a child with any number of keys.
         let child_keys = child.num_keys as usize;
+        assert!(child_keys > 0 && child_keys <= Self::order());
+        let lower_grandchild = (!child.is_leaf() && root_first_key < child.kv[0].key)
+            .then_some(child.kv[0].child_block_no);
 
         // Move data.
         root.num_keys = child_keys as u8;
+        root.kv[..child_keys].clone_from_slice(&child.kv[..child_keys]);
         if child.is_leaf() {
             root.kind |= Self::KIND_LEAF;
+        } else {
+            root.kv[0].key = root_first_key;
         }
-        root.kv[..child_keys].clone_from_slice(&child.kv[..child_keys]);
 
         drop(root_block_ref);
         drop(child_block_ref);
 
         // Delete the child.
         Superblock::free_single_block(txn, child_block_no).await?;
+        if let Some(grandchild) = lower_grandchild {
+            NonRootNode::lower_leftmost_internal_keys(txn, grandchild, root_first_key).await?;
+        }
 
         Ok(())
     }

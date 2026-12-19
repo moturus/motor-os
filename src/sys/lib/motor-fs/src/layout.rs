@@ -34,8 +34,12 @@ use std::io::Result;
 pub use moto_sdk::async_fs::{MAX_FILENAME_LEN, validate_filename};
 pub const RESERVED_BLOCKS: usize = MAX_BLOCKS_IN_TXN_LOG + 2;
 
-pub(crate) const MAX_BLOCKS_IN_TXN: usize = 16;
+pub(crate) const MAX_BLOCKS_IN_TXN: usize = 32;
 pub(crate) const MAX_BLOCKS_IN_TXN_LOG: usize = 64;
+
+/// Maximum logical file size: 8 PiB (2^41 4 KiB blocks, <= 6 B+ tree levels).
+pub const MAX_FILE_SIZE: u64 = 1 << 53;
+pub(crate) const MAX_FILE_BLOCKS: u64 = MAX_FILE_SIZE / BLOCK_SIZE as u64;
 
 #[cfg(test)]
 thread_local! {
@@ -130,6 +134,8 @@ pub const ROOT_DIR_ID: EntryId = unsafe { core::mem::transmute(ROOT_DIR_ID_INTER
 
 /// Just a random number.
 pub(crate) const MAGIC: u64 = 0x0c51_a0bb_b108_3d15;
+// Version 2 requires consistent tree block counts and typed non-root nodes.
+const SUPERBLOCK_VERSION: u64 = 2;
 
 /// Identifies a whole-device filesystem; opening still validates its header.
 pub fn has_superblock_magic(bytes: &[u8]) -> bool {
@@ -150,8 +156,8 @@ unsafe impl bytemuck::Zeroable for TxnLogData {}
 #[derive(Pod, Clone, Copy)]
 #[repr(C)]
 pub(crate) struct Superblock {
-    magic: u64,             // MAGIC.
-    version: u64,           // 1 at the moment.
+    magic: u64, // MAGIC.
+    version: u64,
     num_blocks: u64,        // Must match the extent: its end locates the journal.
     free_blocks: u64,       // The number of unused blocks.
     generation: u64,        // Incremented for new directory entries. Used in EntryId.
@@ -166,7 +172,18 @@ unsafe impl bytemuck::Zeroable for Superblock {}
 
 impl Superblock {
     pub(crate) fn validate(&self, extent_blocks: u64) -> Result<()> {
-        if self.magic != MAGIC || self.version != 1 || self.num_blocks != extent_blocks {
+        if self.magic == MAGIC && self.version != SUPERBLOCK_VERSION {
+            // Another format version is not damage: name it.
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "invalid data: Motor FS version {} is not supported, \
+                     this build reads version {SUPERBLOCK_VERSION}",
+                    self.version
+                ),
+            ));
+        }
+        if self.magic != MAGIC || self.num_blocks != extent_blocks {
             return Err(ErrorKind::InvalidData.into());
         }
         Ok(())
@@ -182,7 +199,7 @@ impl Superblock {
         let sb = block_0.get_mut_at_offset::<Self>(0);
         *sb = Self {
             magic: MAGIC,
-            version: 1,
+            version: SUPERBLOCK_VERSION,
             num_blocks,
             free_blocks: num_blocks - RESERVED_BLOCKS as u64,
             empty_area_start: 2,
@@ -219,6 +236,11 @@ impl Superblock {
 
     pub fn free_blocks(&self) -> u64 {
         self.free_blocks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn freelist_is_empty(&self) -> bool {
+        self.freelist_head.is_null()
     }
 
     /// The free-block accounting error while the freelist is empty: positive
@@ -483,6 +505,10 @@ pub(crate) struct BlockHeader {
 }
 
 impl BlockHeader {
+    pub(crate) fn block_type(&self) -> Result<BlockType> {
+        BlockType::from_u8(self.block_type)
+    }
+
     pub fn set_block_type(&mut self, block_type: BlockType) {
         self.block_type = block_type as u8;
     }
@@ -779,7 +805,7 @@ impl DirEntryBlock {
 
         let data_block_no = Superblock::allocate_block(txn).await?;
         // We just allocated a new data block: need to zero it out.
-        let _ = txn.get_empty_block_mut(data_block_no);
+        let _ = txn.get_empty_block_mut(data_block_no)?;
 
         Self::link_child_block(txn, file_id.block_no, data_block_no, block_key).await?;
 
@@ -789,6 +815,25 @@ impl DirEntryBlock {
         Self::increment_blocks_in_use(txn, file_id.block_no, used_blocks).await?;
 
         Ok(data_block_no)
+    }
+
+    /// Unlinks and frees a single data block from `file_block_no`, accounting
+    /// for both the data block and any B+ tree nodes freed during rebalancing.
+    pub async fn remove_data_block<BD: AsyncBlockDevice>(
+        txn: &mut Txn<'_, BD>,
+        file_block_no: BlockNo,
+        data_block_no: BlockNo,
+        block_key: u64,
+    ) -> Result<()> {
+        let sb_block = txn.get_block(BlockNo(0)).await?;
+        let free_blocks_prev = sb_block.block().get_at_offset::<Superblock>(0).free_blocks;
+
+        Self::unlink_child_block(txn, file_block_no, data_block_no, block_key).await?;
+        Superblock::free_single_block(txn, data_block_no).await?;
+
+        let freed_blocks =
+            sb_block.block().get_at_offset::<Superblock>(0).free_blocks - free_blocks_prev;
+        Self::decrement_blocks_in_use(txn, file_block_no, freed_blocks).await
     }
 
     /// Converts a file from inline storage to B+ tree storage. The file's inline
@@ -856,8 +901,8 @@ impl DirEntryBlock {
         kind: moto_sdk::async_fs::EntryKind,
         filename: &str,
         permissions: moto_sdk::async_fs::RolePermissions,
-    ) {
-        let mut child_block = txn.get_empty_block_mut(entry_id.block_no);
+    ) -> Result<()> {
+        let mut child_block = txn.get_empty_block_mut(entry_id.block_no)?;
         let mut child_block_ref = child_block.block_mut();
         let child = Self::from_block_mut(&mut child_block_ref);
 
@@ -883,6 +928,7 @@ impl DirEntryBlock {
         child.metadata.modified = ts;
 
         child.btree_root.init_new_root();
+        Ok(())
     }
 
     pub async fn delete_entry<BD: AsyncBlockDevice>(
@@ -1171,7 +1217,12 @@ impl DirEntryBlock {
         let mut block_mut = entry_block.block_mut();
         let self_ = Self::from_block_mut(&mut block_mut);
         self_.metadata.modified = Timestamp::now();
-        self_.block_header.blocks_in_use -= val;
+        // Every block that leaves the entry was counted when it joined.
+        self_.block_header.blocks_in_use = self_
+            .block_header
+            .blocks_in_use
+            .checked_sub(val)
+            .ok_or(ErrorKind::InvalidData)?;
         Ok(())
     }
 }

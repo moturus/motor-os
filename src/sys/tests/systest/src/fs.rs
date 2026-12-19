@@ -1137,6 +1137,65 @@ fn resize_test() {
 
     drop(file);
     std::fs::remove_file(&path).unwrap();
+
+    // Exercise MotorFs 2-level B+-tree underflow, 1-key right-leaf emptying,
+    // single-child root collapse, and leading sparse-hole truncation on disk.
+    use std::io::{Read, Seek, SeekFrom, Write};
+    const BS: u64 = 4096;
+    let disk_path = crate::disk_temp_path("systest-fs-truncated-underflow");
+    let _ = std::fs::remove_file(&disk_path);
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&disk_path)
+            .unwrap();
+        let mut blk = [0_u8; BS as usize];
+        for b in 0..235_u64 {
+            blk.fill((b as u8).wrapping_mul(37).wrapping_add(3));
+            f.write_all(&blk).unwrap();
+        }
+        // Leave 114 keys in the left leaf and 1 key (114) in the right leaf,
+        // then shrink one block at a time across empty-leaf removal and root collapse.
+        f.set_len(115 * BS).unwrap();
+        for remaining in (107..=114_u64).rev() {
+            f.set_len(remaining * BS).unwrap();
+        }
+        f.seek(SeekFrom::Start(106 * BS)).unwrap();
+        f.read_exact(&mut blk).unwrap();
+        assert!(
+            blk.iter()
+                .all(|&x| x == (106_u8).wrapping_mul(37).wrapping_add(3))
+        );
+    }
+    std::fs::remove_file(&disk_path).unwrap();
+
+    {
+        let mut sparse = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&disk_path)
+            .unwrap();
+        sparse.seek(SeekFrom::Start(100 * BS)).unwrap();
+        let blk = [0xa7_u8; BS as usize];
+        for _ in 100..345_u64 {
+            sparse.write_all(&blk).unwrap();
+        }
+        sparse.set_len(50 * BS).unwrap();
+        sparse.seek(SeekFrom::Start(0)).unwrap();
+        let mut got = [0xff_u8; BS as usize];
+        sparse.read_exact(&mut got).unwrap();
+        assert!(got.iter().all(|&x| x == 0));
+        sparse.seek(SeekFrom::Start(0)).unwrap();
+        sparse.write_all(&[0x5a_u8; BS as usize]).unwrap();
+        assert_eq!(
+            sparse.set_len((1_u64 << 53) + 1).unwrap_err().kind(),
+            std::io::ErrorKind::FileTooLarge
+        );
+    }
+    std::fs::remove_file(&disk_path).unwrap();
     println!("    ---- FS: resize_test PASS");
 }
 

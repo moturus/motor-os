@@ -200,7 +200,7 @@ fn corrupt(image: &Path, kind: &str) -> io::Result<()> {
             let (offset, size) = root_region(image)?;
             let (field, value) = match kind {
                 "magic" => (0, 0),
-                "version" => (8, 2),
+                "version" => (8, 1),
                 _ => (16, size / 4096 + 1),
             };
             put(offset + field, &value.to_le_bytes())?;

@@ -5,6 +5,10 @@ image, mount it at `/user/data`, and boot the result in Cloud Hypervisor. The
 [imager command reference](imager.md) describes the commands used here, and
 [filesystem permissions](fs-permissions.md) describes the mount configuration.
 
+Use Motor FS version 2 for the root and every additional Motor FS mount.
+Version 1 disks are rejected. Create fresh images with the matching imager
+and keep any older disks separate.
+
 **0. Build the release images.** This also installs the `imager` that the
 steps below use, in `vm_images/release/tools/`:
 

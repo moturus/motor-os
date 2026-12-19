@@ -1,6 +1,6 @@
 [package]
 name = "moto-sdk"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["The Motor OS Project Developers", "crossbeam-channel Developers"]
 license = "MIT OR Apache-2.0"
 keywords = ["motor", "motor-os"]

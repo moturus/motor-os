@@ -18,15 +18,15 @@ use std::time::SystemTime;
 
 use crate::RESERVED_BLOCKS;
 
-type MotorFs = crate::MotorFs<AsyncFileBlockDevice>;
+pub(crate) type MotorFs = crate::MotorFs<AsyncFileBlockDevice>;
 static LOGGER: Once = Once::new();
-fn init_logger() {
+pub(crate) fn init_logger() {
     LOGGER.call_once(|| {
         env_logger::init();
     });
 }
 
-async fn create_fs(tag: &str, num_blocks: u64) -> Result<MotorFs> {
+pub(crate) async fn create_fs(tag: &str, num_blocks: u64) -> Result<MotorFs> {
     let path = std::env::temp_dir().join(tag);
     let path = Utf8PathBuf::from_path_buf(path).unwrap();
     std::fs::remove_file(path.clone()).ok();
@@ -36,7 +36,7 @@ async fn create_fs(tag: &str, num_blocks: u64) -> Result<MotorFs> {
     MotorFs::format(Box::new(bd)).await
 }
 
-async fn open_fs(tag: &str) -> Result<MotorFs> {
+pub(crate) async fn open_fs(tag: &str) -> Result<MotorFs> {
     let path = std::env::temp_dir().join(tag);
     let path = Utf8PathBuf::from_path_buf(path).unwrap();
 
@@ -188,7 +188,7 @@ fn recovery_policy_and_completion() {
     let rt = tokio::runtime::LocalRuntime::new().unwrap();
     rt.block_on(async {
         use crate::RecoveryPolicy::{Recover, RequireClean};
-        use std::io::Read;
+        use std::io::{Read, Seek, SeekFrom};
 
         let tag = "motor_fs_recovery_policy_test";
         let path = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(tag)).unwrap();
@@ -206,6 +206,30 @@ fn recovery_policy_and_completion() {
         .await?;
         fs.flush().await?;
         drop(fs);
+
+        // A valid main superblock cannot authorize replay of another format.
+        // Reject the journal before submitting any writes to the backing device.
+        let journal =
+            (1024 - crate::MAX_BLOCKS_IN_TXN_LOG as u64) * moto_sdk::async_fs::BLOCK_SIZE as u64;
+        let mut disk = std::fs::OpenOptions::new().write(true).open(&path)?;
+        disk.write_all(&old_main)?;
+        for version in [1_u64, 3] {
+            disk.seek(SeekFrom::Start(journal + 8))?;
+            disk.write_all(&version.to_le_bytes())?;
+            let state = Rc::new(DeviceState::default());
+            let device = FlushErrorBlockDevice {
+                inner: AsyncFileBlockDevice::open(&path).await?,
+                state: state.clone(),
+            };
+            let result =
+                crate::MotorFs::open_with_recovery_policy(Box::new(device), 256, Recover).await;
+            assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidData));
+            assert_eq!(state.writes.get(), 0);
+            assert_eq!(state.flushes.get(), 0);
+        }
+        disk.seek(SeekFrom::Start(journal + 8))?;
+        disk.write_all(&old_main[8..16])?;
+        drop(disk);
 
         // Restore the old main superblock and root while retaining the committed
         // journal. Each attempt starts at the same recovery boundary.
@@ -380,6 +404,118 @@ fn copy_file() {
 }
 
 #[test]
+fn empty_write_preserves_size_and_blocks() {
+    let rt = tokio::runtime::LocalRuntime::new().unwrap();
+    rt.block_on(async {
+        const TAG: &str = "motor_fs_empty_write";
+        const BS: u64 = crate::BLOCK_SIZE as u64;
+        let mut fs = create_fs(TAG, 256).await?;
+        let full = fs.empty_blocks().await?;
+        let root = crate::ROOT_DIR_ID;
+        let role = Role::System;
+        let perms = RolePermissions::new(
+            AccessPermissions::Rw,
+            AccessPermissions::R,
+            AccessPermissions::None,
+        );
+        let file = fs
+            .create_entry(role, root, EntryKind::File, "f", perms)
+            .await?;
+        let id = crate::EntryIdInternal::from(file);
+        let stale = entry_id_at(id.block_no(), id.generation + 1);
+        for (caller, target, error) in [
+            (Role::None, file, ErrorKind::PermissionDenied),
+            (role, root, ErrorKind::IsADirectory),
+            (role, stale, ErrorKind::InvalidData),
+        ] {
+            assert_eq!(
+                fs.write(caller, target, 0, &[]).await.unwrap_err().kind(),
+                error
+            );
+        }
+
+        for offset in [BS - 1, u64::MAX] {
+            assert_eq!(
+                fs.write(role, file, offset, &[1, 2])
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(fs.write(role, file, 3 * BS, &[]).await?, 0);
+        resize_verify(&mut fs, file, 0).await;
+        assert_eq!(fs.empty_blocks().await?, full - 1);
+        resize_write_blocks(&mut fs, file, 2).await;
+        let modified = fs.metadata(role, file).await?.modified.as_nanos();
+        for offset in [2 * BS, 3 * BS, u64::MAX] {
+            assert_eq!(fs.write(role, file, offset, &[]).await?, 0);
+            assert_eq!(fs.metadata(role, file).await?.modified.as_nanos(), modified);
+            assert_eq!(fs.empty_blocks().await?, full - 3);
+        }
+        resize_verify(&mut fs, file, 2 * BS).await;
+        fs.resize(role, file, BS).await?;
+        fs.flush().await?;
+        drop(fs);
+
+        let mut fs = open_fs(TAG).await?;
+        resize_verify(&mut fs, file, BS).await;
+        assert_eq!(fs.empty_blocks().await?, full - 2);
+        let entry = fs.block_cache().get_block(id.block_no()).await?;
+        assert_eq!(
+            crate::DirEntryBlock::from_block(&entry.block()).blocks_in_use(),
+            2
+        );
+        fs.delete_entry(role, file).await?;
+        assert_eq!(fs.empty_blocks().await?, full);
+        std::fs::remove_file(std::env::temp_dir().join(TAG))
+    })
+    .unwrap();
+}
+
+#[test]
+fn partial_block_regrowth() {
+    let rt = tokio::runtime::LocalRuntime::new().unwrap();
+    rt.block_on(async {
+        const TAG: &str = "motor_fs_partial_regrowth";
+        const BS: u64 = crate::BLOCK_SIZE as u64;
+        let mut fs = create_fs(TAG, 256).await?;
+        let role = Role::System;
+        let file = fs
+            .create_entry(
+                role,
+                crate::ROOT_DIR_ID,
+                EntryKind::File,
+                "f",
+                RolePermissions::all(AccessPermissions::Rwx),
+            )
+            .await?;
+        // Same block, adjacent blocks (both EOF alignments), and a larger cut.
+        for old_size in [2 * BS - 1, 2 * BS, 2 * BS + 1, 3 * BS, 4 * BS] {
+            resize_write_blocks(&mut fs, file, 4).await;
+            fs.resize(role, file, old_size).await?;
+            fs.resize(role, file, BS + 7).await?;
+            resize_verify(&mut fs, file, BS + 7).await;
+            fs.resize(role, file, 4 * BS).await?;
+            for key in 1..4 {
+                let mut buf = [0xff; crate::BLOCK_SIZE];
+                assert_eq!(fs.read(role, file, key * BS, &mut buf).await?, buf.len());
+                for (i, b) in buf.into_iter().enumerate() {
+                    let expected = if key == 1 && i < 7 {
+                        resize_pat(key, i)
+                    } else {
+                        0
+                    };
+                    assert_eq!(b, expected, "old_size={old_size}, key={key}, byte={i}");
+                }
+            }
+        }
+        std::fs::remove_file(std::env::temp_dir().join(TAG))
+    })
+    .unwrap();
+}
+
+#[test]
 fn resize_truncate() {
     init_logger();
     let rt = tokio::runtime::LocalRuntime::new().unwrap();
@@ -417,6 +553,34 @@ fn inline_truncate_spine() {
     let rt = tokio::runtime::LocalRuntime::new().unwrap();
 
     rt.block_on(inline_truncate_spine_test()).unwrap();
+}
+
+#[test]
+fn transaction_block_limit() {
+    let rt = tokio::runtime::LocalRuntime::new().unwrap();
+    rt.block_on(async {
+        const TAG: &str = "motor_fs_txn_limit";
+        let mut fs = create_fs(TAG, 1024).await?;
+        let mut txn = crate::Txn::new_mut(&mut fs);
+        for n in 2..2 + crate::MAX_BLOCKS_IN_TXN as u64 {
+            txn.get_block(crate::BlockNo::from_u64(n)).await?;
+        }
+        // A full transaction can still revisit its blocks. A miss must not
+        // touch a new block, even on the path that clears its contents.
+        let hit = crate::BlockNo::from_u64(2);
+        txn.get_block(hit).await?;
+        let root = crate::BlockNo::from_u64(1);
+        let original = txn.get_block_untracked(root).await?;
+        let bytes = original.block().as_bytes().to_vec();
+        assert!(txn.get_block(root).await.is_err());
+        assert!(txn.get_empty_block_mut(root).is_err());
+        assert_eq!(original.block().as_bytes(), &bytes[..]);
+        assert!(!original.is_dirty());
+        drop(txn);
+        drop(fs);
+        std::fs::remove_file(std::env::temp_dir().join(TAG))
+    })
+    .unwrap();
 }
 
 #[test]
@@ -2309,14 +2473,14 @@ async fn copy_file_test() -> Result<()> {
 }
 
 // Position-dependent byte pattern, used to validate resize truncation.
-fn resize_pat(block_idx: u64, off: usize) -> u8 {
+pub(crate) fn resize_pat(block_idx: u64, off: usize) -> u8 {
     block_idx
         .wrapping_mul(131)
         .wrapping_add((off as u64).wrapping_mul(7))
         .wrapping_add(off as u64) as u8
 }
 
-async fn resize_write_blocks(fs: &mut MotorFs, file: EntryId, count: u64) {
+pub(crate) async fn resize_write_blocks(fs: &mut MotorFs, file: EntryId, count: u64) {
     let mut buf = vec![0u8; 4096];
     for b in 0..count {
         for (i, byte) in buf.iter_mut().enumerate() {
@@ -2331,7 +2495,7 @@ async fn resize_write_blocks(fs: &mut MotorFs, file: EntryId, count: u64) {
 
 /// Reads the first `size` bytes of `file`, block by block, and checks them
 /// against [`resize_pat`].
-async fn resize_verify(fs: &mut MotorFs, file: EntryId, size: u64) {
+pub(crate) async fn resize_verify(fs: &mut MotorFs, file: EntryId, size: u64) {
     assert_eq!(size, fs.metadata(Role::System, file).await.unwrap().size);
     let mut buf = vec![0u8; 4096];
     let mut off = 0u64;
@@ -2791,88 +2955,87 @@ async fn resize_truncate_wide_leaf_test() -> Result<()> {
     Ok(())
 }
 
-/// A crash partway through a multi-block (case (c)) truncation must never leave
-/// reachable stale data above the recorded file size: re-growing the file later
-/// must read back zeroes over the truncated region, not pre-truncation bytes.
-///
-/// The truncation is interrupted after a controlled number of B+ tree levels via
-/// [`crate::txn::TRUNCATE_MAX_STEPS`], standing in for a power loss mid-operation.
-async fn resize_truncate_crash_regrow_test() -> Result<()> {
-    const NUM_BLOCKS: u64 = 1024 * 1024 * 8 / 4096; // 8 MB.
-    const BS: u64 = 4096;
-    const FS_TAG: &str = "motor_fs_resize_truncate_crash_regrow_test";
-    // > 226 blocks forces a multi-level tree, so truncation is case (c).
-    const N0: u64 = 600;
-    const NEW_BLOCKS: u64 = 200;
-    let root = crate::ROOT_DIR_ID;
+/// Interrupt after exactly `steps` committed levels, or let the resize finish.
+/// Verify both the per-file count and the filesystem total after reopening.
+pub(crate) async fn resize_and_reopen(
+    tag: &str,
+    mut fs: MotorFs,
+    file: EntryId,
+    target: u64,
+    steps: Option<usize>,
+    full: u64,
+    expected_used: u64,
+) -> Result<MotorFs> {
+    crate::txn::TRUNCATE_MAX_STEPS.with(|c| c.set(steps.unwrap_or(usize::MAX)));
+    let result = fs.resize(Role::System, file, target).await;
+    crate::txn::TRUNCATE_MAX_STEPS.with(|c| c.set(usize::MAX));
+    if steps.is_some() {
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    } else {
+        result?;
+    }
+    fs.flush().await?;
+    drop(fs);
 
-    // Simulate a crash after each possible number of completed truncation levels,
-    // including 0 (crash right at the start) and a value past the tree depth (the
-    // truncation runs to completion).
-    for cap in 0..4usize {
-        let mut fs = create_fs(FS_TAG, NUM_BLOCKS).await?;
+    let fs = open_fs(tag).await?;
+    assert_eq!(fs.empty_blocks().await?, full - expected_used);
+    let entry = fs
+        .block_cache()
+        .get_block(crate::EntryIdInternal::from(file).block_no())
+        .await?;
+    assert_eq!(
+        crate::DirEntryBlock::from_block(&entry.block()).blocks_in_use(),
+        expected_used
+    );
+    Ok(fs)
+}
+
+/// An unaligned target distinguishes the final leaf commit from the exact EOF.
+async fn resize_truncate_crash_regrow_test() -> Result<()> {
+    const BS: u64 = 4096;
+    const TAG: &str = "motor_fs_resize_truncate_crash_regrow_test";
+    const TARGET: u64 = 200 * BS - 19;
+    // 600 sequential writes produce leaves starting at 0, 114, 241 and 368.
+    for (steps, recovered, used) in [
+        (Some(0), 600 * BS, 605),
+        (Some(1), 241 * BS, 244),
+        (Some(2), 200 * BS, 203),
+        (None, TARGET, 203),
+    ] {
+        let mut fs = create_fs(TAG, 2048).await?;
+        let full = fs.empty_blocks().await?;
         let file = fs
             .create_entry(
                 Role::System,
-                root,
+                crate::ROOT_DIR_ID,
                 EntryKind::File,
                 "f",
                 RolePermissions::all(AccessPermissions::Rwx),
             )
-            .await
-            .unwrap();
-        resize_write_blocks(&mut fs, file, N0).await;
-        fs.flush().await.unwrap();
-
-        // Truncate, but stop after `cap` tree levels, as if the machine died
-        // before the remaining levels (and the final size fix-up) ran.
-        crate::txn::TRUNCATE_MAX_STEPS.with(|c| c.set(cap));
-        fs.resize(Role::System, file, NEW_BLOCKS * BS)
-            .await
-            .unwrap();
-        crate::txn::TRUNCATE_MAX_STEPS.with(|c| c.set(usize::MAX));
-        fs.flush().await.unwrap();
-        drop(fs);
-
-        // Reopen (replaying the txn log) and read the recovered size.
-        let mut fs = open_fs(FS_TAG).await?;
-        let recovered = fs.metadata(Role::System, file).await.unwrap().size;
-        assert!(
-            recovered >= NEW_BLOCKS * BS,
-            "cap {cap}: recovered size {recovered} below requested truncation"
-        );
-
-        // Grow the file back to its original length. Everything above the
-        // recovered EOF must read back as zeroes.
-        fs.resize(Role::System, file, N0 * BS).await.unwrap();
-
-        let mut buf = vec![0u8; 4096];
+            .await?;
+        resize_write_blocks(&mut fs, file, 600).await;
+        fs.flush().await?;
+        let mut fs = resize_and_reopen(TAG, fs, file, TARGET, steps, full, used).await?;
+        resize_verify(&mut fs, file, recovered).await;
+        fs.resize(Role::System, file, 600 * BS).await?;
+        let mut buf = [0xff; BS as usize];
         let mut off = recovered;
-        while off < N0 * BS {
-            let block_start = off & !(BS - 1);
-            let len = ((BS - (off - block_start)) as usize).min((N0 * BS - off) as usize);
+        while off < 600 * BS {
+            let len = (BS - off % BS) as usize;
             assert_eq!(
                 len,
-                fs.read(Role::System, file, off, &mut buf[..len])
-                    .await
-                    .unwrap()
+                fs.read(Role::System, file, off, &mut buf[..len]).await?
             );
-            for (i, &byte) in buf[..len].iter().enumerate() {
-                assert_eq!(
-                    byte,
-                    0,
-                    "cap {cap}: stale data above recovered EOF {recovered} at offset {}",
-                    off + i as u64
-                );
-            }
+            assert!(
+                buf[..len].iter().all(|&byte| byte == 0),
+                "stale bytes at {off}, steps {steps:?}"
+            );
             off += len as u64;
         }
-
-        drop(fs);
+        fs.delete_entry(Role::System, file).await?;
+        assert_eq!(fs.empty_blocks().await?, full);
     }
-
-    println!("resize_truncate_crash_regrow_test PASS");
-    Ok(())
+    std::fs::remove_file(std::env::temp_dir().join(TAG))
 }
 
 /// The block accounting during a multi-block truncation must walk the *smaller*
@@ -4828,13 +4991,24 @@ fn superblock_header_validation() {
         file.read_exact(&mut original)?;
         assert!(crate::has_superblock_magic(&original));
         assert!(!crate::has_superblock_magic(&original[..7]));
-        for (offset, value) in [(0, crate::MAGIC ^ 1), (8, 2), (16, 1023), (16, 1025)] {
+        assert_eq!(&original[8..16], &2_u64.to_le_bytes());
+        for (offset, value) in [
+            (0, crate::MAGIC ^ 1),
+            (8, 1),
+            (8, 3),
+            (16, 1023),
+            (16, 1025),
+        ] {
             let mut bad = original;
             bad[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&bad)?;
-            assert!(
-                matches!(open_fs(TAG).await, Err(error) if error.kind() == ErrorKind::InvalidData)
+            let error = open_fs(TAG).await.err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            // Another version is named; other damage is not taken for one.
+            assert_eq!(
+                error.to_string().contains(&format!("version {value} ")),
+                offset == 8
             );
         }
         file.seek(SeekFrom::Start(0))?;
@@ -4846,6 +5020,151 @@ fn superblock_header_validation() {
         drop(file);
         std::fs::remove_file(path)?;
         Ok::<(), std::io::Error>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn max_file_size_cap() {
+    init_logger();
+    let rt = tokio::runtime::LocalRuntime::new().unwrap();
+    rt.block_on(async {
+        const TAG: &str = "motor_fs_max_file_size";
+        let mut fs = create_fs(TAG, 256).await?;
+        let full = fs.empty_blocks().await?;
+        let role = Role::System;
+        let file = fs
+            .create_entry(
+                role,
+                crate::ROOT_DIR_ID,
+                EntryKind::File,
+                "f",
+                RolePermissions::all(AccessPermissions::Rwx),
+            )
+            .await?;
+
+        for bad_size in [crate::MAX_FILE_SIZE + 1, u64::MAX] {
+            assert_eq!(
+                fs.resize(role, file, bad_size).await.unwrap_err().kind(),
+                ErrorKind::FileTooLarge
+            );
+        }
+        assert_eq!(
+            fs.write(role, file, crate::MAX_FILE_SIZE, &[1])
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::FileTooLarge
+        );
+        assert_eq!(fs.metadata(role, file).await?.size, 0);
+        assert_eq!(fs.empty_blocks().await?, full - 1);
+
+        assert_eq!(
+            fs.read(role, file, u64::MAX, &mut [0; 1])
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(fs.read(role, file, u64::MAX, &mut []).await?, 0);
+
+        // Exact 8 PiB boundary: sparse resize, sparse read, and writing the final bytes.
+        fs.resize(role, file, crate::MAX_FILE_SIZE).await?;
+        assert_eq!(fs.metadata(role, file).await?.size, crate::MAX_FILE_SIZE);
+        let mut tail = [0xff_u8; 4];
+        assert_eq!(
+            fs.read(role, file, crate::MAX_FILE_SIZE - 4, &mut tail)
+                .await?,
+            4
+        );
+        assert_eq!(tail, [0; 4]);
+        assert_eq!(
+            fs.read(role, file, crate::MAX_FILE_SIZE, &mut tail).await?,
+            0
+        );
+        assert_eq!(
+            fs.write(role, file, crate::MAX_FILE_SIZE - 4, b"end!")
+                .await?,
+            4
+        );
+        assert_eq!(
+            fs.read(role, file, crate::MAX_FILE_SIZE - 4, &mut tail)
+                .await?,
+            4
+        );
+        assert_eq!(&tail, b"end!");
+        assert_eq!(
+            fs.write(role, file, crate::MAX_FILE_SIZE, &[0])
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::FileTooLarge
+        );
+
+        let src = fs
+            .create_entry(
+                role,
+                crate::ROOT_DIR_ID,
+                EntryKind::File,
+                "src",
+                RolePermissions::all(AccessPermissions::Rwx),
+            )
+            .await?;
+        fs.resize(role, src, 8192).await?;
+        assert_eq!(
+            fs.copy_file_range(role, src, u64::MAX - 3, file, 0, 4)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            fs.copy_file_range(role, src, 0, file, crate::MAX_FILE_SIZE, 4)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::FileTooLarge
+        );
+        assert_eq!(
+            fs.copy_file_range(role, src, 0, file, crate::MAX_FILE_SIZE - 4096, 8192)
+                .await?,
+            4096
+        );
+        fs.delete_entry(role, src).await?;
+
+        fs.resize(role, file, 0).await?;
+        assert_eq!(fs.empty_blocks().await?, full - 1);
+
+        // Corrupt on-disk metadata size above `MAX_FILE_SIZE` must fail cleanly.
+        {
+            let id = crate::EntryIdInternal::from(file);
+            let mut txn = crate::Txn::new_mut(&mut fs);
+            crate::DirEntryBlock::set_file_size_in_entry(
+                &mut txn,
+                id.block_no,
+                crate::MAX_FILE_SIZE + 1,
+            )
+            .await?;
+            txn.commit().await?;
+        }
+        assert_eq!(
+            fs.read(role, file, 0, &mut tail).await.unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            fs.write(role, file, 0, &[]).await.unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            fs.write(role, file, 0, b"x").await.unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            fs.resize(role, file, 0).await.unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+
+        std::fs::remove_file(std::env::temp_dir().join(TAG))
     })
     .unwrap();
 }

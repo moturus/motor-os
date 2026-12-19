@@ -19,7 +19,8 @@ use moto_sdk::iobuf::VirtioIoBuf as IoBuf;
 
 use crate::{
     DirEntryBlock, EntryIdInternal, INLINE_CAPACITY, INLINE_DATA_OFFSET, MAX_BLOCKS_IN_TXN_LOG,
-    RESERVED_BLOCKS, ROOT_DIR_ID_INTERNAL, Superblock, Txn, dir_entry, validate_filename,
+    MAX_FILE_SIZE, RESERVED_BLOCKS, ROOT_DIR_ID_INTERNAL, Superblock, Txn, dir_entry,
+    validate_filename,
 };
 
 pub const PARTITION_ID: u8 = 0x2e;
@@ -462,12 +463,12 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
         }
         let file_size = dir_entry!(entry_block).metadata().size;
         drop(entry_block);
-        if file_size <= INLINE_CAPACITY {
+        if file_size <= INLINE_CAPACITY || file_size > MAX_FILE_SIZE {
             return; // Inline files live in the entry block, already cached.
         }
 
         let last_key = (file_size - 1) / (BLOCK_SIZE as u64);
-        let window_end = (first_key + count - 1).min(last_key);
+        let window_end = first_key.saturating_add(count - 1).min(last_key);
         if window_end < first_key {
             return; // The window lies entirely past EOF.
         }
@@ -859,6 +860,18 @@ impl<BD: AsyncBlockDevice + 'static> FileSystem for MotorFs<BD> {
         }
 
         let file_size = dir_entry!(entry_block).metadata().size;
+        if file_size > MAX_FILE_SIZE {
+            return Err(ErrorKind::InvalidData.into());
+        }
+
+        let block_start = offset & !(BLOCK_SIZE as u64 - 1);
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end - block_start > BLOCK_SIZE as u64)
+        {
+            log::debug!("MotorFs::read() error: cross-block reads are not supported (yet?).");
+            return Err(ErrorKind::InvalidInput.into());
+        }
         if offset >= file_size {
             return Ok(0);
         }
@@ -870,12 +883,6 @@ impl<BD: AsyncBlockDevice + 'static> FileSystem for MotorFs<BD> {
             let start = INLINE_DATA_OFFSET + offset as usize;
             buf[..to_read].copy_from_slice(&entry_block.block().as_bytes()[start..start + to_read]);
             return Ok(to_read);
-        }
-
-        let block_start = offset & !(BLOCK_SIZE as u64 - 1);
-        if (offset + (buf.len() as u64)) > (block_start + (BLOCK_SIZE as u64)) {
-            log::debug!("MotorFs::read() error: cross-block reads are not supported (yet?).");
-            return Err(ErrorKind::InvalidInput.into());
         }
 
         let block_key = block_start / (BLOCK_SIZE as u64);
@@ -901,6 +908,9 @@ impl<BD: AsyncBlockDevice + 'static> FileSystem for MotorFs<BD> {
             return Ok(to_read);
         };
 
+        if !(2..self.block_cache.pinned_blocks_start()).contains(&data_block_no.as_u64()) {
+            return Err(ErrorKind::InvalidData.into());
+        }
         let data_block = self.block_cache.get_block(data_block_no.as_u64()).await?;
         let offset_within_block = (offset - block_start) as usize;
         buf[..to_read].copy_from_slice(
@@ -955,6 +965,10 @@ impl<BD: AsyncBlockDevice + 'static> FileSystem for MotorFs<BD> {
         size: u64,
     ) -> Result<u64> {
         self.check_err()?;
+        from_offset
+            .checked_add(size)
+            .ok_or(ErrorKind::InvalidInput)?;
+        to_offset.checked_add(size).ok_or(ErrorKind::InvalidInput)?;
 
         let mut buf = [0_u8; BLOCK_SIZE];
         let mut from_offset = from_offset;
@@ -969,24 +983,25 @@ impl<BD: AsyncBlockDevice + 'static> FileSystem for MotorFs<BD> {
             let dst_room = BLOCK_SIZE as u64 - (to_offset % BLOCK_SIZE as u64);
             let chunk = remaining.min(src_room).min(dst_room) as usize;
 
-            let read = self
-                .read(role, from, from_offset, &mut buf[..chunk])
-                .await?;
-            if read == 0 {
-                break; // Reached the end of the source file.
-            }
+            let read = match self.read(role, from, from_offset, &mut buf[..chunk]).await {
+                Ok(0) => break, // Reached the end of the source file.
+                Ok(read) => read,
+                Err(_) if copied != 0 => break,
+                Err(err) => return Err(err),
+            };
 
-            let mut written = 0;
-            while written < read {
-                written += self
-                    .write(role, to, to_offset + written as u64, &buf[written..read])
-                    .await?;
-            }
+            // `write` commits the whole single-block chunk or fails unchanged.
+            let written = match self.write(role, to, to_offset, &buf[..read]).await {
+                Ok(written) => written,
+                Err(_) if copied != 0 => break,
+                Err(err) => return Err(err),
+            };
+            debug_assert_eq!(written, read);
 
-            from_offset += read as u64;
-            to_offset += read as u64;
-            copied += read as u64;
-            remaining -= read as u64;
+            from_offset += written as u64;
+            to_offset += written as u64;
+            copied += written as u64;
+            remaining -= written as u64;
         }
 
         Ok(copied)

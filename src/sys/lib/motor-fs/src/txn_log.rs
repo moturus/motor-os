@@ -359,6 +359,9 @@ impl TxnLogger {
             return Err(ErrorKind::InvalidData.into());
         }
 
+        // Only a pending transaction has a journal superblock to validate.
+        // A freshly formatted filesystem can have an all-zero journal.
+        superblock_in_log.validate(block_cache.total_blocks())?;
         if recovery == crate::RecoveryPolicy::RequireClean {
             return Err(std::io::Error::new(
                 ErrorKind::InvalidData,

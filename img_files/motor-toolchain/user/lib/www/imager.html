@@ -402,6 +402,10 @@ a.card h3 { color: var(--accent); }
 OS disk images and data filesystems, adding guest directories and files, changing guest permissions,
 resizing the data partition, and replacing SSH or TLS credentials. It operates on image files while the VM is stopped.</p>
 
+<p>This imager uses <code>motor-fs 0.2.0</code>. It creates and opens only Motor FS
+version 2. Version 1 disks fail validation, including during journal recovery.
+Rebuild test images with this imager. Resizing an image cannot upgrade its filesystem.</p>
+
 <h2 id="invocation">Invocation</h2>
 
 <pre><code>imager &lt;REPO ROOT&gt; debug|release &lt;CONFIG YAML&gt;

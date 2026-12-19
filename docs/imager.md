@@ -5,6 +5,10 @@ filesystems, adding guest directories and files, changing guest permissions, res
 the data partition, and replacing SSH or TLS credentials. It operates on image files
 while the VM is stopped.
 
+This imager uses `motor-fs 0.2.0`. It creates and opens only Motor FS version 2.
+Version 1 disks fail validation, including during journal recovery. Rebuild
+test images with this imager. Resizing an image cannot upgrade its filesystem.
+
 ## Invocation
 
 ```text

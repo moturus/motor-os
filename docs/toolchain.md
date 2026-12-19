@@ -3,9 +3,10 @@
 Motor OS is built with a Motor OS toolchain that is built and released outside
 this repository, by
 [motor-os-toolchain](https://github.com/moturus/motor-os-toolchain), whose
-README describes how it is built, packaged, and changed. The current release,
-`x86_64-unknown-motor-1.100.1`, is based on Rust 1.100.1 and comes as two
-archives. This document describes how this repository uses them. The
+README describes how it is built, packaged, and changed. This checkout's toolchain,
+`x86_64-unknown-motor-1.100.1-2`, is based on Rust 1.100.1 and comes as two
+archives. Its imager uses Motor FS version 2. Build both archives from
+source if this version has yet to be published. The
 prebuilt-image quick start is in [quick-start.md](quick-start.md), the short
 build guide in [build.md](build.md), and the full build of the images in
 [build-motor-os.md](build-motor-os.md).
@@ -99,9 +100,9 @@ install it by hand:
 
 ```sh
 cd "$MOTORH"
-tar -xaf motor-toolchain-x86_64-unknown-motor-1.100.1-x86_64-linux.tar.zst &&
-  motor-toolchain-x86_64-unknown-motor-1.100.1-x86_64-linux/install.sh &&
-  rm -rf motor-toolchain-x86_64-unknown-motor-1.100.1-x86_64-linux
+tar -xaf motor-toolchain-x86_64-unknown-motor-1.100.1-2-x86_64-linux.tar.zst &&
+  motor-toolchain-x86_64-unknown-motor-1.100.1-2-x86_64-linux/install.sh &&
+  rm -rf motor-toolchain-x86_64-unknown-motor-1.100.1-2-x86_64-linux
 ```
 
 GNU tar needs the `zstd` program for `-a` with a `.zst` archive.
@@ -242,8 +243,8 @@ empty directory and run its installer:
 ```sh
 mkdir /user/toolchain
 cd /user/toolchain
-tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.100.1.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.100.1/install.sh
+tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.100.1-2.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.100.1-2/install.sh
 ```
 
 `install.sh` replaces the owned library trees, installs commands through
