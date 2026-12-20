@@ -109,12 +109,6 @@
 
 ## Filesystems and permissions
 
-- **Device errors in the block cache.** An immediate device-write error
-  panics the background writer in `moto-sdk/src/async_fs/block_cache.rs`.
-  A later flush can panic on the closed response channel. A completion
-  error can instead be logged while flush reports success. Decide how to
-  propagate the first error through flush and whether sys-io should
-  quarantine the affected mount once disk and cache may disagree.
 - **Filesystem error codes.** sys-io maps `DirectoryNotEmpty` to
   `FileTooLarge` and `IsADirectory` to `InvalidArgument`. The latter
   obscures why a file cannot replace a directory on rename. Add distinct

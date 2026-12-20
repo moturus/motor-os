@@ -114,7 +114,7 @@ kernel implementations. (The validation record for the forwarding work that
 accompanied these releases lives in git history before `c020a16a`, which
 removed `docs/plans/russhd-forwarding.md`.)
 
-### Unpublished SDK channel changes
+### Unpublished SDK changes
 
 The in-tree `moto-sdk 0.3.0` removes `get_page` from channel endpoints.
 Registry consumers stay on their published versions. The in-tree imager and
@@ -125,6 +125,12 @@ received from the peer. For one unpublished local page, use
 Failure or cancellation before publication releases the page, including a
 synchronous `NotReady`. Once published, the peer owns the page even if its
 wake fails. Allocate a fresh page before trying again. The wire format is unchanged.
+In `async_fs::block_cache`, `BlockCache::discard_dirty` replaces
+`CachedBlock::discard_dirty` so aborted cold overwrites are evicted from cache.
+`CachedBlock::clear` zeros a block without first copying its old contents.
+`BlockCache::check_write_error` reports the first device write or flush failure
+even if the caller cancelled the flush. Devices without flush support still
+wait for write completions.
 
 ### Not yet published: moto-sys
 

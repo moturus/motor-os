@@ -44,12 +44,73 @@ pub(crate) async fn open_fs(tag: &str) -> Result<MotorFs> {
     MotorFs::open(Box::new(bd)).await
 }
 
+async fn create_test_file(fs: &mut impl FileSystem, name: &str) -> Result<EntryId> {
+    fs.create_entry(
+        Role::System,
+        crate::ROOT_DIR_ID,
+        EntryKind::File,
+        name,
+        RolePermissions::all(AccessPermissions::Rwx),
+    )
+    .await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceOp {
+    Write(u64, usize),
+    Flush,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    Submit(u64),
+    Complete(u64),
+    Flush(usize),
+    FlushUnsupported,
+}
+
 #[derive(Default)]
 struct DeviceState {
-    fail_flush: Cell<bool>,
-    fail_write: Cell<bool>,
-    writes: Cell<usize>,
-    flushes: Cell<usize>,
+    failure: Cell<Option<Failure>>,
+    ops: std::cell::RefCell<Vec<DeviceOp>>,
+    completed: Cell<usize>,
+}
+
+impl DeviceState {
+    fn flushes(&self) -> usize {
+        self.ops
+            .borrow()
+            .iter()
+            .filter(|op| **op == DeviceOp::Flush)
+            .count()
+    }
+
+    fn writes(&self) -> usize {
+        self.ops.borrow().len() - self.flushes()
+    }
+}
+
+struct TestCompletion {
+    state: Rc<DeviceState>,
+    output: Option<(
+        Vec<moto_sdk::async_fs::block_cache::CheckpointedBlock>,
+        Result<()>,
+    )>,
+}
+
+impl Future for TestCompletion {
+    type Output = (
+        Vec<moto_sdk::async_fs::block_cache::CheckpointedBlock>,
+        Result<()>,
+    );
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.state.completed.set(self.state.completed.get() + 1);
+        std::task::Poll::Ready(self.output.take().unwrap())
+    }
 }
 
 struct FlushErrorBlockDevice {
@@ -59,7 +120,7 @@ struct FlushErrorBlockDevice {
 
 #[async_trait::async_trait(?Send)]
 impl AsyncBlockDevice for FlushErrorBlockDevice {
-    type Completion = <AsyncFileBlockDevice as AsyncBlockDevice>::Completion;
+    type Completion = TestCompletion;
 
     fn num_blocks(&self) -> u64 {
         self.inner.num_blocks()
@@ -78,38 +139,58 @@ impl AsyncBlockDevice for FlushErrorBlockDevice {
         block_no: u64,
         block: T,
     ) -> (T, Result<()>) {
-        self.state.writes.set(self.state.writes.get() + 1);
-        if self.state.fail_write.get() {
-            return (block, Err(ErrorKind::Other.into()));
+        self.state
+            .ops
+            .borrow_mut()
+            .push(DeviceOp::Write(block_no, 1));
+        if self.state.failure.get() == Some(Failure::Submit(block_no)) {
+            return (block, Err(std::io::Error::other("submission")));
+        }
+        if self.state.failure.get() == Some(Failure::Complete(block_no)) {
+            return (block, Err(std::io::Error::other("completion")));
         }
         self.inner.write_block(block_no, block).await
     }
 
     async fn write_blocks_with_completion(
         &self,
-        first_block_no: u64,
+        first: u64,
         blocks: Vec<moto_sdk::async_fs::block_cache::CheckpointedBlock>,
     ) -> Result<Self::Completion> {
-        self.state
-            .writes
-            .set(self.state.writes.get() + blocks.len());
-        if self.state.fail_write.get() {
-            return Err(ErrorKind::Other.into());
+        let state = self.state.clone();
+        state
+            .ops
+            .borrow_mut()
+            .push(DeviceOp::Write(first, blocks.len()));
+        if state.failure.get() == Some(Failure::Submit(first)) {
+            return Err(std::io::Error::other("submission"));
         }
-        self.inner
-            .write_blocks_with_completion(first_block_no, blocks)
-            .await
+        let (blocks, result) = if state.failure.get() == Some(Failure::Complete(first)) {
+            (blocks, Err(std::io::Error::other("completion")))
+        } else {
+            let completion = self
+                .inner
+                .write_blocks_with_completion(first, blocks)
+                .await?;
+            // Finish Tokio's buffered file writes before inspecting a partial image.
+            self.inner.flush().await?;
+            completion.await
+        };
+        Ok(TestCompletion {
+            state,
+            output: Some((blocks, result)),
+        })
     }
 
     async fn flush(&self) -> Result<()> {
-        self.state.flushes.set(self.state.flushes.get() + 1);
-        // Like a real flush error, a failed flush still waits for the file's
-        // buffered writes; otherwise they land after the test resets the image.
-        let result = self.inner.flush().await;
-        if self.state.fail_flush.get() {
-            Err(ErrorKind::Other.into())
-        } else {
-            result
+        self.state.ops.borrow_mut().push(DeviceOp::Flush);
+        self.inner.flush().await?;
+        match self.state.failure.get() {
+            Some(Failure::Flush(n)) if n == self.state.flushes() => {
+                Err(std::io::Error::other("flush"))
+            }
+            Some(Failure::FlushUnsupported) => Err(ErrorKind::Unsupported.into()),
+            _ => Ok(()),
         }
     }
 }
@@ -171,7 +252,31 @@ fn flush_error() {
     init_logger();
     let rt = tokio::runtime::LocalRuntime::new().unwrap();
 
-    rt.block_on(flush_error_test()).unwrap();
+    rt.block_on(flush_error_test("motor_fs_flush_error_test", false))
+        .unwrap();
+}
+
+#[test]
+fn cancelled_flush_error() {
+    let rt = tokio::runtime::LocalRuntime::new().unwrap();
+    rt.block_on(flush_error_test("motor_fs_cancelled_flush_error", true))
+        .unwrap();
+}
+
+#[test]
+fn unsupported_flush() {
+    let rt = tokio::runtime::LocalRuntime::new().unwrap();
+    rt.block_on(async {
+        let (mut fs, state, path) = flush_test_fs("motor_fs_unsupported_flush").await?;
+        state.failure.set(Some(Failure::FlushUnsupported));
+        fs.flush().await?;
+        create_test_file(&mut fs, "file").await?;
+        fs.flush().await?;
+        assert_eq!(state.flushes(), 1);
+        assert_eq!(checkpoint_id(&path)?, 1);
+        std::fs::remove_file(path)
+    })
+    .unwrap();
 }
 
 #[test]
@@ -180,6 +285,39 @@ fn flush_covers_timed_out_batch() {
     let rt = tokio::runtime::LocalRuntime::new().unwrap();
 
     rt.block_on(flush_covers_timed_out_batch_test()).unwrap();
+}
+
+pub(crate) async fn reject_replay(
+    main: crate::Superblock,
+    logged: crate::Superblock,
+    blocks: u64,
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let path =
+        Utf8PathBuf::from_path_buf(std::env::temp_dir().join("motor_fs_invalid_replay")).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let mut file = std::fs::File::create_new(&path)?;
+    let len = blocks * crate::BLOCK_SIZE as u64;
+    file.set_len(len)?;
+    file.write_all(bytemuck::bytes_of(&main))?;
+    file.seek(SeekFrom::Start(
+        len - (crate::MAX_BLOCKS_IN_TXN_LOG * crate::BLOCK_SIZE) as u64,
+    ))?;
+    file.write_all(bytemuck::bytes_of(&logged))?;
+    drop(file);
+    let state = Rc::new(DeviceState::default());
+    let device = FlushErrorBlockDevice {
+        inner: AsyncFileBlockDevice::open(&path).await?,
+        state: state.clone(),
+    };
+    let error = crate::MotorFs::open(Box::new(device))
+        .await
+        .err()
+        .expect("invalid replay accepted");
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(state.writes(), 0);
+    assert_eq!(state.flushes(), 0);
+    std::fs::remove_file(path)
 }
 
 #[test]
@@ -224,8 +362,8 @@ fn recovery_policy_and_completion() {
             let result =
                 crate::MotorFs::open_with_recovery_policy(Box::new(device), 256, Recover).await;
             assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidData));
-            assert_eq!(state.writes.get(), 0);
-            assert_eq!(state.flushes.get(), 0);
+            assert_eq!(state.writes(), 0);
+            assert_eq!(state.flushes(), 0);
         }
         disk.seek(SeekFrom::Start(journal + 8))?;
         disk.write_all(&old_main[8..16])?;
@@ -244,8 +382,11 @@ fn recovery_policy_and_completion() {
                 .open(&path)?
                 .write_all(&old_main)?;
             let state = Rc::new(DeviceState::default());
-            state.fail_write.set(fail_write);
-            state.fail_flush.set(fail_flush);
+            if fail_write {
+                state.failure.set(Some(Failure::Submit(1)));
+            } else if fail_flush {
+                state.failure.set(Some(Failure::Flush(1)));
+            }
             let device = FlushErrorBlockDevice {
                 inner: AsyncFileBlockDevice::open(&path).await?,
                 state: state.clone(),
@@ -256,19 +397,22 @@ fn recovery_policy_and_completion() {
                 let error = result.err().expect("dirty journal accepted");
                 assert_eq!(error.kind(), ErrorKind::InvalidData);
                 assert!(error.to_string().contains("recovery required"));
-                assert_eq!(state.writes.get(), 0);
-                assert_eq!(state.flushes.get(), 0);
+                assert_eq!(state.writes(), 0);
+                assert_eq!(state.flushes(), 0);
             } else if fail_write || fail_flush {
-                assert!(result.is_err(), "open completed before recovery failed");
-                assert!(state.writes.get() > 0);
+                assert_eq!(
+                    result.err().expect("recovery must fail").kind(),
+                    ErrorKind::Other
+                );
+                assert!(state.writes() > 0);
                 if fail_flush {
-                    assert!(state.flushes.get() > 0);
+                    assert!(state.flushes() > 0);
                 }
             } else {
                 let fs = result?;
                 assert!(fs.replayed_txn_log_on_open());
-                assert!(state.writes.get() > 0);
-                assert!(state.flushes.get() > 0);
+                assert!(state.writes() > 0);
+                assert!(state.flushes() > 0);
                 assert!(
                     fs.stat(Role::System, crate::ROOT_DIR_ID, "recovered")
                         .await?
@@ -292,8 +436,8 @@ fn recovery_policy_and_completion() {
                 .await?
                 .is_some()
         );
-        assert_eq!(state.writes.get(), 0);
-        assert_eq!(state.flushes.get(), 0);
+        assert_eq!(state.writes(), 0);
+        assert_eq!(state.flushes(), 0);
         Ok::<(), std::io::Error>(())
     })
     .unwrap();
@@ -584,6 +728,60 @@ fn transaction_block_limit() {
 }
 
 #[test]
+fn rollback_after_cache_eviction() {
+    const TAG: &str = "motor_fs_rollback_after_cache_eviction";
+    let rt = tokio::runtime::LocalRuntime::new().unwrap();
+    rt.block_on(async {
+        let path = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(TAG)).unwrap();
+        let mut fs = create_fs(TAG, 256).await?;
+        fs.flush().await?;
+        drop(fs);
+        let dev = AsyncFileBlockDevice::open(&path).await?;
+        let mut fs = MotorFs::open_with_cache_size(Box::new(dev), 1).await?;
+        let cache = fs.block_cache();
+        let root = &std::fs::read(&path)?[crate::BLOCK_SIZE..2 * crate::BLOCK_SIZE];
+
+        // A cold overwrite has no original bytes in memory. Evict it while
+        // dirty and keep a handle alive past rollback and the next read.
+        let cold = cache.get_empty_block(1);
+        cache.get_block(2).await?;
+        cache.discard_dirty(cold.clone());
+        let original = cache.get_block(1).await?;
+        assert!(original.block().as_bytes() == root);
+        cache.get_block(2).await?;
+        drop(cold);
+
+        // The old handle must not erase the new, evicted identity. A warm
+        // overwrite can restore that same block without another device read.
+        let warm = cache.get_empty_block(1);
+        let warm_id = warm.unique_id();
+        let cleared = warm.block().as_bytes().iter().all(|&b| b == 0);
+        cache.discard_dirty(warm);
+        assert_eq!(warm_id, original.unique_id());
+        assert!(cleared);
+        assert!(original.block().as_bytes() == root);
+
+        // A tracked overwrite must clear both a clean hit and a subsequent
+        // dirty hit, keeping the same original for transaction rollback.
+        let mut txn = crate::Txn::new_mut(&mut fs);
+        let id = crate::BlockNo::from_u64(1);
+        let tracked = txn.get_block(id).await?;
+        for _ in 0..2 {
+            let mut block = txn.get_empty_block_mut(id)?;
+            assert_eq!(block.unique_id(), tracked.unique_id());
+            assert!(block.block().as_bytes().iter().all(|&b| b == 0));
+            block.block_mut().as_bytes_mut()[0] = 7;
+        }
+        drop(txn);
+        assert!(tracked.block().as_bytes() == root);
+        #[cfg(debug_assertions)]
+        fs.block_cache().debug_check_clean();
+        std::fs::remove_file(path)
+    })
+    .unwrap();
+}
+
+#[test]
 fn resize_truncate_crash_regrow() {
     init_logger();
     let rt = tokio::runtime::LocalRuntime::new().unwrap();
@@ -642,9 +840,15 @@ fn txn_log_replay() {
     rt.block_on(txn_log_replay_test()).unwrap();
 }
 
-async fn flush_error_test() -> Result<()> {
+async fn flush_test_fs(
+    tag: &str,
+) -> Result<(
+    crate::MotorFs<FlushErrorBlockDevice>,
+    Rc<DeviceState>,
+    Utf8PathBuf,
+)> {
     const NUM_BLOCKS: u64 = 256;
-    let path = std::env::temp_dir().join("motor_fs_flush_error_test");
+    let path = std::env::temp_dir().join(tag);
     let path = Utf8PathBuf::from_path_buf(path).unwrap();
     std::fs::remove_file(path.clone()).ok();
 
@@ -654,19 +858,27 @@ async fn flush_error_test() -> Result<()> {
         inner,
         state: state.clone(),
     };
-    let mut fs = crate::MotorFs::format(Box::new(block_device)).await?;
-    fs.create_entry(
-        Role::System,
-        crate::ROOT_DIR_ID,
-        EntryKind::Directory,
-        "pending",
-        RolePermissions::all(AccessPermissions::Rwx),
-    )
-    .await?;
+    let fs = crate::MotorFs::format(Box::new(block_device)).await?;
+    Ok((fs, state, path))
+}
 
-    state.fail_flush.set(true);
-    assert_eq!(ErrorKind::Other, fs.flush().await.unwrap_err().kind());
-    Ok(())
+async fn flush_error_test(tag: &str, cancel: bool) -> Result<()> {
+    let (mut fs, state, path) = flush_test_fs(tag).await?;
+    let file = create_test_file(&mut fs, "pending").await?;
+    state.failure.set(Some(Failure::Flush(1)));
+    if cancel {
+        cancel_pending(fs.flush());
+    }
+    // Only the first device flush fails. Its error must survive even when
+    // the original requester abandoned the response before completion.
+    let err = fs.flush().await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Other);
+    assert_eq!(err.to_string(), "flush");
+    let err = fs.write(Role::System, file, 0, b"x").await.unwrap_err();
+    assert_eq!(err.to_string(), "flush");
+    assert_eq!(fs.flush().await.unwrap_err().to_string(), "flush");
+    assert_eq!(state.flushes(), 1);
+    std::fs::remove_file(path)
 }
 
 // A txn logged before a successful flush() must survive a crash right after
@@ -5165,6 +5377,443 @@ fn max_file_size_cap() {
         );
 
         std::fs::remove_file(std::env::temp_dir().join(TAG))
+    })
+    .unwrap();
+}
+
+// Create two main-area runs, 1..=2 and 4..=6, separated by an unchanged file.
+async fn journal_image(tag: &str) -> Result<(Utf8PathBuf, EntryId, EntryId, u64)> {
+    use crate::{BLOCK_SIZE as BS, ROOT_DIR_ID};
+    let path = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(tag)).unwrap();
+    let mut fs = create_fs(tag, 256).await?;
+    let perms = RolePermissions::all(AccessPermissions::Rwx);
+    let a = fs
+        .create_entry(Role::System, ROOT_DIR_ID, EntryKind::File, "a", perms)
+        .await?;
+    fs.create_entry(Role::System, ROOT_DIR_ID, EntryKind::File, "spacer", perms)
+        .await?;
+    fs.flush().await?;
+    let old = std::fs::read(&path)?;
+    assert_eq!(fs.write(Role::System, a, 0, b"alpha").await?, 5);
+    let b = fs
+        .create_entry(Role::System, ROOT_DIR_ID, EntryKind::File, "b", perms)
+        .await?;
+    assert_eq!(fs.write(Role::System, b, 0, &[0x7b; BS]).await?, BS);
+    assert_eq!(fs.write(Role::System, b, BS as u64, &[0x3c; BS]).await?, BS);
+    fs.flush().await?;
+    let free = fs.empty_blocks().await?;
+    drop(fs);
+
+    let mut image = std::fs::read(&path)?;
+    let start = image.len() - crate::MAX_BLOCKS_IN_TXN_LOG * BS;
+    let sb = bytemuck::pod_read_unaligned::<crate::Superblock>(
+        &image[start..start + size_of::<crate::Superblock>()],
+    );
+    assert_eq!(sb.txn_log_data.num_blocks, 6);
+    assert_eq!(sb.txn_log_data.txn_blocks[..6], [0, 1, 2, 4, 5, 6]);
+
+    // Restore the old main superblock and make successful recovery observable.
+    image[..BS].copy_from_slice(&old[..BS]);
+    for &block in &sb.txn_log_data.txn_blocks[1..6] {
+        let off = block as usize * BS;
+        image[off..off + BS].fill(0xa5);
+    }
+    std::fs::write(&path, image)?;
+    Ok((path, a, b, free))
+}
+
+#[test]
+fn transaction_id_exhaustion() {
+    use crate::{BLOCK_SIZE as BS, BlockNo, Superblock, Txn};
+    const TAG: &str = "motor_fs_transaction_id_exhaustion";
+    let rt = tokio::runtime::LocalRuntime::new().unwrap();
+    rt.block_on(async {
+        let (path, a, b, free) = journal_image(TAG).await?;
+        let mut image = std::fs::read(&path)?;
+        let start = image.len() - crate::MAX_BLOCKS_IN_TXN_LOG * BS;
+        for (offset, id) in [(0, u64::MAX - 3), (start, u64::MAX - 2)] {
+            let header = &mut image[offset..offset + size_of::<Superblock>()];
+            let mut sb = bytemuck::pod_read_unaligned::<Superblock>(header);
+            sb.txn_log_data.txn_id = id;
+            header.copy_from_slice(bytemuck::bytes_of(&sb));
+        }
+        std::fs::write(&path, image)?;
+        let mut fs = open_fs(TAG).await?;
+        assert!(fs.replayed_txn_log_on_open());
+        fs.block_cache()
+            .get_block(crate::EntryIdInternal::from(b).block_no())
+            .await?;
+
+        // Fill the last batch without yielding to the timer. Replacing an
+        // existing slot still fits, but truncating b would need a new batch.
+        for range in [8..40, 40..70, 8..9] {
+            let mut txn = Txn::new_mut(&mut fs);
+            for n in range {
+                txn.get_empty_block_mut(BlockNo::from_u64(n))?;
+            }
+            txn.commit().await?;
+        }
+        assert!(!fs.block_cache().is_cached(6));
+        let err = fs.resize(Role::System, b, 0).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(fs.empty_blocks().await?, free);
+        let mut buf = [0; BS];
+        assert_eq!(fs.read(Role::System, b, BS as u64, &mut buf).await?, BS);
+        assert!(buf.iter().all(|&byte| byte == 0x3c));
+        fs.flush().await?;
+        assert_eq!(
+            fs.write(Role::System, a, 0, b"nope")
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(fs.read(Role::System, a, 0, &mut buf).await?, 5);
+        assert_eq!(&buf[..5], b"alpha");
+        drop(fs);
+
+        let mut fs = open_fs(TAG).await?;
+        let err = fs.resize(Role::System, b, 0).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        let err = fs.write(Role::System, a, 0, b"nope").await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(fs.empty_blocks().await?, free);
+        assert_eq!(fs.read(Role::System, a, 0, &mut buf).await?, 5);
+        assert_eq!(&buf[..5], b"alpha");
+        assert_eq!(fs.read(Role::System, b, BS as u64, &mut buf).await?, BS);
+        assert!(buf.iter().all(|&byte| byte == 0x3c));
+        std::fs::remove_file(path)
+    })
+    .unwrap();
+}
+
+#[test]
+fn failed_journal_write_stops_checkpoint() {
+    const TAG: &str = "motor_fs_failed_journal_write";
+    const FIRST_SLOT: u64 = 256 - crate::MAX_BLOCKS_IN_TXN_LOG as u64 + 1;
+    let rt = tokio::runtime::LocalRuntime::new().unwrap();
+    rt.block_on(async {
+        let path = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(TAG)).unwrap();
+        let mut fs = create_fs(TAG, 256).await?;
+        fs.flush().await?;
+        drop(fs);
+        let before = std::fs::read(&path)?;
+        for (failure, message) in [
+            (Failure::Submit(FIRST_SLOT), "submission"),
+            (Failure::Complete(FIRST_SLOT), "completion"),
+        ] {
+            let state = Rc::new(DeviceState::default());
+            state.failure.set(Some(failure));
+            let dev = FlushErrorBlockDevice {
+                inner: AsyncFileBlockDevice::open(&path).await?,
+                state: state.clone(),
+            };
+            let mut fs = crate::MotorFs::open(Box::new(dev)).await?;
+            let file = fs
+                .create_entry(
+                    Role::System,
+                    crate::ROOT_DIR_ID,
+                    EntryKind::File,
+                    "pending",
+                    RolePermissions::all(AccessPermissions::Rwx),
+                )
+                .await?;
+            let flush_err = fs.flush().await.unwrap_err();
+            assert_eq!(flush_err.kind(), ErrorKind::Other);
+            assert_eq!(flush_err.to_string(), message);
+            // Readahead and subsequent operations must not strip the latched error.
+            fs.prefetch(file, 0, 1).await;
+            let write_err = fs.write(Role::System, file, 0, b"x").await.unwrap_err();
+            assert_eq!(write_err.kind(), ErrorKind::Other);
+            assert_eq!(write_err.to_string(), message);
+            let second_flush = fs.flush().await.unwrap_err();
+            assert_eq!(second_flush.kind(), ErrorKind::Other);
+            assert_eq!(second_flush.to_string(), message);
+            assert_eq!(*state.ops.borrow(), [DeviceOp::Write(FIRST_SLOT, 2)]);
+            assert!(std::fs::read(&path)? == before);
+        }
+        std::fs::remove_file(path)
+    })
+    .unwrap();
+}
+
+#[test]
+fn replay_io_errors() {
+    use crate::BLOCK_SIZE as BS;
+    use DeviceOp::{Flush, Write};
+    let rt = tokio::runtime::LocalRuntime::new().unwrap();
+    rt.block_on(async {
+        let (path, _, _, _) = journal_image("motor_fs_replay_io_errors").await?;
+        let before = std::fs::read(&path)?;
+        let start = before.len() - crate::MAX_BLOCKS_IN_TXN_LOG * BS;
+        let ops = [Write(1, 2), Write(4, 3), Flush, Write(0, 1), Flush];
+        for (failure, message, issued, completed) in [
+            (Failure::Submit(1), "submission", 1, 0),
+            (Failure::Submit(4), "submission", 2, 1),
+            (Failure::Complete(1), "completion", 2, 2),
+            (Failure::Complete(4), "completion", 2, 2),
+            (Failure::Flush(1), "flush", 3, 2),
+            (Failure::Submit(0), "submission", 4, 2),
+            (Failure::Complete(0), "completion", 4, 3),
+            (Failure::Flush(2), "flush", 5, 3),
+        ] {
+            std::fs::write(&path, &before)?;
+            let state = Rc::new(DeviceState::default());
+            state.failure.set(Some(failure));
+            let dev = FlushErrorBlockDevice {
+                inner: AsyncFileBlockDevice::open(&path).await?,
+                state: state.clone(),
+            };
+            let error = crate::MotorFs::open(Box::new(dev))
+                .await
+                .err()
+                .expect("replay must fail");
+            assert_eq!(error.kind(), ErrorKind::Other, "{failure:?}");
+            assert_eq!(error.to_string(), message, "{failure:?}");
+            assert_eq!(*state.ops.borrow(), ops[..issued], "{failure:?}");
+            assert_eq!(state.completed.get(), completed, "{failure:?}");
+            let after = std::fs::read(&path)?;
+            assert!(
+                after[start..] == before[start..],
+                "{failure:?} changed the journal"
+            );
+            if failure != Failure::Flush(2) {
+                assert!(
+                    after[..BS] == before[..BS],
+                    "{failure:?} advanced block zero"
+                );
+                let dev = AsyncFileBlockDevice::open(&path).await?;
+                let clean = MotorFs::open_with_recovery_policy(
+                    Box::new(dev),
+                    1,
+                    crate::RecoveryPolicy::RequireClean,
+                )
+                .await;
+                assert_eq!(clean.err().unwrap().kind(), ErrorKind::InvalidData);
+            }
+        }
+        std::fs::remove_file(path)
+    })
+    .unwrap();
+}
+
+#[test]
+fn journal_replay_idempotency() {
+    use crate::{BLOCK_SIZE as BS, RecoveryPolicy::RequireClean, Superblock};
+    use DeviceOp::{Flush, Write};
+    let rt = tokio::runtime::LocalRuntime::new().unwrap();
+    rt.block_on(async {
+        let (path, a, b, free) = journal_image("motor_fs_replay_idempotency").await?;
+        let mut before = std::fs::read(&path)?;
+        let start = before.len() - crate::MAX_BLOCKS_IN_TXN_LOG * BS;
+        // Older writers could put slots in any order. Swap both targets and
+        // their payloads, leaving 1 and 6 in each other's former slots.
+        let header = &mut before[start..start + size_of::<Superblock>()];
+        let mut sb = bytemuck::pod_read_unaligned::<Superblock>(header);
+        sb.txn_log_data.txn_blocks.swap(1, 5);
+        header.copy_from_slice(bytemuck::bytes_of(&sb));
+        let (left, right) = before[start..].split_at_mut(5 * BS);
+        left[BS..2 * BS].swap_with_slice(&mut right[..BS]);
+        std::fs::write(&path, &before)?;
+
+        let state = Rc::new(DeviceState::default());
+        state.failure.set(Some(Failure::Complete(4)));
+        let dev = FlushErrorBlockDevice {
+            inner: AsyncFileBlockDevice::open(&path).await?,
+            state: state.clone(),
+        };
+        let err = crate::MotorFs::open(Box::new(dev)).await.err().unwrap();
+        assert_eq!(err.to_string(), "completion");
+        let partial = std::fs::read(&path)?;
+        assert!(partial[..BS] == before[..BS]);
+        assert!(partial[BS..2 * BS] == before[start + 5 * BS..start + 6 * BS]);
+        assert!(partial[2 * BS..3 * BS] == before[start + 2 * BS..start + 3 * BS]);
+        assert!(partial[3 * BS..] == before[3 * BS..]);
+
+        let state = Rc::new(DeviceState::default());
+        let dev = FlushErrorBlockDevice {
+            inner: AsyncFileBlockDevice::open(&path).await?,
+            state: state.clone(),
+        };
+        let mut fs = crate::MotorFs::open_with_cache_size(Box::new(dev), 1).await?;
+        assert!(fs.replayed_txn_log_on_open());
+        assert_eq!(
+            *state.ops.borrow(),
+            [Write(1, 2), Write(4, 3), Flush, Write(0, 1), Flush]
+        );
+        let recovered = std::fs::read(&path)?;
+        assert!(recovered[start..] == before[start..]);
+        for (idx, &target) in sb.txn_log_data.txn_blocks[..6].iter().enumerate() {
+            let dest = target as usize * BS;
+            let src = start + idx * BS;
+            assert!(
+                recovered[dest..dest + BS] == before[src..src + BS],
+                "target {target}"
+            );
+        }
+        assert_eq!(fs.empty_blocks().await?, free);
+        assert_eq!(fs.write(Role::System, a, 5, b"-ok").await?, 3);
+        fs.flush().await?;
+        drop(fs);
+
+        let state = Rc::new(DeviceState::default());
+        let dev = FlushErrorBlockDevice {
+            inner: AsyncFileBlockDevice::open(&path).await?,
+            state: state.clone(),
+        };
+        let fs = crate::MotorFs::open_with_recovery_policy(Box::new(dev), 1, RequireClean).await?;
+        assert!(!fs.replayed_txn_log_on_open());
+        let mut buf = [0; BS];
+        assert_eq!(fs.read(Role::System, a, 0, &mut buf).await?, 8);
+        assert_eq!(&buf[..8], b"alpha-ok");
+        for (offset, byte) in [(0, 0x7b), (BS as u64, 0x3c)] {
+            assert_eq!(fs.read(Role::System, b, offset, &mut buf).await?, BS);
+            assert!(buf.iter().all(|&x| x == byte));
+        }
+        assert!(state.ops.borrow().is_empty());
+        std::fs::remove_file(path)
+    })
+    .unwrap();
+}
+
+fn cancel_pending(future: impl Future) {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::pin::pin!(future).poll(&mut cx).is_pending());
+}
+
+fn checkpoint_id(path: &camino::Utf8Path) -> Result<u64> {
+    use bytemuck::Zeroable;
+    use std::io::Read;
+    let mut sb = crate::Superblock::zeroed();
+    std::fs::File::open(path)?.read_exact(bytemuck::bytes_of_mut(&mut sb))?;
+    Ok(sb.txn_log_data.txn_id)
+}
+
+#[test]
+fn cancelled_flush_preserves_checkpoint_order() {
+    use crate::{BLOCK_SIZE as BS, RecoveryPolicy::RequireClean};
+    const TAG: &str = "motor_fs_cancelled_flush";
+    let rt = tokio::runtime::LocalRuntime::new().unwrap();
+    rt.block_on(async {
+        let path = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(TAG)).unwrap();
+        let mut fs = create_fs(TAG, 256).await?;
+        let file = create_test_file(&mut fs, "file").await?;
+        fs.flush().await?;
+        let initial_id = checkpoint_id(&path)?;
+
+        // Fill the batch with the superblock, the file entry and its data.
+        // Queue a flush, then rotate before the committer can run.
+        let end = (crate::MAX_BLOCKS_IN_TXN_LOG - 3) * BS;
+        for offset in (0..end).step_by(BS) {
+            assert_eq!(
+                fs.write(Role::System, file, offset as u64, &[1; BS])
+                    .await?,
+                BS
+            );
+        }
+        cancel_pending(fs.flush());
+        assert_eq!(
+            fs.write(Role::System, file, end as u64, &[2; BS]).await?,
+            BS
+        );
+        let free = fs.empty_blocks().await?;
+        fs.flush().await?;
+        drop(fs);
+
+        let dev = AsyncFileBlockDevice::open(&path).await?;
+        let fs = MotorFs::open_with_recovery_policy(Box::new(dev), 1, RequireClean).await?;
+        let mut buf = [0; BS];
+        assert_eq!(fs.read(Role::System, file, end as u64, &mut buf).await?, BS);
+        assert!(buf.iter().all(|&b| b == 2));
+        assert_eq!(fs.empty_blocks().await?, free);
+        assert_eq!(checkpoint_id(&path)?, initial_id + 2);
+        std::fs::remove_file(path)
+    })
+    .unwrap();
+}
+
+#[test]
+fn timeout_during_cancelled_rotation() {
+    use crate::{BlockNo, Txn};
+    const TAG: &str = "motor_fs_timeout_during_cancelled_rotation";
+    tokio::runtime::LocalRuntime::new()
+        .unwrap()
+        .block_on(async {
+            let path = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(TAG)).unwrap();
+            let mut fs = create_fs(TAG, 256).await?;
+            // Fill the first batch, then queue its timeout and a device barrier.
+            for range in [2..34, 34..64] {
+                let mut txn = Txn::new_mut(&mut fs);
+                for n in range {
+                    txn.get_empty_block_mut(BlockNo::from_u64(n))?;
+                }
+                txn.commit().await?;
+            }
+            let barrier = fs.queue_timeout();
+            {
+                let mut txn = Txn::new_mut(&mut fs);
+                txn.get_empty_block_mut(BlockNo::from_u64(64))?;
+                let mut rotation = std::pin::pin!(txn.commit());
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(rotation.as_mut().poll(&mut cx).is_pending());
+                // Let the committer handle the timeout before dropping the send.
+                barrier.await.unwrap()?;
+            }
+            assert_eq!(checkpoint_id(&path)?, 1);
+            assert!(!fs.block_cache().is_cached(64));
+            std::fs::remove_file(path)
+        })
+        .unwrap();
+}
+
+#[test]
+fn cancelled_batch_rotation_preserves_batch() {
+    use crate::{BLOCK_SIZE as BS, BlockNo, RecoveryPolicy::RequireClean, Txn};
+    const TAG: &str = "motor_fs_cancelled_batch_rotation";
+    let rt = tokio::runtime::LocalRuntime::new().unwrap();
+    rt.block_on(async {
+        let path = Utf8PathBuf::from_path_buf(std::env::temp_dir().join(TAG)).unwrap();
+        let mut fs = create_fs(TAG, 256).await?;
+        let a = create_test_file(&mut fs, "a").await?;
+        let b = create_test_file(&mut fs, "b").await?;
+        assert_eq!(fs.write(Role::System, b, 0, b"before").await?, 6);
+        fs.flush().await?;
+        let initial_id = checkpoint_id(&path)?;
+
+        // Fill the two-slot committer queue synchronously and stage "alpha"
+        // in the third batch (63/64 slots used).
+        for range in [10..42, 42..73, 73..105] {
+            let mut txn = Txn::new_mut(&mut fs);
+            for n in range {
+                txn.get_empty_block_mut(BlockNo::from_u64(n))?;
+            }
+            txn.commit().await?;
+        }
+        assert_eq!(fs.write(Role::System, a, 0, b"alpha").await?, 5);
+        {
+            let mut txn = Txn::new_mut(&mut fs);
+            for n in 105..134 {
+                txn.get_empty_block_mut(BlockNo::from_u64(n))?;
+            }
+            txn.commit().await?;
+        }
+        cancel_pending(fs.write(Role::System, b, 0, b"after!"));
+
+        // Check the rollback in memory and never restage the entry holding "alpha".
+        let mut buf = [0; BS];
+        assert_eq!(fs.read(Role::System, b, 0, &mut buf).await?, 6);
+        assert_eq!(&buf[..6], b"before");
+        fs.flush().await?;
+        drop(fs);
+
+        let dev = AsyncFileBlockDevice::open(&path).await?;
+        let fs = crate::MotorFs::open_with_recovery_policy(Box::new(dev), 64, RequireClean).await?;
+        assert_eq!(fs.read(Role::System, a, 0, &mut buf).await?, 5);
+        assert_eq!(&buf[..5], b"alpha");
+        assert_eq!(fs.read(Role::System, b, 0, &mut buf).await?, 6);
+        assert_eq!(&buf[..6], b"before");
+        assert_eq!(checkpoint_id(&path)?, initial_id + 3);
+        std::fs::remove_file(path)
     })
     .unwrap();
 }

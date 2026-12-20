@@ -152,6 +152,27 @@ pub(crate) struct TxnLogData {
 
 unsafe impl bytemuck::Zeroable for TxnLogData {}
 
+impl TxnLogData {
+    fn validate(&self, txn_log_start: u64) -> Result<usize> {
+        if !(1..MAX_BLOCKS_IN_TXN_LOG as u64).contains(&self.num_blocks) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let num_blocks = self.num_blocks as usize;
+        if self.txn_blocks[0] != 0 {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        for idx in 1..num_blocks {
+            let block_no = self.txn_blocks[idx];
+            if !(1..txn_log_start).contains(&block_no)
+                || self.txn_blocks[1..idx].contains(&block_no)
+            {
+                return Err(ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(num_blocks)
+    }
+}
+
 /// Superblock (block #0).
 #[derive(Pod, Clone, Copy)]
 #[repr(C)]
@@ -183,10 +204,41 @@ impl Superblock {
                 ),
             ));
         }
-        if self.magic != MAGIC || self.num_blocks != extent_blocks {
+        if self.magic != MAGIC
+            || self.num_blocks != extent_blocks
+            || extent_blocks <= RESERVED_BLOCKS as u64
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let txn_log_start = extent_blocks - MAX_BLOCKS_IN_TXN_LOG as u64;
+        if !(2..=txn_log_start).contains(&self.empty_area_start)
+            || self.free_blocks > txn_log_start - 2
+            || self.generation == 0
+            || self.txn_log_data.txn_id == u64::MAX
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        // The free count includes the unused tail and every freelist block.
+        if self.accounting_error().is_some()
+            || (!self.freelist_head.is_null()
+                && (!(2..self.empty_area_start).contains(&self.freelist_head.as_u64())
+                    || self.free_blocks <= txn_log_start - self.empty_area_start))
+        {
             return Err(ErrorKind::InvalidData.into());
         }
         Ok(())
+    }
+
+    /// Only a pending journal has a header to validate. A fresh one can be all zero.
+    pub(crate) fn validate_replay(&self, main: &Self) -> Result<usize> {
+        self.validate(main.num_blocks)?;
+        if main.txn_log_data.txn_id.checked_add(1) != Some(self.txn_log_data.txn_id)
+            || self.generation < main.generation
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        self.txn_log_data
+            .validate(self.num_blocks - MAX_BLOCKS_IN_TXN_LOG as u64)
     }
 
     /// Returns the superblock and the root dir.
@@ -282,12 +334,16 @@ impl Superblock {
     pub async fn allocate_entry<BD: AsyncBlockDevice>(
         txn: &mut Txn<'_, BD>,
     ) -> Result<EntryIdInternal> {
-        let block_no = Self::allocate_block(txn).await?;
         let mut sb_block = txn.get_block(BlockNo(0)).await?;
-        let mut superblock_ref = sb_block.block_mut();
-        let superblock = superblock_ref.get_mut_at_offset::<Self>(0);
-        superblock.generation += 1;
-        Ok(EntryIdInternal::new(block_no, superblock.generation))
+        let generation = sb_block
+            .block()
+            .get_at_offset::<Self>(0)
+            .generation
+            .checked_add(1)
+            .ok_or(ErrorKind::InvalidData)?;
+        let block_no = Self::allocate_block(txn).await?;
+        sb_block.block_mut().get_mut_at_offset::<Self>(0).generation = generation;
+        Ok(EntryIdInternal::new(block_no, generation))
     }
 
     // Allocate a new/empty block without assigning an entry generation.
@@ -1242,6 +1298,172 @@ pub(crate) use dir_entry;
 mod tests {
     use super::*;
     use bytemuck::Zeroable;
+
+    #[test]
+    fn superblock_accounting() {
+        const N: u64 = crate::MIN_BLOCKS;
+        let (block, _) = Superblock::format(N);
+        let mut sb = *block.get_at_offset::<Superblock>(0);
+        sb.validate(N).unwrap();
+        sb.empty_area_start += 1;
+        sb.free_blocks = 0;
+        sb.validate(N).unwrap();
+        sb.freelist_head = BlockNo(2);
+        assert!(sb.validate(N).is_err());
+        sb.free_blocks = 1;
+        sb.validate(N).unwrap();
+        sb.free_blocks = 2;
+        assert!(sb.validate(N).is_err());
+    }
+
+    #[test]
+    fn journal_bounds() {
+        const LOG: u64 = MAX_BLOCKS_IN_TXN_LOG as u64;
+        const LAST: usize = MAX_BLOCKS_IN_TXN_LOG - 1;
+        let mut data = TxnLogData::zeroed();
+        data.num_blocks = 1;
+        assert_eq!(data.validate(LOG).unwrap(), 1);
+        data.num_blocks = LAST as u64;
+        for (i, target) in data.txn_blocks[1..LAST].iter_mut().enumerate() {
+            *target = LOG - 1 - i as u64;
+        }
+        assert_eq!(data.validate(LOG).unwrap(), LAST);
+        data.txn_blocks[LAST - 1] = data.txn_blocks[1];
+        assert!(data.validate(LOG).is_err());
+    }
+
+    #[test]
+    fn invalid_replay_headers() {
+        const N: u64 = 256;
+        const LOG: u64 = N - MAX_BLOCKS_IN_TXN_LOG as u64;
+        let (block, _) = Superblock::format(N);
+        let mut main = *block.get_at_offset::<Superblock>(0);
+        main.generation = 3;
+        main.empty_area_start = 7;
+        main.free_blocks = LOG - 7;
+        main.txn_log_data.txn_id = 1;
+        let mut logged = main;
+        logged.txn_log_data.txn_id = 2;
+        logged.txn_log_data.num_blocks = 3;
+        logged.txn_log_data.txn_blocks[..3].copy_from_slice(&[0, 2, 1]);
+        assert_eq!(logged.validate_replay(&main).unwrap(), 3);
+
+        tokio::runtime::LocalRuntime::new()
+            .unwrap()
+            .block_on(async {
+                let reject = async |sb| crate::tests::reject_replay(main, sb, N).await;
+                for count in [
+                    0,
+                    MAX_BLOCKS_IN_TXN_LOG as u64,
+                    MAX_BLOCKS_IN_TXN_LOG as u64 + 1,
+                    u64::MAX,
+                ] {
+                    let mut sb = logged;
+                    sb.txn_log_data.num_blocks = count;
+                    reject(sb).await?;
+                }
+                for (slot, target) in [(0, 1), (1, 0), (1, LOG), (1, N), (1, u64::MAX), (2, 2)] {
+                    let mut sb = logged;
+                    sb.txn_log_data.txn_blocks[slot] = target;
+                    reject(sb).await?;
+                }
+                for id in [0, 3] {
+                    let mut sb = logged;
+                    sb.txn_log_data.txn_id = id;
+                    reject(sb).await?;
+                }
+                for sb in [
+                    Superblock {
+                        generation: 0,
+                        ..logged
+                    },
+                    Superblock {
+                        generation: 1,
+                        ..logged
+                    },
+                    Superblock {
+                        free_blocks: N,
+                        ..logged
+                    },
+                    Superblock {
+                        free_blocks: main.free_blocks - 1,
+                        ..logged
+                    },
+                    Superblock {
+                        empty_area_start: LOG + 1,
+                        ..logged
+                    },
+                    Superblock {
+                        freelist_head: BlockNo(2),
+                        ..logged
+                    },
+                    Superblock {
+                        freelist_head: BlockNo(7),
+                        free_blocks: main.free_blocks + 1,
+                        ..logged
+                    },
+                    Superblock {
+                        freelist_head: BlockNo(LOG),
+                        free_blocks: main.free_blocks + 1,
+                        ..logged
+                    },
+                ] {
+                    reject(sb).await?;
+                }
+                for (old, new) in [(u64::MAX, 0), (u64::MAX - 1, u64::MAX)] {
+                    main.txn_log_data.txn_id = old;
+                    logged.txn_log_data.txn_id = new;
+                    crate::tests::reject_replay(main, logged, N).await?;
+                }
+                Ok::<_, std::io::Error>(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn generation_exhaustion() {
+        use crate::tests::{create_fs, open_fs};
+        use moto_sdk::async_fs::{AccessPermissions, FileSystem, Role, RolePermissions};
+        const TAG: &str = "motor_fs_generation_exhaustion";
+        tokio::runtime::LocalRuntime::new()
+            .unwrap()
+            .block_on(async {
+                let mut fs = create_fs(TAG, 128).await?;
+                let mut txn = Txn::new_mut(&mut fs);
+                txn.get_block(BlockNo(0))
+                    .await?
+                    .block_mut()
+                    .get_mut_at_offset::<Superblock>(0)
+                    .generation = u64::MAX - 1;
+                txn.commit().await?;
+                let perms = RolePermissions::all(AccessPermissions::Rwx);
+                let file = fs
+                    .create_entry(Role::System, ROOT_DIR_ID, EntryKind::File, "last", perms)
+                    .await?;
+                assert_eq!(EntryIdInternal::from(file).generation, u64::MAX);
+                let free = fs.empty_blocks().await?;
+                fs.flush().await?;
+                drop(fs);
+
+                let mut fs = open_fs(TAG).await?;
+                let err = fs
+                    .create_entry(
+                        Role::System,
+                        ROOT_DIR_ID,
+                        EntryKind::File,
+                        "overflow",
+                        perms,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidData);
+                assert_eq!(fs.empty_blocks().await?, free);
+                assert_eq!(fs.write(Role::System, file, 0, b"x").await?, 1);
+                fs.flush().await?;
+                std::fs::remove_file(std::env::temp_dir().join(TAG))
+            })
+            .unwrap();
+    }
 
     #[test]
     fn corrupt_accounting_does_not_overflow() {

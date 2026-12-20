@@ -69,7 +69,7 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
     #[inline(always)]
     pub fn check_err(&self) -> Result<()> {
         match &self.error {
-            Ok(_) => Ok(()),
+            Ok(_) => self.block_cache.check_write_error(),
             Err(err) => Err(err.kind().into()),
         }
     }
@@ -330,6 +330,11 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
         self.txn_logger.set_error_pct(error_pct).await;
     }
 
+    #[cfg(test)]
+    pub(crate) fn queue_timeout(&self) -> tokio::sync::oneshot::Receiver<Result<()>> {
+        self.txn_logger.queue_timeout()
+    }
+
     pub fn replayed_txn_log_on_open(&self) -> bool {
         self.txn_logger.replayed_txn_log_on_open()
     }
@@ -350,7 +355,7 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
         let (_, res) = dev.write_block(1, iobuf).await;
         res?;
 
-        let mut block_cache = BlockCache::new(
+        let block_cache = BlockCache::new(
             dev,
             CACHE_SIZE,
             num_blocks - MAX_BLOCKS_IN_TXN_LOG as u64,
@@ -358,7 +363,7 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
         )
         .await?;
 
-        let txn_logger = crate::txn_log::TxnLogger::new(&mut block_cache).await?;
+        let txn_logger = crate::txn_log::TxnLogger::new(&block_cache).await?;
 
         Ok(Self {
             block_cache,
@@ -396,7 +401,7 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
             dev.num_blocks() / 256
         );
 
-        let mut block_cache = BlockCache::new(
+        let block_cache = BlockCache::new(
             dev,
             cache_blocks,
             num_blocks - MAX_BLOCKS_IN_TXN_LOG as u64,
@@ -404,7 +409,7 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
         )
         .await?;
 
-        let txn_logger = crate::txn_log::TxnLogger::open(&mut block_cache, recovery).await?;
+        let txn_logger = crate::txn_log::TxnLogger::open(&block_cache, recovery).await?;
 
         Ok(Self {
             block_cache,
@@ -416,19 +421,16 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
         })
     }
 
-    pub(crate) async fn log_txn(
-        &mut self,
-        txn_blocks: [Option<(crate::BlockNo, moto_sdk::async_fs::block_cache::CachedBlock)>;
-            crate::MAX_BLOCKS_IN_TXN],
-    ) -> Result<()> {
-        if let Err(err) = self.txn_logger.log_txn(txn_blocks).await {
+    pub(crate) async fn log_txn(&mut self, blocks: &mut crate::TxnCache) -> Result<()> {
+        let result = self.txn_logger.log_txn(blocks, &self.block_cache).await;
+        // Exhausting the last journal ID leaves the filesystem readable.
+        if let Err(err) = &result
+            && err.kind() == ErrorKind::NotConnected
+        {
             log::error!("FS error: {err:?}.");
-            let kind = err.kind();
-            self.error = Err(err);
-            Err(kind.into())
-        } else {
-            Ok(())
+            self.error = Err(err.kind().into());
         }
+        result
     }
 
     #[cfg(test)]
@@ -1008,7 +1010,9 @@ impl<BD: AsyncBlockDevice + 'static> FileSystem for MotorFs<BD> {
     }
 
     async fn flush(&mut self) -> Result<()> {
-        self.check_err()?;
+        if let Err(err) = &self.error {
+            return Err(err.kind().into());
+        }
         self.txn_logger.flush().await
     }
 

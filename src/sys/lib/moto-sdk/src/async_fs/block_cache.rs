@@ -20,6 +20,11 @@ use alloc::rc::Rc;
 use alloc::rc::Weak;
 use alloc::vec::Vec;
 
+#[cfg(not(feature = "std"))]
+use moto_rt::Error;
+#[cfg(feature = "std")]
+use {alloc::string::ToString, std::io::Error};
+
 #[cfg(not(target_os = "motor"))]
 use crate::iobuf::IoBuf;
 #[cfg(target_os = "motor")]
@@ -95,7 +100,9 @@ struct InnerCachedBlock {
     block_no: u64,
 
     dirty_block: Option<BlockHolder>,
-    clean_block: Rc<BlockHolder>,
+    // A full overwrite on a cache miss has no before-image. On abort the
+    // cache must forget it so the next reader fetches the original bytes.
+    clean_block: Option<Rc<BlockHolder>>,
 
     supporting_caches: Rc<RefCell<SupportingCaches>>,
 }
@@ -106,10 +113,15 @@ impl Drop for InnerCachedBlock {
             panic!("Block 0x{:x} is dirty when dropped.", self.block_no)
         }
 
+        // A discarded cold overwrite is already unlinked. Its number may
+        // belong to a different cached block by the time the last handle dies.
+        let Some(clean) = self.clean_block.take() else {
+            return;
+        };
         let mut caches = self.supporting_caches.borrow_mut();
         caches.clear_expiring_block(self.block_no);
-        if Rc::strong_count(&self.clean_block) == 1 {
-            caches.push_free_block(self.clean_block.clone());
+        if Rc::strong_count(&clean) == 1 {
+            caches.push_free_block(clean);
         }
         // else: the block data is still referenced, e.g. by a CheckpointedBlock
         // held by the background writer; the last holder returns it to the
@@ -124,7 +136,7 @@ pub struct CheckpointedBlock {
 
     // Need to keep a reference of the cached block, otherwise
     // it may get dropped and a read will return old data.
-    inner: Rc<RefCell<InnerCachedBlock>>,
+    _inner: Rc<RefCell<InnerCachedBlock>>,
     caches: Rc<RefCell<SupportingCaches>>,
 }
 
@@ -144,11 +156,11 @@ impl CheckpointedBlock {
     pub fn new(cached_block: &CachedBlock) -> Self {
         debug_assert!(!cached_block.is_dirty());
 
-        let block = cached_block.inner.borrow().clean_block.clone();
+        let inner = cached_block.inner.borrow();
         Self {
-            block,
-            inner: cached_block.inner.clone(),
-            caches: cached_block.inner.borrow().supporting_caches.clone(),
+            block: inner.clean_block.clone().unwrap(),
+            _inner: cached_block.inner.clone(),
+            caches: inner.supporting_caches.clone(),
         }
     }
 
@@ -184,12 +196,16 @@ const _: () = assert!(size_of::<CachedBlock>() <= 32);
 impl CachedBlock {
     fn new(
         block_no: u64,
-        clean_block: Rc<BlockHolder>,
+        clean_block: Option<Rc<BlockHolder>>,
         supporting_caches: Rc<RefCell<SupportingCaches>>,
     ) -> Self {
+        // Cold overwrites start dirty. Only a discarded handle lacks both copies.
+        let dirty_block = clean_block
+            .is_none()
+            .then(|| supporting_caches.borrow_mut().new_dirty_block());
         Self {
             inner: Rc::new(RefCell::new(InnerCachedBlock {
-                dirty_block: None,
+                dirty_block,
                 clean_block,
                 supporting_caches,
                 block_no,
@@ -209,7 +225,7 @@ impl CachedBlock {
             if let Some(dirty) = inner.dirty_block.as_ref() {
                 dirty.as_block()
             } else {
-                inner.clean_block.as_ref().as_block()
+                inner.clean_block.as_deref().unwrap().as_block()
             }
         })
     }
@@ -217,27 +233,34 @@ impl CachedBlock {
     /// Get a read/write reference to the underlying data. Marks the block dirty.
     #[inline]
     pub fn block_mut(&mut self) -> core::cell::RefMut<'_, Block> {
+        self.modify(false)
+    }
+
+    /// Zero the dirty copy without copying the original block first.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.modify(true);
+    }
+
+    #[inline]
+    fn modify(&mut self, clear: bool) -> core::cell::RefMut<'_, Block> {
         let mut block_ref = self.inner.borrow_mut();
 
-        // This is important: do copy-on-write.
         if block_ref.dirty_block.is_none() {
-            let rc_copy = {
-                let mut caches = block_ref.supporting_caches.borrow_mut();
-                #[cfg(debug_assertions)]
-                {
-                    caches.dirty_blocks += 1;
-                }
-                caches.pop_free_block()
-            };
-            let Ok(mut box_copy) = Rc::try_unwrap(rc_copy) else {
-                panic!();
-            };
-            *box_copy.as_block_mut() = *block_ref.clean_block.as_ref().as_block();
-            block_ref.dirty_block = Some(box_copy);
+            let clean = block_ref.clean_block.as_deref().expect("discarded block");
+            let mut dirty = block_ref.supporting_caches.borrow_mut().new_dirty_block();
+            if !clear {
+                *dirty.as_block_mut() = *clean.as_block();
+            }
+            block_ref.dirty_block = Some(dirty);
         }
 
         core::cell::RefMut::map(block_ref, |inner| {
-            inner.dirty_block.as_mut().unwrap().as_block_mut()
+            let dirty = inner.dirty_block.as_mut().unwrap();
+            if clear {
+                dirty.clear();
+            }
+            dirty.as_block_mut()
         })
     }
 
@@ -254,28 +277,17 @@ impl CachedBlock {
         let mut inner_ref = self.inner.borrow_mut();
 
         let dirty = inner_ref.dirty_block.take().unwrap();
-        let dirty = Rc::new(dirty);
-        let mut clean = dirty.clone();
-        core::mem::swap(&mut clean, &mut inner_ref.clean_block);
+        let clean = inner_ref.clean_block.replace(Rc::new(dirty));
         let mut caches = inner_ref.supporting_caches.borrow_mut();
         #[cfg(debug_assertions)]
         {
             caches.dirty_blocks -= 1;
         }
-        if Rc::strong_count(&clean) == 1 {
+        if let Some(clean) = clean
+            && Rc::strong_count(&clean) == 1
+        {
             caches.push_free_block(clean);
         }
-    }
-
-    pub fn discard_dirty(&self) {
-        let mut block_ref = self.inner.borrow_mut();
-        let dirty = block_ref.dirty_block.take().unwrap();
-        let mut caches = block_ref.supporting_caches.borrow_mut();
-        #[cfg(debug_assertions)]
-        {
-            caches.dirty_blocks -= 1;
-        }
-        caches.push_free_block(Rc::new(dirty));
     }
 }
 
@@ -301,9 +313,11 @@ impl core::fmt::Debug for BackgroundMessage {
     }
 }
 
+#[derive(Default)]
 struct SupportingCaches {
     free_blocks: Vec<Rc<BlockHolder>>,
     expiring_blocks: BTreeMap<u64, Weak<RefCell<InnerCachedBlock>>>,
+    write_error: Option<Error>,
     /// How many blocks are dirty now. Debug builds check after every
     /// transaction that none is; counting keeps that check off the size of
     /// the cache.
@@ -312,6 +326,44 @@ struct SupportingCaches {
 }
 
 impl SupportingCaches {
+    #[cfg(feature = "std")]
+    fn clone_error(error: &Error) -> Error {
+        if let Some(code) = error.raw_os_error() {
+            Error::from_raw_os_error(code)
+        } else if error.get_ref().is_some() {
+            Error::new(error.kind(), error.to_string())
+        } else {
+            error.kind().into()
+        }
+    }
+
+    #[cfg(not(feature = "std"))]
+    fn clone_error(error: &Error) -> Error {
+        *error
+    }
+
+    // A failed write or flush invalidates later checkpoints. Keep the first
+    // error even if its requester has stopped waiting for the result.
+    fn fail_write(&mut self, error: Error) {
+        log::error!("Block write or flush failed: {error:?}");
+        self.write_error.get_or_insert(error);
+    }
+
+    fn check_write_error(&self) -> Result<()> {
+        match &self.write_error {
+            None => Ok(()),
+            Some(error) => Err(Self::clone_error(error)),
+        }
+    }
+
+    fn write_result(&mut self) -> Result<()> {
+        let Some(error) = &mut self.write_error else {
+            return Ok(());
+        };
+        let replacement = Self::clone_error(error);
+        Err(core::mem::replace(error, replacement))
+    }
+
     fn push_free_block(&mut self, block: Rc<BlockHolder>) {
         self.free_blocks.push(block);
     }
@@ -320,6 +372,17 @@ impl SupportingCaches {
         self.free_blocks
             .pop()
             .unwrap_or_else(|| Rc::new(BlockHolder::new()))
+    }
+
+    fn new_dirty_block(&mut self) -> BlockHolder {
+        #[cfg(debug_assertions)]
+        {
+            self.dirty_blocks += 1;
+        }
+        match self.free_blocks.pop() {
+            Some(block) => Rc::into_inner(block).expect("shared free block"),
+            None => BlockHolder::new(),
+        }
     }
 
     fn push_expiring_block(&mut self, block_no: u64, block: &Rc<RefCell<InnerCachedBlock>>) {
@@ -354,7 +417,7 @@ impl AsyncStub {
 
     /// Write `blocks.len()` consecutive device blocks starting at
     /// `first_block_no` (one scatter-gather request on devices that support
-    /// it). Durability is not awaited here; see [`Self::commit`].
+    /// it). This queues the request. Use [`Self::flush`] to await the result.
     pub async fn write_blocks(
         &self,
         first_block_no: u64,
@@ -367,6 +430,8 @@ impl AsyncStub {
         Ok(())
     }
 
+    /// Order later submissions after the pending completions without a
+    /// round trip to the caller. A write failure stops subsequent submissions.
     pub async fn commit(&self) {
         self.completion_sink
             .send(BackgroundMessage::Commit)
@@ -374,6 +439,7 @@ impl AsyncStub {
             .unwrap_or_else(|_e| panic!()); // Impossible; but we can't just unwrap().
     }
 
+    /// Wait for all preceding writes and the device flush, returning the first error.
     pub async fn flush(&self) -> Result<()> {
         #[cfg(target_os = "motor")]
         let (sender, receiver) = crate::async_runtime::oneshot();
@@ -479,6 +545,7 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
         pinned_blocks_num: usize,
     ) -> Result<Self> {
         let block_dev: Rc<BD> = Rc::from(block_dev);
+        let supporting_caches = Rc::new(RefCell::new(SupportingCaches::default()));
 
         let sender = {
             #[cfg(target_os = "motor")]
@@ -488,75 +555,52 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
             let (sender, mut receiver) = tokio::sync::mpsc::channel(MAX_COMPLETIONS_IN_FLIGHT);
 
             let bd = block_dev.clone();
+            let caches = supporting_caches.clone();
             let background_task = async move {
                 use alloc::collections::VecDeque;
 
                 let mut completions: VecDeque<BD::Completion> = VecDeque::new();
                 let mut flush_supported = true;
 
-                while let Some(msg) = receiver.recv().await {
-                    match msg {
-                        BackgroundMessage::WriteBlocks((first_block_no, flushing_blocks)) => {
-                            let c = bd
-                                .write_blocks_with_completion(first_block_no, flushing_blocks)
-                                .await
-                                .unwrap_or_else(|_| panic!("Error writing blocks to the device"));
-                            completions.push_back(c);
-                        }
-                        BackgroundMessage::Commit => {
-                            while let Some(c) = completions.pop_front() {
-                                let (blocks, result) = c.await;
-                                if let Err(err) = result {
-                                    log::error!(
-                                        "Failed to write {} blocks at 0x{:x}: {err:?}.",
-                                        blocks.len(),
-                                        blocks
-                                            .first()
-                                            .map(|b| b.inner.borrow().block_no)
-                                            .unwrap_or(u64::MAX)
-                                    );
-                                }
+                loop {
+                    let msg = receiver.recv().await;
+                    if let Some(BackgroundMessage::WriteBlocks((first, blocks))) = msg {
+                        if caches.borrow().write_error.is_none() {
+                            match bd.write_blocks_with_completion(first, blocks).await {
+                                Ok(completion) => completions.push_back(completion),
+                                Err(error) => caches.borrow_mut().fail_write(error),
                             }
                         }
-                        BackgroundMessage::Flush(sender) => {
-                            if !flush_supported {
-                                // Firecracker does not support flushing; this should not be an error.
-                                let _ = sender.send(Ok(()));
-                                continue;
-                            }
+                        continue;
+                    }
 
-                            let result = bd.flush().await;
-                            if let Err(error) = &result {
-                                #[cfg(not(feature = "std"))]
-                                match error {
-                                    moto_rt::Error::NotImplemented => {
-                                        flush_supported = false;
-                                        log::debug!("Failed to flush the block device: {error:?}.");
-                                        let _ = sender.send(Ok(()));
-                                        continue;
-                                    }
-                                    _ => {
-                                        log::error!("Failed to flush the block device: {error:?}.")
-                                    }
-                                }
-                                #[cfg(feature = "std")]
-                                match error.kind() {
-                                    std::io::ErrorKind::Unsupported => {
-                                        flush_supported = false;
-                                        log::debug!("Failed to flush the block device: {error:?}.");
-                                        let _ = sender.send(Ok(()));
-                                        continue;
-                                    }
-                                    _ => {
-                                        log::error!("Failed to flush the block device: {error:?}.")
-                                    }
-                                }
-                            } else {
-                                log::trace!("BD: flushed.");
-                            }
-                            let _ = sender.send(result);
+                    // At commit, flush and shutdown, resolve *every* accepted
+                    // request. Dropping an outstanding VirtIO reply is invalid.
+                    while let Some(completion) = completions.pop_front() {
+                        if let (_, Err(error)) = completion.await {
+                            caches.borrow_mut().fail_write(error);
                         }
                     }
+                    let sender = match msg {
+                        None => break,
+                        Some(BackgroundMessage::Flush(sender)) => sender,
+                        _ => continue,
+                    };
+                    let can_flush = flush_supported && caches.borrow().write_error.is_none();
+                    if can_flush && let Err(error) = bd.flush().await {
+                        #[cfg(not(feature = "std"))]
+                        let unsupported = error == Error::NotImplemented;
+                        #[cfg(feature = "std")]
+                        let unsupported = error.kind() == std::io::ErrorKind::Unsupported;
+                        if unsupported {
+                            // Firecracker does not support flushing.
+                            flush_supported = false;
+                        } else {
+                            caches.borrow_mut().fail_write(error);
+                        }
+                    }
+                    let result = caches.borrow_mut().write_result();
+                    let _ = sender.send(result);
                 }
             };
 
@@ -569,13 +613,6 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
             sender
         };
 
-        let supporting_caches = Rc::new(RefCell::new(SupportingCaches {
-            #[cfg(debug_assertions)]
-            dirty_blocks: 0,
-            free_blocks: Vec::new(),
-            expiring_blocks: BTreeMap::new(),
-        }));
-
         let mut pinned_blocks = Vec::with_capacity(pinned_blocks_num);
         for idx in 0..pinned_blocks_num {
             let block_no = pinned_blocks_start + idx as u64;
@@ -587,7 +624,7 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
 
             pinned_blocks.push(CachedBlock::new(
                 block_no,
-                Rc::new(block),
+                Some(Rc::new(block)),
                 supporting_caches.clone(),
             ));
         }
@@ -598,7 +635,7 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
             log::error!("Error reading superblock: {err:?}.");
         })?;
 
-        let superblock = CachedBlock::new(0, Rc::new(block), supporting_caches.clone());
+        let superblock = CachedBlock::new(0, Some(Rc::new(block)), supporting_caches.clone());
 
         let async_stub = AsyncStub {
             num_blocks: block_dev.num_blocks(),
@@ -620,6 +657,11 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
             pinned_blocks,
             superblock,
         })
+    }
+
+    /// Report the first device write or flush failure, if any.
+    pub fn check_write_error(&self) -> Result<()> {
+        self.supporting_caches.borrow().check_write_error()
     }
 
     pub fn async_stub(&self) -> AsyncStub {
@@ -785,8 +827,11 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
                 .push_free_block(Rc::new(block));
             return Err(err);
         }
-        let cached_block =
-            CachedBlock::new(block_no, Rc::new(block), self.supporting_caches.clone());
+        let cached_block = CachedBlock::new(
+            block_no,
+            Some(Rc::new(block)),
+            self.supporting_caches.clone(),
+        );
 
         // Publish the block before the guard wakes the waiters (on drop), so
         // that they find it in the cache.
@@ -856,8 +901,11 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
             Ok(()) => {
                 for (idx, block) in bufs.into_iter().enumerate() {
                     let block_no = first_block_no + idx as u64;
-                    let cached_block =
-                        CachedBlock::new(block_no, Rc::new(block), self.supporting_caches.clone());
+                    let cached_block = CachedBlock::new(
+                        block_no,
+                        Some(Rc::new(block)),
+                        self.supporting_caches.clone(),
+                    );
                     self.push_block(block_no, cached_block);
                 }
             }
@@ -871,40 +919,47 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
         }
     }
 
-    /// Get an empty block. Use with caution: any previously stored
-    /// data in the block on the block device will be lost.
+    /// Start a full-block overwrite without reading the old data on a miss.
     pub fn get_empty_block(&self, block_no: u64) -> CachedBlock {
         assert_ne!(0, block_no);
         assert!(!self.is_pinned(block_no));
-        // Only the (exclusive) write path uses empty blocks, and freshly
-        // allocated blocks are never concurrently read.
         debug_assert!(!self.pending_reads.borrow().contains_key(&block_no));
 
-        let cached = self.lru_cache.borrow_mut().get(&block_no).cloned();
-        if let Some(block) = cached {
-            let mut clone = block.clone();
-            clone.block_mut().clear();
-            return clone;
-        }
-
-        let expiring_block = self
-            .supporting_caches
-            .borrow_mut()
-            .pop_expiring_block(block_no);
-
-        if let Some(block) = expiring_block {
-            let mut cached_block = CachedBlock { inner: block };
-            cached_block.block_mut().clear();
-            self.push_block(block_no, cached_block.clone());
-            return cached_block;
-        }
-
-        let mut block = self.supporting_caches.borrow_mut().pop_free_block();
-        Rc::get_mut(&mut block).unwrap().clear();
-        let mut block = CachedBlock::new(block_no, block, self.supporting_caches.clone());
-        block.block_mut().clear();
-        self.push_block(block_no, block.clone());
+        let mut block = self.get_cached(block_no).unwrap_or_else(|| {
+            let block = CachedBlock::new(block_no, None, self.supporting_caches.clone());
+            self.push_block(block_no, block.clone());
+            block
+        });
+        block.clear();
         block
+    }
+
+    /// Roll back an exclusive overwrite. A block obtained without reading
+    /// the device has no clean copy to expose, including after LRU eviction.
+    /// Discard any handles to such a block and fetch it again before use.
+    pub fn discard_dirty(&self, block: CachedBlock) {
+        let mut inner = block.inner.borrow_mut();
+        assert!(Rc::ptr_eq(
+            &inner.supporting_caches,
+            &self.supporting_caches
+        ));
+        let dirty = inner.dirty_block.take().unwrap();
+        let uncached = inner.clean_block.is_none();
+        let block_no = inner.block_no;
+        drop(inner);
+
+        if uncached {
+            self.lru_cache.borrow_mut().pop(&block_no);
+        }
+        let mut caches = self.supporting_caches.borrow_mut();
+        if uncached {
+            caches.clear_expiring_block(block_no);
+        }
+        #[cfg(debug_assertions)]
+        {
+            caches.dirty_blocks -= 1;
+        }
+        caches.push_free_block(Rc::new(dirty));
     }
 
     /// No block may be dirty between transactions.

@@ -534,7 +534,7 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   shim in the mlibc fork). See
   <a href="https://github.com/moturus/motor-os/blob/main/docs/crates.md"><code>docs/crates.md</code></a>
   for module layout and dependency rules.</li>
-  <li><strong>Unpublished SDK channel changes.</strong> The in-tree
+  <li><strong>Unpublished SDK changes.</strong> The in-tree
   <code>moto-sdk 0.3.0</code> removes <code>get_page</code> from channel endpoints.
   Registry consumers stay on their published versions. The in-tree imager and
   <code>motor-fs 0.2.0</code> use the new SDK by path and require Motor FS version 2.
@@ -544,7 +544,13 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   Failure or cancellation before publication releases the page, including
   a synchronous <code>NotReady</code>. Once published, the peer owns the page
   even if its wake fails. Allocate a fresh page before trying again.
-  The wire format is unchanged.</li>
+  The wire format is unchanged. In <code>async_fs::block_cache</code>,
+  <code>BlockCache::discard_dirty</code> replaces
+  <code>CachedBlock::discard_dirty</code> so aborted cold overwrites are
+  evicted from cache. <code>CachedBlock::clear</code> zeros a block without
+  first copying its old contents. <code>BlockCache::check_write_error</code>
+  reports the first device write or flush failure even if the caller cancelled
+  the flush. Devices without flush support still wait for write completions.</li>
   <li><strong>Unpublished <code>moto-sys</code> UTCB changes.</strong> In-tree
   <code>moto-sys</code> removes <code>UserThreadControlBlock::get</code>,
   <code>get_mut</code>, and <code>get_thread_name</code>. Use the by-value

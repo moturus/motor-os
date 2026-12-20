@@ -1,24 +1,6 @@
-//! Each moderately complex FS operation is a transaction.
-//!
-//! Mutating transactions:
-//! - create entry
-//! - delete entry
-//! - move entry
-//! - write to file
-//! - set file size
-//!
-//! How transactions work:
-//! - all transactions have a counter;
-//! - there there are two write-ahead areas to write ahead transactions
-//! - each transaction has a transaction header: basically block #0 (superblock)
-//!   with the current transaction ID with the list of blocks modified by this
-//!   transaction
-//! - on commit block #0 with the transaction header is written to the transaction
-//!   area; then the remaining dirty blocks are written after it
-//! - at this point the transaction returns, with an async flusher
-//!   flushing the blocks into their normal places
-//! - this async flusher is different from the async flusher the block cache
-//!   uses to track completions
+//! Mutating transactions stage changes in cached blocks. The logger takes
+//! their dirty copies only after admission to a journal batch. On an error
+//! or cancellation, dropping the transaction rolls back any remaining copies.
 
 use crate::{
     BlockNo, DirEntryBlock, EntryIdInternal, INLINE_CAPACITY, INLINE_DATA_OFFSET,
@@ -64,13 +46,14 @@ impl<'a, BD: AsyncBlockDevice + 'static> FsHandle<'a, BD> {
     }
 }
 
+pub(crate) type TxnCache = micromap::Map<BlockNo, CachedBlock, MAX_BLOCKS_IN_TXN>;
+
 /// The transaction object: accumulates "dirty" blocks, then either discards
 /// them on error (so no changes to the underlying FS happen) or applies them
 /// "atomically", i.e. either all or nothing.
 pub struct Txn<'a, BD: AsyncBlockDevice + 'static> {
     fs: FsHandle<'a, BD>,
-    txn_cache: micromap::Map<BlockNo, CachedBlock, MAX_BLOCKS_IN_TXN>,
-    read_only: bool,
+    txn_cache: TxnCache,
 }
 
 impl<'a, BD: AsyncBlockDevice + 'static> Drop for Txn<'a, BD> {
@@ -79,16 +62,16 @@ impl<'a, BD: AsyncBlockDevice + 'static> Drop for Txn<'a, BD> {
         // sequential-lookup cursors are only valid while the tree is
         // unchanged. Every mutation ends here (commit and abort alike), so
         // this is the single invalidation point.
-        if !self.read_only {
+        if matches!(self.fs, FsHandle::Exclusive(_)) {
             self.fs.fs().invalidate_lookup_cursors();
         }
 
         for (block_no, block) in self.txn_cache.drain() {
             assert_eq!(block_no.as_u64(), block.block_no());
             if block.is_dirty() {
-                assert!(!self.read_only);
+                assert!(matches!(self.fs, FsHandle::Exclusive(_)));
                 log::warn!("Dirty block {} on txn drop.", block_no.as_u64());
-                block.discard_dirty();
+                self.fs.fs().block_cache().discard_dirty(block);
             }
         }
 
@@ -107,45 +90,20 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
     }
 
     pub(crate) async fn commit(mut self) -> Result<()> {
-        log::trace!("{}:{} do a proper txn", file!(), line!());
-
-        let Txn {
-            ref mut fs,
-            ref mut txn_cache,
-            read_only,
-        } = self;
-
-        assert!(!read_only);
-
-        let mut txn_blocks: [Option<(BlockNo, CachedBlock)>; MAX_BLOCKS_IN_TXN] =
-            [const { None }; MAX_BLOCKS_IN_TXN];
-        let mut next_idx = 0;
-
-        // Collect dirty blocks.
-        for (block_no, block) in txn_cache.drain() {
-            debug_assert_eq!(block_no.as_u64(), block.block_no());
-            if block.is_dirty() {
-                txn_blocks[next_idx] = Some((block_no, block));
-                next_idx += 1;
-            }
-        }
-
-        fs.fs_mut().log_txn(txn_blocks).await
+        self.fs.fs_mut().log_txn(&mut self.txn_cache).await
     }
 
     pub fn new_readonly(fs: &'a MotorFs<BD>) -> Self {
         Self {
             fs: FsHandle::Shared(fs),
-            txn_cache: micromap::Map::new(),
-            read_only: true,
+            txn_cache: TxnCache::new(),
         }
     }
 
     pub(crate) fn new_mut(fs: &'a mut MotorFs<BD>) -> Self {
         Self {
             fs: FsHandle::Exclusive(fs),
-            txn_cache: micromap::Map::new(),
-            read_only: false,
+            txn_cache: TxnCache::new(),
         }
     }
 
@@ -190,10 +148,10 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
     }
 
     pub fn get_empty_block_mut(&mut self, block_no: BlockNo) -> Result<CachedBlock> {
-        assert!(!self.read_only);
+        assert!(matches!(self.fs, FsHandle::Exclusive(_)));
 
         if let Some(txn_block) = self.txn_cache.get_mut(&block_no) {
-            txn_block.block_mut().clear();
+            txn_block.clear();
             return Ok(txn_block.clone());
         }
 
