@@ -550,7 +550,7 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   <code>CachedBlock::discard_dirty</code> so aborted cold overwrites are
   evicted from cache. <code>CachedBlock::clear</code> zeros a block without
   first copying its old contents. <code>BlockCache::check_write_error</code>
-  reports the first device write or flush failure even if the caller cancelled
+  reports the first checkpoint, write or flush failure even if the caller cancelled
   the flush. Devices without flush support still wait for write completions.</li>
   <li><strong><code>moto-sys 0.5.0</code> changes.</strong>
   <code>moto-sys 0.5.0</code> requires <code>moto-rt 0.17.9</code>, adds

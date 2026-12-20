@@ -280,6 +280,8 @@ impl<T> Receiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
+        // A woken sender must see disconnection even if it polls immediately.
+        self.inner.disconnect();
         while let Some((waker, state)) = self.shared.senders_waiting.pop() {
             if state
                 .compare_exchange(WAITING, WOKEN, Ordering::AcqRel, Ordering::Relaxed)
@@ -287,6 +289,12 @@ impl<T> Drop for Receiver<T> {
             {
                 waker.wake();
             }
+        }
+
+        // Release queued replies while senders still exist. Wake all senders
+        // first because a message destructor may need a lock held by one.
+        if core::mem::needs_drop::<T>() {
+            while self.inner.try_recv().is_ok() {}
         }
     }
 }
@@ -357,5 +365,85 @@ impl<'a, T> Future for RecvFuture<'_, T> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::task::Wake;
+    use core::pin::pin;
+
+    struct Tracked(Arc<AtomicUsize>);
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct ProbeWaker {
+        sender: Sender<Option<Tracked>>,
+        dropped: Arc<AtomicUsize>,
+        wakes: AtomicUsize,
+    }
+
+    impl Wake for ProbeWaker {
+        fn wake(self: Arc<Self>) {
+            assert_eq!(self.dropped.load(Ordering::SeqCst), 0);
+            // Re-enter send during notification without adding a tracked value.
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                pin!(self.sender.send(None)).poll(&mut cx),
+                Poll::Ready(Err(None))
+            ));
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn receiver_drop_disconnects_then_wakes_all_senders_before_draining() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = channel(2);
+        let send = || tx.send(Some(Tracked(dropped.clone())));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        for _ in 0..2 {
+            assert!(matches!(pin!(send()).poll(&mut cx), Poll::Ready(Ok(()))));
+        }
+
+        let probe = Arc::new(ProbeWaker {
+            sender: tx.clone(),
+            dropped: dropped.clone(),
+            wakes: AtomicUsize::new(0),
+        });
+        let waker = Waker::from(probe.clone());
+        let mut wait_cx = Context::from_waker(&waker);
+        let mut blocked = [send(), send()];
+        for pending in &mut blocked {
+            assert!(Pin::new(pending).poll(&mut wait_cx).is_pending());
+        }
+
+        drop(rx);
+
+        assert_eq!(probe.wakes.load(Ordering::SeqCst), blocked.len());
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+        for pending in &mut blocked {
+            assert!(matches!(
+                Pin::new(pending).poll(&mut cx),
+                Poll::Ready(Err(Some(_)))
+            ));
+        }
+        assert_eq!(dropped.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn receiver_drop_skips_draining_unit_tickets() {
+        let (tx, rx) = channel(1);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(pin!(tx.send(())).poll(&mut cx), Poll::Ready(Ok(())));
+        drop(rx);
+        assert_eq!(tx.inner.len(), 1);
+        assert_eq!(pin!(tx.send(())).poll(&mut cx), Poll::Ready(Err(())));
     }
 }

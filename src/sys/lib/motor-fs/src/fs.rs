@@ -40,7 +40,6 @@ const LOOKUP_CURSORS: usize = 4;
 
 pub struct MotorFs<BD: AsyncBlockDevice + 'static> {
     block_cache: moto_sdk::async_fs::block_cache::BlockCache<BD>,
-    error: Result<()>,
 
     txn_logger: crate::txn_log::TxnLogger,
 
@@ -68,10 +67,7 @@ pub struct MotorFs<BD: AsyncBlockDevice + 'static> {
 impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
     #[inline(always)]
     pub fn check_err(&self) -> Result<()> {
-        match &self.error {
-            Ok(_) => self.block_cache.check_write_error(),
-            Err(err) => Err(err.kind().into()),
-        }
+        self.txn_logger.check_error(&self.block_cache)
     }
 
     /// The internal form of an entry id supplied by a caller, who may pass any
@@ -368,7 +364,6 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
         Ok(Self {
             block_cache,
             txn_logger,
-            error: Ok(()),
             lookup_cursors: Default::default(),
             lookup_cursor_next: Default::default(),
             lookup_cursor_epoch: Default::default(),
@@ -414,7 +409,6 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
         Ok(Self {
             block_cache,
             txn_logger,
-            error: Ok(()),
             lookup_cursors: Default::default(),
             lookup_cursor_next: Default::default(),
             lookup_cursor_epoch: Default::default(),
@@ -422,15 +416,7 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
     }
 
     pub(crate) async fn log_txn(&mut self, blocks: &mut crate::TxnCache) -> Result<()> {
-        let result = self.txn_logger.log_txn(blocks, &self.block_cache).await;
-        // Exhausting the last journal ID leaves the filesystem readable.
-        if let Err(err) = &result
-            && err.kind() == ErrorKind::NotConnected
-        {
-            log::error!("FS error: {err:?}.");
-            self.error = Err(err.kind().into());
-        }
-        result
+        self.txn_logger.log_txn(blocks, &self.block_cache).await
     }
 
     #[cfg(test)]
@@ -1010,10 +996,7 @@ impl<BD: AsyncBlockDevice + 'static> FileSystem for MotorFs<BD> {
     }
 
     async fn flush(&mut self) -> Result<()> {
-        if let Err(err) = &self.error {
-            return Err(err.kind().into());
-        }
-        self.txn_logger.flush().await
+        self.txn_logger.flush(&self.block_cache).await
     }
 
     fn num_blocks(&self) -> u64 {

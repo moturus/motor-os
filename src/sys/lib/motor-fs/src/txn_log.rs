@@ -37,9 +37,12 @@ use std::io::Result;
 use std::rc::Rc;
 
 #[cfg(target_os = "motor")]
-use moto_sdk::async_runtime::{Instant, oneshot};
+use moto_sdk::async_runtime::{Instant, channel as mpsc, oneshot};
 #[cfg(not(target_os = "motor"))]
-use tokio::{sync::oneshot, time::Instant};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 
 struct TxnBatch {
     block_map: BTreeMap<u64, CheckpointedBlock>,
@@ -104,32 +107,31 @@ impl PendingBatch {
     }
 }
 
+/// The filesystem can outlive its runtime, even if the task was never polled.
+struct Committer {
+    stub: AsyncStub,
+    receiver: mpsc::Receiver<CommitterMessage>,
+}
+
+impl Drop for Committer {
+    fn drop(&mut self) {
+        self.stub.fail_checkpoint(ErrorKind::NotConnected.into());
+    }
+}
+
 enum CommitterMessage {
     // An explicit flush also waits for the device, even if a timer got here first.
     Checkpoint(PendingBatch, Option<oneshot::Sender<Result<()>>>),
 
     #[cfg(test)]
-    SetErrorPct(u8),
+    SetErrorPct(u8, oneshot::Sender<()>),
 }
-
-#[cfg(target_os = "motor")]
-type TxnBatchSender = moto_sdk::async_runtime::channel::Sender<CommitterMessage>;
-
-#[cfg(not(target_os = "motor"))]
-type TxnBatchSender = tokio::sync::mpsc::Sender<CommitterMessage>;
 
 #[cfg(test)]
 fn maybe_inject_test_error(error_pct: u8) -> Result<()> {
-    use rand::Rng;
+    use rand::RngExt;
 
-    if error_pct == 0 {
-        return Ok(());
-    }
-
-    let mut rng = rand::rng();
-
-    let rng_val: u32 = rng.next_u32();
-    if rng_val as f64 / (u32::MAX as f64) < (error_pct as f64) * 0.01 {
+    if error_pct != 0 && rand::rng().random_ratio(error_pct.into(), 100) {
         log::warn!("MOTOR FS: Injecting an error.");
         Err(std::io::Error::from(ErrorKind::InvalidData))
     } else {
@@ -142,17 +144,19 @@ pub(crate) struct TxnLogger {
     superblock: CachedBlock,
     txn_batch_holder: TxnBatchHolder,
 
-    txn_batch_sink: TxnBatchSender,
+    txn_batch_sink: mpsc::Sender<CommitterMessage>,
     replayed_log_on_open: bool,
 }
 
 impl TxnLogger {
     #[cfg(test)]
     pub(crate) async fn set_error_pct(&mut self, error_pct: u8) {
+        let (sender, receiver) = oneshot::channel();
         self.txn_batch_sink
-            .send(CommitterMessage::SetErrorPct(error_pct))
+            .send(CommitterMessage::SetErrorPct(error_pct, sender))
             .await
             .unwrap();
+        receiver.await.unwrap();
     }
 
     #[cfg(test)]
@@ -210,45 +214,48 @@ impl TxnLogger {
         let _handle = tokio::task::spawn_local(timeout_task);
     }
 
-    fn spawn_txn_committer_task(block_cache_stub: AsyncStub) -> TxnBatchSender {
-        #[cfg(target_os = "motor")]
-        let (sender, mut receiver) = moto_sdk::async_runtime::channel(2);
-
-        #[cfg(not(target_os = "motor"))]
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
-
+    fn spawn_txn_committer_task(stub: AsyncStub) -> mpsc::Sender<CommitterMessage> {
+        let (sender, receiver) = mpsc::channel(2);
+        let mut committer = Committer { stub, receiver };
         let committer_task = async move {
+            let stub = &committer.stub;
             #[cfg(test)]
             let mut error_pct = 0;
 
-            while let Some(msg) = receiver.recv().await {
-                let (batch, flush) = match msg {
-                    CommitterMessage::Checkpoint(pending, flush) => (pending.take(), flush),
+            while let Some(msg) = committer.receiver.recv().await {
+                let (pending, flush) = match msg {
+                    CommitterMessage::Checkpoint(pending, flush) => (pending, flush),
                     #[cfg(test)]
-                    CommitterMessage::SetErrorPct(val) => {
+                    CommitterMessage::SetErrorPct(val, ack) => {
                         error_pct = val;
+                        let _ = ack.send(());
                         continue;
                     }
                 };
 
-                if let Some(batch) = batch
+                // Take failed batches too, so their timers cannot pin blocks.
+                if let Some(batch) = pending.take()
+                    && !stub.has_write_error()
                     && let Err(err) = Self::commit_txn_batch(
                         batch,
-                        &block_cache_stub,
+                        stub,
                         #[cfg(test)]
                         error_pct,
                     )
                     .await
                 {
                     log::error!("FS error: {err:?}.");
-                    if let Some(sender) = flush {
-                        let _ = sender.send(Err(err));
+                    stub.fail_checkpoint(err);
+                    if flush.is_none() {
+                        // A partial batch may have submitted writes without
+                        // queuing the barrier that drains their completions.
+                        stub.commit().await;
                     }
-                    return;
                 }
+                // Always answer accepted flushes. The cache waits for earlier
+                // writes and returns the original error.
                 if let Some(sender) = flush {
-                    // A cancelled requester may have dropped the receiver.
-                    let _ = sender.send(block_cache_stub.flush().await);
+                    let _ = sender.send(stub.flush().await);
                 }
             }
         };
@@ -352,24 +359,35 @@ impl TxnLogger {
         Ok(Self::start(main, stub, last_id + 1, replay.is_some()))
     }
 
+    pub(crate) fn check_error<BD: AsyncBlockDevice + 'static>(
+        &self,
+        cache: &BlockCache<BD>,
+    ) -> Result<()> {
+        cache.check_write_error().inspect_err(|_| {
+            // Release uncheckpointed handles so a failed mount does not pin blocks.
+            self.txn_batch_holder.borrow_mut().block_map.clear();
+        })
+    }
+
     pub(crate) async fn log_txn<BD: AsyncBlockDevice + 'static>(
         &mut self,
         blocks: &mut TxnCache,
         cache: &BlockCache<BD>,
     ) -> Result<()> {
-        cache.check_write_error()?;
+        self.check_error(cache)?;
         if self.txn_batch_holder.borrow().needs_rotation(blocks)? {
             // Leave the batch available to its timer until the queue accepts
             // the request. Cancellation then needs no restoration or new timer.
             let pending = self.pending_batch();
             let next_id = pending.id + 1;
-            self.txn_batch_sink
+            let sent = self
+                .txn_batch_sink
                 .send(CommitterMessage::Checkpoint(pending, None))
-                .await
-                .map_err(|_| ErrorKind::NotConnected)?;
-            self.txn_batch_holder = Rc::new(RefCell::new(TxnBatch::new(next_id)));
+                .await;
             // The worker may have failed while we waited for queue space.
-            cache.check_write_error()?;
+            self.check_error(cache)?;
+            sent.map_err(|_| ErrorKind::NotConnected)?;
+            self.txn_batch_holder = Rc::new(RefCell::new(TxnBatch::new(next_id)));
         }
 
         // No failure or await after taking ownership of dirty blocks.
@@ -525,24 +543,31 @@ impl TxnLogger {
         Ok(())
     }
 
-    pub(crate) async fn flush(&mut self) -> Result<()> {
+    pub(crate) async fn flush<BD: AsyncBlockDevice + 'static>(
+        &mut self,
+        cache: &BlockCache<BD>,
+    ) -> Result<()> {
         #[cfg(target_os = "motor")]
         let (sender, receiver) = moto_sdk::async_runtime::oneshot();
 
         #[cfg(not(target_os = "motor"))]
         let (sender, receiver) = tokio::sync::oneshot::channel();
 
-        self.txn_batch_sink
+        if self
+            .txn_batch_sink
             .send(CommitterMessage::Checkpoint(
                 self.pending_batch(),
                 Some(sender),
             ))
             .await
-            .map_err(|_err| std::io::Error::from(ErrorKind::NotConnected))?;
+            .is_ok()
+            && let Ok(result) = receiver.await
+        {
+            return result;
+        }
 
-        // Need to wait for flush to complete.
-        receiver
-            .await
-            .map_err(|_err| std::io::Error::from(ErrorKind::NotConnected))?
+        // Both workers can be gone. Only consult the shared error in memory.
+        self.check_error(cache)?;
+        Err(ErrorKind::NotConnected.into())
     }
 }

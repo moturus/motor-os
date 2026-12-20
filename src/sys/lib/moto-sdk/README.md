@@ -14,7 +14,7 @@ locally allocated page), removes `StdioPipe::read_timeout`,
 `StdioPipe::write_timeout`, and `IoStatsService::run_self_tests`, and replaces
 `CachedBlock::discard_dirty` with `BlockCache::discard_dirty`.
 `CachedBlock::clear` zeros a block without first copying its old contents.
-`BlockCache::check_write_error` reports the first device write or flush failure
+`BlockCache::check_write_error` reports the first checkpoint, write or flush failure
 even if the caller cancelled the flush.
 
 Version 0.2 requires `moto-sys 0.4` and the matching current Motor OS kernel

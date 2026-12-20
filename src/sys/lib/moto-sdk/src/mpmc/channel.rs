@@ -210,6 +210,14 @@ impl<T> Receiver<T> {
             (ReceiverFlavor::Array(a), ReceiverFlavor::Array(b)) => a == b,
         }
     }
+
+    pub(crate) fn disconnect(&self) {
+        match &self.flavor {
+            ReceiverFlavor::Array(chan) => {
+                chan.disconnect();
+            }
+        }
+    }
 }
 
 impl<T> Drop for Receiver<T> {

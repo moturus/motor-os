@@ -26,7 +26,7 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 2. **`sys-io` & `motor-fs` Crash, UB, and Disk-Bricking Bugs**:
    - Server-side IPC decoders across `api_fs`, TCP, UDP, and vsock call `sender.get_page` instead of `sender.get_remote_page`, letting any `MOTOR_OS_CAPS=0` client alias/free `sys-io`'s own in-use server pages (**IO-1**, fixed).
    - `motor-fs` B+-tree underflow on previously truncated trees aborts `sys-io` and permanently bricks the root disk image once such a file sits on `freelist_head` (**IO-2**, fixed).
-   - Unchecked `u64` `offset + len` wraparound in `motor-fs` (**IO-3**, fixed), 16-slot `Txn::txn_cache` overflow on clean reads (**IO-4**, fixed), non-idempotent journal replay (**IO-5**, fixed), and silent post-I/O-error transaction commits (**IO-6**) abort `sys-io` or scramble/lose blocks.
+   - Unchecked `u64` `offset + len` wraparound in `motor-fs` (**IO-3**, fixed), 16-slot `Txn::txn_cache` overflow on clean reads (**IO-4**, fixed), non-idempotent journal replay (**IO-5**, fixed), and silent post-I/O-error transaction commits (**IO-6**, fixed) abort `sys-io` or scramble/lose blocks.
    - TCP SYN cookies fail to bind the client's SYN sequence number, silently deleting the prefix of a TCP stream under initial packet reordering/loss (**IO-18**).
 3. **Root Cause of Open `future-work.md` VirtIO/WireGuard Stalls**:
    - `LocalRuntime` starves `SysCpu::wait` (and therefore `Virtqueue::reclaim_task`) under sustained UDP/WireGuard load because UDP paths omit `yield_to_io()` (**IO-7**), compounded by TX-gated `receive()` (**IO-8**) and a `u16` wraparound lost-kick bug in `virtio-async` (**IO-9**).
@@ -206,10 +206,11 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 - **Checkpoint ordering**. A queued flush could outlive its requester and checkpoint a newer batch before an older one. A blocked rotation could also hide a batch from its timer. Flushes, timers and rotations now identify the batch they request, and only the committer takes its contents. `cancelled_flush_preserves_checkpoint_order` and `timeout_during_cancelled_rotation` cover both interleavings.
 - **Flush failures**. The cache remembers a device flush failure before replying, even if the requester cancelled. `flush_error`, `cancelled_flush_error` and `unsupported_flush` check the error and the separate behavior for a device without flush support.
 
-#### IO-6. [HIGH] `motor-fs` `TxnLogger` Silently Accepts Transactions After `committer_task` Fails on Disk I/O Error
-- **Locations**: `src/sys/lib/motor-fs/src/txn_log.rs:211-241, 427-465`.
-- **Mechanism**: When `commit_txn_batch` fails asynchronously on a disk I/O error (`txn_log.rs:219`), `committer_task` exits, yet up to 63 subsequent transactions fit in `txn_batch_holder` without touching `txn_batch_sink` (`txn_log.rs:427-464`) and return `Ok(())` to userspace while mutating `BlockCache` with data that will never reach disk.
-- **Fix**: Latch a shared error state when `committer_task` fails so subsequent `log_txn` calls fail immediately without committing exclusively to in-memory `BlockCache`.
+#### IO-6. [FIXED] [HIGH] `motor-fs` accepted transactions after the committer failed
+- **Locations**. `src/sys/lib/motor-fs/src/{txn_log,fs}.rs` and `src/sys/lib/moto-sdk/src/{async_fs/block_cache,async_runtime/channel,mpmc/channel}.rs`.
+- **Mechanism**. A transaction could consume dirty blocks after the committer stopped because only batch rotation needed the queue. A batch fits 63 distinct blocks including the superblock. Repeated overwrites can reuse a slot indefinitely. On Motor, dropping a channel receiver also left queued messages undropped while a sender existed and woke blocked senders before disconnecting.
+- **Fix**. The cache records the first checkpoint, device or shutdown error. Transactions check it before admission and after waiting for queue space. The committer discards failed batches and continues answering flushes after the cache drains accepted writes. Dropping a Motor MPSC receiver disconnects the channel and wakes blocked senders before running queued message destructors. Runtime shutdown preserves any earlier error.
+- **Tests**. The host unit tests cover timeout failures, blocked truncate rollback, queued flushes, submission and completion errors, and first-error ordering. `async_runtime::channel::tests` checks receiver shutdown ordering and verifies that unit tickets skip draining. The `committer` integration tests use an in-memory device on Motor and Linux to check cancellation, the original error payload and runtime shutdown with and without a queued flush.
 
 #### IO-7. [CRITICAL] VirtIO IRQ Starvation in `LocalRuntime` Under Sustained UDP / WireGuard Traffic
 - **Locations**: `src/sys/lib/moto-sdk/src/async_runtime/local_runtime.rs:1067-1147`; `src/sys/sys-io/src/runtime/net.rs:383, 608-643`; `src/sys/sys-io/src/runtime/net/socket/udp.rs:235`.

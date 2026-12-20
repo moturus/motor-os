@@ -162,9 +162,9 @@ native_crates() {
     core_crate src/sys/lib/motor-fs --features image-admin
     test_crate src/bin/rush --features dev-tty --test phase8
   else
-    if [ "$LIST" != 1 ]; then
-      echo 'SKIP Motor motor-fs unit tests: they need tokio and a file-backed device; see docs/plans/future-work.md'
-    fi
+    # The file-backed unit tests need Tokio. Exercise the native channels
+    # with the in-memory block device instead.
+    core_crate src/sys/lib/motor-fs --test committer
     core_crate src/sys/tools/sysbox
     run_crate src/sys/tests/systest
     # The stdlib Command formatting tests live next to systest.

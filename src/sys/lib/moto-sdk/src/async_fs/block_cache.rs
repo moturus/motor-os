@@ -342,13 +342,6 @@ impl SupportingCaches {
         *error
     }
 
-    // A failed write or flush invalidates later checkpoints. Keep the first
-    // error even if its requester has stopped waiting for the result.
-    fn fail_write(&mut self, error: Error) {
-        log::error!("Block write or flush failed: {error:?}");
-        self.write_error.get_or_insert(error);
-    }
-
     fn check_write_error(&self) -> Result<()> {
         match &self.write_error {
             None => Ok(()),
@@ -403,6 +396,7 @@ impl SupportingCaches {
 #[derive(Clone)]
 pub struct AsyncStub {
     num_blocks: u64,
+    caches: Rc<RefCell<SupportingCaches>>,
 
     #[cfg(target_os = "motor")]
     completion_sink: crate::async_runtime::channel::Sender<BackgroundMessage>,
@@ -411,6 +405,17 @@ pub struct AsyncStub {
 }
 
 impl AsyncStub {
+    /// Record a failed checkpoint for subsequent admission checks. Already
+    /// queued writes still run in order until the device itself fails.
+    pub fn fail_checkpoint(&self, error: Error) {
+        self.caches.borrow_mut().write_error.get_or_insert(error);
+    }
+
+    /// Check whether to discard a batch without copying the stored error.
+    pub fn has_write_error(&self) -> bool {
+        self.caches.borrow().write_error.is_some()
+    }
+
     pub async fn write_block(&self, block_no: u64, block: CheckpointedBlock) -> Result<()> {
         self.write_blocks(block_no, Vec::from([block])).await
     }
@@ -559,16 +564,28 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
             let background_task = async move {
                 use alloc::collections::VecDeque;
 
+                // A journal failure can be recorded ahead of our queue. Only
+                // a device failure cuts off submissions already in that queue.
+                enum DeviceState {
+                    Ready,
+                    NoFlush,
+                    Failed,
+                }
+                let mut device = DeviceState::Ready;
+                let fail = |error| {
+                    log::error!("Block write or flush failed: {error:?}");
+                    caches.borrow_mut().write_error.get_or_insert(error);
+                    DeviceState::Failed
+                };
                 let mut completions: VecDeque<BD::Completion> = VecDeque::new();
-                let mut flush_supported = true;
 
                 loop {
                     let msg = receiver.recv().await;
                     if let Some(BackgroundMessage::WriteBlocks((first, blocks))) = msg {
-                        if caches.borrow().write_error.is_none() {
+                        if !matches!(device, DeviceState::Failed) {
                             match bd.write_blocks_with_completion(first, blocks).await {
                                 Ok(completion) => completions.push_back(completion),
-                                Err(error) => caches.borrow_mut().fail_write(error),
+                                Err(error) => device = fail(error),
                             }
                         }
                         continue;
@@ -578,7 +595,7 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
                     // request. Dropping an outstanding VirtIO reply is invalid.
                     while let Some(completion) = completions.pop_front() {
                         if let (_, Err(error)) = completion.await {
-                            caches.borrow_mut().fail_write(error);
+                            device = fail(error);
                         }
                     }
                     let sender = match msg {
@@ -586,17 +603,18 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
                         Some(BackgroundMessage::Flush(sender)) => sender,
                         _ => continue,
                     };
-                    let can_flush = flush_supported && caches.borrow().write_error.is_none();
-                    if can_flush && let Err(error) = bd.flush().await {
+                    if matches!(device, DeviceState::Ready)
+                        && let Err(error) = bd.flush().await
+                    {
                         #[cfg(not(feature = "std"))]
                         let unsupported = error == Error::NotImplemented;
                         #[cfg(feature = "std")]
                         let unsupported = error.kind() == std::io::ErrorKind::Unsupported;
                         if unsupported {
                             // Firecracker does not support flushing.
-                            flush_supported = false;
+                            device = DeviceState::NoFlush;
                         } else {
-                            caches.borrow_mut().fail_write(error);
+                            device = fail(error);
                         }
                     }
                     let result = caches.borrow_mut().write_result();
@@ -639,6 +657,7 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
 
         let async_stub = AsyncStub {
             num_blocks: block_dev.num_blocks(),
+            caches: supporting_caches.clone(),
             completion_sink: sender,
         };
 
@@ -659,7 +678,7 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
         })
     }
 
-    /// Report the first device write or flush failure, if any.
+    /// Report the first checkpoint, device write or flush failure, if any.
     pub fn check_write_error(&self) -> Result<()> {
         self.supporting_caches.borrow().check_write_error()
     }

@@ -114,9 +114,9 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
   unchanged. In `async_fs::block_cache`, `BlockCache::discard_dirty` replaces
   `CachedBlock::discard_dirty` so aborted cold overwrites are evicted from
   cache. `CachedBlock::clear` zeros a block without first copying its old
-  contents. `BlockCache::check_write_error` reports the first device write or
-  flush failure even if the caller cancelled the flush. Devices without flush
-  support still wait for write completions.
+  contents. `BlockCache::check_write_error` reports the first checkpoint,
+  write or flush failure even if the caller cancelled the flush. Devices
+  without flush support still wait for write completions.
 
 ### moto-sys 0.4.0 and moto-sdk 0.2.0
 
