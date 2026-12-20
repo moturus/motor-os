@@ -30,7 +30,7 @@ The other libraries in `src/sys/lib` are internal and not published:
   only shell runners). They use no path, Git source, or `[patch]` for Motor OS
   crates: a path copy next to a crates.io copy links `moto-rt` twice, and the
   two copies' types do not match.
-- A program that needs SDK services depends on `moto-sdk = "0.2"` and uses
+- A program that needs SDK services depends on `moto-sdk = "0.3"` and uses
   `moto_sdk::rt` and `moto_sdk::sys` rather than adding separate `moto-rt` and
   `moto-sys` dependencies. A program that needs only `moto-rt` or `moto-sys`
   depends on them directly, as `curl`, `httpd-axum`, `gix`, and `rush` do. Do
@@ -91,9 +91,36 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
 - Crates the SDK replaced, such as moto-ipc 0.2.4, stay on crates.io. New code
   does not use them.
 
-### Published releases: moto-sys 0.4.0 and moto-sdk 0.2.0
+### moto-sys 0.5.0 and moto-sdk 0.3.0
 
-Both versions are published following
+- `moto-sys 0.5.0` requires `moto-rt 0.17.9`, adds `SysRay::query_cmdline()`,
+  and adds `stats::ProcessInfoV2` (`ProcessInfoV1` plus the capability mask)
+  with `SysRay::list_processes_v2()`, which calls version 2 of the process list
+  query. `ProcessInfoV1` keeps its 56-byte layout and version 1 of the query
+  still returns it, so programs built against 0.3.2 and 0.4.0 run unchanged.
+  It removes `UserThreadControlBlock::get`, `get_mut`, and `get_thread_name`;
+  use `this_thread_handle`, `this_thread_tid`, and `current_cpu` for individual
+  values, or `thread_name()` on a `SysRay::dbg_get_thread_data_v1` snapshot.
+  Only Motor OS userspace exposes the live UTCB accessors, including
+  `raw_ptr()`, and `set_current_thread_name`.
+- `moto-sdk 0.3.0` requires `moto-sys 0.5.0`, removes `get_page` from channel
+  endpoints, and removes `StdioPipe::read_timeout`, `StdioPipe::write_timeout`,
+  and `IoStatsService::run_self_tests`. Use `get_remote_page` once per page
+  received from the peer. For one unpublished local page, use
+  `send_with_owned_page` on `Sender`, `ClientConnection`, or `ServerConnection`.
+  Failure or cancellation before publication releases the page, including a
+  synchronous `NotReady`. Once published, the peer owns the page even if its
+  wake fails. Allocate a fresh page before trying again. The wire format is
+  unchanged. In `async_fs::block_cache`, `BlockCache::discard_dirty` replaces
+  `CachedBlock::discard_dirty` so aborted cold overwrites are evicted from
+  cache. `CachedBlock::clear` zeros a block without first copying its old
+  contents. `BlockCache::check_write_error` reports the first device write or
+  flush failure even if the caller cancelled the flush. Devices without flush
+  support still wait for write completions.
+
+### moto-sys 0.4.0 and moto-sdk 0.2.0
+
+Both versions follow
 [Cargo's semver rules](https://doc.rust-lang.org/cargo/reference/semver.html)
 (removing public APIs requires a new compatibility range, including through the
 SDK's `sys` re-export):
@@ -105,48 +132,9 @@ SDK's `sys` re-export):
   flag.
 - `moto-sdk 0.2.0` (published from commit `f8f22e77`) requires `moto-sys 0.4.0`,
   re-exports those APIs on Motor OS with `std`, and includes IP-device support
-  and TCP protocol-state stats for `sys-io`. The published runtime remains
+  and TCP protocol-state stats for `sys-io`. The runtime remains
   `moto-rt 0.17.9`.
 
-`russhd` and `lorry` use `moto-sdk = "0.2"`; existing `0.1` consumers keep
-their requirement until they migrate. These releases did not change runtime or
-kernel implementations. (The validation record for the forwarding work that
-accompanied these releases lives in git history before `c020a16a`, which
-removed `docs/plans/russhd-forwarding.md`.)
-
-### Unpublished SDK changes
-
-The in-tree `moto-sdk 0.3.0` removes `get_page` from channel endpoints.
-Registry consumers stay on their published versions. The in-tree imager and
-`motor-fs 0.2.0` use the new SDK by path and require Motor FS version 2.
-Use `get_remote_page` once per page
-received from the peer. For one unpublished local page, use
-`send_with_owned_page` on `Sender`, `ClientConnection`, or `ServerConnection`.
-Failure or cancellation before publication releases the page, including a
-synchronous `NotReady`. Once published, the peer owns the page even if its
-wake fails. Allocate a fresh page before trying again. The wire format is unchanged.
-In `async_fs::block_cache`, `BlockCache::discard_dirty` replaces
-`CachedBlock::discard_dirty` so aborted cold overwrites are evicted from cache.
-`CachedBlock::clear` zeros a block without first copying its old contents.
-`BlockCache::check_write_error` reports the first device write or flush failure
-even if the caller cancelled the flush. Devices without flush support still
-wait for write completions.
-
-### Not yet published: moto-sys
-
-In-tree `moto-sys` (`0.4.1` in `Cargo.toml` until publication) adds
-`stats::ProcessInfoV2`, which is `ProcessInfoV1` plus the capability mask, and
-`SysRay::list_processes_v2()`, which calls version 2 of the process list query.
-`ProcessInfoV1` keeps its 56-byte layout and version 1 of the query still
-returns it, so programs built against 0.3.2 and 0.4.0 run unchanged.
-
-It also removes `UserThreadControlBlock::get`, `get_mut`, and `get_thread_name`.
-Use `this_thread_handle`, `this_thread_tid`, and `current_cpu` for individual
-values. For a thread name, use `thread_name()` on the snapshot returned by
-`SysRay::dbg_get_thread_data_v1`. Only Motor OS userspace exposes the live
-UTCB accessors, including `raw_ptr()`, and `set_current_thread_name`.
-
-Crates in `src/sys` use the in-tree crate by path. The SDK still names
-`moto-sys 0.4.0` as its floor. At publication, give `moto-sys` a new
-compatibility range, then update the SDK dependency and publish `moto-sdk`
-in a new compatibility range too, since it re-exports `moto_sys` as `sys`.
+Existing `0.1` and `0.2` consumers keep their requirement until they migrate.
+(The validation record for the forwarding work that accompanied 0.2.0 lives in
+git history before `c020a16a`, which removed `docs/plans/russhd-forwarding.md`.)
