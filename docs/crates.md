@@ -110,7 +110,11 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
   `send_with_owned_page` on `Sender`, `ClientConnection`, or `ServerConnection`.
   Failure or cancellation before publication releases the page, including a
   synchronous `NotReady`. Once published, the peer owns the page even if its
-  wake fails. Allocate a fresh page before trying again. The wire format is
+  wake fails. Allocate a fresh page before trying again. For messages without
+  an owned local page, `Sender::try_send` attempts non-blocking publication and
+  returns `NotReady` when the ring is full without registering a waiter; async
+  `Sender::send` ring-space waits are reference-counted across concurrent tasks
+  and cancellations. The wire format is
   unchanged. In `async_fs::block_cache`, `BlockCache::discard_dirty` replaces
   `CachedBlock::discard_dirty` so aborted cold overwrites are evicted from
   cache. `CachedBlock::clear` zeros a block without first copying its old

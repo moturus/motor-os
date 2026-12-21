@@ -29,7 +29,7 @@ This review covers Motor OS's core subsystems under `src/sys/`:
    - Unchecked `u64` `offset + len` wraparound in `motor-fs` (**IO-3**, fixed), 16-slot `Txn::txn_cache` overflow on clean reads (**IO-4**, fixed), non-idempotent journal replay (**IO-5**, fixed), and silent post-I/O-error transaction commits (**IO-6**, fixed) abort `sys-io` or scramble/lose blocks.
    - TCP SYN cookies fail to bind the client's SYN sequence number, silently deleting the prefix of a TCP stream under initial packet reordering/loss (**IO-18**).
 3. **Root Cause of Open `future-work.md` VirtIO/WireGuard Stalls**:
-   - `LocalRuntime` starves `SysCpu::wait` (and therefore `Virtqueue::reclaim_task`) under sustained UDP/WireGuard load because UDP paths omit `yield_to_io()` (**IO-7**), compounded by TX-gated `receive()` (**IO-8**) and a `u16` wraparound lost-kick bug in `virtio-async` (**IO-9**).
+   - `LocalRuntime` starves `SysCpu::wait` (and therefore `Virtqueue::reclaim_task`) under sustained UDP/WireGuard load because UDP paths omit `yield_to_io()` (**IO-7**, fixed), compounded by TX-gated `receive()` (**IO-8**) and a `u16` wraparound lost-kick bug in `virtio-async` (**IO-9**).
 4. **High-Leverage Simplifications (~5,400+ LOC removable across single-issue patches)**:
    - Replacing pre-spawned TCP listener socket pools with table-driven passive open (**S-1**), collapsing per-socket multi-task webs (**S-2**) and sharing listener supervision (**S-3**), deduplicating `io_channel` (**S-6**) + `Send + Sync` `FsClient` (**S-7**) + `rt.vdso` I/O runtimes/relays/wakers (**S-8**, **S-9**, **S-10**), removing kernel `StaticPerCpu` and `Process`/`Thread` `get_mut` UB (**S-11**, **S-12**) and streamlining `timers` (**S-13**), `SegmentCache` (**S-14**), `paging` (**S-15**), and `virt_intrusive` (**S-16**), and consolidating `sys-io`'s three ELF loaders (**S-18**) + dead `BlockCache::pinned_blocks` (**S-19**).
 
@@ -212,10 +212,13 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 - **Fix**. The cache records the first checkpoint, device or shutdown error. Transactions check it before admission and after waiting for queue space. The committer discards failed batches and continues answering flushes after the cache drains accepted writes. Dropping a Motor MPSC receiver disconnects the channel and wakes blocked senders before running queued message destructors. Runtime shutdown preserves any earlier error.
 - **Tests**. The host unit tests cover timeout failures, blocked truncate rollback, queued flushes, submission and completion errors, and first-error ordering. `async_runtime::channel::tests` checks receiver shutdown ordering and verifies that unit tickets skip draining. The `committer` integration tests use an in-memory device on Motor and Linux to check cancellation, the original error payload and runtime shutdown with and without a queued flush.
 
-#### IO-7. [CRITICAL] VirtIO IRQ Starvation in `LocalRuntime` Under Sustained UDP / WireGuard Traffic
-- **Locations**: `src/sys/lib/moto-sdk/src/async_runtime/local_runtime.rs:1067-1147`; `src/sys/sys-io/src/runtime/net.rs:383, 608-643`; `src/sys/sys-io/src/runtime/net/socket/udp.rs:235`.
-- **Mechanism**: `VqCompletion::do_poll` never polls the VirtIO used ring directly; it relies on `Virtqueue::reclaim_task` waking via `SysCpu::wait`. `LocalRuntime` skips `SysCpu::wait` whenever `runqueue` is non-empty unless a task calls `yield_to_io()`. Because `UdpSocketTxRx` is omitted from `net_listener`'s inline `yield_to_io` loop (`net.rs:608`, spawning a detached task per packet) and `spawn_device_runtime` (`net.rs:383`) + `spawn_udp_rx_task` (`udp.rs:235`) call `yield_now()` instead of `yield_to_io()`, sustained UDP/WireGuard traffic keeps `runqueue` non-empty for >1 s — starving `SysCpu::wait` (tripping `spawn_monitoring_task`) and overflowing VirtIO RX rings / host TAP queues.
-- **Fix**: Ensure `LocalRuntime` checks non-blocking `SysCpu::wait` on a bounded task-poll budget even while `runqueue` remains non-empty, and handle `UdpSocketTxRx` inline in `net_listener` with `yield_to_io()` parity.
+#### IO-7. [FIXED] [CRITICAL] VirtIO IRQ and timer starvation in `LocalRuntime` under sustained UDP / WireGuard traffic
+- **Locations**. `src/sys/lib/moto-sdk/src/{async_runtime/local_runtime,ipc/io_channel}.rs`, `src/sys/lib/virtio-async/src/virtio_queue.rs`, `src/sys/tests/systest/src/{moto_async,moto_async/allocations}.rs`, and `src/sys/sys-io/src/runtime/{net,net/self_test,net/socket/udp,net/udp_policy_tests,net/vsock}.rs`.
+- **Mechanism**. `VqCompletion::do_poll` relies on `Virtqueue::reclaim_task` waking through `SysCpu::wait`, while `LocalRuntime` polled `runqueue` until empty and only checked timers and kernel-latched handle wakes when a task explicitly called `yield_to_io()`. In `sys-io`, `net_listener` also omitted `NetCmd::UdpSocketTxRx` from its inline `INLINE_DATA_YIELD_BUDGET` fast path, spawning a task per UDP TX datagram without `yield_to_io()` while device and UDP RX tasks re-queued via `yield_now()`, and `poll_io_nonblocking()` used `Instant::now()` instead of `Instant::nan()` (`F_DONTBLOCK`) even when no handles were armed. In addition, `io_channel::Sender::enqueue` unconditionally cleared `WaitingToSend` on entry without refcounting concurrent or cancelled send waiters, while `SysHandleFuture::drop` left cancelled handle waits armed (**RT-10**).
+- **Scheduling**. `LocalRuntime` counts root and spawned task polls across `block_on` calls. When a root completes on the 64th poll, the next `block_on` services I/O before polling its root. A kernel wait or a nonblocking I/O turn resets the budget. Nonblocking turns use `Instant::nan()` (`F_DONTBLOCK`) and skip the syscall when no handles are armed.
+- **Waits**. The IPC receiver and VirtIO reclaim task rearm their handle waits. A receiver moved to another runtime registers there on its next wait. `Sender::try_send` never waits for ring space. Async sends share the `WaitingToSend` flag through counted registrations and reuse their wait across retries. Dropping a wait removes it immediately from its owning runtime (RT-10).
+- **UDP**. `serve_net_client` processes TX fragments and socket drops in channel order and yields to I/O every 32 inline messages. If the reply ring fills, a single flusher drains a FIFO of socket IDs without retaining sockets or control tickets. The oldest ID stays at the front until publication. With 65 blocked acknowledgments, the next acknowledgment waits for space or disconnect.
+- **Tests**. SDK and system tests check the poll boundary, timer and handle service under load, spin returns, waiter cancellation, runtime changes, allocation counts, concurrent sends and peer wake failures. The `sys-io` tests cover the 32-message boundary with all control tickets occupied, close followed by stale TX and rebind, FIFO order across sockets, rebind with 65 blocked acknowledgments, backpressure on the 66th, single-slot recovery and disconnect.
 
 #### IO-8. [HIGH] TX-Gated `receive()` in `VirtioDevice` and `PacketDevice` Stalls RX Delivery and Buffers Unboundedly
 - **Locations**: `src/sys/sys-io/src/runtime/net/device.rs:551`; `src/sys/sys-io/src/runtime/net/packet_device.rs:229`.
@@ -375,10 +378,22 @@ accepted and rejected name update.
 - **Mechanism**: Once a polled `ChildFd` process exits, kernel `SysObject::done()` is permanently `true`, so `wait_handle.as_future().await` returns `Ok(())` immediately forever; `unmanaged_readiness_task` only terminates on `Err` or `Weak` drop, pegging `rt::io_runtime` at 100% CPU until the `ChildFd` is closed.
 - **Fix**: Exit `unmanaged_readiness_task` (after latching readable/exit readiness) once the underlying child process has exited.
 
-#### RT-10. [HIGH] `LocalRuntime` `SysHandleFuture` Drop Leaks Armed Wait Entries and Steals Process Wakeups
-- **Locations**: `src/sys/lib/moto-sdk/src/async_runtime/local_runtime.rs:629-632, 711-735, 1067-1075`.
-- **Mechanism**: `Drop for SysHandleFuture` leaves `inner.armed = true`, leaking `PageWaitFuture` entries in `sys_handle_futures`, stealing process-wide kernel wakeups, and passing closed or recycled handles to `SysCpu::wait`.
-- **Fix**: Disarm and prune dropped `SysHandleFuture` entries immediately in `Drop`.
+#### RT-10. [FIXED] [HIGH] `LocalRuntime` `SysHandleFuture` Drop Leaks Armed Wait Entries and Steals Process Wakeups
+
+`SysHandleFuture::drop` previously left `inner.armed = true` and deferred
+registration cleanup until the handle signaled, leaking cancelled
+`Sender::send` and `PageWaitFuture` waits in `sys_handle_futures`, consuming
+process-wide kernel wakeups for dropped waiters, and passing closed handles to
+`SysCpu::wait`.
+
+Each wait holds a weak reference to its owning runtime. The runtime indexes
+waits by handle and registration sequence in a single ordered map. This
+preserves registration order, needs no per-handle queue and makes cancellation
+logarithmic in the number of waits. Only armed waits contribute to the kernel
+list, with one entry per handle. Dropping a future removes its entry before
+releasing its waker outside runtime borrows. The SDK and system tests cover
+cross-context drops, reverse-order cancellation with live siblings, preserved
+kernel-latched wakes, closed handles and repeated send and page-wait cancellation.
 
 #### RT-11. [MEDIUM-HIGH] `LocalRuntime` `YieldToIo` Combinator Wakes Outer Task Header Instead of `cx.waker()`
 - **Locations**: `src/sys/lib/moto-sdk/src/async_runtime/local_runtime.rs:1149-1169, 1325-1336`.
@@ -490,10 +505,12 @@ accepted and rejected name update.
 - **Bottleneck**: Every `LocalRuntime::spawn` performs 4 heap allocations (`oneshot`, `Box::pin(f)`, `Box::pin(wrapper)`, `Arc<MotoWaker>`) plus `BTreeMap` insert, per-poll lookup, and remove.
 - **Fix**: Unify `Task` and `MotoWaker` into a single intrusive `Arc<Task>` node (and add `spawn_detached` skipping `oneshot`).
 
-#### P-10. Per-Interrupt `SysHandleFuture` Allocation in `Virtqueue::reclaim_task`
-- **Locations**: `src/sys/lib/virtio-async/src/virtio_queue.rs:445`.
-- **Bottleneck**: `Virtqueue::reclaim_task` constructs a fresh `Rc<RefCell<SysHandleFutureInner>>` via `wait_handle.as_future()` on every VirtIO interrupt.
-- **Fix**: Allocate one `SysHandleFuture` before the loop and `.rearm()` it across interrupts.
+#### P-10. [FIXED] Per-Interrupt `SysHandleFuture` Allocation in `Virtqueue::reclaim_task`
+
+`Virtqueue::reclaim_task` previously constructed and dropped a fresh
+`SysHandleFuture` via `wait_handle.as_future()` on every VirtIO interrupt. It
+now creates one `SysHandleFuture` before entering its reclaim loop and calls
+`rearm()` after each completed wait (with **IO-7** / **RT-10**).
 
 #### P-11. `NetPool` Eager `1 -> 0` 65-Page `io_channel` & OS-Thread Teardown
 - **Locations**: `src/sys/lib/rt.vdso/src/net/pool.rs:133-288`; `src/sys/lib/moto-sdk/src/io/net/channel.rs:1624-1648`.

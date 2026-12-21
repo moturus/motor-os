@@ -171,9 +171,10 @@ impl MotoSocket {
         let rx_queue = udp_state.rx_queue.clone();
         let socket_id = base.socket_id();
         drop(socket_ref);
-        // Not held across the sends below (see `udp_tx`). `rx_queue` and
-        // `sender` are separately owned, so what is already queued still
-        // reaches the client, as an orphan if it has closed the socket.
+        // Drop the socket reference before awaiting channel space so a close
+        // handled while a send is parked can immediately release the bound
+        // address. `rx_queue` and `sender` are separately owned, so queued
+        // datagrams still reach the client (as orphans if it closed the socket).
         drop(socket);
 
         // Note: rx_queue is only used in this fn, so we can safely keep the borrow.
@@ -245,14 +246,6 @@ impl MotoSocket {
                 _ = receive => (),
             }
         });
-    }
-
-    // TODO: this message was used before async channel was a thing. Maybe we don't need it now?
-    async fn udp_tx_ack(sender: &moto_sdk::ipc::io_channel::Sender, socket_id: u64) {
-        let mut msg = moto_sdk::ipc::io_channel::Msg::new();
-        msg.command = api_net::NetCmd::UdpSocketTxRxAck.as_u16();
-        msg.handle = socket_id;
-        let _ = sender.send(msg).await;
     }
 
     pub(super) fn on_udp_socket_drop(base: &mut super::SocketBase, state: &mut UdpState) {
@@ -479,12 +472,12 @@ impl MotoSocket {
     /// answer nothing.
     ///
     /// A UDP TX is fire-and-forget (`msg.id` is always zero), so the client
-    /// has no waiter for it and the generic error reply in `on_msg` would
-    /// echo the request back holding the page index reclaimed here: the
-    /// client then frees the same page a second time through its orphan
-    /// handler, or -- if it still has the socket -- mistakes the reply for an
-    /// inbound datagram. An empty datagram carries no page at all, so the
-    /// size field, not the page index, decides whether there is one.
+    /// has no waiter for it; echoing an error reply holding the page index
+    /// reclaimed here would make the client free the same page a second time
+    /// through its orphan handler, or -- if it still has the socket --
+    /// mistake the reply for an inbound datagram. An empty datagram carries no
+    /// page at all, so the size field, not the page index, decides whether
+    /// there is one.
     fn drop_undeliverable_udp_tx(
         runtime: &NetRuntime,
         msg: &moto_sdk::ipc::io_channel::Msg,
@@ -499,17 +492,19 @@ impl MotoSocket {
             .set(runtime.stats.udp_tx_dropped.get() + 1);
     }
 
-    pub async fn udp_tx(
+    /// Consume fragments in channel order. Return only the socket ID when
+    /// an ack is owed so a blocked reply cannot keep the socket alive.
+    pub fn udp_tx(
         runtime: &NetRuntime,
         msg: moto_sdk::ipc::io_channel::Msg,
         sender: &moto_sdk::ipc::io_channel::Sender,
-    ) -> std::io::Result<()> {
+    ) -> Option<u64> {
         let socket_id = msg.handle;
 
         let Some(socket) = runtime.inner.borrow().sockets.get(&socket_id).cloned() else {
             log::debug!("UDP TX: no socket 0x{socket_id:x}");
             Self::drop_undeliverable_udp_tx(runtime, &msg, sender);
-            return Ok(());
+            return None;
         };
 
         let mut socket_ref = socket.borrow_mut();
@@ -519,14 +514,14 @@ impl MotoSocket {
         if base.client_handle() != sender.remote_handle() {
             log::debug!("UDP TX: wrong client for socket");
             Self::drop_undeliverable_udp_tx(runtime, &msg, sender);
-            return Ok(());
+            return None;
         }
 
         #[allow(irrefutable_let_patterns)]
         let SocketState::Udp(udp_state) = state else {
             log::debug!("UDP TX: bad socket kind");
             Self::drop_undeliverable_udp_tx(runtime, &msg, sender);
-            return Ok(());
+            return None;
         };
 
         let fragment_id = msg.payload.args_16()[9];
@@ -542,7 +537,7 @@ impl MotoSocket {
                     log::warn!("UDP TX: can't determine client PID.");
                 };
                 let _ = moto_sys::SysCpu::kill_remote(sender.remote_handle());
-                return Ok(());
+                return None;
             }
         };
 
@@ -567,7 +562,7 @@ impl MotoSocket {
                     log::warn!("UDP TX: can't determine client PID.");
                 };
                 let _ = moto_sys::SysCpu::kill_remote(sender.remote_handle());
-                return Ok(());
+                return None;
             };
 
             let Some(datagram) = datagram else {
@@ -641,19 +636,7 @@ impl MotoSocket {
             }
         }
 
-        core::mem::drop(inner_ref);
-        core::mem::drop(socket_ref);
-        // The ack parks when the client's ring is full, and the close the
-        // client sends next is then handled first. A reference held across
-        // that await defers `MotoSocket::drop`, and with it the release of
-        // the bound address, past the client's next bind of it.
-        core::mem::drop(socket);
-
-        if need_udp_tx_ack {
-            // Notify the client that we've consumed the io page.
-            Self::udp_tx_ack(sender, socket_id).await;
-        }
-        Ok(())
+        need_udp_tx_ack.then_some(socket_id)
     }
 
     pub async fn udp_getsockopt(
@@ -687,7 +670,7 @@ impl MotoSocket {
         let mut resp = msg;
         resp.payload.args_32_mut()[0] = ttl as u32;
         resp.status = moto_rt::E_OK;
-        core::mem::drop(moto_socket); // Not held across the await; see `udp_tx`.
+        core::mem::drop(moto_socket); // Not held across the await; see `udp_rx`.
         let _ = sender.send(resp).await;
         Ok(())
     }
@@ -725,12 +708,12 @@ impl MotoSocket {
         });
         let mut resp = msg;
         resp.status = moto_rt::E_OK;
-        core::mem::drop(moto_socket); // Not held across the await; see `udp_tx`.
+        core::mem::drop(moto_socket); // Not held across the await; see `udp_rx`.
         let _ = sender.send(resp).await;
         Ok(())
     }
 
-    pub async fn udp_socket_drop(
+    pub fn udp_socket_drop(
         runtime: &NetRuntime,
         msg: moto_sdk::ipc::io_channel::Msg,
         sender: &moto_sdk::ipc::io_channel::Sender,
@@ -742,12 +725,11 @@ impl MotoSocket {
         };
 
         {
-            let mut socket_ref = moto_socket.borrow_mut();
-            let socket_mut = &mut *socket_ref;
-            let Self { base, state } = socket_mut;
+            let socket_ref = moto_socket.borrow();
+            let Self { base, state } = &*socket_ref;
 
             if base.client_handle() != sender.remote_handle() {
-                log::debug!("UDP TX: wrong client for socket");
+                log::debug!("UDP Drop: wrong client for socket");
                 return Err(ErrorKind::NotFound.into());
             }
 

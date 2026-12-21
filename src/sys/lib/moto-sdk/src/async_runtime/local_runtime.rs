@@ -22,7 +22,7 @@
 use alloc::boxed::Box;
 use alloc::collections::btree_map::BTreeMap;
 use alloc::collections::vec_deque::VecDeque;
-use alloc::rc::Rc;
+use alloc::rc::{Rc, Weak};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::OnceCell;
@@ -84,7 +84,7 @@ fn set_local_runtime_context(runtime: &LocalRuntime) {
     unsafe {
         moto_rt::tls::set(
             get_runtime_tls_key(),
-            Box::as_ptr(&runtime.inner) as usize as *mut u8,
+            Rc::as_ptr(&runtime.inner) as usize as *mut u8,
         )
     }
 }
@@ -106,6 +106,9 @@ impl TaskId {
         self.0 == 0
     }
 }
+
+// How many consecutive task polls may run without an I/O and timer poll.
+const IO_POLL_BUDGET: u8 = 64;
 
 // Executor run-state, for wake elision (design 3.4): a cross-thread wake
 // enqueues its task (or coalesces into the pending entry), and pays the
@@ -374,6 +377,10 @@ impl Drop for Task {
     }
 }
 
+// The sequence keeps siblings in registration order and lets a cancellation
+// remove just its own wait without scanning or moving the other siblings.
+type WaitKey = (SysHandle, u64);
+
 // When a task is polled, it should be pinned, therefore borrowed.
 // So its container gets borrowed. So LocalRuntimeInner gets borrowed.
 //
@@ -384,11 +391,12 @@ struct LocalRuntimeInner {
     // The main (local) runqueue. Runnable tasks live there.
     runqueue: RefCell<LocalQueue>,
 
-    // Registrations stay while their futures live, including between waits.
-    // Only armed futures contribute to the kernel wait list. Dropped futures
-    // are removed after their last armed wait completes.
-    sys_handle_futures: RefCell<BTreeMap<SysHandle, VecDeque<Rc<RefCell<SysHandleFutureInner>>>>>,
-    sys_handle_future_count: core::cell::Cell<usize>,
+    // Registrations stay while their futures live, including between waits,
+    // and are removed immediately when their future drops. Only armed futures
+    // contribute to the kernel wait list.
+    sys_handle_futures: RefCell<BTreeMap<WaitKey, Rc<RefCell<SysHandleFutureInner>>>>,
+    next_wait_id: core::cell::Cell<u64>,
+    weak_self: OnceCell<Weak<LocalRuntimeInner>>,
 
     // The wait list handed to the kernel, and the wakers of the futures it
     // reports. Reserved on registration and kept across parks, including the
@@ -432,6 +440,9 @@ struct LocalRuntimeInner {
     // at the safe point after releasing that task's borrow.
     io_turn_requested: core::cell::Cell<bool>,
 
+    // Consecutive task polls since the last non-blocking I/O poll or kernel wait.
+    polls_since_io: core::cell::Cell<u8>,
+
     // See SpinSource.
     spin_sources: RefCell<Vec<SpinEntry>>,
 }
@@ -445,7 +456,8 @@ impl LocalRuntimeInner {
         Ok(Self {
             runqueue: Default::default(),
             sys_handle_futures: Default::default(),
-            sys_handle_future_count: Default::default(),
+            next_wait_id: Default::default(),
+            weak_self: Default::default(),
             wait_handles: Default::default(),
             reported_wakers: Default::default(),
             timeq: RefCell::new(timeq),
@@ -458,6 +470,7 @@ impl LocalRuntimeInner {
             wake_on_sleep: core::cell::Cell::new(None),
             currently_running_task: Default::default(),
             io_turn_requested: Default::default(),
+            polls_since_io: Default::default(),
             spin_sources: Default::default(),
         })
     }
@@ -564,18 +577,16 @@ impl LocalRuntimeInner {
     }
 
     fn add_sys_handle_future(&self, future: Rc<RefCell<SysHandleFutureInner>>) {
-        let sys_handle = future.borrow().handle;
-
+        let key = future.borrow().key;
         let mut futures = self.sys_handle_futures.borrow_mut();
-        futures.entry(sys_handle).or_default().push_back(future);
-        let count = self.sys_handle_future_count.get() + 1;
-        self.sys_handle_future_count.set(count);
+        assert!(futures.insert(key, future).is_none());
 
+        // At most one handle and one waker per registration.
         let mut handles = self.wait_handles.borrow_mut();
         let additional = futures.len().saturating_sub(handles.len());
         handles.reserve(additional);
         let mut wakers = self.reported_wakers.borrow_mut();
-        let additional = count.saturating_sub(wakers.len());
+        let additional = futures.len().saturating_sub(wakers.len());
         wakers.reserve(additional);
     }
 
@@ -631,8 +642,20 @@ impl LocalRuntimeInner {
         debug_assert!(!already_requested);
     }
 
-    fn take_io_turn_request(&self) -> bool {
-        self.io_turn_requested.replace(false)
+    fn after_task_poll(&self, header: &Arc<MotoWaker>, pending: bool) {
+        let requested = self.io_turn_requested.take();
+        debug_assert!(!requested || pending);
+        let polls = self.polls_since_io.get().saturating_add(1);
+        if !requested && polls < IO_POLL_BUDGET {
+            self.polls_since_io.set(polls);
+            return;
+        }
+
+        self.poll_io_nonblocking();
+        if requested && pending {
+            // Only yield_to_io owes a requeue behind the work discovered above.
+            header.wake(true);
+        }
     }
 
     /// Poll timers and registered system handles once without blocking.
@@ -641,6 +664,8 @@ impl LocalRuntimeInner {
     /// borrow: timer wakers may run arbitrary code and newly spawned tasks must
     /// be free to enter the map.
     fn poll_io_nonblocking(&self) {
+        self.polls_since_io.set(0);
+
         // The peer of a registered source sends no wakes (SpinSource::begin),
         // so a busy executor must check the sources on every IO turn too.
         self.check_spin_sources();
@@ -656,8 +681,8 @@ impl LocalRuntimeInner {
         self.merge_incoming();
 
         // System-handle wakes are latched in the kernel until SysCpu::wait
-        // reports them. A deadline of now makes this a poll, never a sleep.
-        self.wait(Some(Instant::now()), SysHandle::NONE);
+        // reports them. Instant::nan() selects F_DONTBLOCK so this never sleeps.
+        self.wait(Some(Instant::nan()), SysHandle::NONE);
 
         // The syscall and its wakers may have made more work ready.
         self.enqueue_expired_timers();
@@ -667,7 +692,9 @@ impl LocalRuntimeInner {
     fn wait(&self, mut timeo: Option<Instant>, mut wake_target: SysHandle) {
         loop {
             if !self.build_wait_list() {
-                let _ = moto_sys::SysCpu::wait(&mut [], SysHandle::NONE, wake_target, timeo);
+                if timeo != Some(Instant::nan()) || wake_target != SysHandle::NONE {
+                    let _ = moto_sys::SysCpu::wait(&mut [], SysHandle::NONE, wake_target, timeo);
+                }
                 return;
             }
 
@@ -707,30 +734,16 @@ impl LocalRuntimeInner {
         }
     }
 
-    /// Rebuilds the wait list from armed futures and reclaims registrations
-    /// whose futures were dropped and whose last wait completed.
+    /// Rebuilds the wait list from armed futures.
     fn build_wait_list(&self) -> bool {
-        let mut waiters = self.sys_handle_futures.borrow_mut();
+        let waiters = self.sys_handle_futures.borrow();
         let mut wait_handles = self.wait_handles.borrow_mut();
         wait_handles.clear();
-        let mut count = 0;
-        waiters.retain(|handle, futures| {
-            let mut armed = false;
-            futures.retain(|future| {
-                let inner = future.borrow();
-                if inner.dropped && !inner.armed {
-                    return false;
-                }
-                count += 1;
-                armed |= inner.armed;
-                true
-            });
-            if armed {
-                wait_handles.push(*handle);
+        for (&(handle, _), future) in waiters.iter() {
+            if wait_handles.last() != Some(&handle) && future.borrow().armed {
+                wait_handles.push(handle);
             }
-            !futures.is_empty()
-        });
-        self.sys_handle_future_count.set(count);
+        }
         !wait_handles.is_empty()
     }
 
@@ -741,29 +754,19 @@ impl LocalRuntimeInner {
         let mut any = false;
         {
             let wait_handles = self.wait_handles.borrow();
-            let mut waiters = self.sys_handle_futures.borrow_mut();
+            let waiters = self.sys_handle_futures.borrow();
             let mut wakers = self.reported_wakers.borrow_mut();
-            for handle in wait_handles.iter() {
+            for &handle in wait_handles.iter() {
                 if handle.is_none() {
                     break;
                 }
-                // The kernel queues wakers for signals arriving while this
-                // thread is awake, so a wait may report a handle no future
-                // waits on anymore. The signal stays latched on the object;
-                // there is nothing to deliver.
-                let Some(futures) = waiters.get_mut(handle) else {
-                    continue;
-                };
-                for future in futures.iter() {
+                for (_, future) in waiters.range((handle, 0)..=(handle, u64::MAX)) {
                     let mut inner = future.borrow_mut();
                     if !inner.armed {
                         continue;
                     }
                     any = true;
                     inner.armed = false;
-                    if inner.dropped {
-                        continue;
-                    }
                     #[cfg(debug_assertions)]
                     {
                         if inner.debug_log {
@@ -803,7 +806,7 @@ impl LocalRuntimeInner {
 pub struct LocalRuntime {
     // Need an indirection, to put a pointer to an "active" runtime into TLS,
     // while keeping the "outer" runtime movable.
-    inner: Box<LocalRuntimeInner>,
+    inner: Rc<LocalRuntimeInner>,
 }
 
 pub struct LocalRuntimeContextGuard {
@@ -828,7 +831,7 @@ impl LocalRuntimeContextGuard {
         );
         set_local_runtime_context(rt);
         Self {
-            context: Box::as_ptr(&rt.inner) as usize,
+            context: Rc::as_ptr(&rt.inner) as usize,
         }
     }
 }
@@ -846,10 +849,21 @@ impl LocalRuntime {
 
     /// Construct a runtime without invoking the allocation-error handler.
     pub fn try_new() -> Result<Self> {
-        let inner = LocalRuntimeInner::try_new()?;
-        Ok(Self {
-            inner: Box::try_new(inner).map_err(|_| moto_rt::Error::OutOfMemory)?,
-        })
+        let inner =
+            Rc::try_new(LocalRuntimeInner::try_new()?).map_err(|_| moto_rt::Error::OutOfMemory)?;
+        let _ = inner.weak_self.set(Rc::downgrade(&inner));
+        Ok(Self { inner })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sys_handle_wait_counts() -> (usize, usize) {
+        let runtime = LocalRuntimeInner::current();
+        let waiters = runtime.sys_handle_futures.borrow();
+        let armed = waiters
+            .values()
+            .filter(|future| future.borrow().armed)
+            .count();
+        (armed, waiters.len())
     }
 
     fn enter(&mut self) -> LocalRuntimeContextGuard {
@@ -954,6 +968,7 @@ impl LocalRuntime {
 
             let timeo = inner.timeq.borrow_mut().next();
             let wake_target = inner.wake_on_sleep.take().unwrap_or(SysHandle::NONE);
+            inner.polls_since_io.set(0);
             inner.run_state.store(RUN_STATE_PARKED, Ordering::Relaxed);
             inner.wait(timeo, wake_target);
             inner.run_state.store(RUN_STATE_POLLING, Ordering::Relaxed);
@@ -965,6 +980,9 @@ impl LocalRuntime {
         let mut f = core::pin::pin!(f);
         let _guard = self.enter();
         let runtime = LocalRuntimeInner::current();
+        if runtime.polls_since_io.get() >= IO_POLL_BUDGET {
+            runtime.poll_io_nonblocking();
+        }
         let root = runtime
             .root
             .get_or_init(|| runtime.new_header(TaskId::default_root()));
@@ -978,9 +996,14 @@ impl LocalRuntime {
             let result = f.as_mut().poll(&mut cx);
             runtime.currently_running_task.set(None);
 
-            let io_turn_requested = runtime.take_io_turn_request();
             if let Poll::Ready(output) = result {
-                debug_assert!(!io_turn_requested);
+                let requested = runtime.io_turn_requested.take();
+                debug_assert!(!requested);
+                // Count completed roots across repeated block_on calls without
+                // polling the I/O driver after this call's output is ready.
+                runtime
+                    .polls_since_io
+                    .set(runtime.polls_since_io.get().saturating_add(1));
                 // The runtime exits instead of sleeping: still owes
                 // the deferred wake, if one is pending.
                 if let Some(handle) = runtime.wake_on_sleep.take() {
@@ -989,13 +1012,7 @@ impl LocalRuntime {
                 return output;
             }
 
-            if io_turn_requested {
-                runtime.poll_io_nonblocking();
-                // The hot root future runs behind the I/O and timer work
-                // queued above, unless a wake during its poll already
-                // queued it ahead of them.
-                root.wake(true);
-            }
+            runtime.after_task_poll(root, true);
 
             loop {
                 if Self::poll_loop().is_ready() {
@@ -1059,26 +1076,14 @@ impl LocalRuntime {
                 }
             }
 
-            let io_turn_requested = inner.take_io_turn_request();
-            if poll_result.is_pending() {
-                // Timer wakers may run arbitrary code and merge_incoming()
-                // borrows the task map, so release this poll's borrow first.
-                drop(tasks_ref);
-                if io_turn_requested {
-                    inner.poll_io_nonblocking();
-                    // This hot task runs behind the ready work found above,
-                    // unless a wake during its poll already queued it.
-                    header.wake(true);
-                }
-                continue;
-            }
-            debug_assert!(!io_turn_requested);
-
-            // The task has completed: its oneshot sender already woke the
-            // JoinHandle, and dropping the task retires the header.
-            let task = tasks_ref.remove(&task_id).unwrap();
+            // Release the map borrow before destructors or timer wakers can
+            // run user code. Retire completed headers before polling I/O.
+            let completed = poll_result
+                .is_ready()
+                .then(|| tasks_ref.remove(&task_id).unwrap());
             drop(tasks_ref);
-            drop(task);
+            drop(completed);
+            inner.after_task_poll(&header, poll_result.is_pending());
         }
     }
 }
@@ -1111,7 +1116,8 @@ pub trait AsFuture {
 }
 
 struct SysHandleFutureInner {
-    handle: SysHandle,
+    key: WaitKey,
+    runtime: Weak<LocalRuntimeInner>,
     // The latest poll's waker, taken when the handle completes. None before
     // the first poll: a completion then waits to be polled.
     waker: Option<LocalWaker>,
@@ -1119,7 +1125,6 @@ struct SysHandleFutureInner {
     // Set by as_future() or rearm(), cleared when the kernel reports the
     // handle. The registration itself stays until the future is dropped.
     armed: bool,
-    dropped: bool,
 
     #[cfg(debug_assertions)]
     debug_ready_done: bool,
@@ -1131,10 +1136,7 @@ struct SysHandleFutureInner {
 #[cfg(debug_assertions)]
 impl SysHandleFutureInner {
     fn name(&self) -> alloc::string::String {
-        alloc::format!(
-            "\n\tSysHandleFuture: [handle: 0x{:x}]",
-            self.handle.as_u64()
-        )
+        alloc::format!("\n\tSysHandleFuture: [handle: 0x{:x}]", self.key.0.as_u64())
     }
 }
 
@@ -1148,7 +1150,7 @@ pub struct SysHandleFuture {
 
 impl Drop for SysHandleFuture {
     fn drop(&mut self) {
-        let mut inner = self.inner.borrow_mut();
+        let inner = self.inner.borrow();
         #[cfg(debug_assertions)]
         {
             if inner.debug_log && !inner.debug_ready_done {
@@ -1161,10 +1163,12 @@ impl Drop for SysHandleFuture {
                 log::debug!("{}: dropping done", inner.name());
             }
         }
-        inner.dropped = true;
-        // Reclaim the registration on a later park, after its armed wait (if
-        // any) completes. Do not keep the task header alive with it.
-        inner.waker = None;
+        if let Some(runtime) = inner.runtime.upgrade() {
+            // Removing the registration disarms it. Our Rc keeps the waker
+            // alive until after this destructor releases both borrows.
+            let removed = runtime.sys_handle_futures.borrow_mut().remove(&inner.key);
+            debug_assert!(removed.is_some_and(|wait| Rc::ptr_eq(&wait, &self.inner)));
+        }
     }
 }
 
@@ -1174,12 +1178,21 @@ impl AsFuture for SysHandle {
     type AsFuture = SysHandleFuture;
 
     fn as_future(&self) -> Self::AsFuture {
+        let runtime = LocalRuntimeInner::current();
+        let id = runtime.next_wait_id.get();
+        runtime
+            .next_wait_id
+            .set(id.checked_add(1).expect("wait id exhausted"));
         let inner = Rc::new(RefCell::new(SysHandleFutureInner {
-            handle: *self,
+            key: (*self, id),
+            runtime: runtime
+                .weak_self
+                .get()
+                .expect("runtime self reference initialized")
+                .clone(),
             waker: None,
             result: None,
             armed: true,
-            dropped: false,
 
             #[cfg(debug_assertions)]
             debug_ready_done: false,
@@ -1188,18 +1201,33 @@ impl AsFuture for SysHandle {
             debug_log: false,
         }));
 
-        LocalRuntimeInner::current().add_sys_handle_future(inner.clone());
+        runtime.add_sys_handle_future(inner.clone());
         SysHandleFuture { inner }
     }
 }
 
 impl SysHandleFuture {
+    /// Reuse an IPC wait across polls. A channel may be used by a different
+    /// runtime on the same thread, which needs its own registration.
+    pub(crate) fn for_wait(slot: &mut Option<Self>, handle: SysHandle) -> &mut Self {
+        let reusable = slot.as_ref().is_some_and(|wait| {
+            let inner = wait.inner.borrow();
+            inner.key.0 == handle && inner.runtime.as_ptr() == get_local_runtime_context()
+        });
+        if !reusable {
+            return slot.insert(handle.as_future());
+        }
+        let wait = slot.as_mut().unwrap();
+        wait.rearm();
+        wait
+    }
+
     /// Registers a future on `handle` without arming it, for a loop that
     /// waits on the handle only now and then but must not allocate when it
     /// does: the handle is not waited on until [`Self::rearm`], which must
-    /// precede every wait, the first included. An armed future that is
-    /// never awaited would instead stay registered, even once dropped,
-    /// until the handle signals.
+    /// precede every wait, the first included. An armed future kept across
+    /// parks before it is awaited would instead include `handle` in kernel
+    /// waits early and consume its latched signal.
     pub fn new_disarmed(handle: SysHandle) -> Self {
         let future = handle.as_future();
         future.inner.borrow_mut().armed = false;
@@ -1380,5 +1408,283 @@ pub fn debug_current_task(debug: bool) {
             .get_mut(&current_task_id)
             .unwrap()
             .debug_log = debug;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+    use moto_sys::syscalls::RaiiHandle;
+
+    fn ipc_pair() -> (RaiiHandle, RaiiHandle) {
+        let (a, b) =
+            moto_sys::SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
+        (RaiiHandle::from(a), RaiiHandle::from(b))
+    }
+
+    #[test]
+    fn poll_budget_counts_completed_roots() {
+        let (wake, wait) = ipc_pair();
+        let mut runtime = LocalRuntime::new();
+        let signal = {
+            let _guard = runtime.enter();
+            wait.syshandle().as_future()
+        };
+        moto_sys::SysCpu::wake(wake.syshandle()).unwrap();
+
+        // Each root completes immediately even when the handle is pending.
+        let sample = || core::future::poll_fn(|cx| Poll::Ready(signal.do_poll(cx)));
+        for _ in 0..IO_POLL_BUDGET {
+            assert!(runtime.block_on(sample()).is_pending());
+        }
+        // Completing the last root must return before dispatching I/O.
+        assert!(signal.inner.borrow().result.is_none());
+        assert_eq!(runtime.block_on(sample()), Poll::Ready(Ok(())));
+    }
+
+    #[test]
+    fn poll_budget_services_handle_at_exact_yield_boundary() {
+        let (wake, wait) = ipc_pair();
+        LocalRuntime::new().block_on(async {
+            let signal = wait.syshandle().as_future();
+            moto_sys::SysCpu::wake(wake.syshandle()).unwrap();
+            let sample = || core::future::poll_fn(|cx| Poll::Ready(signal.do_poll(cx)));
+            for _ in 0..IO_POLL_BUDGET {
+                assert!(sample().await.is_pending());
+                yield_now().await;
+            }
+            assert_eq!(sample().await, Poll::Ready(Ok(())));
+        });
+    }
+
+    fn check_handle_serviced_under<F, Fut>(drive: F)
+    where
+        F: FnOnce(Rc<Cell<bool>>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let (wake_handle, wait_handle) = ipc_pair();
+        let wake_raw = wake_handle.syshandle();
+        let wait_raw = wait_handle.syshandle();
+        LocalRuntime::new().block_on(async move {
+            let done = Rc::new(Cell::new(false));
+            let waiter = LocalRuntime::spawn({
+                let done = done.clone();
+                async move {
+                    wait_raw.as_future().await.unwrap();
+                    done.set(true);
+                }
+            });
+            yield_now().await;
+            assert!(!done.get());
+            moto_sys::SysCpu::wake(wake_raw).unwrap();
+
+            drive(done).await;
+            waiter.await;
+        });
+    }
+
+    #[test]
+    fn poll_budget_services_handle_and_timer_under_spawned_yield_now() {
+        let (wake_handle, wait_handle) = ipc_pair();
+        let wake_raw = wake_handle.syshandle();
+        let wait_raw = wait_handle.syshandle();
+
+        LocalRuntime::new().block_on(async move {
+            let handle_done = Rc::new(Cell::new(false));
+            let timer_done = Rc::new(Cell::new(false));
+
+            let handle_waiter = LocalRuntime::spawn({
+                let handle_done = handle_done.clone();
+                async move {
+                    wait_raw.as_future().await.unwrap();
+                    handle_done.set(true);
+                }
+            });
+
+            let timer_waiter = LocalRuntime::spawn({
+                let timer_done = timer_done.clone();
+                let mut timer = None;
+                core::future::poll_fn(move |cx| {
+                    if timer.is_some() {
+                        timer_done.set(true);
+                        return Poll::Ready(());
+                    }
+                    timer = Some(LocalRuntime::add_timer(Instant::now(), cx));
+                    Poll::Pending
+                })
+            });
+
+            // Prime both waiters so the handle is armed and the timer is queued.
+            yield_now().await;
+            assert!(!handle_done.get() && !timer_done.get());
+
+            moto_sys::SysCpu::wake(wake_raw).unwrap();
+
+            let hot = LocalRuntime::spawn({
+                let handle_done = handle_done.clone();
+                let timer_done = timer_done.clone();
+                async move {
+                    for _ in 0..IO_POLL_BUDGET {
+                        yield_now().await;
+                        if handle_done.get() && timer_done.get() {
+                            return;
+                        }
+                    }
+                    panic!("poll budget did not service both handle and timer");
+                }
+            });
+
+            hot.await;
+            handle_waiter.await;
+            timer_waiter.await;
+        });
+    }
+
+    #[test]
+    fn poll_budget_counts_completing_spawned_tasks() {
+        check_handle_serviced_under(|done| async move {
+            fn spawn_next(done: Rc<Cell<bool>>, steps: usize, finish: oneshot::Sender<usize>) {
+                drop(LocalRuntime::spawn(async move {
+                    if done.get() {
+                        let _ = finish.send(steps);
+                        return;
+                    }
+                    assert!(
+                        steps < usize::from(IO_POLL_BUDGET),
+                        "completing-task chain bypassed poll budget"
+                    );
+                    spawn_next(done, steps + 1, finish);
+                }));
+            }
+
+            let (tx, rx) = oneshot::oneshot();
+            spawn_next(done, 0, tx);
+            let steps = rx.await.unwrap();
+            assert!(steps > 0 && steps <= usize::from(IO_POLL_BUDGET));
+        });
+    }
+
+    #[test]
+    fn poll_budget_survives_early_wait_returns() {
+        struct ReadyOnSecondCheck(Cell<bool>);
+        impl SpinSource for ReadyOnSecondCheck {
+            fn ready(&self) -> bool {
+                // Stay pending in poll_loop so wait's spin wakes the root.
+                self.0.replace(true)
+            }
+        }
+
+        check_handle_serviced_under(|done| async move {
+            let mut polls = 0_usize;
+            core::future::poll_fn(|cx| {
+                if done.get() {
+                    return Poll::Ready(());
+                }
+                polls += 1;
+                assert!(
+                    polls <= usize::from(IO_POLL_BUDGET),
+                    "spin-source early wait return bypassed poll budget"
+                );
+                register_spin_source(
+                    Box::new(ReadyOnSecondCheck(Cell::new(false))),
+                    cx,
+                    1_000_000_000,
+                );
+                Poll::Pending
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn cancelling_sibling_waits_keeps_one_kernel_entry_per_armed_handle() {
+        let (wake, wait) = ipc_pair();
+        let (_other_wake, other) = ipc_pair();
+        LocalRuntime::new().block_on(async {
+            let handle = wait.syshandle();
+            let _disarmed = SysHandleFuture::new_disarmed(handle);
+            let first = handle.as_future();
+            let cancelled: Vec<_> = (0..256).map(|_| handle.as_future()).collect();
+            let mut second = handle.as_future();
+            let _other = other.syshandle().as_future();
+            cancelled.into_iter().rev().for_each(drop);
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (3, 4));
+            let runtime = LocalRuntimeInner::current();
+            assert!(runtime.build_wait_list());
+            assert_eq!(runtime.wait_handles.borrow().len(), 2);
+            moto_sys::SysCpu::wake(wake.syshandle()).unwrap();
+            yield_to_io().await;
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (1, 4));
+            first.await.unwrap();
+            (&mut second).await.unwrap();
+            second.rearm();
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (2, 3));
+        });
+    }
+
+    #[test]
+    fn dropped_sys_handle_future_disarms_and_preserves_latched_wake() {
+        let (wake, wait) = ipc_pair();
+        let mut runtime = LocalRuntime::new();
+        let mut other_runtime = LocalRuntime::new();
+
+        // Dropping outside the owning runtime context (including while another
+        // runtime is active) still unregisters from the owning runtime.
+        let outside = {
+            let _guard = runtime.enter();
+            let fut = wait.syshandle().as_future();
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (1, 1));
+            fut
+        };
+        other_runtime.block_on(async move {
+            drop(outside);
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (0, 0));
+        });
+
+        runtime.block_on(async {
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (0, 0));
+
+            // A cancelled armed wait must not consume a kernel-latched wake on
+            // the next I/O turn or keep a closed handle in the wait list.
+            let cancelled = wait.syshandle().as_future();
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (1, 1));
+            moto_sys::SysCpu::wake(wake.syshandle()).unwrap();
+            drop(cancelled);
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (0, 0));
+
+            let (closed_peer, closed_wait) =
+                moto_sys::SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
+            let closed_future = closed_wait.as_future();
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (1, 1));
+            drop(closed_future);
+            moto_sys::SysObj::put(closed_peer).unwrap();
+            moto_sys::SysObj::put(closed_wait).unwrap();
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (0, 0));
+
+            yield_to_io().await;
+            let next = wait.syshandle().as_future();
+            yield_to_io().await;
+            assert_eq!(
+                core::future::poll_fn(|cx| Poll::Ready(next.do_poll(cx))).await,
+                Poll::Ready(Ok(())),
+            );
+        });
+
+        // Both Weak::upgrade() == None teardown paths: a future outliving its
+        // runtime, and a runtime dropped while a spawned task holds an armed wait.
+        let outlived = {
+            let _guard = runtime.enter();
+            let handle = wait.syshandle();
+            drop(LocalRuntime::spawn(async move {
+                let _ = handle.as_future().await;
+            }));
+            wait.syshandle().as_future()
+        };
+        runtime.block_on(async {
+            yield_now().await;
+        });
+        drop(runtime);
+        drop(outlived);
     }
 }

@@ -1,5 +1,5 @@
 //! Native socket admission and queue teardown, with isolated interface state.
-use super::super::{ClientConnection, NetRuntime, api_net, self_test, socket::MotoSocket};
+use super::super::{NetRuntime, UdpAcks, api_net, self_test, socket::MotoSocket};
 use super::*;
 use crate::runtime::channel_budget::ClientSender;
 use crate::self_test::{SelfTest, st_assert, st_assert_eq};
@@ -63,26 +63,6 @@ fn address_loss_discards_nic_queue() -> Result<(), String> {
     Ok(())
 }
 
-async fn channel(
-    runtime: &NetRuntime,
-) -> (
-    ClientSender,
-    io_channel::Sender,
-    io_channel::Receiver,
-    io_channel::Receiver,
-) {
-    let listener = io_channel::listen("sys_io_udp_policy_test");
-    let (client, receiver) = io_channel::connect("sys_io_udp_policy_test").unwrap();
-    let (sender, server_receiver) = listener.await.unwrap();
-    let sender = runtime.channel_budget.admit_net(sender).ok().unwrap();
-    runtime.inner.borrow_mut().clients.insert(
-        sender.remote_handle(),
-        ClientConnection::new(sender.clone(), u64::MAX),
-    );
-    runtime.stats.active_clients.set(1);
-    (sender, client, receiver, server_receiver)
-}
-
 async fn bind(
     runtime: &NetRuntime,
     sender: &ClientSender,
@@ -105,15 +85,19 @@ async fn send(
     receiver: &mut io_channel::Receiver,
     handle: u64,
     remote: &str,
-) {
+) -> Result<(), String> {
     let page = client.alloc_page(u64::MAX).await.unwrap();
     page.bytes_mut()[..6].copy_from_slice(b"queued");
     let request = api_net::udp_socket_tx_rx_msg(handle, page, 0, 6, &remote.parse().unwrap());
-    MotoSocket::udp_tx(runtime, request, sender).await.unwrap();
-    assert_eq!(
+    st_assert_eq!(MotoSocket::udp_tx(runtime, request, sender), Some(handle));
+    let mut acks = UdpAcks::default();
+    acks.send(sender, handle).await;
+    st_assert!(acks.queue.is_none() && acks.flusher.is_none());
+    st_assert_eq!(
         receiver.recv().await.unwrap().command,
         api_net::NetCmd::UdpSocketTxRxAck as u16
     );
+    Ok(())
 }
 
 fn queued(runtime: &NetRuntime, index: usize, handle: u64) -> usize {
@@ -176,7 +160,8 @@ fn device_boundary_and_transport_bypass() -> Result<(), String> {
             let second = self_test::add_device(&runtime, "nic1", other_local);
             // A loopback-backed NIC keeps this test entirely inside the runtime.
             runtime.inner.borrow_mut().devices[physical].external = true;
-            let (sender, client, mut receiver, _server_receiver) = channel(&runtime).await;
+            let (sender, client, mut receiver, _server_receiver) =
+                self_test::channel(&runtime).await;
             let ordinary = bind(&runtime, &sender, &mut receiver, wildcard, 0).await;
             let bound = api_net::get_socket_addr(&ordinary.payload);
             st_assert_eq!(
@@ -213,7 +198,7 @@ fn device_boundary_and_transport_bypass() -> Result<(), String> {
                 ordinary.handle,
                 &destination,
             )
-            .await;
+            .await?;
             st_assert_eq!(runtime.stats.udp_tx_boundary_drops.get(), 1);
             st_assert_eq!(queued(&runtime, physical, ordinary.handle), 0);
             let transport_addr = SocketAddr::new(bound.ip(), 0).to_string();
@@ -233,7 +218,7 @@ fn device_boundary_and_transport_bypass() -> Result<(), String> {
                 transport.handle,
                 &destination,
             )
-            .await;
+            .await?;
             st_assert_eq!(queued(&runtime, physical, transport.handle), 6);
             st_assert_eq!(runtime.stats.udp_tx_boundary_drops.get(), 1);
             // Even a local tunnel address must not capture encrypted transport.
@@ -246,7 +231,7 @@ fn device_boundary_and_transport_bypass() -> Result<(), String> {
                 transport.handle,
                 &tunnel,
             )
-            .await;
+            .await?;
             st_assert_eq!(queued(&runtime, physical, transport.handle), 12);
             for address in [
                 wildcard.to_owned(),
@@ -280,7 +265,8 @@ fn address_loss_discards_transport_output() -> Result<(), String> {
             runtime.inner.borrow_mut().devices[index].external = true;
             let ip: IpAddr = address.split('/').next().unwrap().parse().unwrap();
             let local = SocketAddr::new(ip, 0).to_string();
-            let (sender, client, mut receiver, _server_receiver) = channel(&runtime).await;
+            let (sender, client, mut receiver, _server_receiver) =
+                self_test::channel(&runtime).await;
             let transport = bind(
                 &runtime,
                 &sender,
@@ -298,7 +284,7 @@ fn address_loss_discards_transport_output() -> Result<(), String> {
                 transport.handle,
                 remote,
             )
-            .await;
+            .await?;
             st_assert_eq!(queued(&runtime, index, transport.handle), 6);
             // No device task can run between the queued send and withdrawal.
             runtime.inner.borrow_mut().devices[index]
@@ -329,9 +315,7 @@ fn address_loss_discards_transport_output() -> Result<(), String> {
             // A stale IPC send cannot recreate the socket or enqueue output.
             let request =
                 api_net::udp_socket_tx_rx_empty_msg(transport.handle, &remote.parse().unwrap());
-            MotoSocket::udp_tx(&runtime, request, &sender)
-                .await
-                .unwrap();
+            st_assert!(MotoSocket::udp_tx(&runtime, request, &sender).is_none());
             st_assert_eq!(runtime.stats.udp_tx_dropped.get(), 1);
             runtime.on_connection_done(sender.remote_handle()).await;
             runtime.remove_device(index).await;

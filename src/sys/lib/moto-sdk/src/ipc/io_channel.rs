@@ -12,7 +12,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use core::{fmt::Debug, sync::atomic::*};
 
-use crate::async_runtime::AsFuture;
+use crate::async_runtime::{AsFuture, SysHandleFuture};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use moto_rt::Result;
@@ -780,7 +780,7 @@ struct PageWaitFuture<'a> {
     waiters: &'a PageWaiters,
     generation: u64,
     waiter_id: Option<PageWaiterId>,
-    remote: crate::async_runtime::SysHandleFuture,
+    remote: SysHandleFuture,
 }
 
 impl Drop for PageWaitFuture<'_> {
@@ -1410,6 +1410,7 @@ struct IoChannelImpl {
     endpoint_type: EndpointType,
     page_waiters: Arc<PageWaiters>,
     remote_page_waiters: Mutex<[u32; CHANNEL_PAGE_COUNT]>,
+    send_waiters: Mutex<u32>,
 }
 
 impl Drop for IoChannelImpl {
@@ -1477,6 +1478,23 @@ impl Drop for PageWaitRegistration<'_> {
     }
 }
 
+struct SendWaitRegistration<'a> {
+    sender: &'a Sender,
+}
+
+impl<'a> SendWaitRegistration<'a> {
+    fn new(sender: &'a Sender) -> Self {
+        sender.register_send_wait();
+        Self { sender }
+    }
+}
+
+impl Drop for SendWaitRegistration<'_> {
+    fn drop(&mut self) {
+        self.sender.unregister_send_wait();
+    }
+}
+
 // Note: having multiple senders in different threads is fishy: not
 // tested and maybe suboptimal (they will have to wait on the same remote handle).
 impl !Sync for Sender {}
@@ -1538,6 +1556,49 @@ impl Sender {
         }
     }
 
+    fn set_send_wait(&self) {
+        match self.inner.endpoint_type {
+            EndpointType::Client => self
+                .raw_channel()
+                .set_client_waiting(WaitType::WaitingToSend),
+            EndpointType::Server => self
+                .raw_channel()
+                .set_server_waiting(WaitType::WaitingToSend),
+        }
+    }
+
+    fn clear_send_wait(&self) {
+        match self.inner.endpoint_type {
+            EndpointType::Client => self
+                .raw_channel()
+                .clear_client_wait(WaitType::WaitingToSend),
+            EndpointType::Server => self
+                .raw_channel()
+                .clear_server_wait(WaitType::WaitingToSend),
+        }
+    }
+
+    fn register_send_wait(&self) {
+        let mut count = self.inner.send_waiters.lock();
+        let was_zero = *count == 0;
+        *count = count.checked_add(1).expect("too many send waiters");
+        if was_zero {
+            self.set_send_wait();
+        } else {
+            // Pair with the peer's SeqCst fence before retrying try_enqueue().
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    fn unregister_send_wait(&self) {
+        let mut count = self.inner.send_waiters.lock();
+        assert_ne!(*count, 0, "unregistered send waiter");
+        *count -= 1;
+        if *count == 0 {
+            self.clear_send_wait();
+        }
+    }
+
     pub fn remote_handle(&self) -> SysHandle {
         self.inner.remote_handle
     }
@@ -1576,7 +1637,7 @@ impl Sender {
     }
 
     // See enqueue() in mpmc.cc.
-    fn try_send(&self, msg: Msg) -> Result<()> {
+    fn try_enqueue(&self, msg: Msg) -> Result<()> {
         let raw_channel = self.raw_channel();
 
         let (queue_head, queue) = match self.inner.endpoint_type {
@@ -1642,6 +1703,17 @@ impl Sender {
         }
     }
 
+    /// Send without waiting for ring space.
+    ///
+    /// Only `Err(Error::NotReady)` leaves `msg` unpublished; any peer-wake
+    /// error occurs after publication. Do not pass an unpublished local page
+    /// index converted with [`IoPage::into_u16`] (which would leak on
+    /// `NotReady`); use [`Self::send_with_owned_page`] for page-bearing sends.
+    pub fn try_send(&self, msg: Msg) -> Result<()> {
+        self.try_enqueue(msg)?;
+        self.wake_receiver()
+    }
+
     pub async fn send(&self, msg: Msg) -> Result<()> {
         self.enqueue(msg).await?;
         self.wake_receiver()
@@ -1658,45 +1730,17 @@ impl Sender {
     }
 
     async fn enqueue(&self, msg: Msg) -> Result<()> {
-        use crate::async_runtime::AsFuture;
-
-        match self.inner.endpoint_type {
-            EndpointType::Client => self
-                .raw_channel()
-                .clear_client_wait(WaitType::WaitingToSend),
-            EndpointType::Server => self
-                .raw_channel()
-                .clear_server_wait(WaitType::WaitingToSend),
+        match self.try_enqueue(msg) {
+            Err(moto_rt::Error::NotReady) => {}
+            result => return result,
         }
-        let mut wait_flag_set = false;
 
+        let _registration = SendWaitRegistration::new(self);
+        let mut wait = None;
         loop {
-            match self.try_send(msg) {
+            match self.try_enqueue(msg) {
                 Err(moto_rt::Error::NotReady) => {
-                    if !wait_flag_set {
-                        match self.inner.endpoint_type {
-                            EndpointType::Client => self
-                                .raw_channel()
-                                .set_client_waiting(WaitType::WaitingToSend),
-                            EndpointType::Server => self
-                                .raw_channel()
-                                .set_server_waiting(WaitType::WaitingToSend),
-                        }
-
-                        wait_flag_set = true;
-                        continue; // Need to try send() once more.
-                    }
-
-                    self.inner.remote_handle.as_future().await?;
-                    match self.inner.endpoint_type {
-                        EndpointType::Client => self
-                            .raw_channel()
-                            .clear_client_wait(WaitType::WaitingToSend),
-                        EndpointType::Server => self
-                            .raw_channel()
-                            .clear_server_wait(WaitType::WaitingToSend),
-                    }
-                    wait_flag_set = false;
+                    SysHandleFuture::for_wait(&mut wait, self.inner.remote_handle).await?;
                 }
                 result => return result,
             }
@@ -1774,7 +1818,7 @@ impl Sender {
 
 pub struct Receiver {
     inner: Arc<IoChannelImpl>,
-    recv_future: Option<crate::async_runtime::SysHandleFuture>,
+    recv_future: Option<SysHandleFuture>,
     // TSC of the last received message: a recently active channel is
     // registered as a spin source (crate::async_runtime::SpinSource) when the
     // receiver goes Pending.
@@ -1920,20 +1964,16 @@ impl Receiver {
                         wait_flag_set = true;
                         continue; // Do one more recv() before waiting.
                     } else {
-                        if self.recv_future.is_none() {
-                            let future = self.inner.remote_handle.as_future();
-                            self.recv_future = Some(future);
-                        }
-
-                        match self.recv_future.as_ref().unwrap().do_poll(cx) {
+                        let wait = SysHandleFuture::for_wait(
+                            &mut self.recv_future,
+                            self.inner.remote_handle,
+                        );
+                        match wait.do_poll(cx) {
                             core::task::Poll::Ready(Err(err)) => {
                                 wait_error = err;
                                 continue; // Do one more recv() before returning.
                             }
-                            core::task::Poll::Ready(Ok(())) => {
-                                // We must not poll the same future after it is ready.
-                                self.recv_future = None;
-                            }
+                            core::task::Poll::Ready(Ok(())) => {}
                             core::task::Poll::Pending => {
                                 // Poll a recently active queue when its peer can
                                 // run concurrently. On one CPU, park so it can run.
@@ -2031,6 +2071,7 @@ pub fn connect(url: &str) -> Result<(Sender, Receiver)> {
             endpoint_type: EndpointType::Client,
             page_waiters: Arc::new(PageWaiters::new()),
             remote_page_waiters: Mutex::new([0; CHANNEL_PAGE_COUNT]),
+            send_waiters: Mutex::new(0),
         }),
     };
     let receiver = Receiver {
@@ -2063,6 +2104,7 @@ pub fn listen(url: &str) -> impl Future<Output = Result<(Sender, Receiver)>> {
                 endpoint_type: EndpointType::Server,
                 page_waiters: Arc::new(PageWaiters::new()),
                 remote_page_waiters: Mutex::new([0; CHANNEL_PAGE_COUNT]),
+                send_waiters: Mutex::new(0),
             }),
         };
         // Keep the connection's cleanup armed until the channel owns both resources.
@@ -2082,6 +2124,230 @@ pub fn listen(url: &str) -> impl Future<Output = Result<(Sender, Receiver)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn try_send_distinguishes_full_ring_from_failed_wake() {
+        crate::async_runtime::LocalRuntime::new().block_on(async {
+            let listener = listen("sdk_try_send");
+            let (client, _rx) = connect("sdk_try_send").unwrap();
+            let (server, mut requests) = listener.await.unwrap();
+            for _ in 0..QUEUE_SIZE {
+                client.try_send(Msg::new()).unwrap();
+            }
+            assert_eq!(client.try_send(Msg::new()), Err(moto_rt::Error::NotReady));
+            assert!(
+                !client
+                    .raw_channel()
+                    .is_client_waiting(WaitType::WaitingToSend)
+            );
+            for _ in 0..QUEUE_SIZE {
+                requests.recv().await.unwrap();
+            }
+            assert!(!client.raw_channel().has_msg(EndpointType::Server));
+
+            server
+                .raw_channel()
+                .set_server_waiting(WaitType::WaitingToRecv);
+            drop((server, requests));
+            assert_eq!(client.try_send(Msg::new()), Err(moto_rt::Error::BadHandle));
+            assert!(client.raw_channel().has_msg(EndpointType::Server));
+        });
+    }
+
+    #[test]
+    fn concurrent_and_cancelled_sends_preserve_waiting_to_send() {
+        use core::pin::pin;
+        use core::task::Poll;
+
+        crate::async_runtime::LocalRuntime::new().block_on(async {
+            let listener = listen("sdk_send_wait_refcount");
+            let (client, _rx) = connect("sdk_send_wait_refcount").unwrap();
+            let (_server, mut requests) = listener.await.unwrap();
+            for _ in 0..QUEUE_SIZE {
+                client.try_send(Msg::new()).unwrap();
+            }
+
+            let client_a = client.clone();
+            let client_b = client.clone();
+            let mut send_a = Some(alloc::boxed::Box::pin(client_a.send(Msg::new())));
+            let mut send_b = Some(alloc::boxed::Box::pin(client_b.send(Msg::new())));
+            core::future::poll_fn(|cx| {
+                assert!(send_a.as_mut().unwrap().as_mut().poll(cx).is_pending());
+                assert!(send_b.as_mut().unwrap().as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert!(
+                client
+                    .raw_channel()
+                    .is_client_waiting(WaitType::WaitingToSend)
+            );
+
+            // A fast-path send claiming a newly freed slot must not clear the
+            // wait bit owed to tasks still parked on the ring.
+            requests.recv().await.unwrap();
+            core::future::poll_fn(|cx| {
+                assert_eq!(pin!(client.send(Msg::new())).poll(cx), Poll::Ready(Ok(())));
+                Poll::Ready(())
+            })
+            .await;
+            assert!(
+                client
+                    .raw_channel()
+                    .is_client_waiting(WaitType::WaitingToSend)
+            );
+
+            // Completing one parked waiter keeps the bit set for the second.
+            requests.recv().await.unwrap();
+            crate::async_runtime::yield_to_io().await;
+            core::future::poll_fn(|cx| {
+                assert_eq!(
+                    send_a.as_mut().unwrap().as_mut().poll(cx),
+                    Poll::Ready(Ok(()))
+                );
+                Poll::Ready(())
+            })
+            .await;
+            drop(send_a.take());
+            assert!(
+                client
+                    .raw_channel()
+                    .is_client_waiting(WaitType::WaitingToSend)
+            );
+
+            // Cancelling the remaining parked waiter clears the wait bit.
+            drop(send_b.take());
+            assert!(
+                !client
+                    .raw_channel()
+                    .is_client_waiting(WaitType::WaitingToSend)
+            );
+        });
+    }
+
+    #[test]
+    fn cached_receive_wait_follows_the_polling_runtime() {
+        use crate::async_runtime::{LocalRuntime, yield_to_io};
+
+        let mut first = LocalRuntime::new();
+        let (client, _server, mut requests) = first.block_on(async {
+            let listener = listen("sdk_move_receiver");
+            let (client, _rx) = connect("sdk_move_receiver").unwrap();
+            let (server, mut requests) = listener.await.unwrap();
+            core::future::poll_fn(|cx| {
+                assert!(requests.poll_recv(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (1, 1));
+            (client, server, requests)
+        });
+
+        LocalRuntime::new().block_on(async {
+            core::future::poll_fn(|cx| {
+                assert!(requests.poll_recv(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (1, 1));
+            client.send(Msg::new()).await.unwrap();
+            yield_to_io().await;
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (0, 1));
+            requests.recv().await.unwrap();
+        });
+        first.block_on(async {
+            assert_eq!(LocalRuntime::sys_handle_wait_counts(), (0, 0));
+        });
+    }
+
+    #[test]
+    fn cancelled_sends_and_page_waits_reclaim_runtime_waits() {
+        use core::pin::pin;
+        use core::task::Poll;
+
+        crate::async_runtime::LocalRuntime::new().block_on(async {
+            let listener = listen("sdk_cancelled_send_waits");
+            let (client, _rx) = connect("sdk_cancelled_send_waits").unwrap();
+            let (_server, mut requests) = listener.await.unwrap();
+            for _ in 0..QUEUE_SIZE {
+                client.try_send(Msg::new()).unwrap();
+            }
+
+            // Cancelling the sole blocked send clears WaitingToSend, so freeing
+            // a slot sends no peer wake. Neither armed nor disarmed runtime
+            // registrations may accumulate across repeated cycles.
+            for _ in 0..256 {
+                {
+                    let mut send = pin!(client.send(Msg::new()));
+                    core::future::poll_fn(|cx| {
+                        assert!(send.as_mut().poll(cx).is_pending());
+                        assert_eq!(
+                            crate::async_runtime::LocalRuntime::sys_handle_wait_counts(),
+                            (1, 1),
+                        );
+                        Poll::Ready(())
+                    })
+                    .await;
+                }
+                assert!(
+                    !client
+                        .raw_channel()
+                        .is_client_waiting(WaitType::WaitingToSend)
+                );
+                assert_eq!(
+                    crate::async_runtime::LocalRuntime::sys_handle_wait_counts(),
+                    (0, 0),
+                );
+                requests.recv().await.unwrap();
+                client.try_send(Msg::new()).unwrap();
+            }
+            crate::async_runtime::yield_to_io().await;
+            assert_eq!(
+                crate::async_runtime::LocalRuntime::sys_handle_wait_counts(),
+                (0, 0),
+            );
+
+            // Exhaust the subchannel's pages so alloc_page arms PageWaitFuture,
+            // then verify both cancellation and local page release disarm it.
+            let mut pages = Vec::new();
+            while client.may_alloc_page(1) {
+                pages.push(client.alloc_page(1).await.unwrap());
+            }
+            {
+                let mut alloc = pin!(client.alloc_page(1));
+                core::future::poll_fn(|cx| {
+                    assert!(alloc.as_mut().poll(cx).is_pending());
+                    assert_eq!(
+                        crate::async_runtime::LocalRuntime::sys_handle_wait_counts(),
+                        (1, 1),
+                    );
+                    Poll::Ready(())
+                })
+                .await;
+            }
+            assert_eq!(
+                crate::async_runtime::LocalRuntime::sys_handle_wait_counts(),
+                (0, 0),
+            );
+
+            let waiter = crate::async_runtime::LocalRuntime::spawn({
+                let client = client.clone();
+                async move { client.alloc_page(1).await.unwrap() }
+            });
+            crate::async_runtime::yield_now().await;
+            assert_eq!(
+                crate::async_runtime::LocalRuntime::sys_handle_wait_counts(),
+                (1, 1),
+            );
+            drop(pages.pop().unwrap());
+            let page = waiter.await;
+            drop(page);
+            assert_eq!(
+                crate::async_runtime::LocalRuntime::sys_handle_wait_counts(),
+                (0, 0),
+            );
+        });
+    }
 
     #[test]
     fn wake_error_does_not_reclaim_a_published_page() {

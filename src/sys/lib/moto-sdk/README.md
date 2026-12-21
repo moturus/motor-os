@@ -10,7 +10,9 @@ APIs is also available on Unix for host tools and tests.
 
 Version 0.3 requires `moto-sys 0.5`. It replaces channel endpoint `get_page`
 with `get_remote_page` for received pages (use `send_with_owned_page` to send a
-locally allocated page), removes `StdioPipe::read_timeout`,
+locally allocated page, or `Sender::try_send` for non-blocking sends without an
+owned page; async `Sender::send` ring-space waits are reference-counted across
+concurrent tasks and cancellations), removes `StdioPipe::read_timeout`,
 `StdioPipe::write_timeout`, and `IoStatsService::run_self_tests`, and replaces
 `CachedBlock::discard_dirty` with `BlockCache::discard_dirty`.
 `CachedBlock::clear` zeros a block without first copying its old contents.

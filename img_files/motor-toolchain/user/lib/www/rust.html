@@ -545,6 +545,11 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   Failure or cancellation before publication releases the page, including
   a synchronous <code>NotReady</code>. Once published, the peer owns the page
   even if its wake fails. Allocate a fresh page before trying again.
+  For messages without an owned local page, <code>Sender::try_send</code>
+  attempts non-blocking publication and returns <code>NotReady</code> when the
+  ring is full without registering a waiter; async <code>Sender::send</code>
+  ring-space waits are reference-counted across concurrent tasks and
+  cancellations.
   The wire format is unchanged. In <code>async_fs::block_cache</code>,
   <code>BlockCache::discard_dirty</code> replaces
   <code>CachedBlock::discard_dirty</code> so aborted cold overwrites are

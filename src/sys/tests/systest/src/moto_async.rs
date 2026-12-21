@@ -1043,26 +1043,34 @@ fn test_yield_to_io_services_system_handle() {
     assert!(turns > 0);
 
     // Invalid registrations must not block a valid latched wake behind them
-    // for one I/O turn. Dropped futures intentionally remain registered until
-    // the kernel reports their now-disconnected handles.
+    // for one I/O turn, and dropped futures must unregister immediately so
+    // closed handles are not passed to SysCpu::wait.
     let (live_wake, live_wait) =
         moto_sys::SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
-    let (bad_peer, bad_wait) =
-        moto_sys::SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
-    let stale_waits = moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+    let bad_waits = moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
         let live = live_wait.as_future();
-        let bad = bad_wait.as_future();
-        let mut stale_waits = Vec::new();
+        let mut bad_peers = Vec::new();
+        let mut bad_waits = Vec::new();
+        let mut bad_futures = Vec::new();
+        for _ in 0..4 {
+            let (bad_peer, bad_wait) =
+                moto_sys::SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
+            bad_futures.push(bad_wait.as_future());
+            bad_peers.push(bad_peer);
+            bad_waits.push(bad_wait);
+        }
         for _ in 0..8 {
             let (peer, stale) =
                 moto_sys::SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
             let stale_future = stale.as_future();
             moto_sys::SysObj::put(peer).unwrap();
             drop(stale_future);
-            stale_waits.push(stale);
+            moto_sys::SysObj::put(stale).unwrap();
         }
 
-        moto_sys::SysObj::put(bad_peer).unwrap();
+        for bad_peer in bad_peers {
+            moto_sys::SysObj::put(bad_peer).unwrap();
+        }
         SysCpu::wake(live_wake).unwrap();
         moto_sdk::async_runtime::yield_to_io().await;
         std::future::poll_fn(|cx| match live.do_poll(cx) {
@@ -1073,19 +1081,20 @@ fn test_yield_to_io_services_system_handle() {
         })
         .await
         .unwrap();
-        let bad_result = std::future::poll_fn(|cx| match bad.do_poll(cx) {
-            Poll::Ready(result) => Poll::Ready(result),
-            Poll::Pending => panic!("one I/O turn did not report an invalid handle"),
-        })
-        .await;
-        assert_eq!(bad_result, Err(moto_rt::Error::BadHandle));
-        stale_waits
+        for bad in &bad_futures {
+            let bad_result = std::future::poll_fn(|cx| match bad.do_poll(cx) {
+                Poll::Ready(result) => Poll::Ready(result),
+                Poll::Pending => panic!("one I/O turn did not report an invalid handle"),
+            })
+            .await;
+            assert_eq!(bad_result, Err(moto_rt::Error::BadHandle));
+        }
+        bad_waits
     });
     moto_sys::SysObj::put(live_wake).unwrap();
     moto_sys::SysObj::put(live_wait).unwrap();
-    moto_sys::SysObj::put(bad_wait).unwrap();
-    for stale in stale_waits {
-        moto_sys::SysObj::put(stale).unwrap();
+    for bad_wait in bad_waits {
+        moto_sys::SysObj::put(bad_wait).unwrap();
     }
 
     // The blocking scheduler path must also report a retained bad future

@@ -447,22 +447,22 @@ impl NetRuntime {
         Ok(driver)
     }
 
-    pub(super) async fn on_vsock_msg(&self, msg: io_channel::Msg, sender: ClientSender) {
+    pub(super) async fn on_vsock_msg(&self, msg: io_channel::Msg, sender: &ClientSender) {
         let command = NetCmd::try_from(msg.command).unwrap();
         let result = match self.check_vsock_capability(sender.remote_handle()) {
             Ok(()) => match command {
-                NetCmd::VsockLocalCid => self.vsock_local_cid(msg, &sender).await,
-                NetCmd::VsockStreamConnect => self.vsock_connect(msg, &sender).await,
-                NetCmd::VsockStreamTx => self.vsock_tx(msg, &sender),
-                NetCmd::VsockStreamShutdown => self.vsock_shutdown(msg, &sender),
-                NetCmd::VsockStreamClose => self.vsock_close(msg, &sender),
-                NetCmd::VsockListenerBind => self.vsock_listener_bind(msg, &sender).await,
-                NetCmd::VsockListenerAccept => self.vsock_listener_accept(msg, &sender),
-                NetCmd::VsockListenerDrop => self.vsock_listener_drop(msg, &sender).await,
+                NetCmd::VsockLocalCid => self.vsock_local_cid(msg, sender).await,
+                NetCmd::VsockStreamConnect => self.vsock_connect(msg, sender).await,
+                NetCmd::VsockStreamTx => self.vsock_tx(msg, sender),
+                NetCmd::VsockStreamShutdown => self.vsock_shutdown(msg, sender),
+                NetCmd::VsockStreamClose => self.vsock_close(msg, sender),
+                NetCmd::VsockListenerBind => self.vsock_listener_bind(msg, sender).await,
+                NetCmd::VsockListenerAccept => self.vsock_listener_accept(msg, sender),
+                NetCmd::VsockListenerDrop => self.vsock_listener_drop(msg, sender).await,
                 _ => unreachable!(),
             },
             Err(err) => {
-                api_vsock::release_donated_pages(&msg, &sender);
+                api_vsock::release_donated_pages(&msg, sender);
                 Err(err)
             }
         };

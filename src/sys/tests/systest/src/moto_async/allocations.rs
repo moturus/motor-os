@@ -157,7 +157,50 @@ pub(super) fn run() {
     );
     bad_handles_and_cleanup();
     registration_from_waker();
+    repeated_waits();
     println!("----- moto_async::allocations PASS");
+}
+
+fn repeated_waits() {
+    use moto_sdk::async_runtime::{LocalRuntime, yield_to_io};
+    use moto_sdk::ipc::io_channel;
+
+    LocalRuntime::new().block_on(async {
+        let (wake, wait) = pair();
+        // Warm the registry. Replacing its sole waiter needs only the new Rc.
+        drop(wait.syshandle().as_future());
+        let measured = Measurement::start();
+        for _ in 0..32 {
+            SysCpu::wake(wake.syshandle()).unwrap();
+            wait.syshandle().as_future().await.unwrap();
+        }
+        assert_eq!(measured.finish(), (32, 32));
+
+        let listener = io_channel::listen("systest_repeated_waits");
+        let (client, mut replies) = io_channel::connect("systest_repeated_waits").unwrap();
+        let (server, mut requests) = listener.await.unwrap();
+        for _ in 0..io_channel::QUEUE_SIZE {
+            server.try_send(io_channel::Msg::new()).unwrap();
+        }
+        let mut send = std::pin::pin!(server.send(io_channel::Msg::new()));
+        // The full reply ring and empty request ring share a handle. Wake
+        // both waits without making progress or activating receiver spin.
+        let mut pending = |cx: &mut std::task::Context<'_>| {
+            assert!(requests.poll_recv(cx).is_pending());
+            assert!(send.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        };
+        std::future::poll_fn(&mut pending).await;
+        let measured = Measurement::start();
+        for _ in 0..32 {
+            SysCpu::wake(client.remote_handle()).unwrap();
+            yield_to_io().await;
+            std::future::poll_fn(&mut pending).await;
+        }
+        assert_eq!(measured.finish(), (0, 0));
+        replies.recv().await.unwrap();
+        send.await.unwrap();
+    });
 }
 
 fn bad_handles_and_cleanup() {
@@ -191,16 +234,16 @@ fn bad_handles_and_cleanup() {
     let (wake, wait) = pair();
     moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
         let mut anchor = wait.syshandle().as_future();
-        // The anchor keeps the map entry and its queue allocation alive.
+        // The anchor keeps the registry populated.
         // Each dropped sibling must release precisely its inner Rc object.
         for drop_before_report in [true, false] {
             let mut sibling = Some(wait.syshandle().as_future());
             anchor.rearm();
             prime(std::slice::from_ref(&anchor)).await;
+            let measured = Measurement::start();
             if drop_before_report {
                 drop(sibling.take());
             }
-            let measured = Measurement::start();
             SysCpu::wake(wake.syshandle()).unwrap();
             moto_sdk::async_runtime::yield_to_io().await;
             drop(sibling);

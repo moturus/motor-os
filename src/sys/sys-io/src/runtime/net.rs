@@ -3,7 +3,7 @@ use moto_netstack::wire::{IpCidr, IpEndpoint, Ipv4Cidr, Ipv6Cidr};
 use moto_sdk::sys_io::api_net::{self, NetCmd};
 use moto_sys::SysHandle;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::{
     io::{ErrorKind, Result},
@@ -55,6 +55,88 @@ pub(crate) const SELF_TESTS: &[&[crate::self_test::SelfTest]] = &[
 /// the replacement task is parked on (see `socket/tcp.rs`).
 type HalfOpenBudget =
     half_open::HalfOpenBudget<(usize, moto_sdk::async_runtime::oneshot::Sender<()>)>;
+
+const MAX_IN_FLIGHT: usize = 64;
+const INLINE_DATA_YIELD_BUDGET: usize = 32;
+
+// The front entry stays in the queue while its send is parked.
+const MAX_PENDING_UDP_ACKS: usize = 1 + MAX_IN_FLIGHT;
+
+#[derive(Default)]
+struct UdpAcks {
+    queue: Option<Rc<UdpAckQueue>>,
+    flusher: Option<moto_sdk::async_runtime::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct UdpAckQueue {
+    pending: RefCell<VecDeque<u64>>,
+    space: moto_sdk::async_runtime::LocalNotify,
+    closed: Cell<bool>,
+}
+
+fn udp_tx_ack(handle: u64) -> moto_sdk::ipc::io_channel::Msg {
+    let mut ack = moto_sdk::ipc::io_channel::Msg::new();
+    ack.command = NetCmd::UdpSocketTxRxAck.as_u16();
+    ack.handle = handle;
+    ack
+}
+
+impl UdpAcks {
+    async fn send(&mut self, sender: &channel_budget::ClientSender, handle: u64) {
+        if let Some(queue) = &self.queue {
+            // Only this dispatcher enqueues. No other task can run between
+            // checking capacity and registering the space waiter.
+            while queue.pending.borrow().len() == MAX_PENDING_UDP_ACKS {
+                queue.space.notified().await;
+            }
+            if queue.closed.get() {
+                return;
+            }
+            let mut pending = queue.pending.borrow_mut();
+            if !pending.is_empty() {
+                pending.push_back(handle);
+                return;
+            }
+        }
+
+        let Err(err) = sender.try_send(udp_tx_ack(handle)) else {
+            return;
+        };
+        let queue = self.queue.get_or_insert_with(Rc::default);
+        if err != moto_rt::Error::NotReady {
+            // The ack was published, but the peer wake failed.
+            queue.closed.set(true);
+            return;
+        }
+
+        queue.pending.borrow_mut().push_back(handle);
+        let queue = queue.clone();
+        let sender = sender.clone();
+        self.flusher = Some(moto_sdk::async_runtime::LocalRuntime::spawn(async move {
+            loop {
+                let Some(handle) = queue.pending.borrow().front().copied() else {
+                    return;
+                };
+                if sender.send(udp_tx_ack(handle)).await.is_err() {
+                    queue.closed.set(true);
+                    queue.pending.borrow_mut().clear();
+                    queue.space.notify_all();
+                    return;
+                }
+                let was_full = {
+                    let mut pending = queue.pending.borrow_mut();
+                    let full = pending.len() == MAX_PENDING_UDP_ACKS;
+                    pending.pop_front();
+                    full
+                };
+                if was_full {
+                    queue.space.notify_all();
+                }
+            }
+        }));
+    }
+}
 
 struct ClientConnection {
     sender: channel_budget::ClientSender,
@@ -567,92 +649,93 @@ impl NetRuntime {
         };
         if first.command == NetCmd::IpDeviceRegister.as_u16() {
             self.serve_packet_provider(first, &sender, receiver).await;
-            self.on_connection_done(sender.remote_handle()).await;
-            return Ok(());
+        } else {
+            self.serve_net_client(first, &sender, receiver).await;
         }
-        let mut first = Some(first);
+        self.on_connection_done(sender.remote_handle()).await;
+        log::debug!(
+            "NET connection 0x{:x} done.",
+            sender.remote_handle().as_u64()
+        );
 
-        // We want to process more than one message at a time (due to I/O
-        // waits), but with bounded concurrency for backpressure, so we use
-        // mpsc "tickets".
-        //
-        // Historical note: for_each_concurrent used to hang here because
-        // timer and SysHandle wakes bypassed nested combinator wakers. The
-        // runtime stores wakers now, but the ticket loop stays: it keeps
-        // the inline fast path below dispatchable per message.
+        // The replacement listener was already spawned at accept, so
+        // return Ok — returning Err would spawn a second one.
+        Ok(())
+    }
 
-        const MAX_IN_FLIGHT: usize = 64;
-        const INLINE_DATA_YIELD_BUDGET: u8 = 32;
-
+    async fn serve_net_client(
+        &self,
+        first: moto_sdk::ipc::io_channel::Msg,
+        sender: &channel_budget::ClientSender,
+        mut receiver: moto_sdk::ipc::io_channel::Receiver,
+    ) {
+        // Control commands may genuinely await (accept, connect, close, ...),
+        // so mpsc tickets bound their concurrency while keeping the inline data
+        // fast path below dispatchable per message without spawning tasks.
         let (ticket_tx, mut ticket_rx) = moto_sdk::async_runtime::channel(MAX_IN_FLIGHT);
-        // Pre-populate.
         for _ in 0..MAX_IN_FLIGHT {
-            let _ = ticket_tx.send(()).await;
+            ticket_tx.send(()).await.unwrap();
         }
 
-        let mut inline_data_messages = 0_u8;
-        loop {
-            match match first.take() {
-                Some(first) => Ok(first),
-                None => receiver.recv().await,
-            } {
-                Ok(msg) => {
-                    // Data-path fast path: TcpStreamTx and TcpStreamRxAck
-                    // handlers complete synchronously (they never await;
-                    // only the rare error-path response send can, which
-                    // then just pauses this one client's ingress), so
-                    // dispatch them inline — the per-message task spawn +
-                    // ticket round-trip below costs a few µs, the dominant
-                    // fixed cost of the TX data path (it is why TX messages
-                    // are multi-page: fewer messages to spawn for).
-                    if msg.command == (NetCmd::TcpStreamTx as u16)
-                        || msg.command == (NetCmd::TcpStreamRxAck as u16)
-                        || msg.command == (NetCmd::VsockStreamTx as u16)
-                    {
-                        self.on_msg(msg, sender.clone()).await;
-                        inline_data_messages += 1;
-                        if inline_data_messages == INLINE_DATA_YIELD_BUDGET {
-                            inline_data_messages = 0;
-                            // A client can keep this ring permanently ready.
-                            // Poll kernel I/O and put this task behind work
-                            // discovered there before draining another batch.
-                            moto_sdk::async_runtime::yield_to_io().await;
-                        }
-                        continue;
-                    }
+        // Successful inline sends need no queue. The FIFO holds socket IDs,
+        // so a following close can release its socket with a full reply ring.
+        // Above MAX_PENDING_UDP_ACKS ingress waits for space or disconnect.
+        let mut udp_acks = UdpAcks::default();
 
-                    // Control-path commands may genuinely await (accept,
-                    // connect, close, ...), so they run as tasks; the
-                    // tickets bound their concurrency.
-                    let _ticket = ticket_rx.recv().await;
+        let mut inline_data_messages = 0;
+        let mut first = Some(first);
+        while let Ok(msg) = match first.take() {
+            Some(first) => Ok(first),
+            None => receiver.recv().await,
+        } {
+            match NetCmd::try_from(msg.command) {
+                Ok(NetCmd::UdpSocketTxRx) => {
+                    self.free_caches.reclaim_if_pressured();
+                    log::trace!("Got msg UdpSocketTxRx for handle 0x{:x}", msg.handle);
+                    if let Some(handle) = MotoSocket::udp_tx(self, msg, sender) {
+                        udp_acks.send(sender, handle).await;
+                    }
+                }
+                // Close must retire the UDP handle before the next inline TX.
+                // As with stream data, only an error reply may need to wait.
+                Ok(
+                    NetCmd::UdpSocketDrop
+                    | NetCmd::TcpStreamTx
+                    | NetCmd::TcpStreamRxAck
+                    | NetCmd::VsockStreamTx,
+                ) => {
+                    self.on_msg(msg, sender).await;
+                }
+                _ => {
+                    ticket_rx.recv().await.unwrap();
                     let sender = sender.clone();
                     let this = self.clone();
                     let ticket_tx = ticket_tx.clone();
                     moto_sdk::async_runtime::LocalRuntime::spawn(async move {
-                        let remote_handle = sender.remote_handle();
-                        if this.client_is_active(remote_handle) {
-                            this.on_msg(msg, sender).await;
+                        if this.client_is_active(sender.remote_handle()) {
+                            this.on_msg(msg, &sender).await;
                         } else {
                             log::debug!(
                                 "Dropping queued NET control message for closed connection 0x{:x}.",
-                                remote_handle.as_u64()
+                                sender.remote_handle().as_u64()
                             );
                         }
                         let _ = ticket_tx.send(()).await;
                     });
-                }
-                Err(_) => {
-                    self.on_connection_done(sender.remote_handle()).await;
-                    log::debug!(
-                        "NET connection 0x{:x} done.",
-                        sender.remote_handle().as_u64()
-                    );
-
-                    // The replacement listener was already spawned at accept, so
-                    // return Ok — returning Err would spawn a second one.
-                    return Ok(());
+                    continue;
                 }
             }
+
+            inline_data_messages += 1;
+            if inline_data_messages == INLINE_DATA_YIELD_BUDGET {
+                inline_data_messages = 0;
+                // A client can keep this ring permanently ready.
+                moto_sdk::async_runtime::yield_to_io().await;
+            }
+        }
+
+        if let Some(flusher) = udp_acks.flusher {
+            flusher.await;
         }
     }
 
@@ -968,7 +1051,7 @@ impl NetRuntime {
     async fn on_msg(
         &self,
         msg: moto_sdk::ipc::io_channel::Msg,
-        sender: channel_budget::ClientSender,
+        sender: &channel_budget::ClientSender,
     ) {
         self.free_caches.reclaim_if_pressured();
         let Ok(net_cmd) = NetCmd::try_from(msg.command) else {
@@ -1003,48 +1086,46 @@ impl NetRuntime {
         }
 
         if let Err(err) = match net_cmd {
-            NetCmd::TcpListenerBind => tcp_listener::TcpListener::bind(self, msg, &sender).await,
-            NetCmd::TcpListenerAccept => {
-                tcp_listener::TcpListener::accept(self, msg, &sender).await
-            }
+            NetCmd::TcpListenerBind => tcp_listener::TcpListener::bind(self, msg, sender).await,
+            NetCmd::TcpListenerAccept => tcp_listener::TcpListener::accept(self, msg, sender).await,
             NetCmd::TcpListenerGetOption => {
-                tcp_listener::TcpListener::get_option(self, msg, &sender).await
+                tcp_listener::TcpListener::get_option(self, msg, sender).await
             }
             NetCmd::TcpListenerSetOption => {
-                tcp_listener::TcpListener::set_option(self, msg, &sender).await
+                tcp_listener::TcpListener::set_option(self, msg, sender).await
             }
             NetCmd::TcpListenerDrop => {
-                tcp_listener::TcpListener::drop_from_client(self, msg, &sender).await
+                tcp_listener::TcpListener::drop_from_client(self, msg, sender).await
             }
 
-            NetCmd::TcpStreamConnect => socket::MotoSocket::tcp_connect(self, msg, &sender).await,
+            NetCmd::TcpStreamConnect => socket::MotoSocket::tcp_connect(self, msg, sender).await,
             NetCmd::TcpStreamGetOption => {
-                socket::MotoSocket::tcp_getsockopt(self, msg, &sender).await
+                socket::MotoSocket::tcp_getsockopt(self, msg, sender).await
             }
             NetCmd::TcpStreamSetOption => {
-                socket::MotoSocket::tcp_setsockopt(self, msg, &sender).await
+                socket::MotoSocket::tcp_setsockopt(self, msg, sender).await
             }
-            NetCmd::TcpStreamTx => socket::MotoSocket::tcp_tx(self, msg, &sender).await,
+            NetCmd::TcpStreamTx => socket::MotoSocket::tcp_tx(self, msg, sender).await,
             NetCmd::TcpStreamRxAck => {
-                socket::MotoSocket::tcp_rx_ack_received(self, msg, &sender).await
+                socket::MotoSocket::tcp_rx_ack_received(self, msg, sender).await
             }
-            NetCmd::TcpStreamClose => socket::MotoSocket::tcp_close(self, msg, &sender).await,
+            NetCmd::TcpStreamClose => socket::MotoSocket::tcp_close(self, msg, sender).await,
 
-            NetCmd::UdpSocketBind => socket::MotoSocket::udp_bind(self, msg, &sender).await,
+            NetCmd::UdpSocketBind => socket::MotoSocket::udp_bind(self, msg, sender).await,
             NetCmd::UdpSocketBindForRemote => {
-                socket::MotoSocket::udp_bind_for_remote(self, msg, &sender).await
+                socket::MotoSocket::udp_bind_for_remote(self, msg, sender).await
             }
             NetCmd::UdpSocketSetOption => {
-                socket::MotoSocket::udp_setsockopt(self, msg, &sender).await
+                socket::MotoSocket::udp_setsockopt(self, msg, sender).await
             }
             NetCmd::UdpSocketGetOption => {
-                socket::MotoSocket::udp_getsockopt(self, msg, &sender).await
+                socket::MotoSocket::udp_getsockopt(self, msg, sender).await
             }
-            NetCmd::UdpSocketTxRx => socket::MotoSocket::udp_tx(self, msg, &sender).await,
-            NetCmd::UdpSocketDrop => socket::MotoSocket::udp_socket_drop(self, msg, &sender).await,
-            NetCmd::IcmpEcho => icmp::echo(self, msg, &sender).await,
+            NetCmd::UdpSocketTxRx => unreachable!("handled inline in serve_net_client"),
+            NetCmd::UdpSocketDrop => socket::MotoSocket::udp_socket_drop(self, msg, sender),
+            NetCmd::IcmpEcho => icmp::echo(self, msg, sender).await,
             NetCmd::VsockAvailability => {
-                self.vsock_availability(msg, &sender).await;
+                self.vsock_availability(msg, sender).await;
                 return;
             }
 

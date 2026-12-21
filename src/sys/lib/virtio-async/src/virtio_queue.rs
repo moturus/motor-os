@@ -435,14 +435,12 @@ impl Virtqueue {
     }
 
     async fn reclaim_task(this: Rc<RefCell<Self>>) {
-        let wait_handle = this.borrow().wait_handle.syshandle();
+        let mut irq = this.borrow().wait_handle.syshandle().as_future();
 
         loop {
-            let mut virtq = this.borrow_mut();
-
-            virtq.reclaim_used_and_rearm();
-            drop(virtq);
-            wait_handle.as_future().await.unwrap();
+            this.borrow_mut().reclaim_used_and_rearm();
+            (&mut irq).await.unwrap();
+            irq.rearm();
         }
     }
 
