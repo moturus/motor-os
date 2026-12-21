@@ -430,6 +430,13 @@ accepted and rejected name update.
 - **Mechanism**: Single-pass `parse_response` drops `A`/`AAAA` Answer RRs that appear before the `CNAME` RR introducing their owner name in the same DNS packet.
 - **Fix**: Resolve the `CNAME` chain (`<= 16` hops) to a fixed point of accepted owner names before collecting `A`/`AAAA` records.
 
+#### RT-21. [MEDIUM-HIGH] Safe `RtVdsoVtable::get()` Exposes Mutable VDSO Function Table and Unmapped Fixed Addresses Off-Motor (GitHub #51)
+- **Locations**: `src/sys/lib/moto-rt/src/lib.rs:120-275, 325-340`; `src/sys/sys-io/src/rt_vdso.rs:62-86`; `src/sys/sys-io/src/runtime/fs/spawn/vdso.rs:35-58`; `src/sys/lib/rt.vdso/src/main.rs:51-448`; `src/sys/lib/moto-sys/src/shared_mem.rs:71-130`.
+- **Mechanism**:
+  1. **Intra-process safe-Rust UB on Motor OS**: `RtVdsoVtable` (`#[doc(hidden)] pub struct`) exposes ~85 `pub AtomicU64` function-pointer slots through safe `pub fn RtVdsoVtable::get() -> &'static Self` (alongside safe `pub fn init()` and `internal_helper()`), and `RT_VDSO_VTABLE_VADDR` (`0x21fe_ffff_f000`) stays mapped `F_READABLE | F_WRITABLE` for the lifetime of every process. `#![forbid(unsafe_code)]` code can overwrite any slot (e.g., `fs_duplicate.store(0, ...)`) and call a safe `moto-rt` wrapper (`fs::duplicate`), transmuting `0` or an arbitrary `u64` into `extern "C" fn` and causing immediate UB / intra-process control-flow hijack.
+  2. **Host-target / Miri fixed-address dereference**: Because `moto-rt`'s VDSO wrappers (and `moto_sys::{KernelStaticPage, ProcessStaticPage}::get()` under `feature = "userspace"`) are not gated on `target_os = "motor"`, calling them from safe Rust on Linux or Miri dereferences unmapped Motor OS virtual addresses (`0x21fe_ffff_f000` / `0x3f7f_ffe0_0000`).
+- **Fix**: Make `RtVdsoVtable::get` (or a raw-pointer accessor), `moto_rt::init`, and `moto_rt::internal_helper` `unsafe` (only `rt.vdso`, `sys-io`, and two `systest` tests access `RtVdsoVtable` outside `moto-rt`), remap or seal `RT_VDSO_VTABLE_VADDR` read-only after `motor_start` initializes it, and gate live VDSO / shared-page dereferences on `target_os = "motor"` while preserving host-needed error/constant/layout types (*vet `moto-rt` semver/toolchain surface per `AGENTS.md` Note 4 and `docs/crates.md`*).
+
 ---
 
 ## 2. Material Performance & Boot-Latency Issues
