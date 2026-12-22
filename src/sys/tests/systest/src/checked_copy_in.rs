@@ -119,29 +119,31 @@ fn write_usage(addr: u64) -> SyscallResult {
 
 fn test_copy_out_permissions() {
     let invalid = moto_rt::E_INVALID_ARGUMENT;
-    let readonly = moto_rt::RT_VDSO_START;
-    // The vDSO header is read-only and shared with sys-io and other processes.
-    let before = unsafe {
-        core::slice::from_raw_parts(readonly as *const u8, PAGE_SIZE_SMALL as usize).to_vec()
-    };
-    assert_copied(
-        readonly,
-        u64::from_ne_bytes(before[..8].try_into().unwrap()),
-    );
+    // Both the vDSO header and the vDSO function vtable are read-only and
+    // shared with sys-io and other processes.
+    for readonly in [moto_rt::RT_VDSO_START, moto_rt::RT_VDSO_VTABLE_VADDR] {
+        let before = unsafe {
+            core::slice::from_raw_parts(readonly as *const u8, PAGE_SIZE_SMALL as usize).to_vec()
+        };
+        assert_copied(
+            readonly,
+            u64::from_ne_bytes(before[..8].try_into().unwrap()),
+        );
 
-    // Pass an address directly: an &mut to read-only memory would itself be UB.
-    assert_eq!(write_usage(readonly).error_code(), invalid);
-    assert_eq!(
-        unsafe { core::slice::from_raw_parts(readonly as *const u8, before.len()) },
-        before,
-        "copy-out modified a read-only vDSO page"
-    );
-    assert_eq!(SysCpu::get_percpu_stats_v1(readonly), Err(invalid));
-    assert_eq!(
-        unsafe { core::slice::from_raw_parts(readonly as *const u8, before.len()) },
-        before,
-        "a write-side page pin modified a read-only vDSO page"
-    );
+        // Pass an address directly: an &mut to read-only memory would itself be UB.
+        assert_eq!(write_usage(readonly).error_code(), invalid);
+        assert_eq!(
+            unsafe { core::slice::from_raw_parts(readonly as *const u8, before.len()) },
+            before,
+            "copy-out modified a read-only vDSO page at {readonly:#x}"
+        );
+        assert_eq!(SysCpu::get_percpu_stats_v1(readonly), Err(invalid));
+        assert_eq!(
+            unsafe { core::slice::from_raw_parts(readonly as *const u8, before.len()) },
+            before,
+            "a write-side page pin modified a read-only vDSO page at {readonly:#x}"
+        );
+    }
 
     let mut usage = vec![f32::NAN; moto_sys::num_cpus() as usize];
     assert!(write_usage(usage.as_mut_ptr() as u64).is_ok());

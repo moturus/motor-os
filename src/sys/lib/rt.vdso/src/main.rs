@@ -41,7 +41,10 @@ mod util {
 pub(crate) use util::logging::moto_log;
 extern crate alloc;
 
-use core::{ptr::copy_nonoverlapping, sync::atomic::Ordering};
+use core::{
+    ptr::copy_nonoverlapping,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use moto_rt::RtVdsoVtable;
 
 const RT_VERSION: u64 = 17;
@@ -55,396 +58,208 @@ pub extern "C" fn motor_start(version: u64) {
         moto_sys::sys_cpu::SysCpu::exit_process(1)
     }
 
-    let vtable = RtVdsoVtable::get();
+    // Enforce once-only startup via `log`'s atomic logger state before
+    // touching the vtable or re-opening stdio rings.
+    if crate::util::logging::init().is_err() {
+        moto_sys::sys_cpu::SysCpu::exit_process(1);
+    }
+
+    let vtable_ptr = moto_rt::RT_VDSO_VTABLE_VADDR as usize as *const RtVdsoVtable;
     let self_addr = motor_start as *const () as usize as u64;
-    assert_eq!(vtable.vdso_entry.load(Ordering::Acquire), self_addr);
+    // SAFETY: The loader maps `RT_VDSO_VTABLE_VADDR` and initializes
+    // `vdso_entry` and `vdso_bytes_sz` before entering `motor_start`.
+    // Relaxed 8-byte loads stay within Rust's read-only memory guarantee.
+    let (vdso_entry, vdso_bytes_sz, alloc_slot) = unsafe {
+        (
+            (*vtable_ptr).vdso_entry.load(Ordering::Relaxed),
+            (*vtable_ptr).vdso_bytes_sz.load(Ordering::Relaxed),
+            (*vtable_ptr).alloc.load(Ordering::Relaxed),
+        )
+    };
+    if vdso_entry != self_addr {
+        moto_sys::sys_cpu::SysCpu::exit_process(1);
+    }
 
-    // Memory management.
-    vtable.alloc.store(
-        rt_alloc::alloc as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.alloc_zeroed.store(
-        rt_alloc::alloc_zeroed as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.dealloc.store(
-        rt_alloc::dealloc as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.realloc.store(
-        rt_alloc::realloc as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.release_handle.store(
-        rt_alloc::release_handle as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-
-    // Time management.
-    vtable.time_instant_now.store(
-        rt_time::time_instant_now as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.time_ticks_to_nanos.store(
-        rt_time::ticks_to_nanos as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.time_nanos_to_ticks.store(
-        rt_time::nanos_to_ticks as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.time_ticks_in_sec.store(
-        moto_sys::KernelStaticPage::get().tsc_in_sec,
-        Ordering::Relaxed,
-    );
-    vtable.time_abs_ticks_to_nanos.store(
-        rt_time::abs_ticks_to_nanos as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-
-    // Futex.
-    vtable.futex_wait.store(
-        rt_futex::futex_wait as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.futex_wake.store(
-        rt_futex::futex_wake as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.futex_wake_all.store(
-        rt_futex::futex_wake_all as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-
-    // Process-related.
-    vtable.proc_args.store(
-        rt_process::args as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.proc_get_full_env.store(
-        rt_process::get_full_env as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.proc_getenv.store(
-        rt_process::getenv as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.proc_setenv.store(
-        rt_process::setenv as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.proc_spawn.store(
-        rt_process::spawn as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.proc_kill.store(
-        rt_process::kill as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.proc_wait.store(
-        rt_process::wait as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.proc_status.store(
-        rt_process::status as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.proc_exit.store(
-        rt_process::exit as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-
-    // Thread Local Storage.
-    vtable.tls_create.store(
-        rt_tls::create as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable
-        .tls_set
-        .store(rt_tls::set as *const () as usize as u64, Ordering::Relaxed);
-    vtable
-        .tls_get
-        .store(rt_tls::get as *const () as usize as u64, Ordering::Relaxed);
-    vtable.tls_destroy.store(
-        rt_tls::destroy as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-
-    // Thread management.
-    vtable.thread_spawn.store(
-        rt_thread::spawn as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.thread_yield.store(
-        rt_thread::yield_now as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.thread_sleep.store(
-        rt_thread::sleep as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.thread_set_name.store(
-        rt_thread::set_name as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.thread_join.store(
-        rt_thread::join as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-
-    // Filesystem.
-    vtable.fs_is_terminal.store(
-        rt_fs::is_terminal as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable
-        .fs_open
-        .store(rt_fs::open as *const () as usize as u64, Ordering::Relaxed);
-    vtable.fs_close.store(
-        posix::posix_close as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_get_file_attr.store(
-        rt_fs::get_file_attr as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable
-        .fs_fsync
-        .store(rt_fs::fsync as *const () as usize as u64, Ordering::Relaxed);
-    vtable.fs_datasync.store(
-        rt_fs::datasync as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_truncate.store(
-        rt_fs::truncate as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_read.store(
-        posix::posix_read as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_read_vectored.store(
-        posix::posix_read_vectored as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_write.store(
-        posix::posix_write as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_write_vectored.store(
-        posix::posix_write_vectored as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_flush.store(
-        posix::posix_flush as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable
-        .fs_seek
-        .store(rt_fs::seek as *const () as usize as u64, Ordering::Relaxed);
-    vtable
-        .fs_mkdir
-        .store(rt_fs::mkdir as *const () as usize as u64, Ordering::Relaxed);
-    vtable.fs_unlink.store(
-        rt_fs::unlink as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_rename.store(
-        rt_fs::rename as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable
-        .fs_rmdir
-        .store(rt_fs::rmdir as *const () as usize as u64, Ordering::Relaxed);
-    vtable.fs_rmdir_all.store(
-        rt_fs::rmdir_all as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_set_perm.store(
-        rt_fs::set_perm as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_set_file_perm.store(
-        rt_fs::set_file_perm as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable
-        .fs_stat
-        .store(rt_fs::stat as *const () as usize as u64, Ordering::Relaxed);
-    vtable.fs_canonicalize.store(
-        rt_fs::canonicalize as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable
-        .fs_copy
-        .store(rt_fs::copy as *const () as usize as u64, Ordering::Relaxed);
-    vtable.fs_opendir.store(
-        rt_fs::opendir as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_closedir.store(
-        posix::closedir as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_readdir.store(
-        rt_fs::readdir as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_getcwd.store(
-        rt_fs::getcwd as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable
-        .fs_chdir
-        .store(rt_fs::chdir as *const () as usize as u64, Ordering::Relaxed);
-    vtable.fs_duplicate.store(
-        posix::posix_duplicate as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_file_lock.store(
-        posix::posix_file_lock as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.fs_move_noreplace.store(
-        rt_fs::move_noreplace as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-
-    // Networking.
-    vtable.dns_lookup.store(
-        net::rt_net::dns_lookup as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_bind.store(
-        net::rt_net::bind as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_listen.store(
-        net::rt_net::listen as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_accept.store(
-        net::rt_net::accept as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_tcp_connect.store(
-        net::rt_net::tcp_connect as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_udp_connect.store(
-        net::rt_net::udp_connect as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_socket_addr.store(
-        net::rt_net::socket_addr as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_peer_addr.store(
-        net::rt_net::peer_addr as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_setsockopt.store(
-        net::rt_net::setsockopt as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_getsockopt.store(
-        net::rt_net::getsockopt as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_peek.store(
-        net::rt_net::peek as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_udp_recv_from.store(
-        net::rt_net::udp_recv_from as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_udp_peek_from.store(
-        net::rt_net::udp_peek_from as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_udp_send_to.store(
-        net::rt_net::udp_send_to as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_udp_multicast_op_v4.store(
-        net::rt_net::udp_multicast_op_v4 as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.net_udp_multicast_op_v6.store(
-        net::rt_net::udp_multicast_op_v6 as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-
-    // Poll.
-    vtable
-        .poll_new
-        .store(rt_poll::new as *const () as usize as u64, Ordering::Relaxed);
-    vtable
-        .poll_add
-        .store(rt_poll::add as *const () as usize as u64, Ordering::Relaxed);
-    vtable
-        .poll_set
-        .store(rt_poll::set as *const () as usize as u64, Ordering::Relaxed);
-    vtable
-        .poll_del
-        .store(rt_poll::del as *const () as usize as u64, Ordering::Relaxed);
-    vtable.poll_wait.store(
-        rt_poll::wait as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.poll_wake.store(
-        rt_poll::wake as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-
-    // Misc.
-    vtable.log_to_kernel.store(
-        util::logging::log_to_kernel as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-
-    vtable.log_backtrace.store(
-        util::logging::log_backtrace as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-
-    vtable.fill_random_bytes.store(
-        fill_random_bytes as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.internal_helper.store(
-        vdso_internal_helper as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.current_exe.store(
-        rt_process::current_exe as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.current_pid.store(
-        rt_process::current_pid as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.ctrl_c_register_handler.store(
-        rt_process::ctrl_c_register_handler as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-    vtable.ctrl_c_wait.store(
-        rt_process::ctrl_c_wait as *const () as usize as u64,
-        Ordering::Relaxed,
-    );
-
-    vtable
-        .num_cpus
-        .store(num_cpus as *const () as usize as u64, Ordering::Relaxed);
-
-    // The final fence.
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    // `sys-io` shares its already-populated, read-only vtable page into child
+    // processes; bootstrap (or any writable loader) populates and seals once.
+    if alloc_slot == 0 {
+        init_and_seal_vtable(vdso_entry, vdso_bytes_sz);
+    }
 
     let _ = moto_sys::set_current_thread_name("main");
     stdio::init();
-    crate::util::logging::init();
+}
+
+fn init_and_seal_vtable(vdso_entry: u64, vdso_bytes_sz: u64) {
+    use moto_sys::{SysCpu, SysHandle, SysMem, sys_mem::PAGE_SIZE_SMALL};
+
+    let tsc_in_sec = moto_sys::KernelStaticPage::get().tsc_in_sec;
+    if vdso_bytes_sz == 0 || tsc_in_sec == 0 {
+        SysCpu::exit_process(1);
+    }
+
+    if SysMem::unmap(SysHandle::SELF, 0, u64::MAX, moto_rt::RT_VDSO_VTABLE_VADDR).is_err() {
+        SysCpu::exit_process(1);
+    }
+
+    let Ok((addr, rw_alias)) = SysMem::map2(
+        SysHandle::SELF,
+        SysMem::F_SHARE_SELF | SysMem::F_READABLE,
+        u64::MAX,
+        moto_rt::RT_VDSO_VTABLE_VADDR,
+        PAGE_SIZE_SMALL,
+        1,
+    ) else {
+        SysCpu::exit_process(1);
+    };
+    if addr != moto_rt::RT_VDSO_VTABLE_VADDR {
+        SysCpu::exit_process(1);
+    }
+
+    // SAFETY: `rw_alias` is page-aligned and exclusively backs the fresh page
+    // during single-threaded bootstrap until unmapped below. `sys-io` seals
+    // the page before `main()` creates any child process via kernel syscalls
+    // (`SysMem::map` + `SysObj::create_res1("process:...")`), which orders
+    // these writes before any child thread runs.
+    unsafe {
+        (rw_alias as usize as *mut RtVdsoVtable).write(build_vtable(
+            vdso_entry,
+            vdso_bytes_sz,
+            tsc_in_sec,
+        ));
+    }
+
+    if SysMem::unmap(SysHandle::SELF, 0, u64::MAX, rw_alias).is_err() {
+        SysCpu::exit_process(1);
+    }
+}
+
+fn build_vtable(vdso_entry: u64, vdso_bytes_sz: u64, tsc_in_sec: u64) -> RtVdsoVtable {
+    RtVdsoVtable {
+        vdso_entry: AtomicU64::new(vdso_entry),
+        vdso_bytes_sz: AtomicU64::new(vdso_bytes_sz),
+
+        // Memory management.
+        alloc: AtomicU64::new(rt_alloc::alloc as *const () as usize as u64),
+        alloc_zeroed: AtomicU64::new(rt_alloc::alloc_zeroed as *const () as usize as u64),
+        realloc: AtomicU64::new(rt_alloc::realloc as *const () as usize as u64),
+        dealloc: AtomicU64::new(rt_alloc::dealloc as *const () as usize as u64),
+        release_handle: AtomicU64::new(rt_alloc::release_handle as *const () as usize as u64),
+
+        // Time management.
+        time_instant_now: AtomicU64::new(rt_time::time_instant_now as *const () as usize as u64),
+        time_ticks_to_nanos: AtomicU64::new(rt_time::ticks_to_nanos as *const () as usize as u64),
+        time_nanos_to_ticks: AtomicU64::new(rt_time::nanos_to_ticks as *const () as usize as u64),
+        time_ticks_in_sec: AtomicU64::new(tsc_in_sec),
+        time_abs_ticks_to_nanos: AtomicU64::new(
+            rt_time::abs_ticks_to_nanos as *const () as usize as u64,
+        ),
+
+        // Futex.
+        futex_wait: AtomicU64::new(rt_futex::futex_wait as *const () as usize as u64),
+        futex_wake: AtomicU64::new(rt_futex::futex_wake as *const () as usize as u64),
+        futex_wake_all: AtomicU64::new(rt_futex::futex_wake_all as *const () as usize as u64),
+
+        // Process-related.
+        proc_args: AtomicU64::new(rt_process::args as *const () as usize as u64),
+        proc_get_full_env: AtomicU64::new(rt_process::get_full_env as *const () as usize as u64),
+        proc_getenv: AtomicU64::new(rt_process::getenv as *const () as usize as u64),
+        proc_setenv: AtomicU64::new(rt_process::setenv as *const () as usize as u64),
+        proc_spawn: AtomicU64::new(rt_process::spawn as *const () as usize as u64),
+        proc_kill: AtomicU64::new(rt_process::kill as *const () as usize as u64),
+        proc_wait: AtomicU64::new(rt_process::wait as *const () as usize as u64),
+        proc_status: AtomicU64::new(rt_process::status as *const () as usize as u64),
+        proc_exit: AtomicU64::new(rt_process::exit as *const () as usize as u64),
+
+        // Thread Local Storage.
+        tls_create: AtomicU64::new(rt_tls::create as *const () as usize as u64),
+        tls_set: AtomicU64::new(rt_tls::set as *const () as usize as u64),
+        tls_get: AtomicU64::new(rt_tls::get as *const () as usize as u64),
+        tls_destroy: AtomicU64::new(rt_tls::destroy as *const () as usize as u64),
+
+        // Thread management.
+        thread_spawn: AtomicU64::new(rt_thread::spawn as *const () as usize as u64),
+        thread_sleep: AtomicU64::new(rt_thread::sleep as *const () as usize as u64),
+        thread_yield: AtomicU64::new(rt_thread::yield_now as *const () as usize as u64),
+        thread_set_name: AtomicU64::new(rt_thread::set_name as *const () as usize as u64),
+        thread_join: AtomicU64::new(rt_thread::join as *const () as usize as u64),
+
+        // Filesystem.
+        fs_is_terminal: AtomicU64::new(rt_fs::is_terminal as *const () as usize as u64),
+        fs_open: AtomicU64::new(rt_fs::open as *const () as usize as u64),
+        fs_close: AtomicU64::new(posix::posix_close as *const () as usize as u64),
+        fs_get_file_attr: AtomicU64::new(rt_fs::get_file_attr as *const () as usize as u64),
+        fs_fsync: AtomicU64::new(rt_fs::fsync as *const () as usize as u64),
+        fs_datasync: AtomicU64::new(rt_fs::datasync as *const () as usize as u64),
+        fs_truncate: AtomicU64::new(rt_fs::truncate as *const () as usize as u64),
+        fs_read: AtomicU64::new(posix::posix_read as *const () as usize as u64),
+        fs_read_vectored: AtomicU64::new(posix::posix_read_vectored as *const () as usize as u64),
+        fs_write: AtomicU64::new(posix::posix_write as *const () as usize as u64),
+        fs_write_vectored: AtomicU64::new(posix::posix_write_vectored as *const () as usize as u64),
+        fs_flush: AtomicU64::new(posix::posix_flush as *const () as usize as u64),
+        fs_seek: AtomicU64::new(rt_fs::seek as *const () as usize as u64),
+        fs_mkdir: AtomicU64::new(rt_fs::mkdir as *const () as usize as u64),
+        fs_unlink: AtomicU64::new(rt_fs::unlink as *const () as usize as u64),
+        fs_rename: AtomicU64::new(rt_fs::rename as *const () as usize as u64),
+        fs_rmdir: AtomicU64::new(rt_fs::rmdir as *const () as usize as u64),
+        fs_rmdir_all: AtomicU64::new(rt_fs::rmdir_all as *const () as usize as u64),
+        fs_set_perm: AtomicU64::new(rt_fs::set_perm as *const () as usize as u64),
+        fs_set_file_perm: AtomicU64::new(rt_fs::set_file_perm as *const () as usize as u64),
+        fs_stat: AtomicU64::new(rt_fs::stat as *const () as usize as u64),
+        fs_canonicalize: AtomicU64::new(rt_fs::canonicalize as *const () as usize as u64),
+        fs_copy: AtomicU64::new(rt_fs::copy as *const () as usize as u64),
+        fs_opendir: AtomicU64::new(rt_fs::opendir as *const () as usize as u64),
+        fs_closedir: AtomicU64::new(posix::closedir as *const () as usize as u64),
+        fs_readdir: AtomicU64::new(rt_fs::readdir as *const () as usize as u64),
+        fs_getcwd: AtomicU64::new(rt_fs::getcwd as *const () as usize as u64),
+        fs_chdir: AtomicU64::new(rt_fs::chdir as *const () as usize as u64),
+        fs_duplicate: AtomicU64::new(posix::posix_duplicate as *const () as usize as u64),
+        fs_file_lock: AtomicU64::new(posix::posix_file_lock as *const () as usize as u64),
+        fs_move_noreplace: AtomicU64::new(rt_fs::move_noreplace as *const () as usize as u64),
+
+        // Networking.
+        dns_lookup: AtomicU64::new(net::rt_net::dns_lookup as *const () as usize as u64),
+        net_bind: AtomicU64::new(net::rt_net::bind as *const () as usize as u64),
+        net_listen: AtomicU64::new(net::rt_net::listen as *const () as usize as u64),
+        net_accept: AtomicU64::new(net::rt_net::accept as *const () as usize as u64),
+        net_tcp_connect: AtomicU64::new(net::rt_net::tcp_connect as *const () as usize as u64),
+        net_udp_connect: AtomicU64::new(net::rt_net::udp_connect as *const () as usize as u64),
+        net_socket_addr: AtomicU64::new(net::rt_net::socket_addr as *const () as usize as u64),
+        net_peer_addr: AtomicU64::new(net::rt_net::peer_addr as *const () as usize as u64),
+        net_setsockopt: AtomicU64::new(net::rt_net::setsockopt as *const () as usize as u64),
+        net_getsockopt: AtomicU64::new(net::rt_net::getsockopt as *const () as usize as u64),
+        net_peek: AtomicU64::new(net::rt_net::peek as *const () as usize as u64),
+        net_udp_recv_from: AtomicU64::new(net::rt_net::udp_recv_from as *const () as usize as u64),
+        net_udp_peek_from: AtomicU64::new(net::rt_net::udp_peek_from as *const () as usize as u64),
+        net_udp_send_to: AtomicU64::new(net::rt_net::udp_send_to as *const () as usize as u64),
+        net_udp_multicast_op_v4: AtomicU64::new(
+            net::rt_net::udp_multicast_op_v4 as *const () as usize as u64,
+        ),
+        net_udp_multicast_op_v6: AtomicU64::new(
+            net::rt_net::udp_multicast_op_v6 as *const () as usize as u64,
+        ),
+
+        // Poll.
+        poll_new: AtomicU64::new(rt_poll::new as *const () as usize as u64),
+        poll_add: AtomicU64::new(rt_poll::add as *const () as usize as u64),
+        poll_set: AtomicU64::new(rt_poll::set as *const () as usize as u64),
+        poll_del: AtomicU64::new(rt_poll::del as *const () as usize as u64),
+        poll_wait: AtomicU64::new(rt_poll::wait as *const () as usize as u64),
+        poll_wake: AtomicU64::new(rt_poll::wake as *const () as usize as u64),
+
+        // Misc.
+        log_to_kernel: AtomicU64::new(util::logging::log_to_kernel as *const () as usize as u64),
+        log_backtrace: AtomicU64::new(util::logging::log_backtrace as *const () as usize as u64),
+        fill_random_bytes: AtomicU64::new(fill_random_bytes as *const () as usize as u64),
+        num_cpus: AtomicU64::new(num_cpus as *const () as usize as u64),
+        internal_helper: AtomicU64::new(vdso_internal_helper as *const () as usize as u64),
+        current_exe: AtomicU64::new(rt_process::current_exe as *const () as usize as u64),
+        current_pid: AtomicU64::new(rt_process::current_pid as *const () as usize as u64),
+        ctrl_c_register_handler: AtomicU64::new(
+            rt_process::ctrl_c_register_handler as *const () as usize as u64,
+        ),
+        ctrl_c_wait: AtomicU64::new(rt_process::ctrl_c_wait as *const () as usize as u64),
+    }
 }
 
 /// # Safety

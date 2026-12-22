@@ -42,7 +42,7 @@ impl SysCpu {
     pub const CTRL_C_EXIT_STATUS: u64 = 130;
 
     /// Exit the current process. To exit the current thread, call
-    /// ```
+    /// ```no_run
     ///    let _ = moto_sys::SysObj::put(moto_sys::SysHandle::SELF);
     /// ```
     #[cfg(feature = "userspace")]

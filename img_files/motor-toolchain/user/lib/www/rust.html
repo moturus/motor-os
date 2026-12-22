@@ -557,15 +557,19 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   first copying its old contents. <code>BlockCache::check_write_error</code>
   reports the first checkpoint, write or flush failure even if the caller cancelled
   the flush. Devices without flush support still wait for write completions.</li>
-  <li><strong><code>moto-sys 0.5.0</code> changes.</strong>
-  <code>moto-sys 0.5.0</code> requires <code>moto-rt 0.17.9</code>, adds
+  <li><strong><code>moto-rt 0.17.10</code> and <code>moto-sys 0.5.0</code> changes.</strong>
+  <code>moto-rt 0.17.10</code> keeps its documented Motor OS runtime API unchanged,
+  marks hidden VDSO hooks (<code>RtVdsoVtable::get</code>, <code>init</code>, and
+  <code>internal_helper</code>) <code>unsafe</code>, removes <code>unsafe</code>
+  from <code>to_result!</code>, and rejects non-Motor targets at compile time
+  (<code>compile_error!</code>).
+  <code>moto-sys 0.5.0</code> requires <code>moto-rt 0.17.10</code>, rejects
+  non-Motor targets at compile time (<code>compile_error!</code>), adds
   <code>stats::ProcessInfoV2</code>, <code>SysRay::list_processes_v2</code>,
   and <code>SysRay::query_cmdline</code>, and removes
   <code>UserThreadControlBlock::get</code>, <code>get_mut</code>, and
   <code>get_thread_name</code>. Use the by-value accessors or read the name
-  from a <code>SysRay::dbg_get_thread_data_v1</code> snapshot. Only Motor OS
-  userspace exposes live UTCB accessors, including <code>raw_ptr()</code>, and
-  <code>set_current_thread_name</code>.</li>
+  from a <code>SysRay::dbg_get_thread_data_v1</code> snapshot.</li>
 </ul>
 
 <h2>C and C++</h2>

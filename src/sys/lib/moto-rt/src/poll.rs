@@ -5,9 +5,6 @@ use crate::RtVdsoVtable;
 use crate::into_result;
 use core::sync::atomic::Ordering;
 
-#[cfg(not(feature = "rustc-dep-of-std"))]
-extern crate alloc;
-
 pub const POLL_READABLE: u64 = 1;
 pub const POLL_WRITABLE: u64 = 2;
 pub const POLL_READ_CLOSED: u64 = 4;

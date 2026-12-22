@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "moto-rt"
-version = "0.17.9"
+version = "0.17.10"
 dependencies = [
  "rustc-std-workspace-alloc",
  "rustc-std-workspace-core",

@@ -266,7 +266,7 @@ fn test_overaligned_alloc() {
         }
     };
 
-    let vtable = RtVdsoVtable::get();
+    let vtable = unsafe { RtVdsoVtable::get() };
     let vdso_alloc: unsafe extern "C" fn(u64, u64) -> u64 =
         unsafe { core::mem::transmute(vtable.alloc.load(Ordering::Relaxed) as usize as *const ()) };
     let vdso_alloc_zeroed: unsafe extern "C" fn(u64, u64) -> u64 = unsafe {

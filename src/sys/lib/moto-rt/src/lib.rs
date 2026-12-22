@@ -26,6 +26,9 @@
 #![no_std]
 #![cfg_attr(feature = "libc", feature(linkage))]
 
+#[cfg(not(target_os = "motor"))]
+compile_error!("moto-rt only targets Motor OS.");
+
 // Mod error is the only one currently shared b/w the kernel and the userspace.
 #[macro_use]
 pub mod error;
@@ -251,8 +254,12 @@ const _SIZE_CHECK: () = assert!(size_of::<RtVdsoVtable>() <= 4096);
 #[cfg(not(feature = "base"))]
 #[doc(hidden)]
 impl RtVdsoVtable {
-    pub fn get() -> &'static Self {
-        // Safety: sys-io is supposed to have taken care of this.
+    /// # Safety
+    ///
+    /// `RT_VDSO_VTABLE_VADDR` must be initialized and sealed read-only for the
+    /// lifetime of the process, and callers must only invoke populated slots
+    /// with their matching ABI.
+    pub unsafe fn get() -> &'static Self {
         unsafe {
             (RT_VDSO_VTABLE_VADDR as usize as *const RtVdsoVtable)
                 .as_ref()
@@ -261,15 +268,23 @@ impl RtVdsoVtable {
     }
 }
 
+/// Initialize the process VDSO runtime.
+///
+/// # Safety
+///
+/// `RT_VDSO_VTABLE_VADDR` must be mapped with a valid `vdso_entry` by the
+/// loader, and the first call must occur during single-threaded startup before
+/// threads or runtime resources exist (satisfied by `std`'s `motor_start`
+/// before `main()`). Any subsequent or concurrent call into
+/// `rt.vdso::motor_start` terminates the process via `exit_process(1)`.
 #[cfg(not(feature = "base"))]
 #[doc(hidden)]
-pub fn init() {
-    assert_ne!(0, RtVdsoVtable::get().vdso_entry.load(Ordering::Acquire));
-    let vdso_entry: extern "C" fn(u64) = unsafe {
-        core::mem::transmute(
-            RtVdsoVtable::get().vdso_entry.load(Ordering::Relaxed) as usize as *const (),
-        )
-    };
+pub unsafe fn init() {
+    let vtable = RT_VDSO_VTABLE_VADDR as usize as *const RtVdsoVtable;
+    let entry = unsafe { (*vtable).vdso_entry.load(Ordering::Relaxed) };
+    assert_ne!(0, entry);
+    let vdso_entry: extern "C" fn(u64) =
+        unsafe { core::mem::transmute(entry as usize as *const ()) };
 
     vdso_entry(RT_VERSION)
 }
@@ -282,14 +297,19 @@ pub extern "C" fn motor_runtime_start() {
     // motor_runtime_start(): sys-io is loaded by the kernel and has its
     // own runtime initialization dance that is different from all other
     // userspace processes.
-    init();
+    //
+    // SAFETY: `std`'s `motor_start` makes the first call during single-threaded
+    // startup with `RT_VDSO_VTABLE_VADDR` mapped by the loader; any subsequent
+    // call from safe code after `main()` enters `rt.vdso::motor_start`, which
+    // terminates the process cleanly (`exit_process(1)`) without UB.
+    unsafe { init() };
 }
 
 #[cfg(feature = "rustc-dep-of-std")]
 #[doc(hidden)]
 pub fn start() {
     // Called by Rust stdlib in motor_start (sys/pal/motor/mod.rs)
-    // before main is called.
+    // before main is called. Subsequent calls terminate via `exit_process(1)`.
     motor_runtime_start();
 }
 
@@ -322,9 +342,15 @@ pub fn num_cpus() -> usize {
     vdso_num_cpus()
 }
 
+/// Internal VDSO test/development entry point.
+///
+/// # Safety
+///
+/// Callers must pass option selectors and arguments that satisfy the VDSO
+/// helper's internal invariants.
 #[cfg(not(feature = "base"))]
 #[doc(hidden)]
-pub fn internal_helper(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+pub unsafe fn internal_helper(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
     // This is an internal helper used during development and testing of the VDSO.
     // Useful as it allows an extra 'poke' into the VDSO without changing moto-rt/stdlib.
     //
@@ -352,4 +378,18 @@ pub fn fnv1a_hash_64(bytes: &[u8]) -> u64 {
     }
 
     hash
+}
+
+#[cfg(all(doctest, not(feature = "base")))]
+mod safety_doctests {
+    //! Hidden VDSO internals must reject safe-Rust calls.
+    //! ```compile_fail,E0133
+    //! let _ = moto_rt::RtVdsoVtable::get();
+    //! ```
+    //! ```compile_fail,E0133
+    //! moto_rt::init();
+    //! ```
+    //! ```compile_fail,E0133
+    //! let _ = moto_rt::internal_helper(0, 0, 0, 0, 0, 0);
+    //! ```
 }

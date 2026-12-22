@@ -123,6 +123,26 @@ core_crate() {
   core_entry=0
 }
 
+# Cross-target compile_fail/no_run doctests and non-Motor rejection checks (Linux only).
+test_motor_doctests() (
+  [ "$OS" = linux ] && [ "$LIST" = 0 ] || exit 0
+  crate="$1"
+  shift
+  name="$(basename "$crate")"
+  cd "$ROOT_DIR/$crate"
+  echo "full-native-test: $OS $crate --doc --target x86_64-unknown-motor ($BUILD)"
+  cargo test --doc --locked --offline $RELEASE --target x86_64-unknown-motor
+  if [ "$crate" = src/sys/lib/moto-rt ]; then
+    cargo check --locked --offline $RELEASE --target x86_64-unknown-motor --features rustc-dep-of-std
+  fi
+  output="$(cargo check --locked --offline "$@" 2>&1)" &&
+    fail "$crate unexpectedly built for non-Motor host target"
+  case "$output" in
+    *"$name only targets Motor OS."*) ;;
+    *) printf '%s\n' "$output" >&2; fail "$crate failed without Motor-only compile_error" ;;
+  esac
+)
+
 native_crates() {
   if [ "$OS" = linux ]; then
     # Colored's ANSI round-trip assertions depend on color being enabled.
@@ -145,8 +165,9 @@ native_crates() {
   # The image and toolchain checks exercise Git. The unit fixtures use local files.
   core_crate src/bin/packager --no-default-features --lib
   core_crate src/sys/sys-init --lib
-  core_crate src/sys/lib/moto-rt
-  core_crate src/sys/lib/moto-sys
+  test_motor_doctests src/sys/lib/moto-rt
+  # Default features compile moto-rt first and stop before moto-sys.
+  test_motor_doctests src/sys/lib/moto-sys --no-default-features
   core_crate src/sys/lib/moto-sdk
   core_crate src/sys/lib/moto-sdk --no-default-features
   core_crate src/sys/lib/frusa
@@ -164,6 +185,7 @@ native_crates() {
   else
     # The file-backed unit tests need Tokio. Exercise the native channels
     # with the in-memory block device instead.
+    core_crate src/sys/lib/moto-sys
     core_crate src/sys/lib/motor-fs --test committer
     core_crate src/sys/tools/sysbox
     run_crate src/sys/tests/systest

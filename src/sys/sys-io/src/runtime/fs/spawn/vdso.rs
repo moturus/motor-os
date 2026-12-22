@@ -9,17 +9,17 @@ use moto_sys::{ErrorCode, SysHandle, SysMem, sys_mem};
 use std::collections::BTreeMap;
 
 pub fn load(address_space: SysHandle) -> Result<(), ErrorCode> {
-    let entry_point = load_binary(address_space)?;
-    init_remote_vdso(address_space, entry_point)
+    let vtable = unsafe { moto_rt::RtVdsoVtable::get() };
+    let vdso_bytes_sz = vtable.vdso_bytes_sz.load(Ordering::Relaxed);
+    let entry_point = load_binary(address_space, vdso_bytes_sz)?;
+    assert_eq!(vtable.vdso_entry.load(Ordering::Relaxed), entry_point);
+    init_remote_vdso(address_space, vdso_bytes_sz)
 }
 
-fn init_remote_vdso(address_space: SysHandle, entry_point: u64) -> Result<(), ErrorCode> {
+fn init_remote_vdso(address_space: SysHandle, vdso_bytes_sz: u64) -> Result<(), ErrorCode> {
     // The vdso bytes: a child needs them to load the vdso into its own
     // children, and every process holds the same bytes at the same address,
     // so share ours read-only instead of copying.
-    let vdso_bytes_sz = moto_rt::RtVdsoVtable::get()
-        .vdso_bytes_sz
-        .load(Ordering::Relaxed);
     let num_pages = (vdso_bytes_sz + sys_mem::PAGE_SIZE_SMALL - 1) >> sys_mem::PAGE_SIZE_SMALL_LOG2;
     let remote = SysMem::map(
         address_space,
@@ -31,42 +31,25 @@ fn init_remote_vdso(address_space: SysHandle, entry_point: u64) -> Result<(), Er
     )?;
     assert_eq!(remote, moto_rt::RT_VDSO_BYTES_ADDR);
 
-    // Write entry_point and vdso_bytes_sz.
-    let flags = SysMem::F_SHARE_SELF | SysMem::F_READABLE | SysMem::F_WRITABLE;
-    let (remote, local) = SysMem::map2(
+    // Share sys-io's populated, read-only vtable page directly into the child.
+    let remote = SysMem::map(
         address_space,
-        flags,
-        u64::MAX,
+        SysMem::F_SHARE_SELF | SysMem::F_READABLE,
+        moto_rt::RT_VDSO_VTABLE_VADDR,
         moto_rt::RT_VDSO_VTABLE_VADDR,
         sys_mem::PAGE_SIZE_SMALL,
         1,
     )?;
     assert_eq!(remote, moto_rt::RT_VDSO_VTABLE_VADDR);
-
-    let remote_vdso_vtable = unsafe {
-        (local as usize as *const moto_rt::RtVdsoVtable)
-            .as_ref()
-            .unwrap()
-    };
-    remote_vdso_vtable
-        .vdso_entry
-        .store(entry_point, Ordering::Relaxed);
-    remote_vdso_vtable
-        .vdso_bytes_sz
-        .store(vdso_bytes_sz, Ordering::Release);
-
-    SysMem::unmap(SysHandle::SELF, 0, u64::MAX, local).unwrap();
     Ok(())
 }
 
 // On success, return the _vdso_entry.
-fn load_binary(address_space: SysHandle) -> Result<u64, ErrorCode> {
+fn load_binary(address_space: SysHandle, vdso_bytes_sz: u64) -> Result<u64, ErrorCode> {
     let vdso_bytes = unsafe {
         core::slice::from_raw_parts(
             moto_rt::RT_VDSO_BYTES_ADDR as usize as *const u8,
-            moto_rt::RtVdsoVtable::get()
-                .vdso_bytes_sz
-                .load(Ordering::Relaxed) as usize,
+            vdso_bytes_sz as usize,
         )
     };
     let elf_binary = match ElfBinary::new(vdso_bytes) {

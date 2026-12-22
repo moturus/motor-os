@@ -27,7 +27,7 @@ pub fn run_child(args: &[String]) -> ! {
                 moto_sys::SysRay::log("unprivileged direct kernel log")
             );
             moto_rt::moto_log!("{ORDINARY_MARKER}\n");
-            assert_eq!(1, moto_rt::internal_helper(1, 0, 0, 0, 0, 0));
+            assert_eq!(1, unsafe { moto_rt::internal_helper(1, 0, 0, 0, 0, 0) });
             moto_rt::error::log_backtrace(-1);
             std::process::exit(0)
         }
@@ -45,7 +45,9 @@ pub fn run_child(args: &[String]) -> ! {
             let mut byte = [0];
             std::io::stdin().read_exact(&mut byte).unwrap();
             let mode = args[3].parse().unwrap();
-            println!("route={}", moto_rt::internal_helper(1, mode, 0, 0, 0, 0));
+            println!("route={}", unsafe {
+                moto_rt::internal_helper(1, mode, 0, 0, 0, 0)
+            });
             std::process::exit(0)
         }
         "vdso-nested-panic" => {
@@ -55,24 +57,24 @@ pub fn run_child(args: &[String]) -> ! {
                 for _ in 1..threads {
                     scope.spawn(|| {
                         barrier.wait();
-                        moto_rt::internal_helper(1, 5, 0, 0, 0, 0);
+                        unsafe { moto_rt::internal_helper(1, 5, 0, 0, 0, 0) };
                     });
                 }
                 barrier.wait();
-                moto_rt::internal_helper(1, 5, 0, 0, 0, 0);
+                unsafe { moto_rt::internal_helper(1, 5, 0, 0, 0, 0) };
             });
             unreachable!()
         }
         "vdso-multibyte-panic" => {
-            moto_rt::internal_helper(1, 6, 0, 0, 0, 0);
+            unsafe { moto_rt::internal_helper(1, 6, 0, 0, 0, 0) };
             unreachable!()
         }
         "vdso-guarded-panic" => {
-            moto_rt::internal_helper(1, 7, 0, 0, 0, 0);
+            unsafe { moto_rt::internal_helper(1, 7, 0, 0, 0, 0) };
             unreachable!()
         }
         "fd-backtrace-under-guard" => {
-            assert_eq!(0, moto_rt::internal_helper(1, 8, 0, 0, 0, 0));
+            assert_eq!(0, unsafe { moto_rt::internal_helper(1, 8, 0, 0, 0, 0) });
             std::process::exit(0)
         }
         "concurrent-backtraces" => {

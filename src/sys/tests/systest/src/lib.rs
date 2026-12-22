@@ -1399,14 +1399,65 @@ fn test_spawn_bounds_and_user_faults() {
     // Memory accounting must remain intact after rejected spawns.
     assert_eq!(std::thread::spawn(|| 42_u64).join().unwrap(), 42);
 
-    for kind in ["ss", "de", "db", "bad_syscall_rip", "utcb_guard"] {
+    let vtable_words = core::mem::size_of::<moto_rt::RtVdsoVtable>() / core::mem::size_of::<u64>();
+    let vtable_before = unsafe {
+        core::slice::from_raw_parts(moto_rt::RT_VDSO_VTABLE_VADDR as *const u64, vtable_words)
+            .to_vec()
+    };
+    assert!(
+        !vtable_before.contains(&0),
+        "RtVdsoVtable contains uninitialized zero slot"
+    );
+
+    for kind in [
+        "ss",
+        "de",
+        "db",
+        "bad_syscall_rip",
+        "utcb_guard",
+        "vdso_vtable_write",
+    ] {
         let mut child = subcommand::spawn();
         child.user_fault(kind);
         let status = child.wait().unwrap();
-        assert!(!status.success(), "user_fault {kind} survived: {status:?}");
+        assert_eq!(status.code(), Some(-1), "user_fault {kind}: {status:?}");
     }
 
+    let vtable_after = unsafe {
+        core::slice::from_raw_parts(moto_rt::RT_VDSO_VTABLE_VADDR as *const u64, vtable_words)
+    };
+    assert_eq!(vtable_after, vtable_before.as_slice());
+
     println!("test_spawn_bounds_and_user_faults PASS");
+}
+
+fn test_rt_contracts() {
+    let mut child = subcommand::spawn();
+    child.reinit_vdso();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(1), "reinit_vdso: {status:?}");
+
+    let ok_lit: moto_rt::Result<usize> = moto_rt::to_result!(0);
+    assert_eq!(ok_lit, Ok(0));
+
+    let ok_code: Result<usize, moto_rt::ErrorCode> = moto_rt::to_result!(7_i64);
+    assert_eq!(ok_code, Ok(7));
+    let err_code: Result<usize, moto_rt::ErrorCode> =
+        moto_rt::to_result!(-(moto_rt::E_NOT_FOUND as i64));
+    assert_eq!(err_code, Err(moto_rt::E_NOT_FOUND));
+    let err_code_min: Result<usize, moto_rt::ErrorCode> = moto_rt::to_result!(i64::MIN);
+    assert_eq!(err_code_min, Err(moto_rt::E_UNKNOWN));
+
+    let ok_rt: moto_rt::Result<usize> = moto_rt::to_result!(42_i64);
+    assert_eq!(ok_rt, Ok(42));
+    let err_rt_min: moto_rt::Result<usize> = moto_rt::to_result!(i64::MIN);
+    assert_eq!(err_rt_min, Err(moto_rt::Error::Unknown));
+    let err_rt_wide: moto_rt::Result<usize> = moto_rt::to_result!(-70_000_i64);
+    assert_eq!(err_rt_wide, Err(moto_rt::Error::Unknown));
+    let err_rt_narrow: moto_rt::Result<u8> = moto_rt::to_result!(256_i64);
+    assert_eq!(err_rt_narrow, Err(moto_rt::Error::InternalError));
+
+    println!("test_rt_contracts PASS");
 }
 
 fn test_file_write() {
@@ -2508,6 +2559,7 @@ pub fn run() {
     test_syscall_rflags_and_result_regs();
     test_gsbase_and_smap_ac();
     test_spawn_bounds_and_user_faults();
+    test_rt_contracts();
     fs::run_tests();
     mounts::run_all_tests();
     virtio::run_tests();

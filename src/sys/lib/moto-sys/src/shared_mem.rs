@@ -158,7 +158,7 @@ pub struct UserThreadControlBlock {
 // (e.g. `mov %fs:0x58, %rax`); keep it pinned.
 const _: () = assert!(core::mem::offset_of!(UserThreadControlBlock, libc_tcb) == 0x58);
 
-#[cfg(all(target_os = "motor", feature = "userspace"))]
+#[cfg(feature = "userspace")]
 impl UserThreadControlBlock {
     /// Raw pointer to the calling thread's UTCB (FS.base).
     ///
@@ -209,7 +209,7 @@ impl UserThreadControlBlock {
 /// # Safety
 /// `get_utcb` must return the calling thread's writable UTCB or a pointer
 /// to an exclusive test fixture. The name must not overlap the destination.
-#[cfg(any(test, all(target_os = "motor", feature = "userspace")))]
+#[cfg(any(test, feature = "userspace"))]
 unsafe fn write_thread_name(
     name: &str,
     get_utcb: impl FnOnce() -> *mut UserThreadControlBlock,
@@ -234,21 +234,10 @@ unsafe fn write_thread_name(
     Ok(())
 }
 
-#[cfg(all(target_os = "motor", feature = "userspace"))]
+#[cfg(feature = "userspace")]
 pub fn set_current_thread_name(name: &str) -> Result<(), crate::ErrorCode> {
     // SAFETY: Only the calling thread writes its own UTCB name fields.
     unsafe { write_thread_name(name, UserThreadControlBlock::raw_ptr) }
-}
-
-#[cfg(all(doctest, feature = "userspace", not(target_os = "motor")))]
-mod host {
-    //! The default userspace feature must never expose host TLS as a UTCB.
-    //! ```compile_fail,E0599
-    //! let _ = moto_sys::UserThreadControlBlock::raw_ptr;
-    //! ```
-    //! ```compile_fail,E0425
-    //! let _ = moto_sys::set_current_thread_name;
-    //! ```
 }
 
 #[cfg(test)]
@@ -318,7 +307,7 @@ mod tests {
         assert_eq!(utcb.libc_tcb, 0x1234_5678_9abc_def0);
     }
 
-    #[cfg(all(target_os = "motor", feature = "userspace"))]
+    #[cfg(feature = "userspace")]
     #[test]
     fn live_utcb_accessors_and_thread_name() {
         extern crate std;

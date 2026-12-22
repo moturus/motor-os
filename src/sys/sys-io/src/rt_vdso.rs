@@ -72,17 +72,21 @@ pub fn load() {
     .unwrap();
     assert_eq!(addr, moto_rt::RT_VDSO_VTABLE_VADDR);
 
-    let vdso_vtable = unsafe {
-        (moto_rt::RT_VDSO_VTABLE_VADDR as usize as *const moto_rt::RtVdsoVtable)
-            .as_ref()
-            .unwrap()
-    };
-    vdso_vtable
-        .vdso_entry
-        .store(vdso_entry_addr, std::sync::atomic::Ordering::Relaxed);
-    vdso_vtable
-        .vdso_bytes_sz
-        .store(vdso_bytes_sz, std::sync::atomic::Ordering::Release);
+    // Populate bootstrap slots on this single thread; scope the reference
+    // before `moto_rt::init()` unmaps and replaces the page with a sealed copy.
+    {
+        let vdso_vtable = unsafe {
+            (moto_rt::RT_VDSO_VTABLE_VADDR as usize as *const moto_rt::RtVdsoVtable)
+                .as_ref()
+                .unwrap()
+        };
+        vdso_vtable
+            .vdso_entry
+            .store(vdso_entry_addr, std::sync::atomic::Ordering::Relaxed);
+        vdso_vtable
+            .vdso_bytes_sz
+            .store(vdso_bytes_sz, std::sync::atomic::Ordering::Relaxed);
+    }
 
     // ProcessData (zeroed).
     let addr = moto_sys::SysMem::map(
@@ -98,7 +102,7 @@ pub fn load() {
     .unwrap();
     assert_eq!(addr, moto_rt::MOTO_SYS_CUSTOM_USERSPACE_REGION_START);
 
-    moto_rt::init();
+    unsafe { moto_rt::init() };
 
     if moto_rt::RT_VERSION != std::os::motor::rt_version() {
         log::error!(

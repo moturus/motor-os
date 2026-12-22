@@ -1,6 +1,9 @@
 #![no_std]
 #![allow(internal_features)]
 
+#[cfg(not(target_os = "motor"))]
+compile_error!("moto-sys only targets Motor OS.");
+
 // Syscalls.
 pub mod caps;
 pub mod kernel_log;
@@ -56,13 +59,13 @@ pub fn url_decode(encoded: &str) -> String {
     cols.replace("&amp;", "&")
 }
 
-#[cfg(all(target_os = "motor", feature = "userspace"))]
+#[cfg(feature = "userspace")]
 #[inline]
 pub fn current_cpu() -> u32 {
     UserThreadControlBlock::current_cpu()
 }
 
-#[cfg(all(target_os = "motor", feature = "userspace"))]
+#[cfg(feature = "userspace")]
 #[inline]
 pub fn current_thread() -> SysHandle {
     UserThreadControlBlock::this_thread_handle()

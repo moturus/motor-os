@@ -75,6 +75,9 @@ Patch quality & design bar:
   parallel flags or ad-hoc guards (without unrelated scope creep).
 * Every fix should include a direct, deterministic unit or kernel self-test for the
   exact boundary or failure mode, not just end-to-end boot coverage.
+* Do not add redundant tests; if a test you added now overlaps with a pre-existing test,
+  figure out how to simplify things.
+* Try to make things simpler and faster. Simpler quite often results in faster.
 * Before running multi-pass validation (`3+3 core-test.sh`), review `git diff` with
   a fresh adversarial pass (e.g. via a review subagent) to simplify and catch gaps.
 

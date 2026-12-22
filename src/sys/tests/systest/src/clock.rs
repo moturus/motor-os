@@ -15,7 +15,7 @@ pub fn test_conversions() -> u64 {
 
     // Exercise the vDSO directly, including inputs larger than the subsecond
     // remainder passed by Instant's duration arithmetic.
-    let vtable = moto_rt::RtVdsoVtable::get();
+    let vtable = unsafe { moto_rt::RtVdsoVtable::get() };
     let nanos_to_ticks: extern "C" fn(u64) -> u64 = unsafe {
         core::mem::transmute(
             vtable.time_nanos_to_ticks.load(Ordering::Relaxed) as usize as *const ()

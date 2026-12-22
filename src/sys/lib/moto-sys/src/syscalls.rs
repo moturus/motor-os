@@ -67,7 +67,7 @@ impl SysHandle {
         self.as_u64() == Self::NONE.as_u64()
     }
 
-    #[cfg(all(target_os = "motor", feature = "userspace"))]
+    #[cfg(feature = "userspace")]
     #[inline]
     pub fn this_thread() -> Self {
         crate::current_thread()

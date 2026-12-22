@@ -156,15 +156,34 @@ pub fn into_result(val: ErrorCode) -> Result<()> {
     }
 }
 
+/// Convert a signed status value into a `Result`, mapping negative values
+/// to [`Error`] or [`ErrorCode`].
+///
+/// ```no_run,standalone_crate
+/// let ok_lit: moto_rt::Result<usize> = moto_rt::to_result!(0);
+/// let ok_code: core::result::Result<usize, moto_rt::ErrorCode> = moto_rt::to_result!(1_i64);
+/// let err_rt: moto_rt::Result<usize> = moto_rt::to_result!(i64::MIN);
+/// let err_wide: moto_rt::Result<usize> = moto_rt::to_result!(-70_000_i64);
+/// let err_narrow: moto_rt::Result<u8> = moto_rt::to_result!(256_i64);
+/// let _ = (ok_lit, ok_code, err_rt, err_wide, err_narrow);
+/// ```
 #[cfg(not(feature = "base"))]
 #[macro_export]
 macro_rules! to_result {
     ($arg:expr) => {{
         let res = $arg;
         if res < 0 {
-            Err(((-res) as ErrorCode).into())
+            let mag = (res as i128).unsigned_abs();
+            let code: $crate::ErrorCode = match ::core::convert::TryFrom::try_from(mag) {
+                Ok(code) => code,
+                Err(_) => $crate::E_UNKNOWN,
+            };
+            Err(code.into())
         } else {
-            Ok(unsafe { res.try_into().unwrap_unchecked() })
+            match ::core::convert::TryInto::try_into(res) {
+                Ok(val) => Ok(val),
+                Err(_) => Err($crate::E_INTERNAL_ERROR.into()),
+            }
         }
     }};
 }

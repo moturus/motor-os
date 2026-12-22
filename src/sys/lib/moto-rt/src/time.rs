@@ -237,7 +237,7 @@ fn nanos_to_ticks(nanos: u64) -> u64 {
 }
 
 fn ticks_in_sec() -> u64 {
-    RtVdsoVtable::get()
+    unsafe { RtVdsoVtable::get() }
         .time_ticks_in_sec
         .load(Ordering::Relaxed)
 }

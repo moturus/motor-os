@@ -113,6 +113,17 @@ impl Subcommand {
         assert_eq!(line.trim(), "user_fault: armed");
     }
 
+    pub fn reinit_vdso(&mut self) {
+        use std::io::{BufRead, BufReader, Write};
+        self.stdin.write_all(b"reinit_vdso\n").unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        BufReader::new(self.inst.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "reinit_vdso: armed");
+    }
+
     /// Returns once the child is reading its commands.
     pub fn wait_ready(&mut self) {
         use std::io::{BufRead, BufReader, Write};
@@ -384,9 +395,26 @@ fn do_command(cmd: String) {
                     }
                     SysCpu::exit_process(0);
                 }
+                "vdso_vtable_write" => {
+                    arm();
+                    unsafe {
+                        (moto_rt::RT_VDSO_VTABLE_VADDR as *mut u64).write_volatile(0);
+                    }
+                    SysCpu::exit_process(0);
+                }
                 other => panic!("unknown user_fault kind: {other}"),
             }
             std::process::exit(0);
+        }
+        "reinit_vdso" => {
+            use std::io::Write;
+            println!("reinit_vdso: armed");
+            std::io::stdout().flush().unwrap();
+            let _ = moto_rt::fs::close(moto_rt::FD_STDIN);
+            let _ = moto_rt::fs::close(moto_rt::FD_STDOUT);
+            let _ = moto_rt::fs::close(moto_rt::FD_STDERR);
+            unsafe { moto_rt::init() };
+            moto_sys::SysCpu::exit_process(0);
         }
         "stat_cwd" => {
             std::fs::metadata(".").unwrap();

@@ -190,7 +190,9 @@ pub fn close(rt_fd: RtFd) -> Result<()> {
 }
 
 pub fn file_lock(rt_fd: RtFd, operation: u8) -> Result<()> {
-    let entry = RtVdsoVtable::get().fs_file_lock.load(Ordering::Relaxed);
+    let entry = unsafe { RtVdsoVtable::get() }
+        .fs_file_lock
+        .load(Ordering::Relaxed);
     if entry == 0 {
         return Err(Error::NotImplemented);
     }
@@ -366,7 +368,7 @@ pub fn rename(old: &str, new: &str) -> Result<()> {
 }
 
 pub fn move_noreplace(old: &str, new: &str) -> Result<()> {
-    let entry = RtVdsoVtable::get()
+    let entry = unsafe { RtVdsoVtable::get() }
         .fs_move_noreplace
         .load(Ordering::Relaxed);
     if entry == 0 {

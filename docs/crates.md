@@ -22,7 +22,7 @@ The other libraries in `src/sys/lib` are internal and not published:
 - Crates in `src/sys` (including workspace test crates under `src/sys/tests/`:
   `systest`, `mio-test`, `tokio-tests`, and `virtio-task-tests`) use each other
   by path. When a published crate has a path dependency, it also names a
-  version, for example `moto-rt = { version = "0.17.9", path = "../moto-rt" }`.
+  version, for example `moto-rt = { version = "0.17.10", path = "../moto-rt" }`.
   The published package then takes that crate from crates.io.
 - Other crates take Motor OS crates from crates.io only. That covers `src/bin`,
   standalone test crates under `src/sys/tests/` (`toolchain`, `wasmtime-smoke`,
@@ -90,9 +90,14 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
 - Crates the SDK replaced, such as moto-ipc 0.2.4, stay on crates.io. New code
   does not use them.
 
-### moto-sys 0.5.0 and moto-sdk 0.3.0
+### moto-rt 0.17.10, moto-sys 0.5.0 and moto-sdk 0.3.0
 
-- `moto-sys 0.5.0` requires `moto-rt 0.17.9`, adds `SysRay::query_cmdline()`,
+- `moto-rt 0.17.10` keeps its documented Motor OS runtime API unchanged, marks
+  the hidden VDSO hooks (`RtVdsoVtable::get`, `init`, and `internal_helper`)
+  `unsafe`, removes `unsafe` from `to_result!`, and rejects non-Motor targets
+  at compile time (`compile_error!`).
+- `moto-sys 0.5.0` requires `moto-rt 0.17.10`, rejects non-Motor targets at
+  compile time (`compile_error!`), adds `SysRay::query_cmdline()`,
   and adds `stats::ProcessInfoV2` (`ProcessInfoV1` plus the capability mask)
   with `SysRay::list_processes_v2()`, which calls version 2 of the process list
   query. `ProcessInfoV1` keeps its 56-byte layout and version 1 of the query
@@ -100,8 +105,6 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
   It removes `UserThreadControlBlock::get`, `get_mut`, and `get_thread_name`;
   use `this_thread_handle`, `this_thread_tid`, and `current_cpu` for individual
   values, or `thread_name()` on a `SysRay::dbg_get_thread_data_v1` snapshot.
-  Only Motor OS userspace exposes the live UTCB accessors, including
-  `raw_ptr()`, and `set_current_thread_name`.
 - `moto-sdk 0.3.0` requires `moto-sys 0.5.0`, removes `get_page` from channel
   endpoints, and removes `StdioPipe::read_timeout`, `StdioPipe::write_timeout`,
   and `IoStatsService::run_self_tests`. Use `get_remote_page` once per page
