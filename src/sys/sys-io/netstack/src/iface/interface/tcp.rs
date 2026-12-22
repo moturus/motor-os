@@ -88,6 +88,9 @@ impl InterfaceInner {
             if was_listening && socket.state() == State::SynReceived {
                 self.tcp_half_open_total = self.tcp_half_open_total.wrapping_add(1);
             }
+            if let Some((_, tcp)) = &reply {
+                self.ingress_reply = IngressReply::Tcp(handle, tcp.control, tcp.sack_ranges);
+            }
             sockets.sync_demux(handle);
             return reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
         }
@@ -114,6 +117,9 @@ impl InterfaceInner {
                 // socket carrying the listen endpoint can expire, while the
                 // table is owned by the listener's admission.
                 if let Some(config) = self.syn_cookie_config(&endpoint) {
+                    if !self.ingress_can_reply() {
+                        return None;
+                    }
                     // Past the bucket's rate the request is dropped for the
                     // peer to retransmit -- the pre-cookie behavior, not the
                     // reset below, which would refuse a service that is
@@ -139,6 +145,9 @@ impl InterfaceInner {
                     if !self.tcp_backlog_endpoints.contains(&endpoint) {
                         let _ = self.tcp_backlog_endpoints.push(endpoint);
                     }
+                    return None;
+                }
+                if !self.ingress_can_reply() {
                     return None;
                 }
                 // Nothing is listening. `ECONNREFUSED` is the honest answer and
@@ -167,6 +176,9 @@ impl InterfaceInner {
                     return None;
                 }
                 self.tcp_syn_cookies_rejected = self.tcp_syn_cookies_rejected.wrapping_add(1);
+            }
+            if !self.ingress_can_reply() {
+                return None;
             }
             // The packet wasn't handled by a socket, send a TCP RST packet --
             // through the reflector's bucket, because each of these is one

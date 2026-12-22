@@ -170,6 +170,8 @@ pub struct Interface {
     fragmenter: Fragmenter,
     /// Where the next egress pass starts; see [`Interface::socket_egress`].
     egress_cursor: u64,
+    /// A refused socket owns the next shared TX slot and is first at `egress_cursor`.
+    socket_refused: bool,
     /// The pass's iteration order, kept to reuse its allocation.
     egress_order: alloc::vec::Vec<u64>,
 }
@@ -354,6 +356,21 @@ pub struct InterfaceInner {
     /// [`Interface::take_rx_loopback_dropped`].
     #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
     rx_loopback_dropped: u64,
+
+    ingress_reply: IngressReply,
+}
+
+// A TX token allows an attempt. Only successful dispatch commits a socket's
+// response, since neighbor discovery or an unfinished datagram can block it.
+enum IngressReply {
+    Unavailable,
+    Available,
+    #[cfg(feature = "socket-tcp")]
+    Tcp(
+        crate::iface::SocketHandle,
+        crate::wire::TcpControl,
+        crate::socket::tcp::WireSackRanges,
+    ),
 }
 
 /// How many distinct local endpoints one poll reports as out of listening
@@ -569,6 +586,7 @@ impl Interface {
             },
             fragmenter: Fragmenter::new(),
             egress_cursor: 0,
+            socket_refused: false,
             egress_order: alloc::vec::Vec::new(),
             inner: InterfaceInner {
                 now,
@@ -655,6 +673,7 @@ impl Interface {
                 loopback: config.loopback,
                 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
                 rx_loopback_dropped: 0,
+                ingress_reply: IngressReply::Available,
             },
         }
     }
@@ -1067,8 +1086,6 @@ impl Interface {
     ) -> PollResult {
         self.inner.now = timestamp;
 
-        let mut res = PollResult::None;
-
         self.poll_maintenance(timestamp);
 
         // The poll edge: sockets mutated since the last poll recompute
@@ -1077,6 +1094,8 @@ impl Interface {
         self.refresh_stale_poll_at(sockets);
         #[cfg(debug_assertions)]
         self.assert_poll_index_coherent(sockets);
+
+        let mut res = PollResult::None;
 
         // Process ingress while there's packets available.
         loop {
@@ -1224,6 +1243,7 @@ impl Interface {
 
         #[cfg(feature = "_proto-fragmentation")]
         if !self.fragmenter.is_empty() {
+            self.socket_refused = false;
             return if fragment_emitted {
                 PollResult::SocketStateChanged
             } else {
@@ -1397,72 +1417,106 @@ impl Interface {
         net_debug!("Failed to send response: {:?}", error);
     }
 
+    fn reservation_needed(&mut self, sockets: &mut SocketSet<'_>) -> bool {
+        #[cfg(feature = "_proto-fragmentation")]
+        if !self.fragmenter.is_empty() {
+            return true;
+        }
+        #[cfg(feature = "proto-ipv6-slaac")]
+        if self.inner.slaac_enabled && self.inner.slaac.rs_required(self.inner.now) {
+            return true;
+        }
+        #[cfg(feature = "multicast")]
+        if self.inner.has_pending_multicast() {
+            return true;
+        }
+
+        // Only the refused socket can claim this slot. An ACK or RST may have
+        // cancelled its send. Unrelated timers may only need maintenance.
+        self.socket_refused
+            && sockets
+                .parts_mut()
+                .0
+                .get(&self.egress_cursor)
+                .is_some_and(|item| {
+                    item.socket.poll_at(&mut self.inner) <= PollAt::Time(self.inner.now)
+                })
+    }
+
     fn socket_ingress(
         &mut self,
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
     ) -> PollIngressSingleResult {
+        if device.reply_slot_reserved() && !self.reservation_needed(sockets) {
+            device.clear_egress_reservation();
+        }
+
         let Some((rx_token, tx_token)) = device.receive(self.inner.now) else {
             return PollIngressSingleResult::None;
         };
 
         let rx_meta = rx_token.meta();
-        rx_token.consume(|frame| {
+        let can_reply = tx_token.is_some();
+        #[cfg(feature = "_proto-fragmentation")]
+        let can_reply = can_reply && self.fragmenter.finished();
+        self.inner.ingress_reply = if can_reply {
+            IngressReply::Available
+        } else {
+            IngressReply::Unavailable
+        };
+        let result = rx_token.consume(|frame| {
             if frame.is_empty() {
                 return PollIngressSingleResult::PacketProcessed;
             }
 
-            match self.inner.caps.medium {
+            let dispatched = match self.inner.caps.medium {
                 #[cfg(feature = "medium-ethernet")]
-                Medium::Ethernet => {
-                    if let Some(packet) =
-                        self.inner
-                            .process_ethernet(sockets, rx_meta, frame, &mut self.fragments)
-                        && let Err(err) =
-                            self.inner.dispatch(tx_token, packet, &mut self.fragmenter)
-                    {
-                        Self::record_socketless_dispatch_error(
-                            &mut self.inner.ip_packet_stats,
-                            err,
-                        );
-                    }
-                }
+                Medium::Ethernet => self
+                    .inner
+                    .process_ethernet(sockets, rx_meta, frame, &mut self.fragments)
+                    .zip(tx_token)
+                    .map(|(packet, tx)| self.inner.dispatch(tx, packet, &mut self.fragmenter)),
                 #[cfg(feature = "medium-ip")]
-                Medium::Ip => {
-                    if let Some(packet) =
-                        self.inner
-                            .process_ip(sockets, rx_meta, frame, &mut self.fragments)
-                        && let Err(err) = self.inner.dispatch_ip(
-                            tx_token,
+                Medium::Ip => self
+                    .inner
+                    .process_ip(sockets, rx_meta, frame, &mut self.fragments)
+                    .zip(tx_token)
+                    .map(|(packet, tx)| {
+                        self.inner.dispatch_ip(
+                            tx,
                             PacketMeta::default(),
                             packet,
                             &mut self.fragmenter,
                         )
-                    {
-                        Self::record_socketless_dispatch_error(
-                            &mut self.inner.ip_packet_stats,
-                            err,
-                        );
-                    }
-                }
+                    }),
                 #[cfg(feature = "medium-ieee802154")]
-                Medium::Ieee802154 => {
-                    if let Some(packet) =
-                        self.inner
-                            .process_ieee802154(sockets, rx_meta, frame, &mut self.fragments)
-                        && let Err(err) = self.inner.dispatch_ip(
-                            tx_token,
+                Medium::Ieee802154 => self
+                    .inner
+                    .process_ieee802154(sockets, rx_meta, frame, &mut self.fragments)
+                    .zip(tx_token)
+                    .map(|(packet, tx)| {
+                        self.inner.dispatch_ip(
+                            tx,
                             PacketMeta::default(),
                             packet,
                             &mut self.fragmenter,
                         )
-                    {
-                        Self::record_socketless_dispatch_error(
-                            &mut self.inner.ip_packet_stats,
-                            err,
-                        );
+                    }),
+            };
+            match dispatched {
+                #[cfg(feature = "socket-tcp")]
+                Some(Ok(())) => {
+                    if let IngressReply::Tcp(handle, control, sacks) = self.inner.ingress_reply {
+                        sockets
+                            .get_mut::<crate::socket::tcp::Socket>(handle)
+                            .commit_ingress_reply(control, sacks);
                     }
                 }
+                Some(Err(err)) => {
+                    Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err)
+                }
+                _ => {}
             }
 
             // TODO: Propagate the PollIngressSingleResult from deeper.
@@ -1472,7 +1526,9 @@ impl Interface {
             // We should return `PacketProcessed` for these to save the user from
             // doing useless socket polls.
             PollIngressSingleResult::SocketStateChanged
-        })
+        });
+        self.inner.ingress_reply = IngressReply::Available;
+        result
     }
 
     fn socket_egress(
@@ -1480,8 +1536,6 @@ impl Interface {
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
     ) -> PollResult {
-        let _caps = device.capabilities();
-
         enum EgressError {
             Exhausted,
             Dispatch(DispatchError),
@@ -1503,7 +1557,7 @@ impl Interface {
         poll_index.extend_with_due(self.inner.now, self.egress_cursor, &mut order);
 
         let mut first_served = None;
-        let mut refused = false;
+        self.socket_refused = false;
         for &id in &order {
             let Some(item) = items.get_mut(&id) else {
                 continue;
@@ -1666,10 +1720,8 @@ impl Interface {
 
             match dispatch_result {
                 Err(EgressError::Exhausted) => {
-                    // Device buffer full. The refused socket goes first next
-                    // pass.
                     self.egress_cursor = id;
-                    refused = true;
+                    self.socket_refused = true;
                     break;
                 }
                 Err(EgressError::Dispatch(DispatchError::NeighborPending(
@@ -1722,7 +1774,9 @@ impl Interface {
                 Ok(()) => {}
             }
         }
-        if !refused && let Some(id) = first_served {
+        if !self.socket_refused
+            && let Some(id) = first_served
+        {
             // One past the completed pass's lead, so the ring's early slots
             // move around the set even when every pass completes.
             self.egress_cursor = id.wrapping_add(1);
@@ -2247,7 +2301,14 @@ impl InterfaceInner {
         *counter = counter.wrapping_add(1);
     }
 
+    pub(crate) fn ingress_can_reply(&self) -> bool {
+        !matches!(self.ingress_reply, IngressReply::Unavailable)
+    }
+
     fn icmp_error_permitted(&mut self) -> bool {
+        if !self.ingress_can_reply() {
+            return false;
+        }
         if self.icmp_error_limiter.try_take(self.now) {
             true
         } else {

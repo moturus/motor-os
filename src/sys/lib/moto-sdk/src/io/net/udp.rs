@@ -42,6 +42,8 @@ pub struct UdpSocket {
     // readiness futures instead. No poll-registry type sits in the struct:
     // the vdso wrapper that installed this keeps the concrete source itself.
     event_listener: Option<Arc<dyn NetEventListener>>,
+    // Coalesce TX acknowledgments until RX has dispatched the whole batch.
+    writable_pending: AtomicBool,
 
     tx_queue: Mutex<UdpFragmentingQueue>,
     rx_queue: Mutex<UdpDefragmentingQueue>,
@@ -281,6 +283,7 @@ impl UdpSocket {
             channel_reservation: Mutex::new(Some(channel_reservation)),
             handle: resp.handle,
             event_listener,
+            writable_pending: AtomicBool::new(false),
             #[cfg(feature = "test-support")]
             subchannel_mask,
             tx_queue: Mutex::new(UdpFragmentingQueue::new_tx(resp.handle, subchannel_mask)),
@@ -541,11 +544,9 @@ impl UdpSocket {
                 }
             }
             api_net::NetCmd::UdpSocketTxRxAck => {
-                if self.is_closed() {
-                    return;
+                if self.event_listener.is_some() {
+                    self.writable_pending.store(true, Ordering::Relaxed);
                 }
-                self.raise_readiness(Readiness::WRITABLE);
-                self.on_channel_tx_progress();
             }
             _ => panic!("Unexpected UDP cmd: {:?}", cmd),
         }
@@ -554,6 +555,10 @@ impl UdpSocket {
     /// Re-drive queued datagrams and wake senders after channel TX progress.
     pub(super) fn on_channel_tx_progress(&self) {
         self.try_tx();
+        if self.writable_pending.load(Ordering::Relaxed) && !self.is_closed() {
+            self.writable_pending.store(false, Ordering::Relaxed);
+            self.raise_readiness(Readiness::WRITABLE);
+        }
         self.wake_tx_waiters();
     }
 

@@ -14,6 +14,7 @@ struct Pool {
     ready: Rc<LocalNotify>,
     released: Option<Rc<LocalNotify>>,
     exhausted: bool,
+    egress_waiting: bool,
     high_water: usize,
     allocated_bytes: u64,
     stats: Rc<NetStats>,
@@ -52,6 +53,7 @@ impl Pool {
             ready,
             released,
             exhausted: false,
+            egress_waiting: false,
             high_water: 0,
             allocated_bytes,
             stats,
@@ -76,12 +78,12 @@ pub(super) struct Token {
 }
 
 impl Token {
-    fn reserve(pool: &Rc<RefCell<Pool>>) -> Option<Self> {
+    fn reserve(pool: &Rc<RefCell<Pool>>, keep_free: usize) -> Option<Self> {
         let mut state = pool.borrow_mut();
-        let Some(buffer) = state.free.pop() else {
-            state.exhausted = true;
+        if state.free.len() <= keep_free {
             return None;
-        };
+        }
+        let buffer = state.free.pop()?;
         state.high_water = state.high_water.max(QUEUE_SIZE - state.free.len());
         let high_water = if state.released.is_some() {
             &state.stats.packet_tx_high_water
@@ -120,8 +122,9 @@ impl Drop for Token {
     fn drop(&mut self) {
         if let Some(buffer) = self.buffer.take() {
             let mut pool = self.pool.borrow_mut();
+            let was_empty = pool.free.is_empty();
             pool.free.push(buffer);
-            if let Some(notify) = &pool.released {
+            if was_empty && let Some(notify) = &pool.released {
                 notify.notify_one();
             }
         }
@@ -186,7 +189,7 @@ impl PacketDevice {
                 .set(self.stats.packet_malformed.get().wrapping_add(1));
             return;
         }
-        let Some(mut token) = Token::reserve(&self.rx) else {
+        let Some(mut token) = Token::reserve(&self.rx, 0) else {
             self.stats
                 .packet_rx_dropped
                 .set(self.stats.packet_rx_dropped.get().wrapping_add(1));
@@ -224,16 +227,32 @@ impl Device for PacketDevice {
         caps // Default software checksums; no offloads.
     }
 
-    fn receive(&mut self, _: moto_netstack::time::Instant) -> Option<(Token, Token)> {
-        if self.rx.borrow().queued.is_empty() {
-            return None;
-        }
-        let tx = Token::reserve(&self.tx)?;
-        Some((Token::pop(&self.rx).unwrap(), tx))
+    fn receive(&mut self, _: moto_netstack::time::Instant) -> Option<(Token, Option<Token>)> {
+        let rx = Token::pop(&self.rx)?;
+        let keep_free = usize::from(self.tx.borrow().egress_waiting);
+        let tx = Token::reserve(&self.tx, keep_free);
+        Some((rx, tx))
     }
 
     fn transmit(&mut self, _: moto_netstack::time::Instant) -> Option<Token> {
-        Token::reserve(&self.tx)
+        // Only a refused egress attempt has work waiting for a TX wake.
+        let tx = Token::reserve(&self.tx, 0);
+        let mut state = self.tx.borrow_mut();
+        state.egress_waiting = tx.is_none();
+        if tx.is_none() {
+            state.exhausted = true;
+        }
+        drop(state);
+        tx
+    }
+
+    fn reply_slot_reserved(&self) -> bool {
+        let tx = self.tx.borrow();
+        tx.egress_waiting && tx.free.len() == 1
+    }
+
+    fn clear_egress_reservation(&mut self) {
+        self.tx.borrow_mut().egress_waiting = false;
     }
 }
 
@@ -276,16 +295,39 @@ pub(crate) mod self_test {
             reservations.push(device.transmit(now).unwrap());
         }
         st_assert!(device.transmit(now).is_none());
+        st_assert!(!device.reply_slot_reserved());
         st_assert!(device.take_exhausted());
         st_assert!(!device.take_exhausted());
         device.submit(&ipv4);
-        st_assert!(device.receive(now).is_none()); // The RX reply also needs TX capacity.
+        let (rx, tx) = device.receive(now).unwrap();
+        st_assert!(tx.is_none()); // RX progresses without a reply token when TX is full.
+        st_assert!(!device.take_exhausted());
+        st_assert_eq!(RxToken::consume(rx, |bytes| bytes.to_vec()), ipv4);
         let _ = device.poll_ready.notified().now_or_never();
         let mut wake = Box::pin(device.poll_ready.notified());
         st_assert!(wake.as_mut().now_or_never().is_none());
-        drop(reservations.pop());
+        drop(reservations.pop()); // 0 -> 1 free slot wakes poll_ready.
+        st_assert!(device.reply_slot_reserved());
         st_assert!(wake.now_or_never().is_some());
+        device.submit(&ipv4);
         let (rx, tx) = device.receive(now).unwrap();
+        st_assert!(tx.is_none()); // First reopened slot is protected for blocked egress.
+        st_assert_eq!(RxToken::consume(rx, |bytes| bytes.to_vec()), ipv4);
+        let _ = device.poll_ready.notified().now_or_never();
+        let mut wake = Box::pin(device.poll_ready.notified());
+        st_assert!(wake.as_mut().now_or_never().is_none());
+        drop(reservations.pop()); // 1 -> 2 free slots must not spuriously wake poll_ready.
+        st_assert!(!device.reply_slot_reserved());
+        st_assert!(wake.now_or_never().is_none());
+        device.submit(&ipv4);
+        let (rx, tx) = device.receive(now).unwrap();
+        let surplus = tx.unwrap(); // Surplus slots serve immediate replies.
+        st_assert_eq!(RxToken::consume(rx, |bytes| bytes.to_vec()), ipv4);
+        drop(surplus);
+        reservations.push(device.transmit(now).unwrap());
+        device.submit(&ipv4);
+        let (rx, tx) = device.receive(now).unwrap();
+        let tx = tx.unwrap();
         st_assert_eq!(RxToken::consume(rx, |bytes| bytes.to_vec()), ipv4);
         TxToken::consume(tx, ipv4.len(), |bytes| bytes.copy_from_slice(&ipv4));
         st_assert!(device.tx_ready.notified().now_or_never().is_some());

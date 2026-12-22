@@ -363,14 +363,13 @@ impl MotoSocket {
     }
 
     fn close_handshake_complete(netstack_socket: &moto_netstack::socket::tcp::Socket<'_>) -> bool {
-        matches!(
-            netstack_socket.state(),
-            NetstackTcpState::TimeWait | NetstackTcpState::Closed
-        )
+        netstack_socket.state() == NetstackTcpState::TimeWait
+            || Self::protocol_close_complete(netstack_socket)
     }
 
     fn protocol_close_complete(netstack_socket: &moto_netstack::socket::tcp::Socket<'_>) -> bool {
         netstack_socket.state() == NetstackTcpState::Closed
+            && netstack_socket.remote_endpoint().is_none()
     }
 
     pub fn set_ttl(moto_socket: &Rc<RefCell<Self>>, ttl: u8) {
@@ -1642,16 +1641,11 @@ impl MotoSocket {
         // Abort all ops.
         let (socket_id, aborted) =
             Self::with_tcp_socket_set(&moto_socket, |socket_id, sockets, handle, state| {
-                // Reset only what is still a connection. A socket that finished
-                // its close handshake has nothing left to abort, and aborting it
-                // would put an RST on the wire *after* a clean FIN exchange:
-                // moto-netstack sends one for any CLOSED socket that still knows
-                // its peer, which is what TIME-WAIT is.
-                let aborted = sockets
-                    .get::<moto_netstack::socket::tcp::Socket>(handle)
-                    .is_open()
-                    && reset_open;
-                if aborted {
+                // A CLOSED socket with a peer already owes an RST. Let the
+                // poll below dispatch it without aborting a second time.
+                let socket = sockets.get::<moto_netstack::socket::tcp::Socket>(handle);
+                let aborted = reset_open && !Self::close_handshake_complete(socket);
+                if aborted && socket.is_open() {
                     sockets.tcp_abort(handle);
                 }
                 state.rx_closed = true;
@@ -2074,9 +2068,13 @@ impl MotoSocket {
             return;
         }
 
-        let (protocol_state, already_orphaned) =
+        let (protocol_state, close_complete, already_orphaned) =
             Self::with_tcp_netstack_socket(&moto_socket, |_socket_id, netstack_socket, state| {
-                (netstack_socket.state(), state.orphan_linger)
+                (
+                    netstack_socket.state(),
+                    Self::protocol_close_complete(netstack_socket),
+                    state.orphan_linger,
+                )
             });
 
         // EOF also follows an ordinary last-socket drop, possibly before its
@@ -2088,7 +2086,7 @@ impl MotoSocket {
         if protocol_state == NetstackTcpState::TimeWait {
             return;
         }
-        if protocol_state != NetstackTcpState::Closed && !already_orphaned {
+        if !close_complete && !already_orphaned {
             let runtime = moto_socket.borrow().base.runtime.clone();
             let orphan_lingers = runtime.orphan_lingers.get();
             if orphan_lingers < MAX_ORPHAN_LINGERS {

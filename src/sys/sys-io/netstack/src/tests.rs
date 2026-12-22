@@ -61,6 +61,7 @@ pub struct TestingDevice {
     /// frames, the way a full TX ring does.
     pub(crate) tx_capacity: Option<usize>,
     pub(crate) max_tso_size: usize,
+    egress_waiting: bool,
     max_transmission_unit: usize,
     medium: Medium,
 }
@@ -77,6 +78,7 @@ impl TestingDevice {
             rx_queue: VecDeque::new(),
             tx_capacity: None,
             max_tso_size: 0,
+            egress_waiting: false,
             max_transmission_unit: match medium {
                 #[cfg(feature = "medium-ethernet")]
                 Medium::Ethernet => 1514,
@@ -122,25 +124,41 @@ impl Device for TestingDevice {
         }
     }
 
-    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        self.rx_queue.pop_front().map(move |(buffer, meta)| {
-            let rx = RxToken { buffer, meta };
-            let tx = TxToken {
-                queue: &mut self.tx_queue,
-            };
-            (rx, tx)
-        })
+    fn receive(
+        &mut self,
+        _timestamp: Instant,
+    ) -> Option<(Self::RxToken<'_>, Option<Self::TxToken<'_>>)> {
+        let (buffer, meta) = self.rx_queue.pop_front()?;
+        let reserved = usize::from(self.egress_waiting);
+        let can_tx = self
+            .tx_capacity
+            .is_none_or(|cap| self.tx_queue.len() + reserved < cap);
+        let rx = RxToken { buffer, meta };
+        let tx = can_tx.then_some(TxToken {
+            queue: &mut self.tx_queue,
+        });
+        Some((rx, tx))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
         if let Some(cap) = self.tx_capacity
             && self.tx_queue.len() >= cap
         {
+            self.egress_waiting = true;
             return None;
         }
+        self.egress_waiting = false;
         Some(TxToken {
             queue: &mut self.tx_queue,
         })
+    }
+
+    fn reply_slot_reserved(&self) -> bool {
+        self.egress_waiting && self.tx_capacity == Some(self.tx_queue.len() + 1)
+    }
+
+    fn clear_egress_reservation(&mut self) {
+        self.egress_waiting = false;
     }
 }
 

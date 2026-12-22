@@ -88,6 +88,18 @@ pub(super) struct RemovalNotice {
 }
 
 impl RemovalNotice {
+    pub(super) fn try_send(self) -> Result<(), Self> {
+        if self.reply_ready.is_none()
+            && !matches!(
+                self.sender.try_send(self.message),
+                Err(moto_rt::Error::NotReady)
+            )
+        {
+            return Ok(());
+        }
+        Err(self)
+    }
+
     pub(super) async fn send(self) {
         if let Some(ready) = self.reply_ready
             && ready.await != Ok(true)

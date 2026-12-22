@@ -52,6 +52,20 @@ pub async fn connect() -> Result<(NetClient, NetDriver), moto_rt::Error> {
     ))
 }
 
+#[doc(hidden)]
+#[cfg(feature = "test-support")]
+pub fn from_conn_for_test(
+    conn: io_channel::ClientConnection,
+) -> Result<(NetClient, NetDriver), moto_rt::Error> {
+    let channel = NetChannel::with_conn(conn)?;
+    Ok((
+        NetClient {
+            channel: Arc::downgrade(&channel),
+        },
+        NetDriver { channel },
+    ))
+}
+
 /// `client_state` layout: reservation count below `CLIENT_EVER`.
 const CLIENT_COUNT_MASK: u32 = 0xFFFF;
 /// Set by the first reserve; a count that returns to zero with it set is
@@ -1334,21 +1348,28 @@ impl NetChannel {
         self.tx_waiters.wake_all();
     }
 
-    /// The rx task: the receive half of the old IO thread loop as a
-    /// resident of the channel runtime. Receives and dispatches inline;
-    /// yields to the tx task at batch boundaries; parks awaiting the
-    /// connection handle when the ring is empty.
+    /// Only RX consumes the ring and arms WaitingToRecv. If sys-io has
+    /// already published state changes, let RX wake writers after dispatch.
+    fn finish_tx_batch(&self) {
+        if self.conn.has_incoming() && !self.exiting.load(Ordering::Acquire) && !self.is_failed() {
+            // Before its first park the RX task is already runnable.
+            if let Some(waker) = &*self.rx_task_waker.lock() {
+                waker.wake_by_ref();
+            }
+        } else {
+            self.wake_waiters();
+        }
+    }
+
     async fn rx_task(&self) {
         loop {
-            let mut received_messages = 0_u32;
-            while let Ok(msg) = self.conn.recv() {
+            // A complete ring covers every notice queued at the batch edge.
+            let mut received_messages = 0;
+            while received_messages < io_channel::QUEUE_SIZE
+                && let Ok(msg) = self.conn.recv()
+            {
                 received_messages += 1;
                 self.dispatch_incoming(msg);
-                if received_messages > 32 {
-                    self.wake_waiters();
-                    crate::async_runtime::yield_now().await;
-                    received_messages = 0;
-                }
             }
             self.wake_waiters();
             if received_messages > 0 {
@@ -1357,6 +1378,10 @@ impl NetChannel {
                 // folded into the executor's park or issued at the next
                 // poll edge.
                 crate::async_runtime::LocalRuntime::set_wake_on_sleep(self.conn.server_handle());
+            }
+            if received_messages == io_channel::QUEUE_SIZE {
+                crate::async_runtime::yield_now().await;
+                continue; // Only a failed recv arms the next wait.
             }
             if self.exiting.load(Ordering::Acquire) {
                 // Teardown (design 5.5): incoming is drained above, so every
@@ -1380,11 +1405,17 @@ impl NetChannel {
     /// wait stays latched on the handle; the wait returns immediately.
     async fn rx_park(&self) -> bool {
         let mut conn_fut = core::pin::pin!(self.conn.server_handle().as_future());
+        let mut parked = false;
         core::future::poll_fn(|cx| {
-            *self.rx_task_waker.lock() = Some(cx.waker().clone());
-            if self.exiting.load(Ordering::Acquire) {
+            // Only a subsequent poll can be a TX wake. Always park once
+            // between short batches, even if the server keeps refilling.
+            if !parked {
+                *self.rx_task_waker.lock() = Some(cx.waker().clone());
+            }
+            if self.exiting.load(Ordering::Acquire) || (parked && self.conn.has_incoming()) {
                 return Poll::Ready(true);
             }
+            parked = true;
             conn_fut.as_mut().poll(cx).map(|result| result.is_ok())
         })
         .await
@@ -1425,7 +1456,7 @@ impl NetChannel {
                         crate::async_runtime::LocalRuntime::set_wake_on_sleep(
                             self.conn.server_handle(),
                         );
-                        self.wake_waiters();
+                        self.finish_tx_batch();
 
                         // Linger before parking, standing in for the old
                         // loop's wake_requested hysteresis: the single-
@@ -1444,7 +1475,7 @@ impl NetChannel {
                         }
                         continue;
                     }
-                    self.wake_waiters();
+                    self.finish_tx_batch();
                     if self.exiting.load(Ordering::Acquire) {
                         // Teardown (design 5.5): all work is delivered once
                         // the send queue, carry, and driver records are
@@ -1467,14 +1498,14 @@ impl NetChannel {
                     // Wait for sys-io to consume ring entries; it signals
                     // the connection handle as it processes messages.
                     self.wake_driver();
-                    self.wake_waiters();
+                    self.finish_tx_batch();
                     if self.conn.server_handle().as_future().await.is_err() {
                         self.fail();
                     }
                 }
                 TxBatch::BatchLimit => {
                     self.wake_driver();
-                    self.wake_waiters();
+                    self.finish_tx_batch();
                     crate::async_runtime::yield_now().await;
                 }
             }

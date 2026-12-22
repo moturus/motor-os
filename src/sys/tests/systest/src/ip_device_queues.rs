@@ -36,6 +36,24 @@ fn request(sequence: u16) -> [u8; 36] {
     bytes
 }
 
+fn udp_datagram(dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    let total = 20 + 8 + payload.len();
+    let mut bytes = vec![0; total];
+    bytes[0] = 0x45;
+    bytes[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    bytes[8] = 64;
+    bytes[9] = 17;
+    bytes[12..16].copy_from_slice(&[10, 242, 8, 2]);
+    bytes[16..20].copy_from_slice(&[10, 242, 8, 1]);
+    let sum = checksum(&bytes[..20]);
+    bytes[10..12].copy_from_slice(&sum.to_be_bytes());
+    bytes[20..22].copy_from_slice(&9999_u16.to_be_bytes());
+    bytes[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    bytes[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    bytes[28..].copy_from_slice(payload);
+    bytes
+}
+
 async fn send(sender: &io_channel::Sender, bytes: &[u8]) {
     let page = bounded_output(sender.alloc_page(u64::MAX), 2)
         .await
@@ -69,7 +87,6 @@ async fn reply(receiver: &mut io_channel::Receiver) -> u16 {
 
 pub fn test_full_queues_recover() {
     use crate::tcp::{read_sys_io_metric as metric, wait_for_sys_io_metric as wait};
-    let dropped = metric("net.ip_device.rx_dropped");
     let buffers = metric("net.ip_device.buffer_bytes");
     moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
         let (sender, mut receiver) = io_channel::connect("sys-io").unwrap();
@@ -93,30 +110,47 @@ pub fn test_full_queues_recover() {
             Ok(())
         );
 
+        let udp = std::net::UdpSocket::bind("10.242.8.1:0").unwrap();
+        udp.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+
         // Leave the reply ring unread. Its 64 pages fill first, followed by
-        // the bounded TX and RX pools. Later input is dropped and counted.
+        // the 64-slot TX pool; RX keeps draining without blocking on TX.
         for sequence in 0..512 {
             send(&sender, &request(sequence)).await;
         }
         // Owning every client page proves that sys-io has processed every
         // input message. This is a completion barrier, not a scheduler delay.
-        let pages = bounded_output(sender.alloc_pages(64, u64::MAX), 2)
+        let mut pages = bounded_output(sender.alloc_pages(64, u64::MAX), 2)
             .await
             .unwrap()
             .unwrap();
-        let drops = metric("net.ip_device.rx_dropped") - dropped;
-        assert!(drops > 0 && drops < 512, "unexpected drop count {drops}");
-        assert_eq!(metric("net.ip_device.rx_high_water"), 64);
+        let rx_high = metric("net.ip_device.rx_high_water");
+        assert!(
+            rx_high > 0 && rx_high <= 64,
+            "unexpected rx_high_water {rx_high}"
+        );
         assert_eq!(metric("net.ip_device.tx_high_water"), 64);
+
+        // Even with the reply ring and TX pool completely saturated, incoming
+        // socket traffic over the packet device continues to arrive.
+        drop(pages.pop().unwrap());
+        send(&sender, &udp_datagram(udp_port, b"rx-under-tx-stall")).await;
+        let mut udp_buf = [0u8; 32];
+        let (udp_len, udp_from) = udp.recv_from(&mut udp_buf).unwrap();
+        assert_eq!(&udp_buf[..udp_len], b"rx-under-tx-stall");
+        assert_eq!(udp_from, "10.242.8.2:9999".parse().unwrap());
         assert!(std::fs::metadata("/user").unwrap().is_dir());
         drop(pages);
+
         let mut seen = [false; 512];
-        for _ in 0..512 - drops {
+        for _ in 0..128 {
             let sequence = reply(&mut receiver).await as usize;
             assert!(sequence < seen.len() && !seen[sequence]);
             seen[sequence] = true;
         }
-        // Every accepted packet has now drained. A fresh probe proves that
+        // Every buffered reply has now drained. A fresh probe proves that
         // freeing shared pages and queue tokens resumed both directions.
         send(&sender, &request(8192)).await;
         assert_eq!(reply(&mut receiver).await, 8192);

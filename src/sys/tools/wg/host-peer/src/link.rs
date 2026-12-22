@@ -10,6 +10,7 @@ const QUEUE_LIMIT: usize = 64;
 pub struct Link {
     input: VecDeque<Vec<u8>>,
     output: VecDeque<Vec<u8>>,
+    egress_waiting: bool,
 }
 
 impl Link {
@@ -38,16 +39,28 @@ impl Device for Link {
         capabilities
     }
 
-    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
-        if self.output.len() == QUEUE_LIMIT {
-            return None;
-        }
+    fn receive(&mut self, _: Instant) -> Option<(Rx, Option<Tx<'_>>)> {
         let packet = self.input.pop_front()?;
-        Some((Rx(packet), Tx(&mut self.output)))
+        let reserved = usize::from(self.egress_waiting);
+        let tx = (self.output.len() + reserved < QUEUE_LIMIT).then_some(Tx(&mut self.output));
+        Some((Rx(packet), tx))
     }
 
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
-        (self.output.len() < QUEUE_LIMIT).then_some(Tx(&mut self.output))
+        if self.output.len() >= QUEUE_LIMIT {
+            self.egress_waiting = true;
+            return None;
+        }
+        self.egress_waiting = false;
+        Some(Tx(&mut self.output))
+    }
+
+    fn reply_slot_reserved(&self) -> bool {
+        self.egress_waiting && self.output.len() + 1 == QUEUE_LIMIT
+    }
+
+    fn clear_egress_reservation(&mut self) {
+        self.egress_waiting = false;
     }
 }
 
@@ -90,18 +103,33 @@ mod tests {
         }
         assert!(!link.receive_packet(&[0]));
         assert!(link.transmit(now).is_none());
-        assert!(link.receive(now).is_none()); // Receiving needs a reply token.
-        for value in 0..QUEUE_LIMIT {
-            assert_eq!(link.take_packet().unwrap(), [value as u8]);
-            let (rx, _) = link.receive(now).unwrap();
+        // RX delivery continues without a reply token while output is full.
+        let (rx, tx) = link.receive(now).unwrap();
+        assert!(tx.is_none());
+        rx.consume(|bytes| assert_eq!(bytes, [0]));
+        assert!(!link.reply_slot_reserved());
+        assert_eq!(link.take_packet().unwrap(), [0]);
+        assert!(link.reply_slot_reserved());
+        // First reopened slot is protected for the refused egress sender until
+        // either surplus capacity opens or the reservation is cleared.
+        let (rx, tx) = link.receive(now).unwrap();
+        assert!(tx.is_none());
+        rx.consume(|bytes| assert_eq!(bytes, [1]));
+        link.clear_egress_reservation();
+        assert!(!link.reply_slot_reserved());
+        for value in 2..QUEUE_LIMIT {
+            assert_eq!(link.take_packet().unwrap(), [(value - 1) as u8]);
+            let (rx, tx) = link.receive(now).unwrap();
+            assert!(tx.is_some());
             rx.consume(|bytes| assert_eq!(bytes, [value as u8]));
         }
+        assert_eq!(link.take_packet().unwrap(), [(QUEUE_LIMIT - 1) as u8]);
         assert!(link.take_packet().is_none());
         assert!(link.receive(now).is_none());
         assert!(link.receive_packet(&[7; MTU]));
         let (rx, tx) = link.receive(now).unwrap();
         rx.consume(|bytes| assert_eq!(bytes, [7; MTU]));
-        tx.consume(MTU, |bytes| bytes.fill(9));
+        tx.unwrap().consume(MTU, |bytes| bytes.fill(9));
         assert_eq!(link.take_packet().unwrap(), [9; MTU]);
     }
 }

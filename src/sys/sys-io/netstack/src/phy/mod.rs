@@ -41,9 +41,12 @@ impl phy::Device for StmPhy {
     type RxToken<'a> = StmPhyRxToken<'a> where Self: 'a;
     type TxToken<'a> = StmPhyTxToken<'a> where Self: 'a;
 
-    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+    fn receive(
+        &mut self,
+        _timestamp: Instant,
+    ) -> Option<(Self::RxToken<'_>, Option<Self::TxToken<'_>>)> {
         Some((StmPhyRxToken(&mut self.rx_buffer[..]),
-              StmPhyTxToken(&mut self.tx_buffer[..])))
+              Some(StmPhyTxToken(&mut self.tx_buffer[..]))))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
@@ -427,22 +430,36 @@ pub trait Device {
     where
         Self: 'a;
 
-    /// Construct a token pair consisting of one receive token and one transmit token.
+    /// Construct a token pair consisting of one receive token and an optional transmit token.
     ///
-    /// The additional transmit token makes it possible to generate a reply packet based
-    /// on the contents of the received packet. For example, this makes it possible to
-    /// handle arbitrarily large ICMP echo ("ping") requests, where the all received bytes
-    /// need to be sent back, without heap allocation.
+    /// When transmit capacity is available, the transmit token makes it possible to generate
+    /// an immediate reply packet based on the contents of the received packet without heap
+    /// allocation. When transmit capacity is exhausted, returning `None` for the transmit token
+    /// still delivers the received packet so incoming acknowledgments, window updates, and
+    /// socket traffic are not stalled behind outbound backpressure.
     ///
     /// The timestamp must be a number of milliseconds, monotonically increasing since an
     /// arbitrary moment in time, such as system startup.
-    fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)>;
+    fn receive(
+        &mut self,
+        timestamp: Instant,
+    ) -> Option<(Self::RxToken<'_>, Option<Self::TxToken<'_>>)>;
 
     /// Construct a transmit token.
     ///
     /// The timestamp must be a number of milliseconds, monotonically increasing since an
     /// arbitrary moment in time, such as system startup.
     fn transmit(&mut self, timestamp: Instant) -> Option<Self::TxToken<'_>>;
+
+    /// Would the last shared TX slot be withheld from the next reply?
+    /// Devices with independent reply capacity need no reservation checks.
+    fn reply_slot_reserved(&self) -> bool {
+        false
+    }
+
+    /// Release any reply holdback armed by a prior [`Device::transmit`] refusal
+    /// once no pending egress remains waiting for that slot.
+    fn clear_egress_reservation(&mut self) {}
 
     /// Get a description of device capabilities.
     fn capabilities(&self) -> DeviceCapabilities;

@@ -213,7 +213,18 @@ impl<D: Device> Device for FaultInjector<D> {
         caps
     }
 
-    fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+    fn reply_slot_reserved(&self) -> bool {
+        self.inner.reply_slot_reserved()
+    }
+
+    fn clear_egress_reservation(&mut self) {
+        self.inner.clear_egress_reservation();
+    }
+
+    fn receive(
+        &mut self,
+        timestamp: Instant,
+    ) -> Option<(Self::RxToken<'_>, Option<Self::TxToken<'_>>)> {
         let (rx_token, tx_token) = self.inner.receive(timestamp)?;
         let rx_meta = <D::RxToken<'_> as phy::RxToken>::meta(&rx_token);
 
@@ -246,13 +257,15 @@ impl<D: Device> Device for FaultInjector<D> {
         }
 
         let rx = RxToken { buf, meta: rx_meta };
-        let tx = TxToken {
-            state: &mut self.state,
-            config: self.config,
-            token: tx_token,
+        let state = &mut self.state;
+        let config = self.config;
+        let tx = tx_token.map(|token| TxToken {
+            state,
+            config,
+            token,
             junk: [0; MTU],
             timestamp,
-        };
+        });
         Some((rx, tx))
     }
 

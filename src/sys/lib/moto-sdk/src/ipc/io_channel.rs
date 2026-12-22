@@ -1154,6 +1154,11 @@ impl ClientConnection {
         self.raw_channel().is_empty()
     }
 
+    /// True if a message from the server is waiting in the incoming ring.
+    pub fn has_incoming(&self) -> bool {
+        self.raw_channel().has_msg(EndpointType::Client)
+    }
+
     pub fn assert_empty(&self) {
         self.raw_channel().assert_empty()
     }
@@ -1315,6 +1320,14 @@ impl ServerConnection {
 
     pub fn wait_handle(&self) -> SysHandle {
         self.wait_handle
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn client_waiting_to_recv_for_test(&self) -> bool {
+        self.raw_channel()
+            .unwrap()
+            .is_client_waiting(WaitType::WaitingToRecv)
     }
 
     pub fn wake_client(&self) -> Result<()> {

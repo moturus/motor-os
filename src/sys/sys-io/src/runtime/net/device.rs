@@ -19,63 +19,145 @@ use moto_sdk::iobuf::VirtioIoBuf;
 
 // Received frames travel with the per-frame metadata their virtio-net header
 // carried; today that is the L4 checksum verdict the netstack honors.
-type RxQueue = Rc<RefCell<VecDeque<(VirtioIoBuf, RxMeta)>>>;
+struct RxQueue {
+    work: RefCell<VecDeque<(VirtioIoBuf, RxMeta)>>,
+    limit: usize,
+    space: moto_sdk::async_runtime::LocalNotify,
+}
+
+impl RxQueue {
+    fn new(limit: usize) -> Self {
+        assert!(limit > 0);
+        Self {
+            work: RefCell::new(VecDeque::new()),
+            limit,
+            space: Default::default(),
+        }
+    }
+
+    // Only rx_task produces frames. Once it observes space, no other task
+    // can take that slot while it waits for the next device completion.
+    async fn wait_for_space(&self) {
+        while self.work.borrow().len() == self.limit {
+            self.space.notified().await;
+        }
+    }
+
+    fn push_back(&self, frame: (VirtioIoBuf, RxMeta)) {
+        let mut work = self.work.borrow_mut();
+        debug_assert!(work.len() < self.limit);
+        work.push_back(frame);
+    }
+
+    fn pop_front(&self) -> Option<(VirtioIoBuf, RxMeta)> {
+        let mut work = self.work.borrow_mut();
+        let frame = work.pop_front()?;
+        if work.len() + 1 == self.limit {
+            self.space.notify_one();
+        }
+        Some(frame)
+    }
+}
+
+/// Dedicated byte budget for immediate ingress replies (ARP, NDISC, ICMP echo,
+/// SYN cookies, ACKs) so TSO saturation of `egress_limit` cannot starve L2/L3
+/// control replies and reply floods cannot consume egress capacity.
+const REPLY_BYTE_LIMIT: usize = 8 * SMALL_BUF_SIZE;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TxKind {
+    Egress,
+    Reply,
+}
+
 // Egress packets travel with their TSO segment size (0 = a regular
 // MTU-bounded packet; nonzero = a TCP super-segment the device splits).
-type TxWork = (VirtioIoBuf, u16);
-
-/// Bytes owned by one admitted TX token before its packet size is known.
-/// [`BIG_BUF_SIZE`] is the largest buffer the token can consume.
-const TX_RESERVATION: usize = BIG_BUF_SIZE;
+type TxWork = (VirtioIoBuf, u16, TxKind);
 
 struct TxQueueState {
     work: VecDeque<TxWork>,
-    bytes: usize,
-    byte_limit: usize,
+    egress_bytes: usize,
+    reply_bytes: usize,
+    egress_limit: usize,
+    // The largest buffer an egress transmit token can consume on this device.
+    reservation: usize,
     exhausted: bool,
 }
 
 impl TxQueueState {
-    fn new(byte_limit: usize) -> Self {
-        assert!(byte_limit >= TX_RESERVATION);
+    fn new(slots: usize, tso: bool) -> Self {
+        let reservation = if tso { BIG_BUF_SIZE } else { SMALL_BUF_SIZE };
         Self {
             work: VecDeque::new(),
-            bytes: 0,
-            byte_limit,
+            egress_bytes: 0,
+            reply_bytes: 0,
+            egress_limit: (slots * SMALL_BUF_SIZE).max(reservation),
+            reservation,
             exhausted: false,
         }
     }
 
-    fn reserve(&mut self) -> bool {
-        if self.bytes > self.byte_limit - TX_RESERVATION {
+    fn writable(&self) -> bool {
+        self.egress_bytes <= self.egress_limit - self.reservation
+    }
+
+    fn reserve(&mut self) -> Option<(usize, TxKind)> {
+        if !self.writable() {
             self.exhausted = true;
-            return false;
+            return None;
         }
-        self.bytes += TX_RESERVATION;
-        true
+        self.egress_bytes += self.reservation;
+        Some((self.reservation, TxKind::Egress))
     }
 
-    fn cancel_reservation(&mut self) {
-        self.bytes -= TX_RESERVATION;
+    // Ingress never emits TSO. Replies draw from dedicated headroom first and
+    // spill into surplus egress capacity while preserving one full egress slot.
+    fn reserve_reply(&mut self) -> Option<(usize, TxKind)> {
+        if self.reply_bytes <= REPLY_BYTE_LIMIT - SMALL_BUF_SIZE {
+            self.reply_bytes += SMALL_BUF_SIZE;
+            Some((SMALL_BUF_SIZE, TxKind::Reply))
+        } else if self.egress_bytes + SMALL_BUF_SIZE <= self.egress_limit - self.reservation {
+            self.egress_bytes += SMALL_BUF_SIZE;
+            Some((SMALL_BUF_SIZE, TxKind::Egress))
+        } else {
+            None
+        }
     }
 
-    fn push_packet(&mut self, packet: VirtioIoBuf, tso_seg_size: u16) {
-        debug_assert!(packet.capacity() <= TX_RESERVATION);
-        self.bytes -= TX_RESERVATION - packet.capacity();
-        self.work.push_back((packet, tso_seg_size));
+    fn cancel_reservation(&mut self, reservation: usize, kind: TxKind) {
+        match kind {
+            TxKind::Egress => self.egress_bytes -= reservation,
+            TxKind::Reply => self.reply_bytes -= reservation,
+        }
+    }
+
+    fn push_packet(
+        &mut self,
+        packet: VirtioIoBuf,
+        tso_seg_size: u16,
+        reservation: usize,
+        kind: TxKind,
+    ) {
+        assert!(packet.capacity() <= reservation);
+        let unused = reservation - packet.capacity();
+        match kind {
+            TxKind::Egress => self.egress_bytes -= unused,
+            TxKind::Reply => self.reply_bytes -= unused,
+        }
+        self.work.push_back((packet, tso_seg_size, kind));
     }
 
     /// Pop work and report whether doing so reopened packet admission.
-    fn pop_front(&mut self) -> (Option<TxWork>, bool) {
-        let was_full = self.bytes > self.byte_limit - TX_RESERVATION;
-        let work = self.work.pop_front();
-        if let Some((packet, _)) = &work {
-            self.bytes -= packet.capacity();
-        }
-        (
-            work,
-            was_full && self.bytes <= self.byte_limit - TX_RESERVATION,
-        )
+    fn pop_front(&mut self) -> (Option<(VirtioIoBuf, u16)>, bool) {
+        let was_full = !self.writable();
+        let work = self.work.pop_front().map(|(packet, tso_seg_size, kind)| {
+            match kind {
+                TxKind::Egress => self.egress_bytes -= packet.capacity(),
+                TxKind::Reply => self.reply_bytes -= packet.capacity(),
+            }
+            (packet, tso_seg_size)
+        });
+        (work, was_full && self.writable())
     }
 
     fn take_exhausted(&mut self) -> bool {
@@ -84,7 +166,7 @@ impl TxQueueState {
 
     fn discard_source(&mut self, address: IpAddr) {
         use moto_netstack::wire::{EthernetFrame, EthernetProtocol, Ipv4Packet, Ipv6Packet};
-        self.work.retain(|(packet, _)| {
+        self.work.retain(|(packet, _, kind)| {
             let bytes: &[u8] = packet.as_ref();
             let source =
                 EthernetFrame::new_checked(bytes)
@@ -99,7 +181,10 @@ impl TxQueueState {
                         _ => None,
                     });
             if source == Some(address) {
-                self.bytes -= packet.capacity();
+                match kind {
+                    TxKind::Egress => self.egress_bytes -= packet.capacity(),
+                    TxKind::Reply => self.reply_bytes -= packet.capacity(),
+                }
                 false
             } else {
                 true
@@ -166,7 +251,7 @@ fn allocate_rx_refill<T>(deficit: &mut usize, allocate: impl FnOnce() -> Option<
 
 pub(super) struct VirtioDevice {
     inner: Rc<NetDevice>,
-    rx_queue: RxQueue,
+    rx_queue: Rc<RxQueue>,
     tx_queue: TxQueue,
 
     // The device will notify rx_notify when it updates rx_queue.
@@ -250,17 +335,16 @@ impl VirtioDevice {
     pub(super) fn new(inner: Rc<NetDevice>, stats: Rc<NetStats>) -> Self {
         let frame_mtu = frame_mtu(inner.mtu());
         let csum_offload = inner.csum_offload();
-        let tso = inner.tso();
+        let tso = inner.tso() && csum_offload;
         // Match the software queue to one hardware ring of ordinary frames.
         // TSO buffers are charged by their 64 KiB allocation, so they consume
         // 32 times as much of this bound as an MTU-sized frame.
-        let tx_queue_bytes = (inner.txq_sz() as usize)
-            .saturating_mul(SMALL_BUF_SIZE)
-            .max(TX_RESERVATION);
+        let rx_queue_limit = (inner.rxq_sz() as usize).max(1);
+        let tx_queue = TxQueueState::new(inner.txq_sz() as usize, tso);
         let this = Self {
             inner,
-            rx_queue: Default::default(),
-            tx_queue: Rc::new(RefCell::new(TxQueueState::new(tx_queue_bytes))),
+            rx_queue: Rc::new(RxQueue::new(rx_queue_limit)),
+            tx_queue: Rc::new(RefCell::new(tx_queue)),
             rx_notify: Default::default(),
             tx_notify: Default::default(),
             frame_mtu,
@@ -289,13 +373,26 @@ impl VirtioDevice {
         this
     }
 
+    fn tx_token(&self, (reservation, kind): (usize, TxKind)) -> VirtioTxToken {
+        VirtioTxToken {
+            tx_queue: self.tx_queue.clone(),
+            tx_notify: self.tx_notify.clone(),
+            buf_cache: self.buf_cache.clone(),
+            stats: self.stats.clone(),
+            tso_seg_size: 0,
+            tcp_reset: false,
+            reservation,
+            kind,
+        }
+    }
+
     fn mac(&self) -> &[u8; 6] {
         self.inner.mac()
     }
 
     async fn rx_task(
         net_dev: Rc<NetDevice>,
-        rx_queue: RxQueue,
+        rx_queue: Rc<RxQueue>,
         rx_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
         buf_cache: BufCache,
         stats: Rc<NetStats>,
@@ -329,6 +426,7 @@ impl VirtioDevice {
         }
 
         loop {
+            rx_queue.wait_for_space().await;
             let Some(completion) = completions.pop_front() else {
                 // Nothing is posted, so no completion can ever arrive. A
                 // receive path that is logged as dead beats an abort that
@@ -361,7 +459,7 @@ impl VirtioDevice {
                         .set(stats.device_rx_bytes.get() + packet.len() as u64);
                     let bucket = &stats.rx_size[super::stats::rx_size_bucket(packet.len())];
                     bucket.set(bucket.get() + 1);
-                    rx_queue.borrow_mut().push_back((packet, meta));
+                    rx_queue.push_back((packet, meta));
                     rx_notify.notify_one();
 
                     let Some(buf) = buf_cache.pop_buf(SMALL_BUF_SIZE) else {
@@ -481,13 +579,16 @@ pub struct VirtioTxToken {
     // before consume): nonzero marks a TCP super-segment.
     tso_seg_size: u16,
     tcp_reset: bool,
-    reserved: bool,
+    reservation: usize,
+    kind: TxKind,
 }
 
 impl Drop for VirtioTxToken {
     fn drop(&mut self) {
-        if self.reserved {
-            self.tx_queue.borrow_mut().cancel_reservation();
+        if self.reservation != 0 {
+            self.tx_queue
+                .borrow_mut()
+                .cancel_reservation(self.reservation, self.kind);
         }
     }
 }
@@ -502,7 +603,12 @@ impl moto_netstack::phy::TxToken for VirtioTxToken {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let Some(mut packet) = self.buf_cache.pop_buf(len) else {
+        let packet = if len <= self.reservation {
+            self.buf_cache.pop_buf(len)
+        } else {
+            None
+        };
+        let Some(mut packet) = packet else {
             // The netstack is owed its slice whatever happens, so fill an
             // ordinary heap buffer and drop it: the packet is lost, which
             // TCP recovers from and UDP is already allowed. The pooled
@@ -522,10 +628,13 @@ impl moto_netstack::phy::TxToken for VirtioTxToken {
         };
         packet.set_len(len);
         let result = f(packet.as_mut());
-        self.tx_queue
-            .borrow_mut()
-            .push_packet(packet, self.tso_seg_size);
-        self.reserved = false;
+        self.tx_queue.borrow_mut().push_packet(
+            packet,
+            self.tso_seg_size,
+            self.reservation,
+            self.kind,
+        );
+        self.reservation = 0;
         self.tx_notify.notify_one();
         log::trace!("TxToken: consume {len}.");
         result
@@ -545,47 +654,30 @@ impl moto_netstack::phy::Device for VirtioDevice {
 
     fn receive(
         &mut self,
-        timestamp: moto_netstack::time::Instant,
-    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        _timestamp: moto_netstack::time::Instant,
+    ) -> Option<(Self::RxToken<'_>, Option<Self::TxToken<'_>>)> {
         log::trace!("VirtioDevice::receive()");
-        if self.rx_queue.borrow().is_empty() || !self.tx_queue.borrow_mut().reserve() {
-            return None;
-        }
-        self.rx_queue.borrow_mut().pop_front().map(|(buf, meta)| {
-            log::trace!("VirtioDevice::receive(): have {} bytes.", buf.len());
-            (
-                VirtioRxToken {
-                    buf: ManuallyDrop::new(buf),
-                    buf_cache: self.buf_cache.clone(),
-                    l4_csum_vouched: meta.l4_csum_vouched,
-                },
-                VirtioTxToken {
-                    tx_queue: self.tx_queue.clone(),
-                    tx_notify: self.tx_notify.clone(),
-                    buf_cache: self.buf_cache.clone(),
-                    stats: self.stats.clone(),
-                    tso_seg_size: 0,
-                    tcp_reset: false,
-                    reserved: true,
-                },
-            )
-        })
+        let (buf, meta) = self.rx_queue.pop_front()?;
+        log::trace!("VirtioDevice::receive(): have {} bytes.", buf.len());
+        let tx_token = self
+            .tx_queue
+            .borrow_mut()
+            .reserve_reply()
+            .map(|size| self.tx_token(size));
+        Some((
+            VirtioRxToken {
+                buf: ManuallyDrop::new(buf),
+                buf_cache: self.buf_cache.clone(),
+                l4_csum_vouched: meta.l4_csum_vouched,
+            },
+            tx_token,
+        ))
     }
 
-    fn transmit(&mut self, timestamp: moto_netstack::time::Instant) -> Option<Self::TxToken<'_>> {
+    fn transmit(&mut self, _timestamp: moto_netstack::time::Instant) -> Option<Self::TxToken<'_>> {
         log::trace!("VirtioDevice::transmit()");
-        if !self.tx_queue.borrow_mut().reserve() {
-            return None;
-        }
-        Some(VirtioTxToken {
-            tx_queue: self.tx_queue.clone(),
-            tx_notify: self.tx_notify.clone(),
-            buf_cache: self.buf_cache.clone(),
-            stats: self.stats.clone(),
-            tso_seg_size: 0,
-            tcp_reset: false,
-            reserved: true,
-        })
+        let size = self.tx_queue.borrow_mut().reserve()?;
+        Some(self.tx_token(size))
     }
 
     fn capabilities(&self) -> moto_netstack::phy::DeviceCapabilities {
@@ -622,7 +714,7 @@ impl moto_netstack::phy::Device for VirtioDevice {
         // them with gso_type/gso_size and the host segments them (or, for
         // host-local delivery, consumes them whole). Requires csum_offload
         // — a TSO packet is by definition NEEDS_CSUM.
-        if self.tso && self.csum_offload {
+        if self.tso {
             caps.max_tso_size = TSO_MAX_PAYLOAD;
         }
         caps
@@ -1648,6 +1740,10 @@ pub(crate) mod self_test {
             rx_ring_refills_after_transient_allocation_failure,
         ),
         (
+            "net::device::rx_queue_is_bounded_and_reopens",
+            rx_queue_is_bounded_and_reopens,
+        ),
+        (
             "net::device::tx_queue_is_bounded_and_reopens",
             tx_queue_is_bounded_and_reopens,
         ),
@@ -1765,38 +1861,127 @@ pub(crate) mod self_test {
         Ok(())
     }
 
+    fn rx_queue_is_bounded_and_reopens() -> Result<(), String> {
+        use futures::FutureExt;
+
+        let queue = RxQueue::new(2);
+        let frame = |len| {
+            let mut buf = VirtioIoBuf::new_for_dma(SMALL_BUF_SIZE)
+                .ok_or_else(|| "could not allocate RX self-test buffer".to_owned())?;
+            buf.set_len(len);
+            Ok::<_, String>((buf, RxMeta::default()))
+        };
+        st_assert!(queue.pop_front().is_none());
+        queue.push_back(frame(10)?);
+        st_assert!(queue.wait_for_space().now_or_never().is_some());
+        queue.push_back(frame(20)?);
+
+        // Poll the same producer future across the full-to-open edge.
+        let mut waiting = std::pin::pin!(queue.wait_for_space());
+        st_assert!(waiting.as_mut().now_or_never().is_none());
+        st_assert_eq!(queue.pop_front().unwrap().0.len(), 10);
+        st_assert!(waiting.as_mut().now_or_never().is_some());
+        queue.push_back(frame(30)?);
+        st_assert!(queue.wait_for_space().now_or_never().is_none());
+        st_assert_eq!(queue.pop_front().unwrap().0.len(), 20);
+        st_assert_eq!(queue.pop_front().unwrap().0.len(), 30);
+        st_assert!(queue.pop_front().is_none());
+        Ok(())
+    }
+
     /// Admission reserves the largest possible packet, never exceeds its byte
     /// bound, and reports the full-to-writable edge when the device dequeues.
     fn tx_queue_is_bounded_and_reopens() -> Result<(), String> {
-        let mut queue = TxQueueState::new(TX_RESERVATION * 2);
-
-        st_assert!(queue.reserve());
-        st_assert!(queue.reserve());
-        st_assert!(!queue.reserve());
-        queue.cancel_reservation();
-        st_assert!(queue.reserve());
-        queue.cancel_reservation();
-        queue.cancel_reservation();
-        st_assert_eq!(queue.bytes, 0);
-
-        for _ in 0..2 {
-            st_assert!(queue.reserve());
-            let packet = VirtioIoBuf::new_for_dma(BIG_BUF_SIZE)
+        let max_replies = REPLY_BYTE_LIMIT / SMALL_BUF_SIZE;
+        let tagged_buf = |size: usize, src: [u8; 4]| -> Result<VirtioIoBuf, String> {
+            let mut buf = VirtioIoBuf::new_for_dma(size)
                 .ok_or_else(|| "could not allocate TX self-test buffer".to_owned())?;
-            queue.push_packet(packet, 0);
-        }
-        st_assert_eq!(queue.bytes, queue.byte_limit);
-        st_assert!(!queue.reserve());
-        st_assert!(queue.take_exhausted());
-        st_assert!(!queue.take_exhausted());
+            buf.set_len(34);
+            let bytes: &mut [u8] = buf.as_mut();
+            bytes[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+            bytes[14] = 0x45;
+            bytes[16..18].copy_from_slice(&20u16.to_be_bytes());
+            bytes[26..30].copy_from_slice(&src);
+            Ok(buf)
+        };
 
-        let (packet, reopened) = queue.pop_front();
-        st_assert!(matches!(packet, Some((_, 0))));
-        st_assert!(reopened);
-        let (packet, reopened) = queue.pop_front();
-        st_assert!(matches!(packet, Some((_, 0))));
-        st_assert!(!reopened);
-        st_assert_eq!(queue.bytes, 0);
+        for (tso, size) in [(false, SMALL_BUF_SIZE), (true, BIG_BUF_SIZE)] {
+            let mut queue = TxQueueState::new(2 * size / SMALL_BUF_SIZE, tso);
+            st_assert_eq!(queue.reserve(), Some((size, TxKind::Egress)));
+            queue.cancel_reservation(size, TxKind::Egress);
+            st_assert_eq!(queue.egress_bytes, 0);
+            for _ in 0..2 {
+                let (res, kind) = queue.reserve().ok_or("unexpected TX exhaustion")?;
+                queue.push_packet(tagged_buf(size, [10, 0, 0, 1])?, 0, res, kind);
+            }
+            st_assert_eq!(queue.egress_bytes, queue.egress_limit);
+            st_assert!(queue.reserve().is_none());
+            st_assert!(queue.take_exhausted());
+            st_assert!(!queue.take_exhausted());
+
+            // Dedicated reply headroom remains available under 100% egress
+            // saturation without latching exhausted, and bounds the ninth.
+            for _ in 0..max_replies {
+                let (res, kind) = queue.reserve_reply().ok_or("missing reply headroom")?;
+                queue.push_packet(tagged_buf(SMALL_BUF_SIZE, [10, 0, 0, 2])?, 0, res, kind);
+            }
+            st_assert_eq!(queue.reply_bytes, REPLY_BYTE_LIMIT);
+            st_assert!(queue.reserve_reply().is_none());
+            st_assert!(!queue.take_exhausted());
+
+            let (packet, reopened) = queue.pop_front();
+            st_assert!(packet.is_some() && reopened);
+            let (packet, reopened) = queue.pop_front();
+            st_assert!(packet.is_some() && !reopened);
+            for _ in 0..max_replies {
+                let (reply, reopened) = queue.pop_front();
+                st_assert!(reply.is_some() && !reopened);
+            }
+            st_assert_eq!(queue.egress_bytes, 0);
+            st_assert_eq!(queue.reply_bytes, 0);
+
+            // With spare egress capacity, replies spill past the 8-packet
+            // headroom while preserving one maximum-size egress reservation,
+            // and both buffer sizes honor cancellation, discard, and reopening.
+            let mut spare = TxQueueState::new(2 * size / SMALL_BUF_SIZE, tso);
+            for i in 0..max_replies {
+                let (res, kind) = spare.reserve_reply().ok_or("missing dedicated reply")?;
+                st_assert_eq!((res, kind), (SMALL_BUF_SIZE, TxKind::Reply));
+                let src = if i == 0 { [10, 0, 0, 9] } else { [10, 0, 0, 3] };
+                spare.push_packet(tagged_buf(SMALL_BUF_SIZE, src)?, 0, res, kind);
+            }
+            let (res, kind) = spare.reserve_reply().ok_or("missing spillover reply")?;
+            st_assert_eq!((res, kind), (SMALL_BUF_SIZE, TxKind::Egress));
+            spare.cancel_reservation(res, kind);
+            st_assert_eq!(spare.egress_bytes, 0);
+            let (res, kind) = spare.reserve_reply().ok_or("missing spillover reply")?;
+            st_assert_eq!((res, kind), (SMALL_BUF_SIZE, TxKind::Egress));
+            spare.push_packet(tagged_buf(SMALL_BUF_SIZE, [10, 0, 0, 3])?, 0, res, kind);
+            st_assert!(spare.writable());
+            st_assert!(!spare.take_exhausted());
+
+            // Consuming the preserved maximum-size egress slot fills egress.
+            let (res, kind) = spare.reserve().ok_or("preserved egress slot missing")?;
+            spare.push_packet(tagged_buf(size, [10, 0, 0, 3])?, 0, res, kind);
+            st_assert!(!spare.writable());
+            st_assert!(spare.reserve().is_none());
+            st_assert!(spare.reserve_reply().is_none());
+
+            spare.discard_source(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)));
+            st_assert_eq!(spare.reply_bytes, REPLY_BYTE_LIMIT - SMALL_BUF_SIZE);
+            st_assert!(!spare.writable());
+            // Dequeuing the 7 remaining dedicated replies keeps egress full;
+            // dequeuing the 9th (spillover SMALL_BUF_SIZE) reopens writable().
+            for _ in 0..(max_replies - 1) {
+                let (pkt, reopened) = spare.pop_front();
+                st_assert!(pkt.is_some() && !reopened);
+            }
+            let (spill, reopened) = spare.pop_front();
+            st_assert!(spill.is_some() && reopened);
+            spare.discard_source(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)));
+            st_assert_eq!(spare.egress_bytes, 0);
+            st_assert_eq!(spare.reply_bytes, 0);
+        }
         Ok(())
     }
 

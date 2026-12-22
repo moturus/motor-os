@@ -390,6 +390,61 @@ impl Interface {
 }
 
 impl InterfaceInner {
+    pub(super) fn has_pending_multicast(&self) -> bool {
+        #[cfg(feature = "proto-ipv4")]
+        let has_ipv4 = self.ipv4_addr().is_some();
+
+        if self
+            .multicast
+            .groups
+            .iter()
+            .any(|(addr, &state)| match addr {
+                #[cfg(feature = "proto-ipv4")]
+                IpAddress::Ipv4(_) => has_ipv4 && state != GroupState::Joined,
+                #[cfg(feature = "proto-ipv6")]
+                IpAddress::Ipv6(_) => state != GroupState::Joined,
+            })
+        {
+            return true;
+        }
+
+        #[cfg(feature = "proto-ipv4")]
+        if has_ipv4 {
+            match self.multicast.igmp_report_state {
+                IgmpReportState::ToSpecificQuery { timeout, .. } if self.now >= timeout => {
+                    return true;
+                }
+                IgmpReportState::ToGeneralQuery {
+                    timeout,
+                    next_index,
+                    ..
+                } if self.now >= timeout
+                    && self
+                        .multicast
+                        .groups
+                        .keys()
+                        .filter(|a| matches!(a, IpAddress::Ipv4(_)))
+                        .nth(next_index)
+                        .is_some() =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        #[cfg(feature = "proto-ipv6")]
+        if matches!(
+            self.multicast.mld_report_state,
+            MldReportState::ToGeneralQuery { timeout }
+                | MldReportState::ToSpecificQuery { timeout, .. }
+                if self.now >= timeout
+        ) {
+            return true;
+        }
+
+        false
+    }
     /// Host duties of the **IGMPv2** protocol.
     ///
     /// Sets up `igmp_report_state` for responding to IGMP general/specific membership queries.

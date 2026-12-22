@@ -372,11 +372,13 @@ inject only through the interface belonging to its channel.
 
 `Interface::poll` stays synchronous over private RX/TX queues. A separate
 adapter task transfers IPC messages; no runtime or queue borrow crosses an
-await. A TX token reserves capacity before emission, including reply tokens
-returned by receive. Exhaustion stops TX; releasing an unused token or
-draining the queue restores capacity and wakes the poll task. Full RX drops
-and counts packets rather than growing a queue. Page release and ring
-capacity changes must wake blocked producers without polling or lost wakes.
+await. A TX token reserves capacity before emission; when TX is exhausted,
+`receive` still delivers RX packets without a reply token so incoming
+acknowledgments and socket traffic are not stalled behind outbound
+backpressure. Releasing an unused token or draining the TX queue restores
+capacity and wakes the poll task. Full RX drops and counts packets rather
+than growing a queue. Page release and ring capacity changes must wake
+blocked producers without polling or lost wakes.
 
 Channels, live and retiring devices, addresses, prefixes, staging bytes,
 and queued/in-flight packets are bounded. sys-io allows four live and

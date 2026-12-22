@@ -916,7 +916,9 @@ impl NetRuntime {
                 .cloned()
                 .collect::<Vec<_>>();
             for transport in transports {
-                if let Some(notice) = MotoSocket::invalidate_udp_socket(transport) {
+                if let Some(notice) = MotoSocket::invalidate_udp_socket(transport)
+                    && let Err(notice) = notice.try_send()
+                {
                     self.spawn_device_task(device_idx, notice.send());
                 }
             }

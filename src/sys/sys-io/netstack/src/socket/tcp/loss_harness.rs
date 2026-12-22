@@ -68,6 +68,27 @@ struct WireSeg {
 }
 
 impl WireSeg {
+    fn from_repr(arrival: Instant, order: u64, to_b: bool, ip: IpRepr, tcp: TcpRepr<'_>) -> Self {
+        Self {
+            arrival,
+            order,
+            to_b,
+            ip,
+            src_port: tcp.src_port,
+            dst_port: tcp.dst_port,
+            control: tcp.control,
+            seq_number: tcp.seq_number,
+            ack_number: tcp.ack_number,
+            window_len: tcp.window_len,
+            window_scale: tcp.window_scale,
+            max_seg_size: tcp.max_seg_size,
+            sack_permitted: tcp.sack_permitted,
+            sack_ranges: tcp.sack_ranges,
+            timestamp: tcp.timestamp,
+            payload: tcp.payload.to_vec(),
+        }
+    }
+
     fn repr(&self) -> TcpRepr<'_> {
         TcpRepr {
             src_port: self.src_port,
@@ -232,30 +253,10 @@ fn run_transfer(seed: u64, params: LinkParams, total: usize, deadline: Duration)
                 if !due {
                     continue;
                 }
-                let mut out: Option<(IpRepr, WireSeg)> = None;
+                let mut out: Option<WireSeg> = None;
                 ep.socket
                     .dispatch(&mut ep.cx, |_, _, (ip, tcp): (IpRepr, TcpRepr)| {
-                        out = Some((
-                            ip.clone(),
-                            WireSeg {
-                                arrival: Instant::ZERO,
-                                order: 0,
-                                to_b,
-                                ip,
-                                src_port: tcp.src_port,
-                                dst_port: tcp.dst_port,
-                                control: tcp.control,
-                                seq_number: tcp.seq_number,
-                                ack_number: tcp.ack_number,
-                                window_len: tcp.window_len,
-                                window_scale: tcp.window_scale,
-                                max_seg_size: tcp.max_seg_size,
-                                sack_permitted: tcp.sack_permitted,
-                                sack_ranges: tcp.sack_ranges,
-                                timestamp: tcp.timestamp,
-                                payload: tcp.payload.to_vec(),
-                            },
-                        ));
+                        out = Some(WireSeg::from_repr(Instant::ZERO, 0, to_b, ip, tcp));
                         Ok::<(), ()>(())
                     })
                     .unwrap();
@@ -268,7 +269,7 @@ fn run_transfer(seed: u64, params: LinkParams, total: usize, deadline: Duration)
                         out.is_some(),
                     );
                 }
-                if let Some((_, mut seg)) = out {
+                if let Some(mut seg) = out {
                     emitted = true;
                     if seg.to_b {
                         wire_payload += seg.payload.len();
@@ -344,34 +345,19 @@ fn run_transfer(seed: u64, params: LinkParams, total: usize, deadline: Duration)
             }
             if ep.socket.accepts(&mut ep.cx, &seg.ip, &repr) {
                 if let Some((rip, rtcp)) = ep.socket.process(&mut ep.cx, &seg.ip, &repr) {
+                    ep.socket
+                        .commit_ingress_reply(rtcp.control, rtcp.sack_ranges);
                     let to_b = !seg.to_b;
                     if to_b {
                         wire_payload += rtcp.payload.len();
                     }
                     if !rng.chance(params.loss_per_mille) {
-                        flights.push(WireSeg {
-                            arrival: now
-                                + params.delay
-                                + Duration::from_millis(rng.upto(params.jitter_ms + 1)),
-                            order: {
-                                order += 1;
-                                order - 1
-                            },
-                            to_b,
-                            ip: rip,
-                            src_port: rtcp.src_port,
-                            dst_port: rtcp.dst_port,
-                            control: rtcp.control,
-                            seq_number: rtcp.seq_number,
-                            ack_number: rtcp.ack_number,
-                            window_len: rtcp.window_len,
-                            window_scale: rtcp.window_scale,
-                            max_seg_size: rtcp.max_seg_size,
-                            sack_permitted: rtcp.sack_permitted,
-                            sack_ranges: rtcp.sack_ranges,
-                            timestamp: rtcp.timestamp,
-                            payload: rtcp.payload.to_vec(),
-                        });
+                        let arrival = now
+                            + params.delay
+                            + Duration::from_millis(rng.upto(params.jitter_ms + 1));
+                        let this_order = order;
+                        order += 1;
+                        flights.push(WireSeg::from_repr(arrival, this_order, to_b, rip, rtcp));
                     }
                 }
             }
@@ -533,4 +519,121 @@ fn pure_reordering_is_mostly_quiet() {
     );
     let _ = stats.elapsed;
     let _ = stats.spurious;
+}
+
+#[test]
+fn ingress_sack_and_dsack_replies_do_not_duplicate_on_dispatch() {
+    let mut receiver = endpoint();
+    receiver
+        .socket
+        .listen(IpListenEndpoint {
+            addr: Some(B_ADDR.into()),
+            port: B_PORT,
+        })
+        .unwrap();
+
+    let mut sender = endpoint();
+    sender
+        .socket
+        .connect(
+            &mut sender.cx,
+            IpEndpoint::new(B_ADDR.into(), B_PORT),
+            IpEndpoint::new(A_ADDR.into(), A_PORT),
+        )
+        .unwrap();
+
+    // Complete 3-way handshake with SACK negotiated.
+    let mut syn = None;
+    sender
+        .socket
+        .dispatch(&mut sender.cx, |_, _, (ip, tcp)| {
+            syn = Some(WireSeg::from_repr(Instant::ZERO, 0, true, ip, tcp));
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    let syn_seg = syn.unwrap();
+    assert!(
+        receiver
+            .socket
+            .process(&mut receiver.cx, &syn_seg.ip, &syn_seg.repr())
+            .is_none()
+    );
+
+    let mut synack = None;
+    receiver
+        .socket
+        .dispatch(&mut receiver.cx, |_, _, (ip, tcp)| {
+            synack = Some(WireSeg::from_repr(Instant::ZERO, 1, false, ip, tcp));
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    let sa_seg = synack.unwrap();
+    assert!(
+        sender
+            .socket
+            .process(&mut sender.cx, &sa_seg.ip, &sa_seg.repr())
+            .is_none()
+    );
+
+    let mut ack = None;
+    sender
+        .socket
+        .dispatch(&mut sender.cx, |_, _, (ip, tcp)| {
+            ack = Some(WireSeg::from_repr(Instant::ZERO, 2, true, ip, tcp));
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    let ack_seg = ack.unwrap();
+    assert!(
+        receiver
+            .socket
+            .process(&mut receiver.cx, &ack_seg.ip, &ack_seg.repr())
+            .is_none()
+    );
+
+    // Send 2 segments; deliver out-of-order segment #2, then segment #1, then duplicate #1.
+    sender.socket.set_nagle_enabled(false);
+    let mut data_segs = Vec::new();
+    for chunk in [&[b'a'; 10][..], &[b'b'; 10][..]] {
+        sender.socket.send_slice(chunk).unwrap();
+        sender
+            .socket
+            .dispatch(&mut sender.cx, |_, _, (ip, tcp)| {
+                data_segs.push(WireSeg::from_repr(Instant::ZERO, 0, true, ip, tcp));
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+    }
+    assert_eq!(data_segs.len(), 2);
+    for idx in [1, 0, 0] {
+        let incoming = data_segs[idx].repr();
+        let (rip, rtcp) = receiver
+            .socket
+            .process(&mut receiver.cx, &data_segs[idx].ip, &incoming)
+            .expect("expected immediate SACK/DSACK reply");
+        receiver
+            .socket
+            .commit_ingress_reply(rtcp.control, rtcp.sack_ranges);
+        let mut extra = 0;
+        receiver
+            .socket
+            .dispatch(&mut receiver.cx, |_, _, _| {
+                extra += 1;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(
+            extra, 0,
+            "committed ingress reply was re-emitted on dispatch"
+        );
+
+        let reply_seg = WireSeg::from_repr(Instant::ZERO, 0, false, rip, rtcp);
+        assert!(
+            sender
+                .socket
+                .process(&mut sender.cx, &reply_seg.ip, &reply_seg.repr())
+                .is_none()
+        );
+    }
+    assert_eq!(sender.socket.rx_dsack_count, 1);
 }

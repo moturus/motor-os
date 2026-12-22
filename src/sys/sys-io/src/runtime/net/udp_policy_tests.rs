@@ -22,7 +22,7 @@ pub(crate) const TESTS: &[SelfTest] = &[
 ];
 
 fn address_loss_discards_nic_queue() -> Result<(), String> {
-    let mut queue = TxQueueState::new(TX_RESERVATION * 4);
+    let mut queue = TxQueueState::new(4, false);
     for (version, source) in [(4, 1), (6, 1), (4, 2), (6, 2)] {
         let mut frame = VirtioIoBuf::new_from_size_align(SMALL_BUF_SIZE).unwrap();
         frame.set_len(14 + if version == 4 { 28 } else { 48 });
@@ -40,26 +40,26 @@ fn address_loss_discards_nic_queue() -> Result<(), String> {
             bytes[22..24].copy_from_slice(&0xfd80u16.to_be_bytes());
             bytes[37] = source;
         }
-        st_assert!(queue.reserve());
-        queue.push_packet(frame, 0);
+        let (size, kind) = queue.reserve().ok_or("TX queue full")?;
+        queue.push_packet(frame, 0, size, kind);
     }
     queue.discard_source("10.80.0.1".parse().unwrap());
     queue.discard_source("fd80::1".parse().unwrap());
     st_assert_eq!(queue.work.len(), 2);
     st_assert_eq!(
-        queue.bytes,
+        queue.egress_bytes,
         queue
             .work
             .iter()
-            .map(|(frame, _)| frame.capacity())
+            .map(|(frame, _, _)| frame.capacity())
             .sum::<usize>()
     );
     queue.discard_source("10.80.0.2".parse().unwrap());
     queue.discard_source("fd80::2".parse().unwrap());
     st_assert!(queue.work.is_empty());
-    st_assert_eq!(queue.bytes, 0);
-    st_assert!(queue.reserve());
-    queue.cancel_reservation();
+    st_assert_eq!(queue.egress_bytes, 0);
+    let (size, kind) = queue.reserve().ok_or("TX queue did not reopen")?;
+    queue.cancel_reservation(size, kind);
     Ok(())
 }
 

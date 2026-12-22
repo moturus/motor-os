@@ -385,7 +385,13 @@ pub fn test_removal_wakes_stream_and_datagram_writers() {
         udp::UdpSocket,
     };
     let baseline = crate::tcp::read_sys_io_metric("net.num_devices");
-    for local in config(9).addresses.into_iter().map(|cidr| cidr.address) {
+    let packet_baseline = crate::tcp::read_sys_io_metric("net.ip_device.devices");
+    for (idx, local) in config(9)
+        .addresses
+        .into_iter()
+        .map(|cidr| cidr.address)
+        .enumerate()
+    {
         let provider = Provider::start(9);
         moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
             let (client, driver) = host_channel().await;
@@ -451,20 +457,41 @@ pub fn test_removal_wakes_stream_and_datagram_writers() {
                 assert!(futures::poll!(&mut datagram).is_pending());
                 assert_eq!(stream.rx_waiter_count(), 1);
                 assert_eq!(stream.tx_waiter_count(), 1);
+                assert_eq!(udp.tx_waiter_count(), 1);
 
                 provider.stop(false);
-                assert_eq!(
-                    bounded_output(read, 2).await.unwrap(),
-                    Err(moto_rt::E_CONNECTION_RESET)
-                );
-                assert_eq!(
-                    bounded_output(write, 2).await.unwrap(),
-                    Err(moto_rt::E_CONNECTION_RESET)
-                );
-                assert_eq!(
-                    bounded_output(datagram, 2).await.unwrap(),
-                    Err(moto_rt::E_NOT_CONNECTED)
-                );
+                // Wait synchronously for sys-io to retire the device and post
+                // all removal notices before driving queued TX on this runtime.
+                crate::tcp::wait_for_sys_io_metric("net.ip_device.devices", |n| {
+                    n == packet_baseline
+                });
+                if idx % 2 == 0 {
+                    assert_eq!(
+                        bounded_output(read, 2).await.unwrap(),
+                        Err(moto_rt::E_CONNECTION_RESET)
+                    );
+                    assert_eq!(
+                        bounded_output(write, 2).await.unwrap(),
+                        Err(moto_rt::E_CONNECTION_RESET)
+                    );
+                    assert_eq!(
+                        bounded_output(datagram, 2).await.unwrap(),
+                        Err(moto_rt::E_NOT_CONNECTED)
+                    );
+                } else {
+                    assert_eq!(
+                        bounded_output(datagram, 2).await.unwrap(),
+                        Err(moto_rt::E_NOT_CONNECTED)
+                    );
+                    assert_eq!(
+                        bounded_output(write, 2).await.unwrap(),
+                        Err(moto_rt::E_CONNECTION_RESET)
+                    );
+                    assert_eq!(
+                        bounded_output(read, 2).await.unwrap(),
+                        Err(moto_rt::E_CONNECTION_RESET)
+                    );
+                }
             }
             drop((stream, accepted, listener, udp));
             assert!(bounded(driver, 2).await);

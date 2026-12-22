@@ -2383,6 +2383,171 @@ fn test_udp_binding_invalidation() {
     println!("net_driver::test_udp_binding_invalidation PASS");
 }
 
+/// A pending invalidation at the end of a full ring wins over both
+/// writable callbacks and parked writers. The next event needs a fresh wait.
+fn test_pending_invalidation_precedes_tx_wake() {
+    use moto_sdk::async_runtime::AsFuture;
+    use moto_sdk::io::net::readiness::{NetEventListener, Readiness};
+    use moto_sdk::io::net::udp::UdpSocket;
+    use moto_sdk::ipc::io_channel::{ClientConnection, Msg, QUEUE_SIZE, ServerConnection};
+    use moto_sdk::sys_io::api_net::{self, NetCmd};
+
+    #[derive(Default)]
+    struct Observer(AtomicUsize);
+    impl NetEventListener for Observer {
+        fn on_readiness(&self, edges: Readiness) {
+            if edges == Readiness::WRITABLE {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let url = "systest_net_driver_tx_rx_order";
+        let mut server = ServerConnection::create(url).unwrap();
+        let raw_client = ClientConnection::connect(url).unwrap();
+        server.wait_handle().as_future().await.unwrap();
+        server.accept().unwrap();
+
+        // Hold a page on the first socket's subchannel. Returning a local
+        // page frees space without waking RX through the kernel handle.
+        let held = raw_client
+            .alloc_page(api_net::io_subchannel_mask(0))
+            .unwrap();
+        let (client, driver) = moto_sdk::io::net::channel::from_conn_for_test(raw_client).unwrap();
+        let driver_task = moto_sdk::async_runtime::LocalRuntime::spawn(driver.run());
+
+        async fn bind_mock_udp(
+            client: &moto_sdk::io::net::NetClient,
+            server: &mut ServerConnection,
+            handle: u64,
+            port: u16,
+            events: Arc<Observer>,
+        ) -> Arc<UdpSocket> {
+            let requested: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+            let reply_future = async {
+                let mut req = loop {
+                    if let Ok(msg) = server.recv() {
+                        break msg;
+                    }
+                    moto_sdk::async_runtime::yield_now().await;
+                };
+                assert_eq!(req.command, NetCmd::UdpSocketBind as u16);
+                req.handle = handle;
+                req.status = moto_rt::E_OK;
+                api_net::put_socket_addr(&mut req.payload, &([127, 0, 0, 1], port).into());
+                server.send(req).unwrap();
+                server.wake_client().unwrap();
+            };
+            let (bound, ()) = futures::join!(
+                UdpSocket::bind_reserved(client.try_reserve().unwrap(), &requested, Some(events)),
+                reply_future
+            );
+            bound.unwrap()
+        }
+
+        let events = Arc::new(Observer::default());
+        let live_events = Arc::new(Observer::default());
+        let udp = bind_mock_udp(&client, &mut server, 1, 41001, events.clone()).await;
+        let survivor = bind_mock_udp(&client, &mut server, 2, 41002, live_events.clone()).await;
+        // Drain latched bind wakes so they cannot mask a missing RX rearm.
+        moto_sdk::async_runtime::yield_to_io().await;
+
+        // Without yielding, stage all subchannel page-backed sends (waking
+        // `tx_task`) and fill the local datagram queue so `send_to_future` parks.
+        let subchannel_pages =
+            moto_sdk::ipc::io_channel::CHANNEL_PAGE_COUNT / usize::from(api_net::IO_SUBCHANNELS);
+        let fill_limit =
+            subchannel_pages - 1 + moto_sdk::io_internal::udp_queues::UDP_QUEUE_MAX_DATAGRAMS;
+        let destination: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+        let payload = [0x42_u8; 512];
+        for _ in 0..fill_limit {
+            assert_eq!(udp.try_send_to(&payload, &destination), Ok(512));
+        }
+        assert_eq!(
+            udp.try_send_to(&payload, &destination),
+            Err(moto_rt::E_NOT_READY)
+        );
+
+        {
+            let datagram = udp.send_to_future(&payload, &destination);
+            // Poll the writer first and let its waker drive the next poll.
+            let publish = async {
+                assert_eq!(udp.tx_waiter_count(), 1);
+                drop(held);
+                // Publish a full ring without signaling the handle. TX must
+                // arrange for RX to process it before advertising progress.
+                for i in 0..(QUEUE_SIZE - 1) {
+                    let mut ack = Msg::new();
+                    ack.command = NetCmd::UdpSocketTxRxAck as u16;
+                    ack.handle = if i == 0 {
+                        survivor.handle()
+                    } else {
+                        udp.handle()
+                    };
+                    server.send(ack).unwrap();
+                }
+                let mut invalidate = Msg::new();
+                invalidate.command = NetCmd::EvtUdpSocketInvalidated as u16;
+                invalidate.handle = udp.handle();
+                server.send(invalidate).unwrap();
+            };
+
+            assert_eq!(
+                bounded_output(futures::future::join(datagram, publish), 2)
+                    .await
+                    .unwrap(),
+                (Err(moto_rt::E_NOT_CONNECTED), ())
+            );
+
+            assert_eq!(events.0.load(Ordering::Relaxed), 0);
+            assert_eq!(live_events.0.load(Ordering::Relaxed), 1);
+            // The server sends only after observing WaitingToRecv again.
+            let mut byte = [0_u8; 1];
+            let survivor_recv = survivor.recv_from_future(&mut byte, false);
+            futures::pin_mut!(survivor_recv);
+            assert!(futures::poll!(&mut survivor_recv).is_pending());
+            let notify = async {
+                while !server.client_waiting_to_recv_for_test() {
+                    moto_sdk::async_runtime::yield_now().await;
+                }
+                let mut event = Msg::new();
+                event.command = NetCmd::EvtUdpSocketInvalidated as u16;
+                event.handle = survivor.handle();
+                server.send(event).unwrap();
+                server.wake_client().unwrap();
+                survivor_recv.await
+            };
+            assert_eq!(
+                bounded_output(notify, 2)
+                    .await
+                    .expect("RX did not rearm after a full ring"),
+                Err(moto_rt::E_NOT_CONNECTED)
+            );
+        }
+
+        drop((udp, survivor));
+        assert!(
+            bounded(driver_task, 2).await,
+            "pending-invalidation test driver did not exit"
+        );
+        assert_eq!(client.reservations(), 0);
+        let mut udp_tx_seen = 0;
+        while let Ok(msg) = server.recv() {
+            if msg.command == NetCmd::UdpSocketTxRx as u16 {
+                udp_tx_seen += 1;
+                drop(
+                    server
+                        .get_remote_page(msg.payload.shared_pages()[11])
+                        .unwrap(),
+                );
+            }
+        }
+        assert_eq!(udp_tx_seen, subchannel_pages - 1);
+    });
+    println!("net_driver::test_pending_invalidation_precedes_tx_wake PASS");
+}
+
 /// Requires the test harness's standard image with a NIC and no vsock device.
 pub fn test_vsock_discovery_on_standard_image() {
     test_vsock_discovery_inner("absent", true);
@@ -2406,5 +2571,6 @@ pub fn run_all_tests() {
     test_dropped_futures_leave_no_waiters();
     test_channel_failure_wakes_every_waiter();
     test_udp_binding_invalidation();
+    test_pending_invalidation_precedes_tx_wake();
     crate::net_caps::test_admission();
 }

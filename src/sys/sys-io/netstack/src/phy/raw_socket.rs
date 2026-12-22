@@ -76,7 +76,10 @@ impl Device for RawSocket {
         }
     }
 
-    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+    fn receive(
+        &mut self,
+        _timestamp: Instant,
+    ) -> Option<(Self::RxToken<'_>, Option<Self::TxToken<'_>>)> {
         let mut lower = self.lower.borrow_mut();
         let mut buffer = vec![0; self.mtu];
         match lower.recv(&mut buffer[..]) {
@@ -86,7 +89,7 @@ impl Device for RawSocket {
                 let tx = TxToken {
                     lower: self.lower.clone(),
                 };
-                Some((rx, tx))
+                Some((rx, Some(tx)))
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
             Err(err) => panic!("{}", err),

@@ -55,21 +55,25 @@ impl<D: Device> Device for Tracer<D> {
         self.inner.capabilities()
     }
 
-    fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+    fn receive(
+        &mut self,
+        timestamp: Instant,
+    ) -> Option<(Self::RxToken<'_>, Option<Self::TxToken<'_>>)> {
         let medium = self.inner.capabilities().medium;
+        let writer = self.writer;
         self.inner.receive(timestamp).map(|(rx_token, tx_token)| {
             let rx = RxToken {
                 token: rx_token,
-                writer: self.writer,
+                writer,
                 medium,
                 timestamp,
             };
-            let tx = TxToken {
-                token: tx_token,
-                writer: self.writer,
+            let tx = tx_token.map(|token| TxToken {
+                token,
+                writer,
                 medium,
                 timestamp,
-            };
+            });
             (rx, tx)
         })
     }
@@ -82,6 +86,14 @@ impl<D: Device> Device for Tracer<D> {
             writer: self.writer,
             timestamp,
         })
+    }
+
+    fn reply_slot_reserved(&self) -> bool {
+        self.inner.reply_slot_reserved()
+    }
+
+    fn clear_egress_reservation(&mut self) {
+        self.inner.clear_egress_reservation();
     }
 }
 

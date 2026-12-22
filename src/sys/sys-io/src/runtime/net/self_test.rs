@@ -34,6 +34,10 @@ pub(super) const TESTS: &[SelfTest] = &[
         "net::udp_tx_ack_queue_saturation",
         udp_tx_ack_queue_saturation,
     ),
+    (
+        "net::tcp_deferred_rx_shutdown_rst_waits_for_tx_capacity",
+        tcp_deferred_rx_shutdown_rst_waits_for_tx_capacity,
+    ),
 ];
 
 pub(super) fn runtime() -> std::result::Result<NetRuntime, String> {
@@ -945,6 +949,208 @@ fn udp_tx_dispatches_inline_and_yields_to_io() -> std::result::Result<(), String
         server_task.await;
         runtime.remove_device(device).await;
         st_assert_eq!(runtime.stats.udp_sockets.get(), 0);
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn tcp_deferred_rx_shutdown_rst_waits_for_tx_capacity() -> std::result::Result<(), String> {
+    use moto_netstack::phy::{ChecksumCapabilities, Device};
+    use moto_netstack::wire::{
+        IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
+    };
+    use moto_sdk::async_runtime::LocalRuntime;
+
+    async fn outbound(dev: &packet_device::PacketDevice) -> packet_device::Token {
+        loop {
+            if let Some(pkt) = dev.take_outbound() {
+                return pkt;
+            }
+            dev.tx_ready.notified().await;
+        }
+    }
+
+    fn emit_ipv4_tcp(src: Ipv4Address, dst: Ipv4Address, tcp: TcpRepr<'_>) -> Vec<u8> {
+        let ip = Ipv4Repr {
+            src_addr: src,
+            dst_addr: dst,
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut bytes = vec![0u8; ip.buffer_len() + tcp.buffer_len()];
+        ip.emit(
+            &mut Ipv4Packet::new_unchecked(&mut bytes),
+            &ChecksumCapabilities::default(),
+        );
+        tcp.emit(
+            &mut TcpPacket::new_unchecked(&mut bytes[ip.buffer_len()..]),
+            &src.into(),
+            &dst.into(),
+            &ChecksumCapabilities::default(),
+        );
+        bytes
+    }
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let packet_dev = packet_device::PacketDevice::new(1420, runtime.stats.clone())
+            .map_err(|e| e.to_string())?;
+        let config: config::NetConfig =
+            toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices]\n").unwrap();
+        let mut cfg = config::DeviceCfg::new("02:00:00:00:00:01");
+        cfg.cidrs.push("10.21.0.1/24".parse().unwrap());
+        let dev = device::NetDev::new(
+            "wg0",
+            &cfg,
+            &config,
+            device::NetstackDevice::Packet(packet_dev.clone()),
+        );
+        let device = runtime.inner.borrow_mut().devices.push(dev);
+        runtime
+            .stats
+            .num_devices
+            .set(runtime.stats.num_devices.get() + 1);
+        runtime.rebuild_ip_addresses();
+        runtime.spawn_device_runtime(device);
+
+        let local_ip = Ipv4Address::new(10, 21, 0, 1);
+        let remote_ip = Ipv4Address::new(10, 21, 0, 2);
+        let (sender, client, mut replies, requests) = channel(&runtime).await;
+
+        let mut connect = api_net::tcp_stream_connect_request(&"10.21.0.2:80".parse().unwrap(), 0);
+        connect.id = 1;
+        let server_task = serve(&runtime, sender, connect, requests);
+
+        let syn_pkt = outbound(&packet_dev).await;
+        let syn_ip = Ipv4Packet::new_checked(syn_pkt.bytes()).unwrap();
+        let syn_tcp = TcpPacket::new_checked(syn_ip.payload()).unwrap();
+        let local_port = syn_tcp.src_port();
+        let server_isn = syn_tcp.seq_number();
+        drop(syn_pkt);
+
+        let peer_isn = TcpSeqNumber(70_000);
+        let syn_ack = TcpRepr {
+            src_port: 80,
+            dst_port: local_port,
+            control: TcpControl::Syn,
+            seq_number: peer_isn,
+            ack_number: Some(server_isn + 1),
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: true,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        };
+        packet_dev.submit(&emit_ipv4_tcp(remote_ip, local_ip, syn_ack));
+
+        let connected = replies.recv().await.unwrap();
+        st_assert_eq!(connected.id, 1);
+        st_assert_eq!(connected.status, moto_rt::E_OK);
+        let socket_id = connected.handle;
+        while packet_dev.take_outbound().is_some() {}
+
+        // Send payload bytes so close() performs a graceful FIN linger rather
+        // than an immediate zero-byte abort.
+        let page = client.alloc_page(1).await.unwrap();
+        page.bytes_mut()[..4].copy_from_slice(b"ping");
+        let tx = api_net::tcp_stream_tx_msg(socket_id, page, 4, u64::MAX);
+        st_assert_eq!(
+            client
+                .send_with_owned_page(tx, tx.payload.shared_pages()[0])
+                .now_or_never(),
+            Some(Ok(()))
+        );
+        let data_pkt = outbound(&packet_dev).await;
+        drop(data_pkt);
+
+        let mut close = Msg::new();
+        close.id = 2;
+        close.command = NetCmd::TcpStreamClose as u16;
+        close.handle = socket_id;
+        client.send(close).await.unwrap();
+        loop {
+            let msg = replies.recv().await.unwrap();
+            if msg.id == 2 {
+                st_assert_eq!(msg.status, moto_rt::E_OK);
+                break;
+            }
+        }
+        let fin_pkt = outbound(&packet_dev).await;
+        let fin_ip = Ipv4Packet::new_checked(fin_pkt.bytes()).unwrap();
+        let fin_tcp = TcpPacket::new_checked(fin_ip.payload()).unwrap();
+        st_assert!(fin_tcp.fin());
+        let fin_end = fin_tcp.seq_number() + fin_tcp.segment_len();
+        drop(fin_pkt);
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 1);
+
+        // Exhaust all 64 PacketDevice TX slots, then deliver post-FIN peer data.
+        let mut tx_clone = packet_dev.clone();
+        let now = moto_netstack::time::Instant::now();
+        let mut held_tx = Vec::new();
+        for _ in 0..packet_device::QUEUE_SIZE {
+            held_tx.push(tx_clone.transmit(now).unwrap());
+        }
+        st_assert!(tx_clone.transmit(now).is_none());
+
+        packet_dev.submit(&emit_ipv4_tcp(
+            remote_ip,
+            local_ip,
+            TcpRepr {
+                control: TcpControl::None,
+                seq_number: peer_isn + 1,
+                ack_number: Some(fin_end),
+                sack_permitted: false,
+                payload: b"late",
+                ..syn_ack
+            },
+        ));
+        let polled = runtime.inner.borrow_mut().devices[device].poll_completion();
+        polled
+            .await
+            .map_err(|_| "device stopped before processing post-FIN data")?;
+        {
+            let inner = runtime.inner.borrow();
+            let socket = inner.devices[device]
+                .sockets
+                .iter()
+                .find_map(|(_, socket)| match socket {
+                    moto_netstack::socket::Socket::Tcp(tcp) => Some(tcp),
+                    _ => None,
+                })
+                .ok_or("lingering socket removed before reset")?;
+            st_assert_eq!(socket.state(), moto_netstack::socket::tcp::State::Closed);
+            st_assert_eq!(
+                socket.remote_endpoint(),
+                Some(moto_netstack::wire::IpEndpoint::new(remote_ip.into(), 80))
+            );
+        }
+
+        // tcp_linger_task must retain the CLOSED socket until its deferred RST
+        // actually transmits and clears remote_endpoint().
+        st_assert!(packet_dev.take_outbound().is_none());
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 1);
+        st_assert_eq!(runtime.stats.tcp_abort_failed.get(), 0);
+
+        drop(held_tx.pop());
+        let rst_pkt = outbound(&packet_dev).await;
+        let rst_ip = Ipv4Packet::new_checked(rst_pkt.bytes()).unwrap();
+        let rst_tcp = TcpPacket::new_checked(rst_ip.payload()).unwrap();
+        st_assert!(rst_tcp.rst());
+        st_assert_eq!(rst_tcp.seq_number(), fin_end);
+        drop(rst_pkt);
+        drop(held_tx);
+
+        let polled = runtime.inner.borrow_mut().devices[device].poll_completion();
+        polled.await.map_err(|_| "device stopped after reset")?;
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        st_assert_eq!(runtime.stats.tcp_abort_failed.get(), 0);
+
+        drop((client, replies));
+        server_task.await;
+        runtime.remove_device(device).await;
         st_assert!(runtime.inner.borrow().sockets.is_empty());
         Ok(())
     })

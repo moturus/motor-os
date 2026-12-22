@@ -172,7 +172,10 @@ where
         self.lower.capabilities()
     }
 
-    fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+    fn receive(
+        &mut self,
+        timestamp: Instant,
+    ) -> Option<(Self::RxToken<'_>, Option<Self::TxToken<'_>>)> {
         let sink = &self.sink;
         let mode = self.mode;
         self.lower
@@ -184,12 +187,12 @@ where
                     mode,
                     timestamp,
                 };
-                let tx = TxToken {
-                    token: tx_token,
+                let tx = tx_token.map(|token| TxToken {
+                    token,
                     sink,
                     mode,
                     timestamp,
-                };
+                });
                 (rx, tx)
             })
     }
@@ -203,6 +206,14 @@ where
             mode,
             timestamp,
         })
+    }
+
+    fn reply_slot_reserved(&self) -> bool {
+        self.lower.reply_slot_reserved()
+    }
+
+    fn clear_egress_reservation(&mut self) {
+        self.lower.clear_egress_reservation();
     }
 }
 
