@@ -149,7 +149,9 @@ main() {
 	NATIVE_ARCHIVE="$MOTORH/motor-toolchain-$TOOLCHAIN_VERSION.tar.zst"
 	log "toolchain: $TOOLCHAIN_VERSION"
 	[ -f "$NATIVE_ARCHIVE" ] ||
-		die "the native toolchain archive is missing: $NATIVE_ARCHIVE (see docs/toolchain.md)"
+		die "the native toolchain archive is missing: $NATIVE_ARCHIVE
+The build looks for the version of the installed host toolchain. If you have a newer
+toolchain archive, make sure to install the matching host toolchain (see docs/toolchain.md)."
 	unpack_native_toolchain
 
 	log "building Motor OS and all images with $TOOLCHAIN_VERSION"

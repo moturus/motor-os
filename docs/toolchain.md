@@ -363,7 +363,9 @@ For an archive rebuilt under the same name, reinstall the host archive, run
 - `the native toolchain lacks a program this checkout takes from it`: the
   installed release predates a development program. Install a current one.
 - `the native toolchain archive is missing`: put
-  `motor-toolchain-<version>.tar.zst` in `$MOTORH`.
+  `motor-toolchain-<version>.tar.zst` in `$MOTORH`. The version is that of the
+  installed host toolchain; if `$MOTORH` holds a newer native archive, install
+  the matching Linux-host archive (section 2).
 - `static image directory ".../build/assembly/images/..." is absent` (imager):
   run `src/build-motor-os.sh`, which builds the assembly.
 - `make` ends every failed build with a `BUILD FAILED` summary naming the
