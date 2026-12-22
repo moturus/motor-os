@@ -81,13 +81,12 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
   with `--locked`.
 - Publish moto-rt or moto-sys first when the SDK needs a newer one, and raise
   the SDK's floor for it.
-- The `host_sdk_package` phase of `src/tests/full-test.sh` builds the SDK the
-  way crates.io would ship it, against crates.io only. Its lock pins each
-  direct dependency at the lowest version the manifest allows. After a
-  dependency change, `bash -c 'source src/tests/full-test.sh;
-  host_sdk_package --update-lock'` writes a new lock.
+- The gates build the published SDK through the programs that use it: russhd
+  and Lorry take moto-sdk, and with it moto-sys and moto-rt, from crates.io.
 - Publish from `src/sys` after the gates pass, and from a pushed commit: the
-  package records its commit, and crates.io links to it.
+  package records its commit, and crates.io links to it. Use
+  `cargo publish --locked --target x86_64-unknown-motor -p <crate>`, so that
+  Cargo first builds the package for Motor OS against crates.io.
 - Crates the SDK replaced, such as moto-ipc 0.2.4, stay on crates.io. New code
   does not use them.
 
