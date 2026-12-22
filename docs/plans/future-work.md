@@ -17,6 +17,12 @@
   `Collector::providers` can get a valid snapshot that omits sys-io.
   Callers that need its metrics need an explicit readiness or error
   contract. Filesystem startup cannot wait on strobe.
+- **Prevent `ss` from panicking during boot.** sys-io also defers
+  `sys-io-stats-service` for 500 ms after spawning sys-init. A fresh
+  Instant VM can accept SSH commands before this socket listing service
+  starts. Running `ss` then panics when sysbox unwraps `NotFound` (10)
+  from `IoStatsService::connect()`. Start the listener earlier, handle
+  connection errors in `ss` and test the first call after boot.
 
 ## `full-test.sh --all-debug` has not passed
 
