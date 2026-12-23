@@ -218,6 +218,10 @@ impl Process {
         detached: bool,
         debug_name: String,
     ) -> Result<(Arc<Self>, Arc<SysObject>), ErrorCode> {
+        assert!(
+            address_space.is_claimed(),
+            "process address space must be claimed"
+        );
         if !crate::mm::virt::is_user(entry_point) {
             return Err(moto_rt::E_NOT_ALLOWED);
         }
@@ -239,6 +243,11 @@ impl Process {
                 }
             };
 
+        let pids = crate::xray::stats::allocate_pids();
+        address_space
+            .init_process_static_page(pids.1.as_u64(), capabilities)
+            .expect("claimed address space has uninitialized process static page");
+
         let user_mem_stats = address_space.user_mem_stats().clone();
         let kernel_mem_stats = address_space.kernel_mem_stats().clone();
 
@@ -254,7 +263,7 @@ impl Process {
             self_object: None,
             stats: KProcessStats::new(
                 parent,
-                crate::xray::stats::allocate_pids(),
+                pids,
                 debug_name,
                 detached,
                 user_mem_stats,
@@ -280,10 +289,6 @@ impl Process {
         {
             let (self_mut, status) = unsafe { self_.get_mut() };
             self_mut.self_object = Some(self_object.clone());
-
-            let process_page = self_mut.address_space.process_static_page_mut();
-            process_page.pid = self_mut.pid().as_u64();
-            process_page.capabilities = capabilities;
 
             let handles = (
                 self_.reserve_handle().unwrap(),
@@ -861,10 +866,7 @@ impl Process {
 
     fn on_thread_exited(&self, tid: ThreadId, thread_status: ThreadStatus) {
         self.stats.on_thread_exited();
-        self.address_space
-            .process_static_page_mut()
-            .active_threads
-            .fetch_sub(1, Ordering::Relaxed);
+        self.address_space.adjust_active_threads(-1);
 
         #[cfg(debug_assertions)]
         log::debug!(
@@ -974,7 +976,10 @@ impl Process {
             // The process's memory goes back now, not with the last handle
             // to it: a handle that outlives the process must neither keep
             // its pages nor map new ones into the dead space.
-            self.address_space.release_user_memory();
+            // SAFETY: Every thread decremented `active_threads`, left
+            // `self.threads` under `self.status`, and finished stack cleanup;
+            // `completed` is true once and no new thread can join.
+            unsafe { self.address_space.release_user_memory() };
 
             let self_obj = {
                 let (self_mut, mut status_lock) = unsafe { self.get_mut() };
@@ -1349,11 +1354,7 @@ impl Thread {
             self_mut.join_handle = handles.1.add(join_object);
         }
 
-        owner
-            .address_space
-            .process_static_page_mut()
-            .active_threads
-            .fetch_add(1, Ordering::Relaxed);
+        owner.address_space.adjust_active_threads(1);
 
         owner.stats.on_thread_added();
         self_
@@ -2904,6 +2905,24 @@ pub(crate) fn exit_wait_cleanup_self_test() {
 
     let space = UserAddressSpace::new().unwrap();
     space.claim_for_process(mm::AllocationClass::User).unwrap();
+    // A failed Process::new must not publish or poison the process static page,
+    // allowing claim rollback and re-claim on the same address space.
+    assert_eq!(
+        Process::new(
+            crate::xray::stats::kernel_stats(),
+            space.clone(),
+            mm::PAGE_SIZE_SMALL,
+            moto_sys::caps::CAP_IO_MANAGER,
+            false,
+            String::new(),
+        )
+        .err(),
+        Some(moto_rt::E_INVALID_ARGUMENT)
+    );
+    space.release_claim();
+    assert!(space.with_process_static_page(|_| ()).is_none());
+    space.claim_for_process(mm::AllocationClass::User).unwrap();
+
     let (proc, proc_obj) = Process::new(
         crate::xray::stats::kernel_stats(),
         space,
@@ -2915,6 +2934,14 @@ pub(crate) fn exit_wait_cleanup_self_test() {
     .unwrap();
 
     let test_pid = proc.pid().as_u64();
+    proc.address_space()
+        .with_process_static_page(|page| {
+            assert_eq!(page.version, 0);
+            assert_eq!(page.pid, test_pid);
+            assert_eq!(page.capabilities, moto_sys::caps::CAP_IO_MANAGER);
+            assert_eq!(page.active_threads.load(Ordering::Relaxed), 1);
+        })
+        .unwrap();
     let thread = proc.main_thread().unwrap();
     let retained_join = thread.join_object.clone().unwrap();
     let wait_target = SysObject::new(Arc::new(String::from("test:wait-cleanup")));
@@ -2925,6 +2952,51 @@ pub(crate) fn exit_wait_cleanup_self_test() {
     *thread.status.lock(line!()) = ThreadStatus::Live(LiveThreadStatus::Syscall(0, 0));
     super::shared::self_test(&proc);
     super::sys_obj::self_test(&thread, proc_obj.clone());
+
+    // A non-final thread exiting decrements `active_threads` while keeping the
+    // process static page live for remaining threads.
+    {
+        let worker_user = proc.address_space().alloc_user_stack(4).unwrap();
+        let worker_kernel = proc
+            .address_space()
+            .alloc_kernel_stack(Thread::DEFAULT_KERNEL_STACK_SIZE_PAGES)
+            .unwrap();
+        let worker = {
+            let mut status = proc.status.lock(line!());
+            *status = ProcessStatus::Running;
+            let handles = (
+                proc.reserve_handle().unwrap(),
+                proc.reserve_handle().unwrap(),
+            );
+            let worker = Thread::new(
+                proc.clone(),
+                handles,
+                worker_user,
+                worker_kernel,
+                mm::PAGE_SIZE_SMALL,
+                0,
+            );
+            // SAFETY: Only this test uses the never-scheduled process. Borrow
+            // just the map after Thread::new returns, disjoint from the live
+            // guard's borrow of proc.status.
+            let threads = unsafe { &mut (*Arc::as_ptr(&proc).cast_mut()).threads };
+            threads.insert(worker.tid, worker.clone());
+            worker
+        };
+        let active_threads = || {
+            proc.address_space()
+                .with_process_static_page(|page| page.active_threads.load(Ordering::Relaxed))
+        };
+        assert_eq!(active_threads(), Some(2));
+        *worker.status.lock(line!()) = ThreadStatus::Finished;
+        worker.on_thread_exited();
+        drop(worker);
+        assert_eq!(active_threads(), Some(1));
+        assert!(proc
+            .address_space()
+            .virt_to_phys(moto_sys::ProcessStaticPage::VADDR)
+            .is_some());
+    }
 
     // Simulate a thread in `sys_wait` that registered objects and armed a
     // far-future timer, then was killed before `on_thread_paused` parked it.
@@ -2949,6 +3021,16 @@ pub(crate) fn exit_wait_cleanup_self_test() {
         ThreadStatus::Killed(ThreadKilledReason::ProcessKilled)
     );
     thread.on_thread_exited();
+
+    assert!(proc
+        .address_space()
+        .with_process_static_page(|_| ())
+        .is_none());
+    assert_eq!(
+        proc.address_space()
+            .virt_to_phys(moto_sys::ProcessStaticPage::VADDR),
+        None
+    );
 
     assert_eq!(thread.timer_id.load(Ordering::Acquire), 0);
     assert_eq!(crate::sched::this_cpu_next_timer_deadline(), None);

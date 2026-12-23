@@ -376,6 +376,8 @@ extern "C" fn cpu_main(this_cpu: u64, boot_rsp: u64) -> ! {
         #[cfg(debug_assertions)]
         crate::mm::user::exit_release_self_test();
         #[cfg(debug_assertions)]
+        crate::mm::user::process_static_page_self_test();
+        #[cfg(debug_assertions)]
         crate::arch::paging::retired_tables_self_test();
         #[cfg(debug_assertions)]
         crate::mm::user::exhaustion_self_test();

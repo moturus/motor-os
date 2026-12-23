@@ -77,6 +77,15 @@ const PROCESS_STATIC_SHARED_PAGE_USER_VADDR: u64 =
 
 const _: () = assert!(moto_sys::KernelStaticPage::PAGE_SIZE == PAGE_SIZE_SMALL);
 const _: () = assert!(moto_sys::KernelStaticPage::VADDR == KERNEL_STATIC_SHARED_PAGE_USER_VADDR);
+const _: () = assert!(moto_sys::ProcessStaticPage::PAGE_SIZE == PAGE_SIZE_SMALL);
+const _: () = assert!(core::mem::size_of::<moto_sys::ProcessStaticPage>() == 32);
+const _: () = assert!(moto_sys::ProcessStaticPage::VADDR == PROCESS_STATIC_SHARED_PAGE_USER_VADDR);
+const _: () = assert!(
+    moto_sys::ProcessStaticPage::VADDR >= moto_sys::CUSTOM_USERSPACE_REGION_END
+        && moto_sys::ProcessStaticPage::VADDR + PAGE_SIZE_SMALL <= VMEM_KERNEL_DATA_START
+);
+const _: () =
+    assert!(core::mem::align_of::<moto_sys::ProcessStaticPage>() as u64 <= PAGE_SIZE_SMALL);
 
 pub const fn kernel_vmem_offset() -> u64 {
     VMEM_KERNEL_DATA_START
@@ -1124,10 +1133,12 @@ pub(super) struct UserAddressSpaceBase {
     pub(super) normal_memory: VmemRegion, // "Normal" memory, managed by the kernel.
     pub(super) custom_memory: VmemRegion, // "Custom" memory, managed by the userspace.
 
-    // Each process has a small page that the kernel maps at a fixed address
-    // to share some info. See moto_sys::shared_mem::ProcessStaticPage.
+    // Page-aligned frame, tagged once initialized, or zero after release.
+    // The page-table lock serializes access until mark_dead excludes it.
     process_static_page_phys_addr: AtomicU64,
 }
+
+const PROCESS_STATIC_PAGE_PUBLISHED: u64 = 1;
 
 impl Drop for UserAddressSpaceBase {
     fn drop(&mut self) {
@@ -1167,8 +1178,23 @@ impl UserAddressSpaceBase {
             .map_err(|_| moto_rt::E_ALREADY_IN_USE.into())
     }
 
+    pub(super) fn is_claimed(&self) -> bool {
+        matches!(self.base.allocation_owner.load(Ordering::Acquire), 1 | 2)
+    }
+
     pub(super) fn release_claim(&self) {
-        self.base.allocation_owner.store(0, Ordering::Release);
+        self.base
+            .page_table
+            .with_live_user_memory(|| {
+                let raw = self.process_static_page_phys_addr.load(Ordering::Relaxed);
+                assert_eq!(
+                    raw & PROCESS_STATIC_PAGE_PUBLISHED,
+                    0,
+                    "process already initialized"
+                );
+                self.base.allocation_owner.store(0, Ordering::Release);
+            })
+            .expect("cannot release a dead space's claim");
     }
 
     pub(super) fn allocation_class(&self) -> AllocationClass {
@@ -1183,17 +1209,20 @@ impl UserAddressSpaceBase {
     }
 
     /// Frees both user regions with their page descriptors and the process
-    /// static page, and closes the regions. Idempotent. The caller has moved
-    /// every CPU off the page table and marked it dead, so the unmaps here
-    /// do no shootdowns.
-    pub(super) fn release_user_memory(&self) {
+    /// static page, and closes the regions. Idempotent.
+    ///
+    /// # Safety
+    /// The caller has moved every CPU off the page table and marked it dead.
+    /// This also drains direct accesses to the process static page.
+    pub(super) unsafe fn release_user_memory(&self) {
         self.normal_memory.clear();
         self.custom_memory.clear();
         self.base.page_allocator.clear();
 
         let phys_addr = self
             .process_static_page_phys_addr
-            .swap(0, Ordering::Relaxed);
+            .swap(0, Ordering::Relaxed)
+            & !PROCESS_STATIC_PAGE_PUBLISHED;
         if phys_addr != 0 {
             self.base.page_table.unmap_page(
                 phys_addr,
@@ -1272,6 +1301,12 @@ impl UserAddressSpaceBase {
     fn map_process_static_page(page_table: &PageTable) -> Result<u64, AllocationFailure> {
         let phys_addr =
             super::phys::phys_allocate_frameless(PageType::SmallPage, AllocationClass::User)?;
+        assert_ne!(0, phys_addr, "process static page frame is null");
+        assert_eq!(
+            0,
+            phys_addr & (PAGE_SIZE_SMALL - 1),
+            "process static page frame is unaligned"
+        );
         if let Err(err) = page_table.map_page(
             phys_addr,
             PROCESS_STATIC_SHARED_PAGE_USER_VADDR,
@@ -1292,15 +1327,58 @@ impl UserAddressSpaceBase {
         self.custom_memory.address_space.set_from(&space);
     }
 
-    pub fn process_static_page_mut(&self) -> &'static mut moto_sys::ProcessStaticPage {
-        let phys_addr = self.process_static_page_phys_addr.load(Ordering::Relaxed);
-        debug_assert_ne!(0, phys_addr, "the process static page was released");
-        let vaddr = phys_addr + PAGING_DIRECT_MAP_OFFSET;
-        unsafe {
-            (vaddr as usize as *mut moto_sys::ProcessStaticPage)
-                .as_mut()
-                .unwrap_unchecked()
-        }
+    pub(super) fn init_process_static_page(
+        &self,
+        pid: u64,
+        capabilities: u64,
+    ) -> Result<(), moto_sys::ErrorCode> {
+        self.base
+            .page_table
+            .with_live_user_memory(|| {
+                let phys_addr = self.process_static_page_phys_addr.load(Ordering::Relaxed);
+                if phys_addr & PROCESS_STATIC_PAGE_PUBLISHED != 0 {
+                    return Err(moto_rt::E_ALREADY_IN_USE);
+                }
+
+                // SAFETY: A live space owns this aligned frame. The page-table lock
+                // excludes other initializers, user copies and unmapping. The process
+                // cannot run until initialization has finished.
+                let vaddr = phys_addr + PAGING_DIRECT_MAP_OFFSET;
+                unsafe {
+                    (vaddr as *mut moto_sys::ProcessStaticPage).write(
+                        moto_sys::ProcessStaticPage {
+                            version: 0,
+                            pid,
+                            capabilities,
+                            active_threads: AtomicU64::new(0),
+                        },
+                    );
+                }
+                self.process_static_page_phys_addr
+                    .store(phys_addr | PROCESS_STATIC_PAGE_PUBLISHED, Ordering::Relaxed);
+                Ok(())
+            })
+            .ok_or(moto_rt::E_BAD_HANDLE)?
+    }
+
+    /// The borrow ends before unlocking. A retained address-space handle alone
+    /// cannot keep this frame live after the last thread exits.
+    pub(super) fn with_process_static_page<R>(
+        &self,
+        access: impl FnOnce(&moto_sys::ProcessStaticPage) -> R,
+    ) -> Option<R> {
+        self.base.page_table.with_live_user_memory(|| {
+            let raw = self.process_static_page_phys_addr.load(Ordering::Relaxed);
+            if raw & PROCESS_STATIC_PAGE_PUBLISHED == 0 {
+                return None;
+            }
+            let vaddr = (raw & !PROCESS_STATIC_PAGE_PUBLISHED) + PAGING_DIRECT_MAP_OFFSET;
+            // SAFETY: Initialization completed under this lock. The user mapping
+            // is read-only and mark_dead must take this lock before freeing the frame.
+            Some(access(unsafe {
+                &*(vaddr as *const moto_sys::ProcessStaticPage)
+            }))
+        })?
     }
 
     pub(super) fn mem_stats(&self) -> &Arc<MemStats> {

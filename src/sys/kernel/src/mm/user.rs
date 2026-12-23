@@ -83,7 +83,8 @@ impl Drop for UserAddressSpace {
     fn drop(&mut self) {
         // Both are no-ops if a process exited from this space.
         crate::uspace::pager::retire_space(self);
-        self.release_user_memory();
+        // SAFETY: `Drop` has exclusive access, so no thread runs in this space.
+        unsafe { self.release_user_memory() };
         log::debug!("UserAddressSpace::drop()");
     }
 }
@@ -138,7 +139,10 @@ impl UserAddressSpace {
     /// the pager mappings first. Process exit calls this once its threads
     /// are gone and their stacks unmapped; drop calls it again, as a no-op
     /// or for a space no process exited from.
-    pub fn release_user_memory(&self) {
+    ///
+    /// # Safety
+    /// No thread may remain in this address space or enter it again.
+    pub(crate) unsafe fn release_user_memory(&self) {
         let page_table = self.inner.page_table_ref();
         if !page_table.is_dead() {
             // W6b: CPUs no longer leave a process's page table on syscall/
@@ -165,7 +169,9 @@ impl UserAddressSpace {
             self.uncharge_kernel_stacks(pages, stack_count);
         }
         self.kernel_stacks.release_storage();
-        self.inner.release_user_memory();
+        // SAFETY: Forwarded from this method's safety contract; every CPU has
+        // been evicted from the page table and it is marked dead above.
+        unsafe { self.inner.release_user_memory() };
     }
 
     /// Binds the space to the process about to be built on it. A space
@@ -179,8 +185,12 @@ impl UserAddressSpace {
         self.inner.claim_for_process(class)
     }
 
+    pub(crate) fn is_claimed(&self) -> bool {
+        self.inner.is_claimed()
+    }
+
     /// Undoes claim_for_process() for a process that could not be built.
-    pub fn release_claim(&self) {
+    pub(crate) fn release_claim(&self) {
         self.inner.release_claim();
     }
 
@@ -236,8 +246,34 @@ impl UserAddressSpace {
         Ok(self_)
     }
 
-    pub fn process_static_page_mut(&self) -> &'static mut moto_sys::ProcessStaticPage {
-        self.inner.process_static_page_mut()
+    pub(crate) fn init_process_static_page(
+        &self,
+        pid: u64,
+        capabilities: u64,
+    ) -> Result<(), moto_sys::ErrorCode> {
+        self.inner.init_process_static_page(pid, capabilities)
+    }
+
+    pub(crate) fn adjust_active_threads(&self, delta: i64) {
+        self.inner
+            .with_process_static_page(|page| {
+                // The page-table lock excludes other writers and even partial
+                // reads by copy_from_user. Userspace still reads atomically.
+                let count = page.active_threads.load(Ordering::Relaxed);
+                let next = count
+                    .checked_add_signed(delta)
+                    .expect("invalid thread count");
+                page.active_threads.store(next, Ordering::Relaxed);
+            })
+            .expect("thread requires a live process static page");
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn with_process_static_page<R>(
+        &self,
+        access: impl FnOnce(&moto_sys::ProcessStaticPage) -> R,
+    ) -> Option<R> {
+        self.inner.with_process_static_page(access)
     }
 
     pub fn user_mem_stats(&self) -> &Arc<MemStats> {
@@ -1746,7 +1782,8 @@ pub fn exit_release_self_test() {
     assert_ne!(space.user_mem_stats().total(), 0);
     assert_ne!(space.kernel_mem_stats().total(), 0);
 
-    space.release_user_memory();
+    // SAFETY: This test exclusively owns `space` with no threads or borrows.
+    unsafe { space.release_user_memory() };
     assert_eq!(space.user_mem_stats().total(), 0);
     assert_eq!(space.user_mem_stats().resident(), 0);
     assert_eq!(space.kernel_mem_stats().total(), 0);
@@ -1786,13 +1823,123 @@ pub fn exit_release_self_test() {
     assert_eq!(space.user_mem_stats().total(), 0);
     assert_eq!(peer.user_mem_stats().total(), peer_usage);
 
-    space.release_user_memory();
+    // SAFETY: Second release is an idempotent no-op on the test-owned space.
+    unsafe { space.release_user_memory() };
     assert_eq!(space.user_mem_stats().total(), 0);
     drop(space);
     assert_eq!(peer.read_from_user(dest.start, 6).unwrap(), b"shared");
     peer.unmap(dest.start).unwrap();
     assert_eq!(peer.user_mem_stats().total(), 0);
     crate::raw_log!("exit release tests PASS");
+}
+
+// One-time initialization, user mapping isolation, scoped kernel access,
+// and release boundaries for `ProcessStaticPage`.
+#[cfg(debug_assertions)]
+pub fn process_static_page_self_test() {
+    use core::mem::size_of;
+    use moto_sys::ProcessStaticPage;
+
+    const VADDR: u64 = ProcessStaticPage::VADDR;
+    const STRUCT_BYTES: usize = size_of::<ProcessStaticPage>();
+    const PID: u64 = 0x1234_5678;
+    const CAPS: u64 = 0xabcd_ef01_2345_6789;
+
+    let space = UserAddressSpace::new().unwrap();
+    let active_threads =
+        || space.with_process_static_page(|page| page.active_threads.load(Ordering::Relaxed));
+    assert_eq!(active_threads(), None);
+    let phys = space.virt_to_phys(VADDR).unwrap();
+    assert_ne!(phys, 0);
+    assert_eq!(phys & (PAGE_SIZE_SMALL - 1), 0);
+
+    // Userspace paths cannot write, unmap, remap, or pin the process static page.
+    assert!(matches!(
+        space.copy_to_user(&[1], VADDR),
+        Err(UserCopyError::Error(moto_rt::E_INVALID_ARGUMENT))
+    ));
+    assert!(space
+        .get_user_page_as_kernel(VADDR, MappingOptions::READABLE)
+        .is_err());
+    assert_eq!(space.unmap(VADDR), Err(moto_rt::E_INVALID_ARGUMENT));
+    assert_eq!(
+        space.allocate_user_fixed(
+            VADDR,
+            1,
+            MappingOptions::READABLE | MappingOptions::USER_ACCESSIBLE,
+        ),
+        Err(moto_rt::E_INVALID_ARGUMENT.into())
+    );
+    assert_eq!(
+        space.read_from_user(VADDR, STRUCT_BYTES as u64).unwrap(),
+        alloc::vec![0_u8; STRUCT_BYTES]
+    );
+
+    // Initialize once; a second initialization must fail without mutating it.
+    assert_eq!(space.init_process_static_page(PID, CAPS), Ok(()));
+    assert_eq!(
+        space.init_process_static_page(PID + 1, 0),
+        Err(moto_rt::E_ALREADY_IN_USE)
+    );
+
+    space
+        .with_process_static_page(|page| {
+            space.inner.page_table_ref().assert_user_copy_locked();
+            assert_eq!(
+                core::ptr::from_ref(page) as u64,
+                phys + super::PAGING_DIRECT_MAP_OFFSET
+            );
+            assert_eq!(page.version, 0);
+            assert_eq!(page.pid, PID);
+            assert_eq!(page.capabilities, CAPS);
+            assert_eq!(page.active_threads.load(Ordering::Relaxed), 0);
+        })
+        .unwrap();
+
+    space.adjust_active_threads(1);
+    assert_eq!(active_threads(), Some(1));
+    let raw = space.read_from_user(VADDR, STRUCT_BYTES as u64).unwrap();
+    let word = |idx: usize| u64::from_ne_bytes(raw[idx * 8..(idx + 1) * 8].try_into().unwrap());
+    assert_eq!(word(0), 0);
+    assert_eq!(word(1), PID);
+    assert_eq!(word(2), CAPS);
+    assert_eq!(word(3), 1);
+
+    // A copy can straddle the immutable fields and just part of the counter.
+    let start = core::mem::offset_of!(ProcessStaticPage, active_threads) - 1;
+    let mut partial = [0; 3];
+    space
+        .read_from_user_into(VADDR + start as u64, &mut partial)
+        .unwrap();
+    assert_eq!(partial, raw[start..start + partial.len()]);
+    space.adjust_active_threads(-1);
+    assert_eq!(active_threads(), Some(0));
+
+    // Release unmaps and frees the frame; later borrows and init are refused.
+    // SAFETY: No threads can run in this test space.
+    unsafe { space.release_user_memory() };
+    assert_eq!(space.virt_to_phys(VADDR), None);
+    assert_eq!(active_threads(), None);
+    assert_eq!(
+        space.init_process_static_page(1, 1),
+        Err(moto_rt::E_BAD_HANDLE)
+    );
+    // SAFETY: Second release is an idempotent no-op.
+    unsafe { space.release_user_memory() };
+
+    // An unpublished space also releases cleanly and refuses later init.
+    let unpublished = UserAddressSpace::new().unwrap();
+    assert!(unpublished.virt_to_phys(VADDR).is_some());
+    // SAFETY: Test-owned space with no threads or borrows.
+    unsafe { unpublished.release_user_memory() };
+    assert_eq!(unpublished.virt_to_phys(VADDR), None);
+    assert!(unpublished.with_process_static_page(|_| ()).is_none());
+    assert_eq!(
+        unpublished.init_process_static_page(1, 1),
+        Err(moto_rt::E_BAD_HANDLE)
+    );
+
+    crate::raw_log!("process static page tests PASS");
 }
 
 // Exhaustion is an error, not a panic. With the live pool drained on the BSP

@@ -865,6 +865,20 @@ impl PageTable {
         unsafe { self.inst.get().lock(line!()).dead }
     }
 
+    /// Serialize a short direct-map access with copy_from_user and teardown.
+    /// The callback must not re-enter this page table or block.
+    pub(crate) fn with_live_user_memory<R>(&self, access: impl FnOnce() -> R) -> Option<R> {
+        let table = unsafe { self.inst.get() }.lock(line!());
+        debug_assert!(table.userspace);
+        (!table.dead).then(access)
+    }
+
+    // Only meaningful in the single-caller boot test.
+    #[cfg(debug_assertions)]
+    pub(crate) fn assert_user_copy_locked(&self) {
+        assert!(unsafe { self.inst.get() }.try_lock().is_none());
+    }
+
     // The PTE flags a `kind` leaf gets for `options`, and whether the frame
     // is zeroed before the leaf is published; `E_INVALID_ARGUMENT` for
     // options that map nothing.
