@@ -341,7 +341,10 @@ impl UserAddressSpace {
         other: &UserAddressSpace,
     ) -> Result<(u64, u64), AllocationFailure> {
         log::trace!("alloc_user_shared: 0x{vaddr:x}");
-        let bytes = num_pages << PAGE_SIZE_SMALL_LOG2;
+        let bytes = num_pages
+            .checked_mul(PAGE_SIZE_SMALL)
+            .filter(|&bytes| bytes > 0)
+            .ok_or(moto_rt::E_INVALID_ARGUMENT)?;
         self.stats_user_add(bytes)?;
         if other.stats_user_add(bytes).is_err() {
             log::debug!("other OOM.");
@@ -1176,6 +1179,168 @@ pub fn share_validation_self_test() {
     }
     assert_eq!(share(dest, short), refused);
     assert_eq!(dest_space.read_from_user(dest.start, 6).unwrap(), b"source");
+
+    // Writable shares require writable source pages and never upgrade or
+    // overwrite non-writable backed destination pages; map_shared stays inside
+    // normal_memory; W+X is rejected.
+    let ro = MappingOptions::READABLE | MappingOptions::USER_ACCESSIBLE;
+    let rx = ro | MappingOptions::EXECUTABLE;
+    const CUSTOM: u64 = moto_sys::CUSTOM_USERSPACE_REGION_START;
+    for bad_pages in [0, 1_u64 << 52, u64::MAX] {
+        assert_eq!(
+            source_space.alloc_user_shared(u64::MAX, bad_pages, options, &dest_space),
+            Err(moto_rt::E_INVALID_ARGUMENT.into())
+        );
+    }
+    assert_eq!(
+        source_space.alloc_user_shared(
+            u64::MAX,
+            PAGES,
+            options | MappingOptions::EXECUTABLE,
+            &dest_space
+        ),
+        Err(moto_rt::E_INVALID_ARGUMENT.into())
+    );
+    let probe_dst = source_space.alloc_user_unmapped(PAGES).unwrap();
+    {
+        let mut map = source_space.inner.normal_memory.used_segments.lock(line!());
+        let (src_seg, dst_seg) = map.get_two_mut(lazy.start, probe_dst.start).unwrap();
+        assert_eq!(
+            src_seg.share_range_with(1_u64 << 52, dst_seg, options),
+            refused
+        );
+        assert_eq!(
+            src_seg.share_range_with(u64::MAX, dst_seg, options),
+            refused
+        );
+    }
+    source_space.unmap(probe_dst.start).unwrap();
+    for (fixed_vaddr, target_opts) in [(u64::MAX, ro), (u64::MAX, rx), (CUSTOM, rx)] {
+        let (sealed, rw_alias) = source_space
+            .alloc_user_shared(fixed_vaddr, PAGES, target_opts, &source_space)
+            .unwrap();
+        if fixed_vaddr != u64::MAX {
+            assert_eq!(sealed, fixed_vaddr);
+        }
+        source_space.copy_to_user(b"sealed", rw_alias).unwrap();
+        source_space.unmap(rw_alias).unwrap();
+        assert_eq!(source_space.read_from_user(sealed, 6).unwrap(), b"sealed");
+        assert!(source_space.copy_to_user(b"x", sealed).is_err());
+        let sealed_phys: [u64; PAGES as usize] = core::array::from_fn(|idx| {
+            source_space
+                .virt_to_phys(sealed + idx as u64 * PAGE_SIZE_SMALL)
+                .unwrap()
+        });
+
+        let unmapped = dest_space.alloc_user_unmapped(PAGES).unwrap();
+        assert_eq!(
+            UserAddressSpace::map_shared(
+                &dest_space,
+                unmapped.start,
+                &source_space,
+                sealed,
+                options
+            ),
+            refused
+        );
+        assert_eq!(dest_space.virt_to_phys(unmapped.start), None);
+        assert_eq!(
+            UserAddressSpace::map_shared(&dest_space, dest.start, &source_space, sealed, options),
+            refused
+        );
+        assert_eq!(dest_space.read_from_user(dest.start, 6).unwrap(), b"source");
+
+        if fixed_vaddr == u64::MAX {
+            // Read-only sharing from a non-writable normal-region source is
+            // permitted, and the resulting read-only destination cannot be
+            // overwritten or upgraded.
+            UserAddressSpace::map_shared(&dest_space, unmapped.start, &source_space, sealed, ro)
+                .unwrap();
+            assert_eq!(
+                dest_space.read_from_user(unmapped.start, 6).unwrap(),
+                b"sealed"
+            );
+            for attempt_opts in [options, ro] {
+                assert_eq!(
+                    UserAddressSpace::map_shared(
+                        &dest_space,
+                        unmapped.start,
+                        &source_space,
+                        lazy.start,
+                        attempt_opts,
+                    ),
+                    refused
+                );
+                assert_eq!(
+                    UserAddressSpace::map_shared(
+                        &source_space,
+                        sealed,
+                        &source_space,
+                        lazy.start,
+                        attempt_opts,
+                    ),
+                    refused
+                );
+            }
+            assert!(dest_space.copy_to_user(b"x", unmapped.start).is_err());
+        } else {
+            // Custom-region segments cannot be shared via `map_shared` even read-only.
+            assert_eq!(
+                UserAddressSpace::map_shared(
+                    &dest_space,
+                    unmapped.start,
+                    &source_space,
+                    sealed,
+                    ro
+                ),
+                refused
+            );
+        }
+        assert_eq!(source_space.read_from_user(sealed, 6).unwrap(), b"sealed");
+        for (idx, expected_phys) in sealed_phys.iter().enumerate() {
+            assert_eq!(
+                source_space.virt_to_phys(sealed + idx as u64 * PAGE_SIZE_SMALL),
+                Some(*expected_phys)
+            );
+        }
+        dest_space.unmap(unmapped.start).unwrap();
+        source_space.unmap(sealed).unwrap();
+    }
+
+    source_space
+        .allocate_user_fixed(CUSTOM, PAGES, options)
+        .unwrap();
+    dest_space
+        .allocate_user_fixed(CUSTOM, PAGES, options)
+        .unwrap();
+    assert_eq!(
+        UserAddressSpace::map_shared(&dest_space, dest.start, &source_space, CUSTOM, options),
+        refused
+    );
+    assert_eq!(
+        UserAddressSpace::map_shared(&dest_space, CUSTOM, &source_space, lazy.start, options),
+        refused
+    );
+    source_space.unmap(CUSTOM).unwrap();
+    dest_space.unmap(CUSTOM).unwrap();
+
+    let contig = source_space.alloc_contiguous_pages(2).unwrap();
+    source_space.copy_to_user(b"contig", contig.start).unwrap();
+    let contig_dest = dest_space.alloc_user_unmapped(2).unwrap();
+    UserAddressSpace::map_shared(
+        &dest_space,
+        contig_dest.start,
+        &source_space,
+        contig.start,
+        options,
+    )
+    .unwrap();
+    assert_eq!(
+        dest_space.read_from_user(contig_dest.start, 6).unwrap(),
+        b"contig"
+    );
+    dest_space.unmap(contig_dest.start).unwrap();
+    source_space.unmap(contig.start).unwrap();
 
     for (space, segment) in [
         (&dest_space, dest),
@@ -2149,6 +2314,196 @@ pub fn exhaustion_self_test() {
     }
     assert_eq!(space.read_from_user(SHARE_ADDR, 6).unwrap(), b"shared");
     check(descriptors + 5, 7);
+
+    // alloc_user_shared reserves the target first, allocates the writable
+    // alias in `peer` (which sits under `peer`'s existing L3/L2/L1 tables,
+    // needing 1 frame), and shares into `space` at 4 GiB (a fresh L3 slot
+    // needing 2 page-table pages). 0 pages fails at the alias frame; 1 or 2
+    // pages fails inside `share_segments` after the alias is mapped and must
+    // unwind both mappings; 3 pages succeeds.
+    const ALLOC_SHARED_ADDR: u64 = 4 * (1 << 30);
+    let peer_usage = || {
+        (
+            peer.inner.page_descriptors(),
+            peer.user_mem_stats().total(),
+            peer.user_mem_stats().resident(),
+            peer.total_usage.load(Ordering::Relaxed),
+        )
+    };
+    let peer_snapshot = peer_usage();
+    let ro = MappingOptions::READABLE | MappingOptions::USER_ACCESSIBLE;
+    for short in 0..3 {
+        if short > 0 {
+            hoard.give_back(1);
+        }
+        assert_eq!(
+            space
+                .alloc_user_shared(ALLOC_SHARED_ADDR, 1, ro, &peer)
+                .map_err(moto_sys::ErrorCode::from),
+            Err(oom)
+        );
+        assert_eq!(available_small_pages(), short);
+        assert_eq!(table.virt_to_phys(ALLOC_SHARED_ADDR), None);
+        check(descriptors + 5, 7);
+        assert_eq!(peer_usage(), peer_snapshot);
+    }
+    hoard.give_back(1);
+    let (target_ro, alias_rw) = space
+        .alloc_user_shared(ALLOC_SHARED_ADDR, 1, ro, &peer)
+        .unwrap();
+    assert_eq!(target_ro, ALLOC_SHARED_ADDR);
+    assert_eq!(available_small_pages(), 0);
+    peer.copy_to_user(b"ok", alias_rw).unwrap();
+    assert_eq!(space.read_from_user(target_ro, 2).unwrap(), b"ok");
+    space.unmap(target_ro).unwrap();
+    peer.unmap(alias_rw).unwrap();
+    assert_eq!(available_small_pages(), 3);
+    hoard.take_all();
+    check(descriptors + 5, 7);
+
+    // Mixed-class alloc_user_shared (`space` unclaimed User with L1 present at
+    // `lazy.end()`; `peer` claimed System with its next alias at 2 MiB needing
+    // one new L1 table): 0 free pages refuses the shared data frame under User,
+    // 1 free page refuses the loader's L1 page table under System, and 2 free
+    // pages succeeds.
+    peer.claim_for_process(AllocationClass::System).unwrap();
+    let filler = peer.alloc_user_lazy(HUGE_PAGES - 3).unwrap();
+    assert_eq!(filler.end(), PAGE_SIZE_MID);
+    let peer_mixed_snapshot = peer_usage();
+    for (free, expected_class) in [(0, AllocationClass::User), (1, AllocationClass::System)] {
+        if free > 0 {
+            hoard.give_back(1);
+        }
+        let err = space
+            .alloc_user_shared(lazy.end(), 1, ro, &peer)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AllocationFailure::Pressure { class, .. } if class == expected_class
+            ),
+            "free={free}: expected {expected_class:?} pressure, got {err:?}"
+        );
+        assert_eq!(available_small_pages(), free);
+        assert_eq!(table.virt_to_phys(lazy.end()), None);
+        assert_eq!(peer.virt_to_phys(PAGE_SIZE_MID), None);
+        check(descriptors + 5, 7);
+        assert_eq!(peer_usage(), peer_mixed_snapshot);
+    }
+    hoard.give_back(1);
+    let (mixed_target, mixed_alias) = space.alloc_user_shared(lazy.end(), 1, ro, &peer).unwrap();
+    assert_eq!((mixed_target, mixed_alias), (lazy.end(), PAGE_SIZE_MID));
+    assert_eq!(available_small_pages(), 0);
+    assert_eq!(
+        table.virt_to_phys(mixed_target),
+        peer.virt_to_phys(mixed_alias)
+    );
+    peer.copy_to_user(b"sys", mixed_alias).unwrap();
+    assert_eq!(space.read_from_user(mixed_target, 3).unwrap(), b"sys");
+    space.unmap(mixed_target).unwrap();
+    peer.unmap(mixed_alias).unwrap();
+    assert_eq!(available_small_pages(), 2);
+    peer.unmap(filler.start).unwrap();
+    hoard.take_all();
+    check(descriptors + 5, 7);
+    assert_eq!(peer_usage(), peer_snapshot);
+
+    // Ownership transitions (User -> System and System -> User) must update
+    // frame charges immediately, both across calls (including huge fallback and
+    // symmetric loader/target roles) and between data frames of an in-flight
+    // multi-page segment.
+    let assert_pressure = |res: Result<(), AllocationFailure>, expected: AllocationClass| {
+        let err = res.unwrap_err();
+        assert!(
+            matches!(err, AllocationFailure::Pressure { class, .. } if class == expected),
+            "expected {expected:?} pressure, got {err:?}"
+        );
+    };
+    space.claim_for_process(AllocationClass::System).unwrap();
+    assert_pressure(
+        space.alloc_user_heap(1).map(|_| ()),
+        AllocationClass::System,
+    );
+    assert_pressure(
+        space.alloc_user_heap(HUGE_PAGES).map(|_| ()),
+        AllocationClass::System,
+    );
+    assert_pressure(
+        space
+            .alloc_user_shared(lazy.end(), 1, ro, &peer)
+            .map(|_| ()),
+        AllocationClass::System,
+    );
+    peer.release_claim();
+    assert_pressure(
+        space
+            .alloc_user_shared(lazy.end(), 1, ro, &peer)
+            .map(|_| ()),
+        AllocationClass::User,
+    );
+    peer.claim_for_process(AllocationClass::System).unwrap();
+    space.release_claim();
+    assert_pressure(space.alloc_user_heap(1).map(|_| ()), AllocationClass::User);
+    assert_pressure(
+        space.alloc_user_heap(HUGE_PAGES).map(|_| ()),
+        AllocationClass::User,
+    );
+    assert_pressure(
+        space
+            .alloc_user_shared(lazy.end(), 1, ro, &peer)
+            .map(|_| ()),
+        AllocationClass::User,
+    );
+
+    hoard.give_back(1);
+    for (shared, to_system, expected) in [
+        (false, true, AllocationClass::System),
+        (false, false, AllocationClass::User),
+        (true, true, AllocationClass::System),
+        (true, false, AllocationClass::User),
+    ] {
+        let (owner_space, region, seg_start, shared_with) = if shared {
+            (
+                &peer,
+                &peer.inner.normal_memory,
+                source.end(),
+                Some(&space.inner.base),
+            )
+        } else {
+            (&space, &space.inner.normal_memory, lazy.end(), None)
+        };
+        let mut seg = super::virt_intrusive::VmemSegment::new(
+            super::MemorySegment {
+                start: seg_start,
+                size: 2 * PAGE_SIZE_SMALL,
+            },
+            region,
+            options,
+            None,
+        );
+        seg.map_small(seg_start, options, shared_with).unwrap();
+        assert_eq!(available_small_pages(), 0);
+        assert!(owner_space.virt_to_phys(seg_start).is_some());
+        if to_system {
+            space.claim_for_process(AllocationClass::System).unwrap();
+        } else {
+            space.release_claim();
+        }
+        assert_pressure(
+            seg.map_small(seg_start + PAGE_SIZE_SMALL, options, shared_with),
+            expected,
+        );
+        assert_eq!(seg.unmap(), 2 * PAGE_SIZE_SMALL);
+        assert_eq!(available_small_pages(), 1);
+        assert_eq!(owner_space.virt_to_phys(seg_start), None);
+        assert_eq!(owner_space.virt_to_phys(seg_start + PAGE_SIZE_SMALL), None);
+        check(descriptors + 5, 7);
+        assert_eq!(peer_usage(), peer_snapshot);
+    }
+    peer.release_claim();
+    hoard.take_all();
+    check(descriptors + 5, 7);
+    assert_eq!(peer_usage(), peer_snapshot);
 
     // A kernel stack takes its frames one by one, so short of any it is half
     // built and torn down again, in the kernel's page table. Whole, it shows

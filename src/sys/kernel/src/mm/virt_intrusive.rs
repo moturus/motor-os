@@ -431,7 +431,27 @@ impl VmemSegment {
             .unwrap_or_else(|| self.address_space().allocation_class())
     }
 
-    pub(super) fn set_frame(&mut self, page: u64, frame: SlabArc<Frame>) {
+    fn frame_allocation_class(
+        &self,
+        shared_with: Option<&super::virt::AddressSpaceBase>,
+    ) -> AllocationClass {
+        match self.allocation_class() {
+            AllocationClass::User => AllocationClass::User,
+            class => match shared_with {
+                Some(peer) if peer.allocation_class() == AllocationClass::User => {
+                    AllocationClass::User
+                }
+                _ => class,
+            },
+        }
+    }
+
+    pub(super) fn set_frame(
+        &mut self,
+        page: u64,
+        frame: SlabArc<Frame>,
+        mapping_options: MappingOptions,
+    ) {
         let backing = frame.get().unwrap();
         debug_assert!(!backing.is_mmio());
         self.address_space()
@@ -440,6 +460,7 @@ impl VmemSegment {
         let page = self.find_page_mut(page).unwrap();
         debug_assert!(page.frame.is_null());
         page.frame = frame;
+        page.mapping_options = mapping_options;
     }
 
     // Huge candidates of an eligible segment: its whole 2 MiB units. The
@@ -453,19 +474,24 @@ impl VmemSegment {
         }
     }
 
-    pub(super) fn allocate_pages(&mut self) -> Result<(), AllocationFailure> {
+    pub(super) fn allocate_pages(
+        &mut self,
+        shared_with: Option<&super::virt::AddressSpaceBase>,
+    ) -> Result<(), AllocationFailure> {
         assert!(self.segment.size > 0);
         assert!(self.pages.is_empty());
+        debug_assert!(shared_with.is_none() || self.allocation_class.is_none());
 
         if self.is_sparse() {
             // A page gets its descriptor with its frame: in the fault path,
             // or from the pager for a file-paged segment.
             debug_assert!(!self.mapping_options.contains(MappingOptions::HUGE_ELIGIBLE));
+            debug_assert!(shared_with.is_none());
             return Ok(());
         }
         // Nothing is published yet, so a failed construction rolls the whole
         // segment back here, once; the caller then drops it.
-        let result = self.construct();
+        let result = self.construct(shared_with);
         if result.is_err() {
             self.clear();
         }
@@ -474,8 +500,13 @@ impl VmemSegment {
 
     // Maps or reserves every page of the segment, in address order. Fails
     // when memory runs out, for a frame, a descriptor or a page-table page,
-    // or when the page table refuses the mapping options.
-    fn construct(&mut self) -> Result<(), AllocationFailure> {
+    // or when the page table refuses the mapping options. `shared_with`
+    // consults a shared target's live class per data frame without altering
+    // this space's own metadata or page-table class.
+    fn construct(
+        &mut self,
+        shared_with: Option<&super::virt::AddressSpaceBase>,
+    ) -> Result<(), AllocationFailure> {
         let num_pages = self.segment.size >> PAGE_SIZE_SMALL_LOG2;
         let huge = self.huge_candidates();
         let mut start = self.segment.start;
@@ -489,7 +520,7 @@ impl VmemSegment {
             let frame = if refused {
                 None
             } else {
-                match super::phys::allocate_huge_frame(self.allocation_class()) {
+                match super::phys::allocate_huge_frame(self.frame_allocation_class(shared_with)) {
                     Ok(frame) => Some(frame),
                     Err(
                         failure @ AllocationFailure::Pressure {
@@ -513,7 +544,7 @@ impl VmemSegment {
                 None => {
                     super::virt::HUGE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
                     for _ in 0..(PAGE_SIZE_MID / PAGE_SIZE_SMALL) {
-                        self.map_small(start, options)
+                        self.map_small(start, options, shared_with)
                             .map_err(|failure| failure.retain_floor_refusal(huge_refusal))?;
                         start += PAGE_SIZE_SMALL;
                     }
@@ -525,6 +556,7 @@ impl VmemSegment {
             self.map_small(
                 start,
                 page_mapping_options(self.mapping_options, idx, num_pages),
+                shared_with,
             )?;
             start += PAGE_SIZE_SMALL;
         }
@@ -534,14 +566,22 @@ impl VmemSegment {
 
     // One small page at `start`, mapped now unless the options leave it
     // unmapped: a reservation, a guard page.
-    fn map_small(&mut self, start: u64, options: MappingOptions) -> Result<(), AllocationFailure> {
+    pub(super) fn map_small(
+        &mut self,
+        start: u64,
+        options: MappingOptions,
+        shared_with: Option<&super::virt::AddressSpaceBase>,
+    ) -> Result<(), AllocationFailure> {
         debug_assert!(!options.contains(MappingOptions::LAZY));
         if options.is_empty() {
             let page = self.new_page(start, options)?;
             self.pages.insert(unsafe { UnsafeRef::from_raw(page) });
             return Ok(());
         }
-        let frame = super::phys::allocate_frame(PageType::SmallPage, self.allocation_class())?;
+        let frame = super::phys::allocate_frame(
+            PageType::SmallPage,
+            self.frame_allocation_class(shared_with),
+        )?;
         self.map_frame(start, frame, options)
     }
 
@@ -827,8 +867,16 @@ impl VmemSegment {
     ) -> Result<(), AllocationFailure> {
         // The frames are the source's, holding its data.
         let mapping_options = mapping_options | MappingOptions::DONT_ZERO;
-        let start = self.segment.start + (first_page << PAGE_SIZE_SMALL_LOG2);
-        if start + other.segment.size > self.segment.end() {
+        let Some(start) = first_page
+            .checked_mul(PAGE_SIZE_SMALL)
+            .and_then(|offset| self.segment.start.checked_add(offset))
+        else {
+            return Err(moto_rt::E_INVALID_ARGUMENT.into());
+        };
+        if start
+            .checked_add(other.segment.size)
+            .is_none_or(|end| end > self.segment.end())
+        {
             return Err(moto_rt::E_INVALID_ARGUMENT.into());
         }
         crate::arch::paging::PageTable::check_options(mapping_options)?;
@@ -850,20 +898,31 @@ impl VmemSegment {
         // The destination is dense, so its pages name every address of the
         // range. The source is walked in step with it, and a source page
         // that is not at the address the destination page names is a hole:
-        // that, a page without a frame (lazy, guard) or MMIO at either end
-        // refuses the share before anything changes.
+        // that, a page without a frame (lazy, guard), MMIO at either end, a
+        // non-writable source for a writable share, or an already-backed
+        // non-writable destination page refuses the share before anything
+        // changes.
+        let required_source =
+            MappingOptions::READABLE | (mapping_options & MappingOptions::WRITABLE);
         let other_start = other.segment.start;
         let source_addr = |dest_start: u64| start + (dest_start - other_start);
         let mut source = self.pages.find(&start);
         for dest in other.pages.iter() {
-            let Some(frame) = source
+            let Some(source_page) = source
                 .get()
                 .filter(|page| page.start == source_addr(dest.start))
-                .and_then(|page| page.frame.get())
             else {
                 return Err(moto_rt::E_INVALID_ARGUMENT.into());
             };
-            if frame.is_mmio() || dest.frame.get().is_some_and(Frame::is_mmio) {
+            let Some(frame) = source_page.frame.get() else {
+                return Err(moto_rt::E_INVALID_ARGUMENT.into());
+            };
+            if frame.is_mmio()
+                || !source_page.mapping_options.contains(required_source)
+                || dest.frame.get().is_some_and(|dest_frame| {
+                    dest_frame.is_mmio() || !dest.mapping_options.contains(MappingOptions::WRITABLE)
+                })
+            {
                 return Err(moto_rt::E_INVALID_ARGUMENT.into());
             }
             source.move_next();

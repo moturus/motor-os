@@ -529,11 +529,22 @@ allocates per touched page.
 
 `share_range_with` validates both ranges before replacing any destination
 PTE or frame and returns `E_INVALID_ARGUMENT` if either endpoint belongs to
-a huge-eligible segment (whatever its actual backing) or contains MMIO, or
-if the destination is lazy or guarded: a guarded destination would get
-frames installed in its guards, and a guarded source is refused because a
-guard has no frame. This applies to `F_SHARE_SELF` and to IPC's
-`map_shared`, including same-space sharing. Supported shared buffers are
+a huge-eligible segment (whatever its actual backing) or contains MMIO, if
+the destination is lazy or guarded (a guarded destination would get frames
+installed in its guards, and a guarded source is refused because a guard has
+no frame), if a writable share names any non-writable source page, or if any
+already-backed destination page is non-writable (so read-only and executable
+mappings are never overwritten or upgraded in place). `alloc_shared`
+reserves the target first, allocates and zeroes the writable loader alias,
+and shares those frames into the target with the requested target permissions
+(consulting both spaces' live classes per shared data frame so `User` applies
+whenever either recipient is `User`, while each space pays for its own
+metadata and page tables under its own class); user PTE construction also
+rejects `WRITABLE | EXECUTABLE`. User `shared:` IPC validates advertised
+`(page_type, page_num)` ranges strictly within `normal_memory`
+(`0..USERSPACE_REGION_END`) with a nonzero page count and a page-aligned start
+and matches endpoint declarations while `map_shared` validates and shares the
+full equal-sized backing segments. Supported shared buffers are
 fresh-frame `F_SHARE_SELF`, unmapped reservations at the receiving end, and
 populated lazy small-only allocations. On refusal an existing destination
 keeps its bytes and translations, and a freshly created reservation is

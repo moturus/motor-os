@@ -170,6 +170,30 @@ pub(super) fn init() {
     IPC_PAIR_URL.set(Box::leak(Box::new(Arc::new("ipc_pair".to_owned()))));
 }
 
+// Validates the advertised `shared:` range inside `normal_memory`. Endpoints
+// match their advertised `(page_type, page_num)` tokens while `map_shared`
+// validates and shares the full equal-sized backing segments (preserving
+// `io_channel`, whose 131-page `RawChannel` advertises `page_num = 64`).
+fn check_shared_range(addr: u64, page_type: PageType, page_num: u16) -> Result<(), ErrorCode> {
+    if page_num == 0 {
+        return Err(moto_rt::E_INVALID_ARGUMENT);
+    }
+    let page_size = page_type.page_size();
+    if !addr.is_multiple_of(page_size) {
+        return Err(moto_rt::E_INVALID_ARGUMENT);
+    }
+    let size = u64::from(page_num) * page_size;
+    // User `shared:` IPC endpoints live strictly in normal user memory, never
+    // in the custom runtime/vDSO region or kernel space.
+    if addr
+        .checked_add(size)
+        .is_none_or(|end| end > moto_sys::USERSPACE_REGION_END)
+    {
+        return Err(moto_rt::E_INVALID_ARGUMENT);
+    }
+    Ok(())
+}
+
 /// Publishes a listener in `LISTENERS` before its handle is installed.
 pub(super) fn create(
     owner: &Arc<Process>,
@@ -182,6 +206,7 @@ pub(super) fn create(
     if url == "sys-io" && owner.pid() != super::process::SYS_IO_PID {
         return Err(moto_rt::E_NOT_ALLOWED);
     }
+    check_shared_range(owner_addr, page_type, page_num)?;
 
     let url = Arc::new(url);
     let process_owner = Arc::downgrade(owner);
@@ -229,6 +254,7 @@ pub(super) fn get(
     page_type: PageType,
     page_num: u16,
 ) -> Result<Arc<SysObject>, crate::mm::AllocationFailure> {
+    check_shared_range(requestor_addr, page_type, page_num)?;
     let (listener, owner_process) = {
         let mut listeners = LISTENERS.lock(line!());
         if let Some(service) = listeners.get_mut(&url) {
@@ -505,6 +531,67 @@ pub(super) fn self_test(owner: &Arc<Process>) {
     drop(ep2);
     assert!(ep1.sibling_dropped());
     assert_eq!(ep1.wake_count(), 1);
+
+    // `shared:` IPC rejects zero pages, unaligned addresses, region-end
+    // overflows, and `custom_memory` / kernel addresses on both `create` and
+    // `get` (before service lookup), leaving any pooled valid listener untouched.
+    let small = crate::mm::PAGE_SIZE_SMALL;
+    let last_normal = moto_sys::USERSPACE_REGION_END - small;
+    let retry = Retry::default();
+    let absent = String::from("self-test-absent-shared");
+    assert_eq!(
+        get(&retry, owner, absent.clone(), 0, PageType::SmallPage, 1).err(),
+        Some(moto_rt::E_NOT_FOUND.into())
+    );
+    let listener = create(owner, url.clone(), last_normal, PageType::SmallPage, 1).unwrap();
+    for (addr, kind, num) in [
+        (0, PageType::SmallPage, 0),
+        (1, PageType::SmallPage, 1),
+        (small + 8, PageType::SmallPage, 1),
+        (small, PageType::MidPage, 1),
+        (moto_sys::USERSPACE_REGION_END, PageType::SmallPage, 1),
+        (last_normal, PageType::SmallPage, 2),
+        (u64::MAX - small + 1, PageType::SmallPage, 2),
+        (
+            moto_sys::CUSTOM_USERSPACE_REGION_START,
+            PageType::SmallPage,
+            1,
+        ),
+        (moto_rt::RT_VDSO_START, PageType::SmallPage, 1),
+        (moto_rt::RT_VDSO_BYTES_ADDR, PageType::SmallPage, 1),
+        (moto_rt::RT_VDSO_VTABLE_VADDR, PageType::SmallPage, 1),
+        (
+            moto_sys::CUSTOM_USERSPACE_REGION_END - small,
+            PageType::SmallPage,
+            1,
+        ),
+        (moto_sys::KernelStaticPage::VADDR, PageType::SmallPage, 1),
+        (moto_sys::ProcessStaticPage::VADDR, PageType::SmallPage, 1),
+    ] {
+        assert_eq!(
+            create(owner, String::from("self-test-bad-shared"), addr, kind, num).err(),
+            Some(moto_rt::E_INVALID_ARGUMENT),
+            "accepted bad listener ({addr:#x}, {kind:?}, {num})"
+        );
+        assert_eq!(
+            get(&retry, owner, absent.clone(), addr, kind, num).err(),
+            Some(moto_rt::E_INVALID_ARGUMENT.into()),
+            "lookup preceded range check for ({addr:#x}, {kind:?}, {num})"
+        );
+        assert_eq!(
+            get(&retry, owner, url.clone(), addr, kind, num).err(),
+            Some(moto_rt::E_INVALID_ARGUMENT.into()),
+            "accepted bad connector ({addr:#x}, {kind:?}, {num})"
+        );
+    }
+    {
+        let listeners = LISTENERS.lock(line!());
+        let svc = listeners.get(&url).unwrap();
+        assert_eq!(svc.endpoints, 1);
+        assert_eq!(svc.pending.len(), 1);
+    }
+    drop(listener);
+    assert!(LISTENERS.lock(line!()).is_empty());
 
     crate::raw_log!("shared cyclic endpoint tests PASS");
 }

@@ -869,33 +869,27 @@ impl PageTable {
     // is zeroed before the leaf is published; `E_INVALID_ARGUMENT` for
     // options that map nothing.
     fn pte_flags(kind: PageType, options: MappingOptions) -> Result<(u64, bool), ErrorCode> {
-        let mut options = options;
         let dont_zero =
             options.contains(MappingOptions::DONT_ZERO) || options.contains(MappingOptions::MMIO);
-        if dont_zero {
-            options.remove(MappingOptions::DONT_ZERO);
-        }
-
         let user = options.contains(MappingOptions::USER_ACCESSIBLE);
-        if user {
-            options.remove(MappingOptions::USER_ACCESSIBLE);
-        }
-
         let executable = options.contains(MappingOptions::EXECUTABLE);
-        if executable {
-            options.remove(MappingOptions::EXECUTABLE);
+        if user && executable && options.contains(MappingOptions::WRITABLE) {
+            log::debug!("invalid W+X user mapping options: {options:?}");
+            return Err(moto_rt::E_INVALID_ARGUMENT);
         }
 
-        // Can we use a match expression below? The complier treats "ORs" as matching ORs, not
-        // matching to ORed bitflags (i.e. matches single bits only).
-        let mut pte_flags = if options == (MappingOptions::READABLE | MappingOptions::WRITABLE) {
+        let base = options.difference(
+            MappingOptions::DONT_ZERO
+                | MappingOptions::USER_ACCESSIBLE
+                | MappingOptions::EXECUTABLE,
+        );
+        let mut pte_flags = if base == (MappingOptions::READABLE | MappingOptions::WRITABLE) {
             PTE::PRESENT | PTE::WRITABLE | PTE::ACCESSED
-        } else if options
+        } else if base
             == (MappingOptions::READABLE | MappingOptions::WRITABLE | MappingOptions::MMIO)
         {
-            //            assert_eq!(kind, PageType::SmallPage);
             PTE::MMIO_RW
-        } else if options == (MappingOptions::READABLE) {
+        } else if base == MappingOptions::READABLE {
             PTE::PRESENT | PTE::ACCESSED
         } else {
             log::error!("invalid mapping options: {options:?}");
@@ -905,7 +899,7 @@ impl PageTable {
         if user {
             pte_flags |= PTE::USER;
             // Per-mapping W^X: user pages are NX unless explicitly mapped
-            // EXECUTABLE; the sys_mem API rejects a writable executable leaf.
+            // EXECUTABLE; writable executable user leaves are rejected above.
             // Kernel leaves are left executable this round.
             if !executable {
                 pte_flags |= PTE::NX;

@@ -484,7 +484,7 @@ impl VmemRegion {
         mapping_options: MappingOptions,
     ) -> Result<MemorySegment, AllocationFailure> {
         let mut segments = self.used_segments.lock(line!());
-        self.allocate_pages_locked(&mut segments, num_pages, mapping_options, None)
+        self.allocate_pages_locked(&mut segments, num_pages, mapping_options, None, None)
     }
 
     fn allocate_pages_for(
@@ -494,7 +494,7 @@ impl VmemRegion {
         class: AllocationClass,
     ) -> Result<MemorySegment, AllocationFailure> {
         let mut segments = self.used_segments.lock(line!());
-        self.allocate_pages_locked(&mut segments, num_pages, mapping_options, Some(class))
+        self.allocate_pages_locked(&mut segments, num_pages, mapping_options, Some(class), None)
     }
 
     fn allocate_pages_locked(
@@ -503,6 +503,7 @@ impl VmemRegion {
         num_pages: u64,
         mapping_options: MappingOptions,
         class: Option<AllocationClass>,
+        shared_with: Option<&AddressSpaceBase>,
     ) -> Result<MemorySegment, AllocationFailure> {
         debug_assert!(!self.address_space.is_null());
         if segments.is_closed() {
@@ -559,7 +560,7 @@ impl VmemRegion {
         };
 
         let mut seg = VmemSegment::new(MemorySegment { start, size }, self, mapping_options, class);
-        seg.allocate_pages()?;
+        seg.allocate_pages(shared_with)?;
         self.bytes_used.fetch_add(size, Ordering::Relaxed);
 
         segments.insert(seg);
@@ -580,11 +581,17 @@ impl VmemRegion {
     ) -> Result<MemorySegment, AllocationFailure> {
         debug_assert_eq!(0, phys_start & (PAGE_SIZE_SMALL - 1));
         let mut segments = self.used_segments.lock(line!());
-        let memory_segment =
-            self.allocate_pages_locked(&mut segments, num_pages, MappingOptions::empty(), None)?;
+        let memory_segment = self.allocate_pages_locked(
+            &mut segments,
+            num_pages,
+            MappingOptions::empty(),
+            None,
+            None,
+        )?;
         let vmem_segment = segments.get_mut(&memory_segment.start).unwrap();
         let mut virt_addr = memory_segment.start;
         let mut phys_addr = phys_start;
+        let options = mapping_options | MappingOptions::DONT_ZERO;
         for _ in 0..num_pages {
             let frame = super::phys::adopt_frame(phys_addr)?;
             unsafe {
@@ -592,11 +599,11 @@ impl VmemRegion {
                     phys_addr,
                     virt_addr,
                     PageType::SmallPage,
-                    mapping_options | MappingOptions::DONT_ZERO,
+                    options,
                     self.allocation_class(),
                 )?;
             }
-            vmem_segment.set_frame(virt_addr, frame);
+            vmem_segment.set_frame(virt_addr, frame, options);
             virt_addr += PAGE_SIZE_SMALL;
             phys_addr += PAGE_SIZE_SMALL;
         }
@@ -641,8 +648,13 @@ impl VmemRegion {
 
         // Do not expose a reservation that unmap can remove before mapping completes.
         let mut segments = self.used_segments.lock(line!());
-        let memory_segment =
-            self.allocate_pages_locked(&mut segments, num_pages, MappingOptions::empty(), None)?;
+        let memory_segment = self.allocate_pages_locked(
+            &mut segments,
+            num_pages,
+            MappingOptions::empty(),
+            None,
+            None,
+        )?;
         let vmem_segment = segments.get_mut(&memory_segment.start).unwrap();
         let mut virt_addr = vmem_segment.segment().start;
         for idx in 0..num_pages {
@@ -664,7 +676,7 @@ impl VmemRegion {
                 return Err(err);
             }
 
-            vmem_segment.set_frame(virt_addr, frame);
+            vmem_segment.set_frame(virt_addr, frame, mapping_options);
             virt_addr += PAGE_SIZE_SMALL;
         }
 
@@ -679,8 +691,13 @@ impl VmemRegion {
     ) -> Result<MemorySegment, AllocationFailure> {
         // Reservation, mapping and rollback share the same lock as unmap.
         let mut segments = self.used_segments.lock(line!());
-        let memory_segment =
-            self.allocate_pages_locked(&mut segments, num_pages, MappingOptions::empty(), None)?;
+        let memory_segment = self.allocate_pages_locked(
+            &mut segments,
+            num_pages,
+            MappingOptions::empty(),
+            None,
+            None,
+        )?;
         let virt_addr = memory_segment.start;
         let segment = segments.get_mut(&virt_addr).unwrap();
         let size = segment.segment().size;
@@ -753,7 +770,7 @@ impl VmemRegion {
 
         segments.ensure_free_node(self.allocation_class())?;
         let mut seg = VmemSegment::new(memory_segment, self, mapping_options, None);
-        seg.allocate_pages()?;
+        seg.allocate_pages(None)?;
         self.bytes_used.fetch_add(size, Ordering::Relaxed);
         segments.insert(seg);
 
@@ -1103,7 +1120,7 @@ pub(super) fn allocation_role_self_test(
 }
 
 pub(super) struct UserAddressSpaceBase {
-    base: AddressSpaceBase,
+    pub(super) base: AddressSpaceBase,
     pub(super) normal_memory: VmemRegion, // "Normal" memory, managed by the kernel.
     pub(super) custom_memory: VmemRegion, // "Custom" memory, managed by the userspace.
 
@@ -1397,12 +1414,12 @@ impl UserAddressSpaceBase {
         mapping_options: MappingOptions,
     ) -> Result<(), AllocationFailure> {
         log::trace!("share_with: here: 0x{addr_here:x} there: 0x{addr_there:x}");
-        let here = self
-            .region_for(addr_here)
-            .ok_or(moto_rt::E_INVALID_ARGUMENT)?;
-        let there = other
-            .region_for(addr_there)
-            .ok_or(moto_rt::E_INVALID_ARGUMENT)?;
+        if !self.normal_memory.segment.contains(addr_here)
+            || !other.normal_memory.segment.contains(addr_there)
+        {
+            return Err(moto_rt::E_INVALID_ARGUMENT.into());
+        }
+        let (here, there) = (&self.normal_memory, &other.normal_memory);
         if core::ptr::eq(here, there) && addr_here == addr_there {
             log::debug!("map_shared: source and destination are identical");
             return Err(moto_rt::E_INVALID_ARGUMENT.into());
@@ -1426,8 +1443,8 @@ impl UserAddressSpaceBase {
     }
 
     /// Reserves `num_pages` at `vaddr` here (anywhere when `vaddr` is
-    /// `u64::MAX`) and `num_pages` anywhere in `other`, and shares the
-    /// first into the second, read-write. The region locks are held from
+    /// `u64::MAX`), allocates `num_pages` read-write anywhere in `other`, and
+    /// shares them here with `mapping_options`. The region locks are held from
     /// the first reservation to the end, so a failed step is undone before
     /// anything else can see, remove or replace either reservation.
     pub(super) fn alloc_shared(
@@ -1437,54 +1454,61 @@ impl UserAddressSpaceBase {
         mapping_options: MappingOptions,
         other: &Self,
     ) -> Result<(u64, u64), AllocationFailure> {
+        crate::arch::paging::PageTable::check_options(
+            mapping_options | MappingOptions::USER_ACCESSIBLE | MappingOptions::DONT_ZERO,
+        )?;
         let here = if vaddr == u64::MAX {
             &self.normal_memory
         } else {
             self.region_for(vaddr).ok_or(moto_rt::E_INVALID_ARGUMENT)?
         };
         let there = &other.normal_memory;
-        let (mut here_map, mut there_map) = lock_regions(here, there);
+        let (mut there_map, mut here_map) = lock_regions(there, here);
 
-        let addr_here = if vaddr == u64::MAX {
-            here.allocate_pages_locked(&mut here_map, num_pages, mapping_options, None)?
-        } else {
-            here.allocate_user_fixed_locked(&mut here_map, vaddr, num_pages, mapping_options)?
+        let addr_here = {
+            let map = here_map.as_deref_mut().unwrap_or(&mut there_map);
+            if vaddr == u64::MAX {
+                here.allocate_pages_locked(map, num_pages, MappingOptions::empty(), None, None)?
+            } else {
+                here.allocate_user_fixed_locked(map, vaddr, num_pages, MappingOptions::empty())?
+            }
         }
         .start;
-        let reserved = there.allocate_pages_locked(
-            there_map.as_deref_mut().unwrap_or(&mut here_map),
+
+        // Consult `self`'s live class on each shared data frame so concurrent
+        // claim or rollback transitions apply immediately, while keeping
+        // `other`'s own class for its private metadata and page tables.
+        let shared_with = (!core::ptr::eq(&self.base, &other.base)).then_some(&self.base);
+        let alias_options =
+            MappingOptions::READABLE | MappingOptions::WRITABLE | MappingOptions::USER_ACCESSIBLE;
+        let allocated = there.allocate_pages_locked(
+            &mut there_map,
             num_pages,
-            MappingOptions::empty(),
+            alias_options,
             None,
+            shared_with,
         );
-        let addr_there = match reserved {
+        let addr_there = match allocated {
             Ok(segment) => segment.start,
             Err(err) => {
-                here.free_locked(&mut here_map, addr_here).unwrap();
+                here.free_locked(here_map.as_deref_mut().unwrap_or(&mut there_map), addr_here)
+                    .unwrap();
                 return Err(err);
             }
         };
 
         let (source, dest) = share_pair(
-            &mut here_map,
-            there_map.as_deref_mut(),
-            addr_here,
+            &mut there_map,
+            here_map.as_deref_mut(),
             addr_there,
+            addr_here,
         )
         .unwrap();
-        let shared = share_segments(
-            source,
-            dest,
-            MappingOptions::READABLE | MappingOptions::WRITABLE,
-        );
+        let shared = share_segments(source, dest, mapping_options);
         if let Err(err) = shared {
-            there
-                .free_locked(
-                    there_map.as_deref_mut().unwrap_or(&mut here_map),
-                    addr_there,
-                )
+            there.free_locked(&mut there_map, addr_there).unwrap();
+            here.free_locked(here_map.as_deref_mut().unwrap_or(&mut there_map), addr_here)
                 .unwrap();
-            here.free_locked(&mut here_map, addr_here).unwrap();
             return Err(err);
         }
         Ok((addr_here, addr_there))
