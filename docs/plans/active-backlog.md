@@ -355,14 +355,13 @@ Self-tests exercise 65,536 counter increments at queue sizes 1 and 32,768. Queue
 idle ring indices near wraparound and cover re-arming between immediate submissions, deferred
 batches, and changes to `VIRTQ_USED_F_NO_NOTIFY`.
 
-#### IO-10. [CRITICAL] Unthrottled Recursive `fs.rs::spawn_new_listener` OOM Spin-Bomb
-- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:515-529`.
-- **Mechanism**: When `io_channel::listen(FS_URL)` fails synchronously with `E_OUT_OF_MEMORY`,
-  `fs_listener` fires `started_tx` and `spawn_new_listener` immediately recurses with zero backoff,
-  pegging `sys-io`'s single runtime thread at 100% CPU and starving the pager and disk I/O needed to
-  relieve memory pressure.
-- **Fix**: Replace recursive `spawn_new_listener` with an iterative listener supervisor with OOM
-  backoff (shared with `net.rs`, **S-3**).
+#### IO-10. [FIXED] [CRITICAL] Unthrottled Recursive `fs.rs::spawn_new_listener` OOM Spin-Bomb
+
+Eight permanent listener tasks replace recursive `fs.rs::spawn_new_listener`. Startup waits for
+the first successful FS registration. Each task reclaims caches under memory pressure, registers
+its replacement before handing a client to `serve_fs_client`, and re-arms immediately on early
+peer disconnect. Registration errors such as `E_OUT_OF_MEMORY` delay that slot by 100 ms.
+Dedicated listener-OOM backoff and recovery test coverage is tracked under **T-9**.
 
 #### IO-11. [HIGH] Unbounded `TcpState::tx_queue` Client-Page Accumulation Against Zero-Window Peers
 - **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:300, 2234-2302`.
@@ -1791,10 +1790,10 @@ Each item below is a single cohesive simplification scoped for an incremental 10
 
 #### S-3. Shared `io_channel` Listener Supervisor With OOM Backoff (~200 LOC Removed)
 - **Current complexity**: `fs.rs` and `net.rs` maintain separate `io_channel::listen` pool
-  supervisors (causing **IO-10**'s recursive `fs.rs` OOM spin-bomb) and pre-fill 64-element `mpsc`
-  channels with `()` tickets per connection.
-- **Simplification**: Extract one iterative `io_channel` listener supervisor with OOM backoff and a
-  lightweight counter+`LocalNotify` semaphore shared by `FS_URL` and `NET_URL`.
+  supervisors (**IO-10**, fixed in `fs.rs`) and pre-fill 64-element `mpsc` channels with `()`
+  tickets per connection.
+- **Simplification**: Extract one shared `io_channel` listener supervisor and a lightweight
+  counter+`LocalNotify` semaphore for `FS_URL` and `NET_URL`.
 
 #### S-4. Delete Unused `src/sys/lib/timeq` Crate (~135 LOC Removed)
 - **Current complexity**: `src/sys/lib/timeq` (135 LOC) has zero callers across the workspace.
@@ -2235,6 +2234,23 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   fixing any remaining RX stall (per `AGENTS.md` Note 1, do not mask stalls with ICMP retries or
   longer timeouts).
 
+#### T-9. [MEDIUM] `sys-io` Listener Registration OOM Backoff and Recovery Coverage
+- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:508-553` (`spawn_fs_listeners`, **IO-10**),
+  `src/sys/sys-io/src/runtime/net.rs:472-514` (`spawn_new_listener`),
+  `src/sys/lib/moto-sdk/src/ipc/io_channel.rs:2101-2142` (`listen`, `listen_with_ready`),
+  `src/tests/core-test.sh` / `src/tests/cross-test.sh` (System OOM checks).
+- **Mechanism**: **IO-10** replaced recursive `fs.rs` listener spawning with 8 permanent iterative
+  tasks that sleep 100 ms on `ServerConnection::create` errors (`E_OUT_OF_MEMORY`) and gate startup
+  on `io_channel::listen_with_ready`, without adding test-only dependency-injection hooks to
+  `fs.rs` (`AGENTS.md` Note 7). Because slot 0 succeeds synchronously on normal boots and exhausting
+  kernel memory or `sys-io`'s handle table inside live `sys-io` boot self-tests is unsafe, the
+  `ServerConnection::create` OOM backoff, startup retry wait, and post-OOM listener replenishment
+  paths lack direct automated test coverage.
+- **Fix**: Exercise `sys-io` FS and NET listener replenishment under real memory exhaustion in an
+  isolated small-guest / OOM integration test (alongside the System OOM checks or **S-3**),
+  verifying that `sys-io` does not spin during listener registration OOM and recovers full accept
+  capacity once memory pressure clears, without adding test-only abstraction layers to `sys-io`.
+
 ### 5.3 Open Failure Investigations (Unconfirmed Root Cause)
 
 #### INV-1. [MEDIUM] Occasional Loopback Resets in Debug `systest`
@@ -2261,16 +2277,15 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 #### INV-2. [HIGH] Native Lorry Self-Build Stall
 - **Locations**: Lorry: `src/bin/lorry/src/{executor.rs:447-520, 1147, process.rs:117-170,
   motor_child.rs:200-245}`; harness: `src/tests/cross-test.sh:336-358`; open shared-stall vectors:
-  **IO-10** (`fs.rs:515-529`), **IO-14** (`elf.rs:175-260`),
-  **RT-9** (`runtime.rs:397-417`), **RT-25** (`pool.rs:112-160`); diagnostic limit:
-  `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165` (`has_ancestor` at `:152`).
+  **IO-14** (`elf.rs:175-260`), **RT-9** (`runtime.rs:397-417`), **RT-25** (`pool.rs:112-160`);
+  diagnostic limit: `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165` (`has_ancestor` at `:152`).
 - **Mechanism**: A blocked `rustc` or pipe EOF issue in `process.rs:135-168` alone cannot freeze a
   separate SSH status query. A shared stall implies a kernel/OOM stall (historically **K-9**,
   **K-14**, **K-15** — fixed), a `sys-io`/VirtIO single-thread stall (historically **IO-5**,
-  **IO-6**, **IO-7**, **IO-8**, **IO-9**, **RT-10** — fixed; **IO-10**, **IO-14**, **IO-17** —
+  **IO-6**, **IO-7**, **IO-8**, **IO-9**, **IO-10**, **RT-10** — fixed; **IO-14**, **IO-17** —
   still open), or a `russhd` runtime stall (**RT-9**, **RT-25** — open). Note that
   `sys_ray_dbg.rs:152` blocks `mdbg print-stacks 2` (`sys-io`) from shells descended from `sys-io`.
-- **Fix**: Fix open whole-runtime stall bugs (**IO-10**, **RT-9**, **RT-25**) first. On
+- **Fix**: Fix open whole-runtime stall bugs (**RT-9**, **RT-25**) first. On
   recurrence, capture from the serial console: `ps`, `top`, `free`, `ss`, `stats`, and
   `mdbg print-stacks` for `lorry`, its worker, `rustc`, and `russhd`, plus `sys-io` (PID 2) stacks
   via VMM/GDB; add opt-in tracing in `lorry` (`executor.rs`, `process.rs`) for unit ID, child PID,
@@ -2288,12 +2303,12 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   in `available_bytes`/`reclaim_previous_logs`/`create_log_file` (each opening a fresh 64-page
   `FsClient` + `LocalRuntime`, **P-2**) — `LogServer` blocks and clients hang indefinitely while
   kernel serial logging and other services continue. **IO-5**, **IO-6**, **IO-7**, **IO-9**,
-  **K-9**, and **RT-10** (fixed) eliminated major flush/wake hangs; **IO-10**, **P-2**, and
+  **IO-10**, **K-9**, and **RT-10** (fixed) eliminated major flush/wake hangs; **P-2** and
   **RT-26** remain open vectors.
 - **Fix**: Add lightweight phase instrumentation in `strobe` (last `LogServer` `(handle, cmd, seq)`,
   `sender.send` vs. `ipc_server.wait`, queue depth, and `io_thread`'s active rotation/flush phase)
   logged via `moto_rt::moto_log!` on stall thresholds; on recurrence capture `mdbg print-stacks` of
-  `strobe` and `systest` plus `stats`/`free`; and fix **P-2** and **IO-10**.
+  `strobe` and `systest` plus `stats`/`free`; and fix **P-2**.
 
 #### INV-4. [MEDIUM] Host SSH Full-Duplex Channel-Send Failure
 - **Locations**: `src/bin/russhd/tests/client_protocol.rs:766-835, 1071-1120`;
@@ -2332,17 +2347,17 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 #### INV-6. [HIGH] Network Loss After SSH Disconnect
 - **Locations**: `sys-io` teardown/stall vectors: `src/sys/sys-io/src/runtime/net.rs:761-860`,
   `src/sys/sys-io/src/runtime/net/socket/tcp.rs:300, 1640-1700, 1740-1870, 2061-2116, 2234-2302`
-  (**IO-11**), `src/sys/sys-io/src/runtime/net/device.rs:626` (**IO-15**),
-  `src/sys/sys-io/src/runtime/fs.rs:515-529` (**IO-10**). `russhd`/`rt.vdso` vectors:
-  `src/bin/russhd/src/main.rs:265-277, 667-675`, `src/sys/lib/rt.vdso/src/runtime.rs:397-417`
-  (**RT-9**), `src/sys/lib/rt.vdso/src/net/{rt_tcp.rs:307-368, 606-647, pool.rs:112-160}` (**RT-12**,
+  (**IO-11**), `src/sys/sys-io/src/runtime/net/device.rs:626` (**IO-15**). `russhd`/`rt.vdso`
+  vectors: `src/bin/russhd/src/main.rs:265-277, 667-675`,
+  `src/sys/lib/rt.vdso/src/runtime.rs:397-417` (**RT-9**),
+  `src/sys/lib/rt.vdso/src/net/{rt_tcp.rs:307-368, 606-647, pool.rs:112-160}` (**RT-12**,
   **RT-25**). Stack capture limit: `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165`.
-- **Mechanism**: Symptom matches either a system-wide `sys-io`/VirtIO-net stall (**IO-10**,
-  **IO-11** -> **IO-15**, or teardown deadlock in `on_connection_done`; historically also
-  **IO-7**, **IO-8**, **IO-9**, **K-9**, **K-14**, **RT-10**, now fixed) or a `russhd`-local hang
-  on child exit/disconnect (**RT-9** 100% CPU spin on exited `ChildFd`, **RT-25** unnotified
-  `NetPool` waiter, or **RT-12** delayed socket close).
-- **Fix**: Fix the implicated open bugs (**IO-10**, **RT-9**, **RT-12**, **RT-25**). On
+- **Mechanism**: Symptom matches either a system-wide `sys-io`/VirtIO-net stall (**IO-11** ->
+  **IO-15**, or teardown deadlock in `on_connection_done`; historically also **IO-7**, **IO-8**,
+  **IO-9**, **IO-10**, **K-9**, **K-14**, **RT-10**, now fixed) or a `russhd`-local hang on child
+  exit/disconnect (**RT-9** 100% CPU spin on exited `ChildFd`, **RT-25** unnotified `NetPool`
+  waiter, or **RT-12** delayed socket close).
+- **Fix**: Fix the implicated open bugs (**RT-9**, **RT-12**, **RT-25**). On
   recurrence from the serial console, run `top`, `ss` (tests `sys-io:runtime` liveness), `stats`
   (`net.poll_runs`, RX/TX packet counts, `net_listeners_armed`, `clients_refused`, `tcp_sockets`),
   `ping` (loopback + gateway), `mdbg print-stacks` on `russhd` and busy user PIDs, and capture

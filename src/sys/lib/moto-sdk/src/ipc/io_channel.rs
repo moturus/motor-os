@@ -2096,15 +2096,19 @@ pub fn connect(url: &str) -> Result<(Sender, Receiver)> {
     Ok((sender, receiver))
 }
 
+/// Register the URL synchronously. The future reports any registration
+/// error or waits for a client. Use [`listen_with_ready`] for startup signaling.
 pub fn listen(url: &str) -> impl Future<Output = Result<(Sender, Receiver)>> {
-    // The URL is registered synchronously, at call time: once `listen`
-    // returns, a concurrent `connect` finds the URL, and the returned future
-    // only waits for a client. Were the registration inside the future (as
-    // in `async fn`), it would not happen until the first poll — a race for
-    // the common "signal the server is ready right after calling listen"
-    // pattern, because `connect` fails with NotFound instead of waiting.
-    let registered = ServerConnection::create(url);
+    listen_with_ready(url, || {})
+}
 
+/// Like [`listen`], calling `ready` synchronously only if registration succeeds.
+/// A client can then connect before the future is first polled.
+pub fn listen_with_ready(
+    url: &str,
+    ready: impl FnOnce(),
+) -> impl Future<Output = Result<(Sender, Receiver)>> + 'static {
+    let registered = ServerConnection::create(url).inspect(|_| ready());
     async move {
         let mut connection = registered?;
         connection.wait_handle().as_future().await?;

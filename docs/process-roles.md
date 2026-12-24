@@ -629,12 +629,12 @@ belong to `PERMISSIONS_DESIGN.md` and [filesystem permissions](fs-permissions.md
 
 - **Connection-constant authority**: each accepted FS `io_channel` has one peer
   process, and caps are immutable per process ⇒ **role, write, and spawn
-  authority per connection are constants**. `fs_listener`
+  authority per connection are constants**. `serve_fs_client`
   (`src/sys/sys-io/src/runtime/fs.rs`) computes `(role, can_write, can_spawn)`
   once via `SysObj::get_capabilities(sender.remote_handle())` before admitting
   the channel to the channel budget and before dispatching any request.
 - **Per-message capture**: those three `Copy` values are locals owned by
-  `fs_listener`, captured into each `request_task` and passed through `on_msg`
+  `serve_fs_client`, captured into each `request_task` and passed through `on_msg`
   to gate `CAP_FS_WRITE` (via `api_fs::is_read_command`), `CAP_SPAWN` (on
   `CMD_SPAWN`), and per-role FS handlers (`on_cmd_*`). No global map, lookup, or
   disconnect eviction is needed; the existing lock manager uses the
@@ -807,7 +807,7 @@ Coverage across `systest` (alongside `test_caps`) and unit tests spans:
   unannotated child of `sys-init` or another privileged service look like a
   logged-in session, and System processes with all-ones masks contain
   `CAP_INTERACTIVE`. Session provenance must be explicit.
-- **A global `sys-io` role cache**: rejected. `fs_listener` already owns one
+- **A global `sys-io` role cache**: rejected. `serve_fs_client` already owns one
   accepted connection for its full lifetime; carrying local `Copy` values is
   simpler and cannot suffer stale-handle reuse.
 - **A target-role byte in the existing single-role chmod request**: kept

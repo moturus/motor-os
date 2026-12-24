@@ -4,13 +4,15 @@ use moto_sdk::async_fs::EntryId;
 use moto_sdk::async_fs::Role;
 use moto_sdk::async_fs::RolePermissions;
 use moto_sdk::async_fs::{EntryKind, FileSystem};
-use moto_sdk::async_runtime::AsFuture;
+use moto_sdk::async_runtime::{AsFuture, LocalRuntime};
+use moto_sdk::ipc::io_channel;
 use moto_sdk::sys_io::api_fs;
 use moto_sdk::sys_io::api_fs::FS_URL;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::ErrorKind;
 use std::io::Result;
 use std::rc::Rc;
+use std::time::Duration;
 
 use moto_sys::caps::ProcessRole;
 
@@ -505,58 +507,56 @@ pub(super) async fn init(
 
 async fn spawn_fs_listeners(runtime: FsRuntime) {
     const NUM_LISTENERS: usize = 8;
-    for _ in 0..NUM_LISTENERS {
-        spawn_new_listener(runtime.clone()).await;
-    }
-    // Note: we must not return until there is a started listener,
-    //       otherwise the FS is not yet functional.
-}
+    const RETRY_DELAY: Duration = Duration::from_millis(100);
 
-async fn spawn_new_listener(runtime: FsRuntime) {
-    use std::sync::atomic::*;
-    let (started_tx, started_rx) = moto_sdk::async_runtime::oneshot();
-
-    moto_sdk::async_runtime::LocalRuntime::spawn(async move {
-        if let Err(err) = fs_listener(runtime.clone(), started_tx).await {
-            log::debug!("fs_listener() failed: {err:?}");
-            spawn_new_listener(runtime).await;
-        }
-    });
-
-    // Note: we must not return until there is a started listener,
-    //       otherwise the FS is not yet functional.
-    let _ = started_rx.await;
-}
-
-async fn fs_listener(
-    runtime: FsRuntime,
-    started_tx: moto_sdk::async_runtime::oneshot::Sender<()>,
-) -> Result<()> {
-    let mut listener = core::pin::pin!(moto_sdk::ipc::io_channel::listen(FS_URL));
-
-    // Do a poll to ensure the listener has started listening.
-    let (sender, mut receiver) = {
-        let first_poll = core::future::poll_fn(|cx| match listener.as_mut().poll(cx) {
-            std::task::Poll::Ready(res) => std::task::Poll::Ready(Some(res)),
-            std::task::Poll::Pending => std::task::Poll::Ready(None),
+    // Spawning sys-init needs the FS URL. If every registration failed,
+    // connecting now would return NotFound, which the client cannot retry.
+    let (started, ready) = moto_sdk::async_runtime::oneshot();
+    let started = Rc::new(Cell::new(Some(started)));
+    let listen = move || {
+        let started = started.clone();
+        io_channel::listen_with_ready(FS_URL, move || {
+            if let Some(started) = started.take() {
+                let _ = started.send(());
+            }
         })
-        .await;
-
-        let _ = started_tx.send(());
-
-        match first_poll {
-            Some(res) => res,
-            None => listener.await,
-        }
-        .map_err(|err| std::io::Error::from_raw_os_error(err as u16 as i32))?
     };
 
-    // Note that if this function returns an error, it will be called again.
-    // Thus to avoid spawning extra listeners, it must NOT return an error below,
-    // after spawn_new_listener() is called.
-    spawn_new_listener(runtime.clone()).await;
+    for _ in 0..NUM_LISTENERS {
+        let mut listener = listen();
+        let listen = listen.clone();
+        let runtime = runtime.clone();
+        LocalRuntime::spawn(async move {
+            loop {
+                let accepted = listener.await;
+                runtime.free_caches.reclaim_if_pressured();
+                match accepted {
+                    Ok((sender, receiver)) => {
+                        listener = listen();
+                        LocalRuntime::spawn(serve_fs_client(runtime.clone(), sender, receiver));
+                        continue;
+                    }
+                    Err(moto_rt::Error::NotConnected | moto_rt::Error::BadHandle) => {}
+                    Err(err) => {
+                        log::debug!("FS: listener failed: {err:?}");
+                        moto_sdk::async_runtime::sleep(RETRY_DELAY).await;
+                    }
+                }
+                listener = listen();
+            }
+        });
+    }
 
-    runtime.free_caches.reclaim_if_pressured();
+    ready
+        .await
+        .expect("FS listener pool stopped during startup");
+}
+
+async fn serve_fs_client(
+    runtime: FsRuntime,
+    sender: io_channel::Sender,
+    mut receiver: io_channel::Receiver,
+) {
     let (role, can_write, can_spawn) =
         match moto_sys::SysObj::get_capabilities(sender.remote_handle()) {
             Ok(capabilities) => (
@@ -569,7 +569,7 @@ async fn fs_listener(
                     "FS: dropping client 0x{:x}: cannot query peer capabilities: {err:?}",
                     sender.remote_handle().as_u64()
                 );
-                return Ok(());
+                return;
             }
         };
 
@@ -579,7 +579,7 @@ async fn fs_listener(
     // the client's pending op fails with the channel error.
     let Ok(sender) = runtime.channel_budget.admit_fs(sender) else {
         log::debug!("FS: dropping new client: the channel budget is exhausted.");
-        return Ok(());
+        return;
     };
 
     // We want to process more than one message at at time (due to I/O waits), but
@@ -629,7 +629,7 @@ async fn fs_listener(
                     .borrow_mut()
                     .disconnect(sender.remote_handle().as_u64());
                 send_lock_grants(grants, &runtime).await;
-                return Ok(());
+                return;
             }
         }
     }
