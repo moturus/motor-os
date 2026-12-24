@@ -6,8 +6,9 @@ use std::task::{Context, ContextBuilder, LocalWake, LocalWaker, Poll, Waker};
 
 struct Device {
     queue: Rc<RefCell<Virtqueue>>,
-    // Keep the ring storage alive until after the queue and its references drop.
+    // Keep the ring and notification BAR alive until after the queue drops.
     _memory: VirtioIoBuf,
+    notify: Option<NotifyBar>,
 }
 
 impl Device {
@@ -35,7 +36,10 @@ impl Device {
             desc.next = (idx as u16 + 1) % size;
         }
         let used_ring = VirtqUsed::from_addr(addr, size);
-        *used_ring.flags = 1; // Suppress doorbells; there is no PCI device.
+        // SAFETY: the fixture owns the simulated device's used ring.
+        unsafe {
+            (used_ring.flags as *mut u16).write_volatile(VIRTQ_USED_F_NO_NOTIFY);
+        }
         let header_buffers = (0..size)
             .map(|_| HeaderBuffer::new(device_kind).unwrap())
             .collect();
@@ -56,7 +60,7 @@ impl Device {
             notify_bar: std::ptr::null(),
             notify_offset: 0,
             queue_size_mask: size - 1,
-            last_kick_idx: 0,
+            kick_window: KickWindow::new(size),
             alloc_waiters: VecDeque::new(),
             completion_waiters: vec![None; size as usize],
             ordered_consumer_claimed: false,
@@ -66,7 +70,22 @@ impl Device {
         Self {
             queue: Rc::new(RefCell::new(queue)),
             _memory: memory,
+            notify: None,
         }
+    }
+
+    fn notifying(kind: crate::VirtioDeviceKind, queue_num: u16) -> Self {
+        let mut device = Self::new(kind);
+        let notify = device.notify.insert(NotifyBar::new());
+        let mut queue = device.queue.borrow_mut();
+        queue.queue_num = queue_num;
+        queue.set_notify_params(&*notify.bar, 8);
+        drop(queue);
+        device
+    }
+
+    fn take_notification(&mut self) -> Option<u16> {
+        self.notify.as_mut().unwrap().take()
     }
 
     fn alloc(&self, len: u16) -> VqAlloc {
@@ -150,6 +169,65 @@ impl Device {
     fn reclaim(&self) {
         while self.queue.borrow_mut().reclaim_used().is_some() {}
     }
+
+    fn set_used_flags(&self, flags: u16) {
+        let queue = self.queue.borrow();
+        // SAFETY: the fixture owns the simulated device's used ring.
+        unsafe { (queue.used_ring.flags as *mut u16).write_volatile(flags) };
+    }
+
+    fn set_avail_event(&self, event_idx: u16) {
+        let queue = self.queue.borrow();
+        // SAFETY: the fixture owns the simulated device's used ring.
+        unsafe { (queue.used_ring.avail_event as *mut u16).write_volatile(event_idx) };
+    }
+
+    fn set_idle_idx(&self, idx: u16) {
+        let mut queue = self.queue.borrow_mut();
+        queue.next_used_idx = idx;
+        // SAFETY: the fixture owns both rings and no requests are outstanding.
+        unsafe {
+            (queue.used_ring.idx as *mut u16).write_volatile(idx);
+            queue.available_ring.next_available_idx.write_volatile(idx);
+        }
+    }
+
+    fn avail_idx(&self) -> u16 {
+        let queue = self.queue.borrow();
+        // SAFETY: the fixture owns the available ring storage.
+        unsafe { queue.available_ring.next_available_idx.read_volatile() }
+    }
+}
+
+struct NotifyBar {
+    bar: Box<PciBar>,
+    memory: VirtioIoBuf,
+}
+
+impl NotifyBar {
+    fn new() -> Self {
+        let mut memory = VirtioIoBuf::new_from_size_align(16).unwrap();
+        // SAFETY: initialize sentinel bytes before creating the test BAR;
+        // field order drops `bar` before `memory`.
+        unsafe { memory.raw_ptr_mut().write_bytes(0xa5, 16) };
+        let bar = Box::new(unsafe {
+            PciBar::from_test_mapping(memory.raw_ptr() as u64, memory.capacity() as u64)
+        });
+        Self { bar, memory }
+    }
+
+    fn take(&mut self) -> Option<u16> {
+        let bytes: &[u8] = self.memory.as_ref();
+        assert!(bytes[..8].iter().all(|&byte| byte == 0xa5));
+        assert!(bytes[10..16].iter().all(|&byte| byte == 0xa5));
+        let value = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+        if value == 0xa5a5 {
+            return None;
+        }
+        // SAFETY: reset the notification slot for the next observation.
+        unsafe { self.memory.raw_ptr_mut().add(8).write_bytes(0xa5, 2) };
+        Some(value)
+    }
 }
 
 #[derive(Default)]
@@ -185,6 +263,8 @@ fn ready_head(device: &Device, len: u16) -> u16 {
 pub fn test_descriptor_waiters() {
     test_block_seg_max();
     test_notifications();
+    test_notification_wraparound();
+    test_kick_window();
     test_queue_task_start();
     test_ordered_completions();
     test_opportunistic_reclaim_rearms();
@@ -258,6 +338,7 @@ pub fn test_descriptor_waiters() {
 }
 
 fn test_notifications() {
+    // Immediate single-entry notifications and empty-queue kick_deferred() guard.
     for (queue_num, event_idx, suppressed) in [
         (0, false, false),
         (1, false, false),
@@ -265,57 +346,49 @@ fn test_notifications() {
         (1, true, true),
         (2, true, false),
     ] {
-        let mut notify_memory = VirtioIoBuf::new_from_size_align(16).unwrap();
-        // SAFETY: initialize the bytes observed below before constructing the
-        // test BAR; the allocation remains owned through every volatile access.
-        unsafe { notify_memory.raw_ptr_mut().write_bytes(0xa5, 16) };
-        // SAFETY: 16-byte-aligned `notify_memory` is mapped and writable, and is
-        // dropped after the queue and boxed BAR below.
-        let notify_bar = Box::new(unsafe {
-            PciBar::from_test_mapping(
-                notify_memory.raw_ptr() as u64,
-                notify_memory.capacity() as u64,
-            )
-        });
-        let device = Device::new(crate::VirtioDeviceKind::Vsock);
-        {
-            let mut queue = device.queue.borrow_mut();
-            queue.queue_num = queue_num;
-            if event_idx {
-                queue.set_f_event_idx_negotiated();
-                // SAFETY: the fixture owns the used ring storage.
-                unsafe {
-                    (queue.used_ring.avail_event as *mut u16).write_volatile(if suppressed {
-                        1
-                    } else {
-                        0
-                    });
-                }
-            } else {
-                *queue.used_ring.flags = u16::from(suppressed);
-            }
-            queue.set_notify_params(&*notify_bar, 8);
+        let mut device = Device::notifying(crate::VirtioDeviceKind::Vsock, queue_num);
+        if event_idx {
+            device.queue.borrow_mut().set_f_event_idx_negotiated();
+            device.set_avail_event(u16::from(suppressed));
+        } else {
+            device.set_used_flags(u16::from(suppressed));
         }
+
+        // Before any publication, kick_deferred() must never touch MMIO.
+        device.queue.borrow_mut().kick_deferred();
+        assert_eq!(device.take_notification(), None);
 
         let head = ready_head(&device, 1);
         let completion = device.submit(head, 1, 0);
-        let bytes: &[u8] = notify_memory.as_ref();
-        let expected = if suppressed { 0xa5a5 } else { queue_num };
         assert_eq!(
-            u16::from_le_bytes(bytes[8..10].try_into().unwrap()),
-            expected
+            device.take_notification(),
+            (!suppressed).then_some(queue_num)
         );
-        assert!(bytes[..8].iter().all(|byte| *byte == 0xa5));
-        assert!(bytes[10..16].iter().all(|byte| *byte == 0xa5));
 
         device.complete(head, 1, 0);
         device.reclaim();
         drop(completion);
-        drop(device);
-        drop(notify_bar);
-        drop(notify_memory);
     }
 
+    // The device re-arms for the first outstanding entry between two
+    // immediate submissions. Only an actual doorbell can clear the window.
+    {
+        let mut device = Device::notifying(crate::VirtioDeviceKind::Net, 1);
+        device.queue.borrow_mut().set_f_event_idx_negotiated();
+        device.set_avail_event(2);
+        let first = device.submit(ready_head(&device, 1), 1, 1);
+        assert_eq!(device.take_notification(), None);
+
+        device.set_avail_event(0);
+        let second = device.submit(ready_head(&device, 1), 1, 2);
+        assert_eq!(device.take_notification(), Some(1));
+        device.publish_used(first.chain_head, 0);
+        device.publish_used(second.chain_head, 0);
+        device.reclaim();
+    }
+
+    // Deferred 2-entry batch (normal and wrapping u16::MAX - 1 -> 0), suppression
+    // re-check, and post-kick idempotency.
     for (queue_num, event_idx, suppressed, start_idx) in [
         (0, false, false, 0),
         (1, false, true, 0),
@@ -324,57 +397,23 @@ fn test_notifications() {
         (2, true, false, u16::MAX - 1),
         (1, true, true, u16::MAX - 1),
     ] {
-        let mut notify_memory = VirtioIoBuf::new_from_size_align(16).unwrap();
-        // SAFETY: the allocation remains live through all volatile accesses.
-        unsafe { notify_memory.raw_ptr_mut().write_bytes(0xa5, 16) };
-        // SAFETY: the owned allocation is aligned, mapped, writable, and
-        // outlives the queue's raw BAR pointer.
-        let notify_bar = Box::new(unsafe {
-            PciBar::from_test_mapping(
-                notify_memory.raw_ptr() as u64,
-                notify_memory.capacity() as u64,
-            )
-        });
-        let device = Device::new(crate::VirtioDeviceKind::Vsock);
+        let mut device = Device::notifying(crate::VirtioDeviceKind::Vsock, queue_num);
         let new_idx = start_idx.wrapping_add(2);
-        {
-            let mut queue = device.queue.borrow_mut();
-            queue.queue_num = queue_num;
-            queue.last_kick_idx = start_idx;
-            // SAFETY: the fixture owns the available ring storage.
-            unsafe {
-                queue
-                    .available_ring
-                    .next_available_idx
-                    .write_volatile(start_idx);
-            }
-            if event_idx {
-                queue.set_f_event_idx_negotiated();
-                // SAFETY: the fixture owns the used ring storage.
-                unsafe {
-                    (queue.used_ring.avail_event as *mut u16).write_volatile(if suppressed {
-                        new_idx
-                    } else {
-                        start_idx
-                    });
-                }
-            } else {
-                *queue.used_ring.flags = u16::from(suppressed);
-            }
-            queue.set_notify_params(&*notify_bar, 8);
+        device.set_idle_idx(start_idx);
+        if event_idx {
+            device.queue.borrow_mut().set_f_event_idx_negotiated();
+            device.set_avail_event(if suppressed { new_idx } else { start_idx });
+        } else {
+            device.set_used_flags(u16::from(suppressed));
         }
 
         let first_head = ready_head(&device, 1);
         let first = device.submit_deferred(first_head, 10);
         let second_head = ready_head(&device, 1);
         let second = device.submit_deferred(second_head, 11);
+        assert_eq!(device.avail_idx(), new_idx);
         {
             let queue = device.queue.borrow();
-            // SAFETY: the fixture owns the available ring storage.
-            assert_eq!(
-                unsafe { queue.available_ring.next_available_idx.read_volatile() },
-                new_idx
-            );
             assert_eq!(
                 queue.available_ring.ring[(start_idx & queue.queue_size_mask) as usize],
                 first_head
@@ -385,47 +424,182 @@ fn test_notifications() {
                 second_head
             );
         }
-        let bytes: &[u8] = notify_memory.as_ref();
-        assert!(bytes.iter().all(|byte| *byte == 0xa5));
+        assert_eq!(device.take_notification(), None);
 
         device.queue.borrow_mut().kick_deferred();
         if suppressed {
-            let bytes: &[u8] = notify_memory.as_ref();
-            assert!(bytes.iter().all(|byte| *byte == 0xa5));
-            let queue = &mut *device.queue.borrow_mut();
+            assert_eq!(device.take_notification(), None);
             if event_idx {
-                // SAFETY: the fixture owns the used ring storage.
-                unsafe {
-                    (queue.used_ring.avail_event as *mut u16).write_volatile(start_idx);
-                }
+                device.set_avail_event(start_idx);
             } else {
-                *queue.used_ring.flags = 0;
+                device.set_used_flags(0);
             }
-            queue.kick_deferred();
+            device.queue.borrow_mut().kick_deferred();
         }
-        let bytes: &[u8] = notify_memory.as_ref();
-        assert_eq!(
-            u16::from_le_bytes(bytes[8..10].try_into().unwrap()),
-            queue_num
-        );
-        assert!(bytes[..8].iter().all(|byte| *byte == 0xa5));
-        assert!(bytes[10..16].iter().all(|byte| *byte == 0xa5));
+        assert_eq!(device.take_notification(), Some(queue_num));
 
         // A second kick without another publication must not touch MMIO.
-        // SAFETY: the fixture owns the initialized notification storage.
-        unsafe { notify_memory.raw_ptr_mut().add(8).write_bytes(0xa5, 2) };
         device.queue.borrow_mut().kick_deferred();
-        let bytes: &[u8] = notify_memory.as_ref();
-        assert!(bytes.iter().all(|byte| *byte == 0xa5));
+        assert_eq!(device.take_notification(), None);
 
         device.complete(first_head, 1, 0);
         device.complete(second_head, 1, 0);
         device.reclaim();
         drop(first);
         drop(second);
-        drop(device);
-        drop(notify_bar);
-        drop(notify_memory);
+    }
+
+    // Full-queue deferred batch boundary checks and mixed deferred + immediate publish.
+    {
+        let start = u16::MAX - 3;
+        let end = start.wrapping_add(8);
+        for (event_idx, expect_kick) in [
+            (start.wrapping_sub(1), false),
+            (start, true),
+            (end.wrapping_sub(1), true),
+            (end, false),
+        ] {
+            let mut device = Device::notifying(crate::VirtioDeviceKind::Vsock, 1);
+            device.queue.borrow_mut().set_f_event_idx_negotiated();
+            device.set_idle_idx(start);
+            device.set_avail_event(event_idx);
+
+            let completions: Vec<_> = (0..8)
+                .map(|v| device.submit_deferred(ready_head(&device, 1), v))
+                .collect();
+            assert_eq!(device.take_notification(), None);
+            device.queue.borrow_mut().kick_deferred();
+            assert_eq!(device.take_notification(), expect_kick.then_some(1));
+            for comp in completions {
+                device.publish_used(comp.chain_head, 0);
+                device.reclaim();
+                drop(comp);
+            }
+        }
+
+        let mut device = Device::notifying(crate::VirtioDeviceKind::Vsock, 2);
+        device.queue.borrow_mut().set_f_event_idx_negotiated();
+        device.set_idle_idx(u16::MAX);
+        device.set_avail_event(u16::MAX);
+        let d1 = device.submit_deferred(ready_head(&device, 1), 1);
+        let d2 = device.submit_deferred(ready_head(&device, 1), 2);
+        assert_eq!(device.take_notification(), None);
+        let imm = device.submit(ready_head(&device, 1), 1, 3);
+        assert_eq!(device.take_notification(), Some(2));
+        for comp in [d1, d2, imm] {
+            device.publish_used(comp.chain_head, 0);
+            device.reclaim();
+            drop(comp);
+        }
+    }
+}
+
+fn test_notification_wraparound() {
+    let single = [UserData {
+        phys_addr: 0,
+        len: 1,
+    }];
+    let pump_one = |device: &Device, outgoing: u16, incoming: u16| {
+        let head = ready_head(device, 1);
+        let comp =
+            Virtqueue::add_buffs(device.queue.clone(), &single, outgoing, incoming, head, ());
+        device.publish_used(head, 0);
+        device.reclaim();
+        drop(comp);
+    };
+    let pump_to_wrap = |device: &mut Device, outgoing, incoming| {
+        // Skip the drained entries. One full queue of suppressed submissions
+        // saturates the window and brings both ring indices back to zero.
+        let size = device.queue.borrow().queue_size;
+        device.set_idle_idx(size.wrapping_neg());
+        for _ in 0..size {
+            pump_one(device, outgoing, incoming);
+        }
+        assert_eq!(device.avail_idx(), 0);
+        assert_eq!(device.take_notification(), None);
+        assert_eq!(device.queue.borrow().kick_window.published_since_kick, size);
+    };
+
+    // A single publish returns to the previous kick index (1). A deferred
+    // pair passes it (2), but still has to notify for entry 0.
+    for deferred_batch in [false, true] {
+        let mut device = Device::notifying(crate::VirtioDeviceKind::Net, 1);
+        device.queue.borrow_mut().set_f_event_idx_negotiated();
+        device.set_avail_event(0);
+
+        pump_one(&device, 1, 0);
+        assert_eq!(device.take_notification(), Some(1));
+        pump_to_wrap(&mut device, 1, 0);
+
+        if deferred_batch {
+            let first = device.submit_deferred(ready_head(&device, 1), 1);
+            let second = device.submit_deferred(ready_head(&device, 1), 2);
+            assert_eq!(device.avail_idx(), 2);
+            assert_eq!(device.take_notification(), None);
+            device.queue.borrow_mut().kick_deferred();
+            assert_eq!(device.take_notification(), Some(1));
+            for comp in [first, second] {
+                device.publish_used(comp.chain_head, 0);
+                device.reclaim();
+                drop(comp);
+            }
+        } else {
+            pump_one(&device, 1, 0);
+            assert_eq!(device.avail_idx(), 1);
+            assert_eq!(device.take_notification(), Some(1));
+        }
+        assert!(!device.queue.borrow().kick_window.has_pending());
+    }
+
+    // Clearing NO_NOTIFY must allow a deferred kick at the previous kick
+    // index, even when a reserved flag bit is set.
+    {
+        let mut device = Device::notifying(crate::VirtioDeviceKind::Vsock, 2);
+        device.set_used_flags(0);
+
+        pump_one(&device, 0, 1);
+        assert_eq!(device.take_notification(), Some(2));
+
+        device.set_used_flags(VIRTQ_USED_F_NO_NOTIFY);
+        pump_to_wrap(&mut device, 0, 1);
+
+        device.set_used_flags(0b10);
+        let wrap = device.submit_deferred(ready_head(&device, 1), 1);
+        assert_eq!(device.avail_idx(), 1);
+        assert_eq!(device.take_notification(), None);
+        device.queue.borrow_mut().kick_deferred();
+        assert_eq!(device.take_notification(), Some(2));
+        device.publish_used(wrap.chain_head, 0);
+        device.reclaim();
+        drop(wrap);
+    }
+}
+
+fn test_kick_window() {
+    for max_window in [1u16, MAX_SPLIT_QUEUE_SIZE] {
+        let mut window = KickWindow::new(max_window);
+        assert!(!window.has_pending());
+        assert!(!window.needs_event(0, 0));
+        for _ in 0..=u16::MAX {
+            window.record_publish();
+        }
+        assert!(window.has_pending());
+        for new_idx in [
+            0u16,
+            1,
+            MAX_SPLIT_QUEUE_SIZE - 1,
+            MAX_SPLIT_QUEUE_SIZE,
+            u16::MAX,
+        ] {
+            assert!(window.needs_event(new_idx.wrapping_sub(1), new_idx));
+            assert!(window.needs_event(new_idx.wrapping_sub(max_window), new_idx));
+            assert!(!window.needs_event(new_idx.wrapping_sub(max_window + 1), new_idx));
+            assert!(!window.needs_event(new_idx, new_idx));
+            assert!(!window.needs_event(new_idx.wrapping_add(1), new_idx));
+        }
+        window.record_kick();
+        assert!(!window.has_pending());
+        assert!(!window.needs_event(u16::MAX, 0));
     }
 }
 
@@ -547,18 +721,7 @@ fn test_queue_task_start() {
 fn test_ordered_completions() {
     let device = Device::new(crate::VirtioDeviceKind::Vsock);
     let start = u16::MAX - 3;
-    {
-        let mut queue = device.queue.borrow_mut();
-        queue.next_used_idx = start;
-        // SAFETY: the fixture owns the simulated device's ring.
-        unsafe {
-            (queue.used_ring.idx as *mut u16).write_volatile(start);
-            queue
-                .available_ring
-                .next_available_idx
-                .write_volatile(start);
-        }
-    }
+    device.set_idle_idx(start);
     let mut ordered = Virtqueue::ordered_completions(device.queue.clone());
     let mut completions = Vec::new();
     for value in 0..8 {
@@ -656,19 +819,10 @@ fn test_opportunistic_reclaim_rearms() {
     // Dropping an already-used, unpolled completion is the other production
     // opportunistic-reclaim path. Exercise the u16 cursor wrap as well.
     let device = Device::new(crate::VirtioDeviceKind::Net);
-    {
-        let mut queue = device.queue.borrow_mut();
-        queue.next_used_idx = u16::MAX;
-        // SAFETY: the fixture owns the simulated device's rings.
-        unsafe {
-            (queue.used_ring.idx as *mut u16).write_volatile(u16::MAX);
-            queue
-                .available_ring
-                .next_available_idx
-                .write_volatile(u16::MAX);
-            queue.available_ring.used_event.write_volatile(u16::MAX);
-        }
-    }
+    device.set_idle_idx(u16::MAX);
+    let used_event = device.queue.borrow().available_ring.used_event;
+    // SAFETY: the fixture owns the simulated device's rings.
+    unsafe { used_event.write_volatile(u16::MAX) };
     let completion = device.submit(ready_head(&device, 1), 1, 9);
     device.queue.borrow_mut().set_f_event_idx_negotiated();
     device.publish_used(completion.chain_head, 1);
@@ -677,7 +831,7 @@ fn test_opportunistic_reclaim_rearms() {
     assert_eq!(queue.next_used_idx, 0);
     // SAFETY: the fixture owns the simulated device's ring.
     assert_eq!(
-        unsafe { queue.available_ring.used_event.read_volatile() },
+        unsafe { used_event.read_volatile() },
         0,
         "completion drop must re-arm EVENT_IDX across wraparound"
     );
@@ -1203,18 +1357,7 @@ fn test_vsock_rx_pool() {
 
     let device = Device::new(crate::VirtioDeviceKind::Vsock);
     let start = u16::MAX - 2;
-    {
-        let mut queue = device.queue.borrow_mut();
-        queue.next_used_idx = start;
-        // SAFETY: the fixture owns both simulated ring indices.
-        unsafe {
-            (queue.used_ring.idx as *mut u16).write_volatile(start);
-            queue
-                .available_ring
-                .next_available_idx
-                .write_volatile(start);
-        }
-    }
+    device.set_idle_idx(start);
     let prepared = PreparedRxPool::new(device.queue.clone()).unwrap();
     assert_eq!(prepared.pages().len(), 4);
     let pages: Vec<(u64, *mut u8)> = prepared
@@ -1906,9 +2049,9 @@ fn test_vsock_pool_preparation() {
     let tx = Device::with_size(crate::VirtioDeviceKind::Vsock, 16);
     let events = Device::with_size(crate::VirtioDeviceKind::Vsock, 1);
     for (device, queue_num, offset) in [(&rx, 0, 8), (&events, 2, 10)] {
+        device.set_used_flags(0);
         let mut queue = device.queue.borrow_mut();
         queue.queue_num = queue_num;
-        *queue.used_ring.flags = 0;
         queue.set_notify_params(&*notify_bar, offset);
     }
     let queues = [rx.queue.clone(), tx.queue.clone(), events.queue.clone()];

@@ -63,7 +63,7 @@ This review covers Motor OS's core subsystems under `src/sys/`:
    - `LocalRuntime` starves `SysCpu::wait` (and therefore `Virtqueue::reclaim_task`) under sustained
      UDP/WireGuard load because UDP paths omit `yield_to_io()` (**IO-7**, fixed), compounded by
      TX-gated `receive()` (**IO-8**, fixed) and a `u16` wraparound lost-kick bug in `virtio-async`
-     (**IO-9**).
+     (**IO-9**, fixed).
 4. **High-Leverage Simplifications (~5,400+ LOC removable across single-issue patches)**:
    - Replacing pre-spawned TCP listener socket pools with table-driven passive open (**S-1**),
      collapsing per-socket multi-task webs (**S-2**) and sharing listener supervision (**S-3**),
@@ -347,14 +347,13 @@ buffering with dedicated 16 KiB reply headroom and surplus spillover, prioritize
 devices with one-slot egress holdback, and updated TCP to commit replies only on dispatch while
 keeping standalone ACK/SACKs ahead of probes and Nagle-withheld data.
 
-#### IO-9. [HIGH] VirtIO `EVENT_IDX` `u16` Wraparound Suppresses Kick After 65,536 Descriptors
-- **Locations**: `src/sys/lib/virtio-async/src/virtio_queue.rs:435-465, 490-518`.
-- **Mechanism**: `last_kick_idx: u16` only updates when a kick fires. If a polling VMM drains 65,536
-  descriptors without needing a kick, `new_idx` wraps `u16` to equal `last_kick_idx`, making
-  `new_idx.wrapping_sub(self.last_kick_idx) == 0` and suppressing the doorbell even after the host
-  re-arms `avail_event = new_idx - 1`.
-- **Fix**: Cap un-kicked distance in `Virtqueue` (e.g., tracking kicked state or clamping un-kicked
-  delta at `<= 32768`) so `u16` index wrap cannot alias `new_idx == last_kick_idx`.
+#### IO-9. [FIXED] [HIGH] VirtIO `EVENT_IDX` Wraparound Suppresses Kick After 65,536 Available Ring Entries
+
+Replaced `Virtqueue::last_kick_idx` with a `KickWindow` counter capped at `queue_size` and reset
+only after ringing the doorbell. The non-`EVENT_IDX` path checks the `VIRTQ_USED_F_NO_NOTIFY` bit.
+Self-tests exercise 65,536 counter increments at queue sizes 1 and 32,768. Queue tests advance
+idle ring indices near wraparound and cover re-arming between immediate submissions, deferred
+batches, and changes to `VIRTQ_USED_F_NO_NOTIFY`.
 
 #### IO-10. [CRITICAL] Unthrottled Recursive `fs.rs::spawn_new_listener` OOM Spin-Bomb
 - **Locations**: `src/sys/sys-io/src/runtime/fs.rs:515-529`.
@@ -2224,17 +2223,17 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 - **Locations**: `src/tests/cross-test.sh:2477-2480` (disabled `systest wireguard-load`);
   `src/sys/tests/systest/src/wireguard_load.rs:1-77` (2 s 1372-byte UDP flood + FS R/W + single
   1 s ICMP echo); `src/sys/sys-io/src/runtime/net/icmp.rs:1-259`;
-  `src/sys/lib/virtio-async/src/virtio_queue.rs:475-505` (**IO-9**, still open).
-- **Mechanism**: **IO-7** (bounded `LocalRuntime` polls + inline UDP TX yielding) and **IO-8**
-  (TX-independent RX + reply headroom) are now fixed, but **IO-9** (`Virtqueue` `last_kick_idx`
-  `u16` wraparound after 65,536 descriptors) remains open and `wireguard-load` remains disabled in
-  `cross-test.sh:2477`. Under a 2 s UDP flood + FS I/O, any RX replenishment/TX kick stall or
-  host-tap tail drop while `sys-io` is off-CPU drops the single unretried ICMP echo reply.
-- **Fix**: Land **IO-9** first, then run `systest wireguard-load` with instrumentation capturing
-  VirtIO RX/TX ring indices, `avail_event`, host tap drops, `sys-io` off-CPU intervals, and ICMP
-  counters to verify whether any RX-progress stall remains. Re-enable `systest wireguard-load` in
-  `cross-test.sh:2477` only after fixing any remaining RX stall (per `AGENTS.md` Note 1, do not mask
-  stalls with ICMP retries or longer timeouts).
+  `src/sys/lib/virtio-async/src/virtio_queue.rs` (**IO-9**, fixed).
+- **Mechanism**: **IO-7** (bounded `LocalRuntime` polls + inline UDP TX yielding), **IO-8**
+  (TX-independent RX + reply headroom), and **IO-9** (`Virtqueue` `u16` wraparound lost kick) are
+  now fixed, while `wireguard-load` remains disabled in `cross-test.sh:2477`. Under a 2 s UDP flood
+  + FS I/O, any RX replenishment/TX kick stall or host-tap tail drop while `sys-io` is off-CPU drops
+  the single unretried ICMP echo reply.
+- **Fix**: Run `systest wireguard-load` with instrumentation capturing VirtIO RX/TX ring indices,
+  `avail_event`, host tap drops, `sys-io` off-CPU intervals, and ICMP counters to verify whether any
+  RX-progress stall remains. Re-enable `systest wireguard-load` in `cross-test.sh:2477` only after
+  fixing any remaining RX stall (per `AGENTS.md` Note 1, do not mask stalls with ICMP retries or
+  longer timeouts).
 
 ### 5.3 Open Failure Investigations (Unconfirmed Root Cause)
 
@@ -2262,16 +2261,16 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 #### INV-2. [HIGH] Native Lorry Self-Build Stall
 - **Locations**: Lorry: `src/bin/lorry/src/{executor.rs:447-520, 1147, process.rs:117-170,
   motor_child.rs:200-245}`; harness: `src/tests/cross-test.sh:336-358`; open shared-stall vectors:
-  **IO-9** (`virtio_queue.rs:435-518`), **IO-10** (`fs.rs:515-529`), **IO-14** (`elf.rs:175-260`),
+  **IO-10** (`fs.rs:515-529`), **IO-14** (`elf.rs:175-260`),
   **RT-9** (`runtime.rs:397-417`), **RT-25** (`pool.rs:112-160`); diagnostic limit:
   `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165` (`has_ancestor` at `:152`).
 - **Mechanism**: A blocked `rustc` or pipe EOF issue in `process.rs:135-168` alone cannot freeze a
   separate SSH status query. A shared stall implies a kernel/OOM stall (historically **K-9**,
   **K-14**, **K-15** — fixed), a `sys-io`/VirtIO single-thread stall (historically **IO-5**,
-  **IO-6**, **IO-7**, **IO-8**, **RT-10** — fixed; **IO-9**, **IO-10**, **IO-14**, **IO-17** —
+  **IO-6**, **IO-7**, **IO-8**, **IO-9**, **RT-10** — fixed; **IO-10**, **IO-14**, **IO-17** —
   still open), or a `russhd` runtime stall (**RT-9**, **RT-25** — open). Note that
   `sys_ray_dbg.rs:152` blocks `mdbg print-stacks 2` (`sys-io`) from shells descended from `sys-io`.
-- **Fix**: Fix open whole-runtime stall bugs (**IO-9**, **IO-10**, **RT-9**, **RT-25**) first. On
+- **Fix**: Fix open whole-runtime stall bugs (**IO-10**, **RT-9**, **RT-25**) first. On
   recurrence, capture from the serial console: `ps`, `top`, `free`, `ss`, `stats`, and
   `mdbg print-stacks` for `lorry`, its worker, `rustc`, and `russhd`, plus `sys-io` (PID 2) stacks
   via VMM/GDB; add opt-in tracing in `lorry` (`executor.rs`, `process.rs`) for unit ID, child PID,
@@ -2288,13 +2287,13 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   back-to-back `do_rpc(None)` calls). If `io_thread` stalls during rotation — in `file.flush()` or
   in `available_bytes`/`reclaim_previous_logs`/`create_log_file` (each opening a fresh 64-page
   `FsClient` + `LocalRuntime`, **P-2**) — `LogServer` blocks and clients hang indefinitely while
-  kernel serial logging and other services continue. **IO-5**, **IO-6**, **IO-7**, **K-9**, and
-  **RT-10** (fixed) eliminated major flush/wake hangs; **IO-9**, **IO-10**, **P-2**, and **RT-26**
-  remain open vectors.
+  kernel serial logging and other services continue. **IO-5**, **IO-6**, **IO-7**, **IO-9**,
+  **K-9**, and **RT-10** (fixed) eliminated major flush/wake hangs; **IO-10**, **P-2**, and
+  **RT-26** remain open vectors.
 - **Fix**: Add lightweight phase instrumentation in `strobe` (last `LogServer` `(handle, cmd, seq)`,
   `sender.send` vs. `ipc_server.wait`, queue depth, and `io_thread`'s active rotation/flush phase)
   logged via `moto_rt::moto_log!` on stall thresholds; on recurrence capture `mdbg print-stacks` of
-  `strobe` and `systest` plus `stats`/`free`; and fix **P-2**, **IO-9**, and **IO-10**.
+  `strobe` and `systest` plus `stats`/`free`; and fix **P-2** and **IO-10**.
 
 #### INV-4. [MEDIUM] Host SSH Full-Duplex Channel-Send Failure
 - **Locations**: `src/bin/russhd/tests/client_protocol.rs:766-835, 1071-1120`;
@@ -2316,36 +2315,34 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 
 #### INV-5. [MEDIUM] VirtIO RX Monitor Intervention State Capture
 - **Locations**: `src/sys/lib/virtio-async/src/virtio_queue.rs:181-205` (**IO-33**), `365-444`
-  (`spawn_monitoring_task` `#[cfg(debug_assertions)]` and `reclaim_task`), `490-586` (**IO-9**,
-  `enable_irq`), `769-838` (`reclaim_used_and_rearm`), `880-926`, `977-1017`.
+  (`spawn_monitoring_task` `#[cfg(debug_assertions)]` and `reclaim_task`), `enable_irq`,
+  `reclaim_used_and_rearm`.
 - **Mechanism**: `spawn_monitoring_task` (`virtio_queue.rs:409-413`) logs only `(device_kind,
   queue_num, waiter counts, driver_used_idx, device_used_idx, cw_idx)`, omitting `used_event`,
-  `next_available_idx`, `avail_event`, `last_kick_idx`, ring flags, `event_idx_negotiated`,
+  `next_available_idx`, `avail_event`, `kick_window`, ring flags, `event_idx_negotiated`,
   `reclaim_task`'s IRQ wake count, and per-slot `in_use_by_device`/`in_use_by_completion` flags
   (and it runs `reclaim_used_and_rearm()` *before* dumping `completion_waiters`). **IO-7**,
-  **IO-8**, **P-10**, **K-9**, and **RT-10** are now fixed; **IO-9** (stalls with
-  `driver_used == device_used`, invisible to `has_new_used()`) and **IO-33** remain open.
+  **IO-8**, **IO-9**, **P-10**, **K-9**, and **RT-10** are now fixed; **IO-33** remains open.
 - **Fix**: Increment an `irq_wake_count: u64` counter in `reclaim_task` (`virtio_queue.rs:441`),
   and snapshot/log all ring indices (`driver_used_idx`, `device_used_idx`, `avail_idx`,
-  `used_event`, `avail_event`, `last_kick_idx`, flags, `event_idx_negotiated`), `irq_wake_count`,
+  `used_event`, `avail_event`, `kick_window`, flags, `event_idx_negotiated`), `irq_wake_count`,
   waiter counts, and waiting-slot ownership flags *before* calling `reclaim_used_and_rearm()`. Fix
-  **IO-9** and **IO-33** directly; never rely on the debug monitor for liveness.
+  **IO-33** directly; never rely on the debug monitor for liveness.
 
 #### INV-6. [HIGH] Network Loss After SSH Disconnect
 - **Locations**: `sys-io` teardown/stall vectors: `src/sys/sys-io/src/runtime/net.rs:761-860`,
   `src/sys/sys-io/src/runtime/net/socket/tcp.rs:300, 1640-1700, 1740-1870, 2061-2116, 2234-2302`
   (**IO-11**), `src/sys/sys-io/src/runtime/net/device.rs:626` (**IO-15**),
-  `src/sys/lib/virtio-async/src/virtio_queue.rs:490-522` (**IO-9**),
   `src/sys/sys-io/src/runtime/fs.rs:515-529` (**IO-10**). `russhd`/`rt.vdso` vectors:
   `src/bin/russhd/src/main.rs:265-277, 667-675`, `src/sys/lib/rt.vdso/src/runtime.rs:397-417`
   (**RT-9**), `src/sys/lib/rt.vdso/src/net/{rt_tcp.rs:307-368, 606-647, pool.rs:112-160}` (**RT-12**,
   **RT-25**). Stack capture limit: `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165`.
-- **Mechanism**: Symptom matches either a system-wide `sys-io`/VirtIO-net stall (**IO-9**,
-  **IO-10**, **IO-11** -> **IO-15**, or teardown deadlock in `on_connection_done`; historically also
-  **IO-7**, **IO-8**, **K-9**, **K-14**, **RT-10**, now fixed) or a `russhd`-local hang on child
-  exit/disconnect (**RT-9** 100% CPU spin on exited `ChildFd`, **RT-25** unnotified `NetPool`
-  waiter, or **RT-12** delayed socket close).
-- **Fix**: Fix the implicated open bugs (**IO-9**, **IO-10**, **RT-9**, **RT-12**, **RT-25**). On
+- **Mechanism**: Symptom matches either a system-wide `sys-io`/VirtIO-net stall (**IO-10**,
+  **IO-11** -> **IO-15**, or teardown deadlock in `on_connection_done`; historically also
+  **IO-7**, **IO-8**, **IO-9**, **K-9**, **K-14**, **RT-10**, now fixed) or a `russhd`-local hang
+  on child exit/disconnect (**RT-9** 100% CPU spin on exited `ChildFd`, **RT-25** unnotified
+  `NetPool` waiter, or **RT-12** delayed socket close).
+- **Fix**: Fix the implicated open bugs (**IO-10**, **RT-9**, **RT-12**, **RT-25**). On
   recurrence from the serial console, run `top`, `ss` (tests `sys-io:runtime` liveness), `stats`
   (`net.poll_runs`, RX/TX packet counts, `net_listeners_armed`, `clients_refused`, `tcp_sockets`),
   `ping` (loopback + gateway), `mdbg print-stacks` on `russhd` and busy user PIDs, and capture

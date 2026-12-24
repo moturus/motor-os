@@ -19,6 +19,8 @@ use std::rc::Rc;
 
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
+const VIRTQ_USED_F_NO_NOTIFY: u16 = 1;
+const MAX_SPLIT_QUEUE_SIZE: u16 = 1 << 15;
 
 /// virtio-blk request status, written by the device into the chain's last
 /// descriptor. 1 is IOERR and 2 is UNSUPP; both mean the buffers were not
@@ -89,7 +91,7 @@ struct VirtqUsedElem {
 
 // Updated by the "device" (the VMM).
 struct VirtqUsed {
-    flags: &'static mut le16,
+    flags: *const le16,
     idx: *const le16,
     ring: &'static mut [VirtqUsedElem],
     avail_event: *const le16,
@@ -113,7 +115,7 @@ impl VirtqUsed {
         let avail_event_addr = flags_addr + 4 + 8 * queue_size;
 
         VirtqUsed {
-            flags: unsafe { &mut *(flags_addr as *mut le16) },
+            flags: flags_addr as *const le16,
             idx: idx_addr as *const le16,
             ring,
             avail_event: avail_event_addr as *const le16,
@@ -209,6 +211,44 @@ impl Future for VqAlloc {
     }
 }
 
+/// Bounded count of available-ring entries published since the last doorbell.
+///
+/// Clamping the window to `queue_size` (<= 2^15) covers every entry that can
+/// still be unconsumed in the split ring while preventing `u16` wraparound
+/// after 65,536 un-kicked publishes from aliasing the window length to zero.
+struct KickWindow {
+    published_since_kick: u16,
+    max_window: u16,
+}
+
+impl KickWindow {
+    fn new(queue_size: u16) -> Self {
+        assert!(queue_size > 0 && queue_size <= MAX_SPLIT_QUEUE_SIZE);
+        Self {
+            published_since_kick: 0,
+            max_window: queue_size,
+        }
+    }
+
+    fn record_publish(&mut self) {
+        if self.published_since_kick < self.max_window {
+            self.published_since_kick += 1;
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.published_since_kick != 0
+    }
+
+    fn needs_event(&self, event_idx: u16, new_idx: u16) -> bool {
+        new_idx.wrapping_sub(event_idx).wrapping_sub(1) < self.published_since_kick
+    }
+
+    fn record_kick(&mut self) {
+        self.published_since_kick = 0;
+    }
+}
+
 pub(super) struct Virtqueue {
     pub virt_addr: u64,
     pub queue_size: u16,
@@ -241,9 +281,7 @@ pub(super) struct Virtqueue {
 
     queue_size_mask: u16, // queue_size - 1
 
-    // The value of available_ring.next_available_idx at the last device
-    // notification (doorbell); see notify_device_if_needed.
-    last_kick_idx: u16,
+    kick_window: KickWindow,
 
     alloc_waiters: VecDeque<std::task::LocalWaker>,
 
@@ -276,7 +314,7 @@ impl Virtqueue {
         }
 
         // VirtIO 1.1 spec says that both split and packed virtqueues have at most 2^15 items.
-        if queue_size > (1 << 15) {
+        if queue_size > MAX_SPLIT_QUEUE_SIZE {
             log::error!(
                 "VirtQueue size for device {:?} is too large: 0x{:x}",
                 dev.pci_device.id,
@@ -329,7 +367,7 @@ impl Virtqueue {
             next_used_idx: 0,
             wait_handle: RaiiHandle::from(SysHandle::NONE),
             tasks_started: false,
-            last_kick_idx: 0,
+            kick_window: KickWindow::new(queue_size),
             header_buffers,
             notify_bar: core::ptr::null(),
             notify_offset: 0,
@@ -486,33 +524,24 @@ impl Virtqueue {
     }
 
     fn notify_device_if_needed(&mut self, new_idx: u16) {
+        debug_assert!(self.kick_window.has_pending());
         mfence();
         // Safety: safe by construction.
         unsafe {
-            if self.virtio_f_event_idx_negotiated {
-                // The spec's vring_need_event (virtio 1.1 §2.7.10): kick if
-                // avail_event falls anywhere in the window of entries
-                // published since the last kick, i.e. (last_kick, new_idx]
-                // in wrapping u16 arithmetic. An exact-equality check
-                // against the just-published index loses the doorbell when
-                // the device arms avail_event concurrently with a batch of
-                // publishes — survivable at high packet rates (the next
-                // publish re-races it) but a permanent stall once
-                // publishing itself waits for completions, as with
-                // multi-descriptor TX chains exhausting the table.
+            let needs_kick = if self.virtio_f_event_idx_negotiated {
+                // VirtIO 1.1 §2.6.10 and Appendix A, virtq_need_event. The
+                // device can re-arm for an earlier entry after suppressing a kick.
                 let event_idx = self.used_ring.avail_event.read_volatile();
-                if new_idx.wrapping_sub(event_idx).wrapping_sub(1)
-                    < new_idx.wrapping_sub(self.last_kick_idx)
-                {
-                    (*self.notify_bar).write_u16(self.notify_offset, self.queue_num);
-                    self.last_kick_idx = new_idx;
-                }
-            } else if (self.used_ring.flags as *const u16).read_volatile() == 0 {
+                self.kick_window.needs_event(event_idx, new_idx)
+            } else {
+                self.used_ring.flags.read_volatile() & VIRTQ_USED_F_NO_NOTIFY == 0
+            };
+            if needs_kick {
                 (*self.notify_bar).write_u16(self.notify_offset, self.queue_num);
-                self.last_kick_idx = new_idx;
+                self.kick_window.record_kick();
+                mfence();
             }
         }
-        mfence();
     }
 
     fn disable_irq(&mut self) {
@@ -551,8 +580,11 @@ impl Virtqueue {
         //       because we successfully allocated (available) descriptors.
         mfence();
         let new_idx = unsafe {
-            let idx = *self.available_ring.next_available_idx;
-            ((&mut self.available_ring.ring[(idx & self.queue_size_mask) as usize]) as *mut u16)
+            let idx = self.available_ring.next_available_idx.read_volatile();
+            self.available_ring
+                .ring
+                .as_mut_ptr()
+                .add((idx & self.queue_size_mask) as usize)
                 .write_volatile(head);
             mfence();
 
@@ -564,6 +596,7 @@ impl Virtqueue {
                 .write_volatile(next_idx);
             next_idx
         };
+        self.kick_window.record_publish();
         if NOTIFY {
             self.notify_device_if_needed(new_idx);
         } else {
@@ -575,8 +608,8 @@ impl Virtqueue {
     /// Notify after a bounded batch was published with notifications deferred.
     /// The caller must invoke this only after setting DRIVER_OK.
     pub(crate) fn kick_deferred(&mut self) {
-        let new_idx = unsafe { self.available_ring.next_available_idx.read_volatile() };
-        if new_idx != self.last_kick_idx {
+        if self.kick_window.has_pending() {
+            let new_idx = unsafe { self.available_ring.next_available_idx.read_volatile() };
             self.notify_device_if_needed(new_idx);
         }
     }
