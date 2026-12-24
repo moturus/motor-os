@@ -115,6 +115,13 @@ Notes:
 (6) Markdown documentation resides in docs/; html documentation resides in
     img_files/motor-toolchain/user/lib/www/. Keep them in sync unless instructed otherwise.
 
+(7) Do not over-engineer solutions. Be especially suspicious of reservations/leases/permits/arming
+    and similar constructs when dealing with resource limits under concurrent access:
+    often using simple atomic counters (or mutex-protected resources) is enough and
+    results in much smaller and simpler code. Also do not over-engineer and/or add abstraction
+    layers purely for testing purposes, unless absolutely necessary, in which case discuss
+    the solution with the user.
+
 General commands:
 
 * build (debug): `make -j$(nproc)`
