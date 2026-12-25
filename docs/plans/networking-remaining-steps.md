@@ -1,5 +1,8 @@
 # Remaining networking work
 
+*(Prioritized external/remote DoS and protocol-hardening items are tracked with exact code
+locations under **RN-1**–**RN-10** in [active backlog](active-backlog.md#remote-networking).)*
+
 ## TCP correctness
 
 - Use a monotonic clock for netstack timers. `time::Instant::now` reads
@@ -31,9 +34,10 @@
   addresses. Report an error when an oversized non-UDP IPv6 packet cannot
   be transmitted. Respond to duplicate-address probes for static IPv4
   and IPv6 addresses.
-- Document when unsolicited ARP and NDP messages may refresh a cached
-  mapping. Decide whether deployments need static neighbor entries for
-  gateways.
+- Clarify the exact unsolicited ARP and NDP cache-refresh rules (including
+  NDP `OVERRIDE` and `NeighborSolicit` target-address checks) beyond the
+  summary in [Networking configuration](../networking.md), and decide
+  whether deployments need static neighbor entries for gateways.
 - Recover a virtio RX queue if the first buffer allocation fails. Deficit
   repair needs an RX completion, which cannot arrive on an empty queue.
   Preserve the ordinary startup path. Handle carrier changes reported
@@ -56,9 +60,8 @@
   also needs to account for room to enqueue a TX marker when accepting
   another page.
 - Preserve refused, reset, unreachable and broken-pipe errors through
-  sys-io's native error mapping. Replace its unhandled-error `todo!()`
-  with a defined result. Report an unroutable UDP send and release its
-  send credit on the `Unaddressable` path.
+  sys-io's native error mapping. Report an unroutable UDP send and release
+  its send credit on the `Unaddressable` path.
 - Record client UDP receive-queue overflow and relate TX limits to the
   channel page budget. Make the bound local TCP address available while a
   nonblocking connect is in progress and expose configurable keepalive.
@@ -86,9 +89,8 @@
   source selection, including address state, labels and outgoing interface.
 - Document the 16 KiB per-direction starting allocation for a spare or
   half-open TCP socket separately from the configured established-socket
-  sizes. Include MTU selection, neighbor capacity and the reset a peer can
-  see when a connection closes without having transmitted any bytes.
-  [Networking configuration](../networking.md)
+  sizes in [Networking configuration](../networking.md) (and synced
+  `networking.html`).
 
 ## Coverage gaps
 
@@ -96,10 +98,10 @@
   backlog across multiple listeners in a guest. Exercise the TCP accept
   path when its client process exits with a request still queued. Check
   that an abort's reset reaches the peer before socket teardown.
-- Exercise startup with invalid configuration and with zero devices,
-  recovery from empty or partially filled RX rings, and rejection of an
-  undersized virtio TX queue. Add coverage of randomness retries and
-  external-device checksums when those paths change.
+- Exercise startup with invalid configuration, recovery from empty or
+  partially filled RX rings, and rejection of an undersized virtio TX
+  queue. Add coverage of randomness retries and external-device checksums
+  when those paths change.
 - Cover sys-io UDP TX admission and buffer-full drop accounting, the
   receive byte limit during fragmented delivery, neighbor advertisements
   whose source differs from the target, and mapped loopback addresses.
@@ -121,5 +123,6 @@
   large enough for the negotiated segment size.
 - Profile before changing packet copies, per-page lookups, TSO at ring
   wrap, checksum loops, capability cloning or trace formatting. The
-  channel-slot wakeup and intermittent debug loopback resets have separate
-  investigations in [future work](future-work.md).
+  channel-slot wakeup (**RT-25**) and intermittent debug loopback resets
+  (**INV-1**) have separate investigations in
+  [active backlog](active-backlog.md).

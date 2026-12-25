@@ -1,5 +1,238 @@
 # Motor OS Core Crates Review (2026-12-09)
 
+## Remote networking
+
+External/remote audit of `moto-netstack`, `sys-io`, `virtio-async`, and `rt.vdso` for Motor OS VMs
+serving public TCP traffic (such as `httpd-axum`), excluding `vsock` and `WireGuard` (2026-12-25):
+- **Memory safety / RCE baseline**: `moto-netstack` enforces `#![deny(unsafe_code)]` crate-wide
+  with bounds-checked wire parsers; no remote RCE or memory-corruption vectors were found. However,
+  because `sys-io` compiles with `panic = "abort"` and Motor OS fail-stops when `sys-io` exits, any
+  remotely reachable panic or infallible-allocation OOM in `sys-io` halts the entire VM.
+- **Triage**: **RN-1**–**RN-5** are immediate-attention remote VM-halt, `httpd-axum` deadlock, or
+  permanent NIC-death vectors. **RN-6**–**RN-10** are secondary protocol-integrity and
+  degradation-hardening items (cannot crash the VM or freeze `httpd-axum`).
+- **HTTP server baseline**: `src/bin/httpd-axum` caps active connections (`--max-active-connections
+  128`, ~52 MiB active socket RAM) and enforces a 10 s first-header / HTTP/2 keepalive deadline. By
+  contrast, legacy `src/bin/httpd` (`src/bin/httpd/src/main.rs:541-568`) spawns an unbounded OS
+  thread per `accept()` with no connection cap or socket read/write timeouts (allowing ~3,500 idle
+  slowloris connections to exhaust `ChannelBudget` `896 * 4` and ~1.4 GiB RAM) and should not be
+  exposed directly to untrusted traffic without admission limits and deadlines.
+- **Audited non-issues & minor protocol notes**:
+  - The unhandled-error `todo!()` formerly listed in `docs/plans/networking-remaining-steps.md` is
+    already fixed in `src/sys/sys-io/src/util.rs:42-44` (`_ => moto_rt::Error::Unknown`).
+  - **IO-33** cannot trigger on VirtIO-net because `tx_task` (`device.rs:512-517`) pre-drains
+    completions until `>= MAX_TX_DESCS` (`18`) descriptors are free before calling `post_write`,
+    and `rx_task` never cancels `post_read`.
+  - **IO-11** (`TcpState::tx_queue`) is per-subchannel-bounded to 16 `IoPage`s (`64 KiB`) per
+    stream for `rt.vdso` servers like `httpd-axum`.
+  - `challenge_ack_timer` (`1/s`, `netstack/src/socket/tcp.rs:753, 2356`) is **per-socket** rather
+    than global, so blind floods cannot starve unrelated connections; note, however, that
+    `tcp.rs:2762` routes only out-of-window segments with `segment_len() > 0` to
+    `immediate_ack_reply`, leaving 0-byte TCP keep-alive probes (`SEQ = RCV.NXT - 1, LEN = 0`)
+    sharing the 1/s per-socket budget with blind spoofed `SYN`s on a known 4-tuple (tracked in
+    `docs/plans/networking-remaining-steps.md`).
+  - On-link IPv6 NDP `process_ndisc` (`netstack/src/iface/interface/ipv6.rs:814`) calls
+    `fill_unsolicited(ip_repr.src_addr, slla)` on incoming `NeighborSolicit` frames *before*
+    checking whether `target_addr` belongs to the VM (filling free slots of the 64-entry
+    `NeighborCache` from unrelated multicast NS frames and immediately overwriting cached MACs on
+    NS, contrary to RFC 4861 §7.2.3; tracked in `docs/plans/networking-remaining-steps.md`).
+
+### Immediate Attention (Remote VM Halt, Service Freeze, or NIC Death)
+
+#### RN-1. [CRITICAL] Uncleared `SYN-RECEIVED` State on `RST` -> `LISTEN` Panics `sys-io` & Poisons Listener Options
+- **Locations**: `src/sys/sys-io/netstack/src/socket/tcp.rs:2589, 2631-2637, 2866-2899, 3284-3288`;
+  `src/sys/sys-io/netstack/src/socket/tcp/scoreboard.rs:182, 195, 207, 290-337`;
+  `src/sys/sys-io/netstack/src/wire/tcp.rs:81-89`;
+  `src/sys/sys-io/src/runtime/net/socket/tcp.rs:895-918`; tracked briefly in
+  `docs/plans/networking-remaining-steps.md:8-10, 17-18`.
+- **Mechanism**: When an exact-sequence `RST` hits a passive `SynReceived` socket,
+  `netstack/src/socket/tcp.rs:2631-2637` sets `self.tuple = None; self.set_state(State::Listen);`
+  without clearing `tx_scoreboard`, `tsval_generator`, `remote_win_shift`, `remote_mss`,
+  `congestion_controller`, `last_remote_tsval`, `timer`, or `rtte`. Because `Interface::poll()`
+  drains an entire VirtIO RX batch synchronously before `sys-io`'s `tcp_listen_task` runs:
+  1. **Remote VM halt in ~130 packets (debug & release, zero memory pressure)**: Sending `SYN_1`
+     followed by `[RST_k, SYN_{k+1}]` pairs in single RX batches re-claims the same pooled socket
+     across random RFC 6528 ISNs while accumulating `[ISN_k, ISN_k + 1)` entries in
+     `tx_scoreboard`. Once `SCOREBOARD_RUNS` (`64`) fills across `> 2^31` sequence space,
+     `degrade_merge()` (`scoreboard.rs:307-335`) creates an inverted `TxRun`, causing
+     `r.end - r.start` to panic in `wire::TcpSeqNumber::sub` (`wire/tcp.rs:86`), aborting `sys-io`
+     and halting the VM.
+  2. **2-packet listener & PAWS poisoning**: A single same-batch `[SYN(no_ts, no_wscale, mss=48),
+     RST]` permanently strips RFC 7323 Timestamps/PAWS and Window Scaling on that pooled socket; or
+     poisons `last_remote_tsval`, which — because `window_start` at `tcp.rs:2589` is `0` prior to
+     `remote_seq_no` init so `TS.Recent` at `:3285` only updates for 50% of peer ISNs — causes PAWS
+     to drop 3WHS `ACK`s for ~25% of subsequent visitors.
+- **Fix**: Reset all per-peer handshake and transmission state (`tx_scoreboard.clear()`, `rack`,
+  `rtte`, `timer`, `ack_delay_timer`, `remote_mss`, `congestion_controller`, `remote_win_scale`,
+  `remote_has_sack`, `remote_win_len`, `remote_last_win`, `remote_last_ack`, `remote_last_ts`,
+  `last_remote_tsval = 0`, and `remote_win_shift` from `win_shift_override.unwrap_or_else(||
+  win_shift_for_capacity(rx_buffer.capacity()))`) when `SynReceived` returns to `Listen`. Note
+  implementation detail: `tcp.rs:2896` currently overwrites `self.tsval_generator = None` in place
+  on a timestamp-less `SYN` (losing the configured generator fn pointer), so keep a separate
+  per-connection `timestamps_enabled: bool` (or `listen_tsval_generator`) so `SynReceived ->
+  Listen` restores timestamps cleanly. Explicitly seed `last_remote_tsval` from `repr.timestamp` on
+  passive `SYN` and active `SYN|ACK`, and add deterministic unit tests for 128 wrapped `[RST, SYN]`
+  cycles and option/PAWS preservation across all `2^32` ISN/TSval quadrants.
+
+#### RN-2. [CRITICAL] Synchronous `shutdown(Write)` Hang Against Zero-Window Peers Freezes `httpd-axum` (**IO-25**)
+- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:1525-1595, 2524-2576`;
+  `src/sys/lib/rt.vdso/src/net/rt_tcp.rs:113-128`;
+  `src/sys/lib/moto-sdk/src/io/net/tcp.rs:1706-1749`;
+  `src/bin/httpd-axum/src/connections.rs:96-99`;
+  `src/bin/rnetbench/src/main.rs:393-407` (see also **IO-25**).
+- **Mechanism**: `Tokio`'s `TcpStream::poll_shutdown` invokes `std::net::TcpStream::shutdown(Write)`
+  synchronously on the Tokio worker OS thread -> `rt.vdso` `setsockopt(SO_SHUTDOWN)` ->
+  `block_on_sync(shutdown_async)` -> `sys-io` `TCP_OPTION_SHUT_WR`, which awaits `waiter.await`
+  with no deadline until `tcp_write_task` drains all `state.tx_queue` pages into the 128 KiB
+  `netstack` send ring. (In `httpd-axum`, `Admitted::poll_shutdown` at `connections.rs:97` also
+  releases its 128-connection semaphore permit *before* calling `poll_shutdown`.) An external
+  client opening just `N` connections (`N` = Tokio worker threads = VM vCPU count, e.g., 1–4),
+  requesting any static file `> 128 KiB` (up to 192 KiB queues without blocking `write`), and
+  advertising `TCP window = 0` (replying to zero-window probes so the 300 s idle timeout never
+  fires) parks every Tokio worker thread in `httpd-axum` indefinitely once Hyper calls
+  `poll_shutdown`.
+- **Fix**: Acknowledge `TCP_OPTION_SHUT_WR` immediately once `state.tx_closed = true` is recorded
+  in FIFO order behind queued TX messages (calling `sockets.tcp_close` immediately if `tx_queue` is
+  empty, otherwise letting `tcp_write_task` drain `tx_queue` and queue `FIN` asynchronously), drop
+  the unused `shutdown_waiters` vector from `TcpState`, wake blocked `TcpStream::write_async`
+  callers on `tx_closed`, add a deterministic zero-window `sys-io` self-test, and re-enable
+  `rnetbench::timed_write_interrupts_blocking_io` (resolving **IO-25**).
+
+#### RN-3. [CRITICAL] Unbounded Live-Server `FIN-WAIT` / `TIME-WAIT` Linger Accumulation Exhausts Guest RAM
+- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:103, 1715-2040`
+  (`close_tcp_socket_inner`, `DEFAULT_LINGER_SECS = 60`, `MAX_ORPHAN_LINGERS = 8`);
+  `src/sys/sys-io/netstack/src/socket/tcp.rs:2156-2188` (`release_orphan_rings`),
+  `2772-2774` (`TimeWait` timer reset); related to **P-47**, **INV-7**, and
+  `docs/plans/networking-remaining-steps.md:44-48`.
+- **Mechanism**: `MAX_ORPHAN_LINGERS = 8` (`socket/tcp.rs:2006`) only runs when an entire
+  `io_channel` disconnects (`reclaim_tcp_socket`). When a live server (`httpd-axum`) closes a
+  stream after writing `>= 1` response byte, `TcpStreamClose` frees the server's `NetChannel`
+  subchannel immediately while `sys-io` lingers the detached `FinWait1` socket for 60 s with **no
+  global cap** and both 128 KiB rings unshrunk (~262 KiB/socket, because `release_orphan_rings`
+  requires `FinWait2 | TimeWait` and `tx_buffer.is_empty()`). An external client sending `GET /`
+  with `TCP window = 0` at 20 req/s (~305 MiB in 60 s) exhausts a 256 MiB VM (70 req/s on 1 GiB),
+  aborting `sys-io` via OOM (**RN-4** / **INV-7**) and halting the VM. Separately, out-of-window
+  segments in `State::TimeWait` reset the 10 s `CLOSE_DELAY` timer up to `sys-io`'s 60 s
+  `protocol_deadline` (`netstack/src/socket/tcp.rs:2773`).
+- **Fix**: (1) Shrink `rx_buffer` to `ORPHAN_RING_FLOOR` immediately on `set_rx_shutdown()` when
+  `rx_buffer` and `assembler` are empty (even while `state == State::FinWait1` and `tx_buffer` is
+  still draining, immediately halving `FinWait1` ring memory); (2) stop remote out-of-window
+  packets from extending `TimeWait` beyond a fixed lifetime from `TimeWait` entry; and (3) track
+  detached closing sockets in two FIFO lists on `NetRuntime` (`detached_time_wait` and
+  `detached_fin_wait`) with RAM-scaled caps (e.g., `512` `TIME-WAIT` and `256` detached
+  `FIN-WAIT-*`/`CLOSING`/`LAST-ACK` on `>= 256 MiB` RAM; quartered to `128` and `64` below `256
+  MiB`), evicting oldest `TIME-WAIT` entries first and then signaling `linger_cancel` (`RST` +
+  `drop_tcp_socket_inner`) on oldest `detached_fin_wait` when full or under low memory.
+
+#### RN-4. [HIGH] Infallible Heap Allocation in `VirtioTxToken::consume` OOM Fallback Aborts `sys-io` (**IO-15**)
+- **Locations**: `src/sys/sys-io/src/runtime/net/device.rs:647-686` (see also **IO-15**, **INV-7**).
+- **Mechanism**: When `BufCache::pop_buf(len)` returns `None` because `VirtioIoBuf::new_for_dma`
+  failed under memory pressure, `VirtioTxToken::consume` allocates `let mut scratch = vec![0u8;
+  len];` (`device.rs:683`, up to ~60 KiB for TSO super-segments or 54–1514 B for TCP/ARP/NDP
+  replies) on the infallible global heap — aborting `sys-io` (`panic = "abort"`) and halting the VM
+  on the exact OOM condition it attempts to recover from.
+- **Fix**: Satisfy `moto_netstack::phy::TxToken::consume`'s generic `FnOnce(&mut [u8]) -> R` drop
+  path using a single pre-allocated 64 KiB (`BIG_BUF_SIZE`) per-device scratch buffer allocated
+  once during `VirtioDevice` initialization so TX packet drops under OOM perform zero runtime heap
+  allocations (resolving **IO-15**).
+
+#### RN-5. [HIGH] VirtIO-Net `rx_task` Exits Permanently on Empty Ring Before Running Deficit Refill
+- **Locations**: `src/sys/sys-io/src/runtime/net/device.rs:239-256, 408-498`; tracked in
+  `docs/plans/networking-remaining-steps.md:38-40`.
+- **Mechanism**: Under transient memory/buffer exhaustion (`buf_cache.small` empty and
+  `VirtioIoBuf::new_for_dma` returning `None`), a 128-frame ingress burst drains all 128 posted RX
+  completions in `rx_task` without yielding (`rx_deficit` reaches `128`, `completions` hits `0`)
+  before `rx_queue.wait_for_space().await` yields to `iface.poll()` to recycle those 128 buffers
+  back into `buf_cache.small`. When `rx_task` resumes at `device.rs:430`, it checks
+  `let Some(completion) = completions.pop_front() else { return; }` *before* reaching
+  `allocate_rx_refill` at `:490` — permanently exiting `rx_task` and killing all NIC RX until VM
+  reboot even after free buffers sit in `buf_cache.small`.
+- **Fix**: Add a `LocalNotify` (`buf_returned`) signaled in `BufCache::push_buf` (`device.rs:239`)
+  when a `SMALL_BUF_SIZE` buffer is recycled, attempt `allocate_rx_refill` at the top of `rx_task`
+  before `completions.pop_front()`, and whenever `completions.is_empty()` still holds (at startup
+  or under sustained OOM), `select!` on `buf_cache.buf_returned` and a short (~50 ms) retry timer
+  instead of exiting `rx_task` (preserving the ordinary zero-delay startup path when initial buffer
+  allocation succeeds).
+
+### Secondary Protocol Integrity & External Degradation Hardening
+
+#### RN-6. [HIGH] TCP SYN Cookies Omit Client `sseq` and Regress Post-Restore `TSval` (**IO-18**)
+- **Locations**: `src/sys/sys-io/netstack/src/iface/interface/syn_cookies.rs:82-147, 198-276`;
+  `src/sys/sys-io/netstack/src/iface/interface/tcp.rs:148-168`;
+  `src/sys/sys-io/netstack/src/socket/tcp.rs:1415-1478`;
+  `src/sys/sys-io/src/runtime/net.rs:344-357` (see also **IO-18** and
+  `docs/plans/networking-remaining-steps.md:7-9`).
+- **Mechanism**: Once `> 32` half-open SYNs on a listener engage SYN cookies: (1) `SynCookies::mint`
+  does not bind the client's `SYN` `seq_number`, so packet reordering silently deletes the first
+  MSS of an HTTP request, piggybacked 3WHS ACK payload is discarded, and same-batch `[ACK,
+  PSH|ACK]` drops the request segment forcing a client TLP/RTO stall (because `net.rs:344-357`
+  drains `tcp_cookie_restores` only *after* `iface.poll()` finishes the entire VirtIO RX batch,
+  causing trailing segments in the batch to hit the duplicate-restore filter at
+  `iface/interface/tcp.rs:155-159`); and (2) `pack_tsval` overwrites the low 6 bits of `ts_now` up
+  to +62 ms ahead of `tsval::generator()`, causing strict RFC 7323 PAWS peers on `< 62 ms` RTT
+  links to drop post-restore segments for up to 62 ms.
+- **Fix**: Bind `sseq` into the 32-bit cookie (`cookie = H1 + sseq + (slot << 24) + (H2_mss &
+  0x00ff_ffff)`, verifying `repr.seq_number == sseq + 1` on completion), deliver payload on the
+  completing ACK and prevent same-batch trailing `PSH|ACK` drops, and carry the `SYN|ACK`'s `<= 62
+  ms` positive `TSval` offset into the restored socket so outbound timestamps never step backward
+  (resolving **IO-18**).
+
+#### RN-7. [MEDIUM] 68-Byte IPv4 PMTU Floor, Unchecked Option-Unaware MSS Subtractions, & UDP->TCP PMTU Bleed
+- **Locations**: `src/sys/sys-io/netstack/src/iface/route.rs:34-55, 93`;
+  `src/sys/sys-io/netstack/src/iface/interface/pmtu.rs:8-15, 53-59, 144-193`;
+  `src/sys/sys-io/netstack/src/socket/tcp.rs:1252-1260, 3489, 4043-4050`; tracked in
+  `docs/plans/networking-remaining-steps.md:11-12, 28-30`.
+- **Mechanism**: `Socket::dispatch` already uses `saturating_sub`, preventing underflow panics, but
+  `IPV4_MIN_PMTU = 68` allows a connected TCP peer (or a shared-IP UDP peer within 60 s of an
+  outbound UDP packet) to send a validated ICMPv4 `FragRequired (mtu = 68)` clamping TCP flows to
+  that IP to **16-byte payloads** (52 B IPv4+TCP+TS headers + 16 B payload) for 10 minutes, while
+  `seq_to_transmit` (`tcp.rs:3489`, omitting option length) and `effective_mss_for_pmtu` (`:1252`)
+  still use unchecked subtractions.
+- **Fix**: Raise the usable IPv4 PMTU floor (e.g., to `552` bytes matching Linux `ip_rt_min_pmtu`),
+  use saturating option-aware payload helpers across all MTU->MSS sites, and prevent UDP-validated
+  PMTU reductions below `576`/`1280` from clamping established TCP flows.
+
+#### RN-8. [MEDIUM] 4-Slot Fragment Reassembly Starvation and Unseeded IPv4/IPv6 Fragment ID Keys
+- **Locations**: `src/sys/sys-io/netstack/src/iface/fragmentation.rs:144-161, 368, 384-403`;
+  `src/sys/sys-io/netstack/src/iface/interface/mod.rs:423-424, 467, 2572-2573`;
+  `src/sys/sys-io/src/runtime/net/device.rs:883-921`; tracked in
+  `docs/plans/networking-remaining-steps.md:25-27`.
+- **Mechanism**: All IPv4 and IPv6 peers share `REASSEMBLY_BUFFER_COUNT = 4` slots (`60 s` timeout)
+  with no eviction when full — including 0-RAM poisoned tombstones retained for 60 s after
+  discarding an invalid fragment — allowing 4 tiny fragments every 60 s (`0.067 pkt/s`) to block
+  all fragment reassembly VM-wide. Additionally, `sys-io`'s `iface_config()` omits
+  `config.ipv4_fragment_id_key` (leaving `[0; 16]` on all VMs) and IPv6 fragment IDs use an unkeyed
+  64-bit `sPCG32`, making outbound fragment IDs predictable off-path.
+- **Fix**: Evict the oldest poisoned tombstone (or oldest incomplete slot) when all 4 reassembly
+  slots are occupied, seed `config.ipv4_fragment_id_key` from `moto_rt::fill_random_bytes` in
+  `sys-io`, and generate IPv6 fragment IDs via a keyed per-destination hash.
+
+#### RN-9. [MEDIUM] Off-Loopback IPv4-Mapped IPv6 Source Spoofing (`::ffff:127.0.0.1`)
+- **Locations**: `src/sys/sys-io/netstack/src/iface/interface/ipv6.rs:412-445`;
+  `src/sys/sys-io/netstack/src/wire/ipv6.rs:155-157`; tracked in
+  `docs/plans/networking-remaining-steps.md:32-33`.
+- **Mechanism**: External IPv6 ingress checks `ipv6_repr.src_addr.is_loopback()` (`::1` only) and
+  `x_is_unicast()`, accepting external VirtIO-net packets with `src_addr = ::ffff:127.0.0.1` (as
+  well as mapped unspecified, broadcast, and multicast IPv4 ranges). While external packets cannot
+  reach `127.0.0.1`/`[::1]`-only sockets, UDP datagrams or on-link TCP connections to `[::]:port`
+  can spoof `[::ffff:127.0.0.1]` as the peer address.
+- **Fix**: Reject IPv4-mapped IPv6 loopback, unspecified, broadcast, and multicast addresses on
+  off-loopback IPv6 ingress and egress.
+
+#### RN-10. [MEDIUM] IPv6 Hop-by-Hop Option Parsing Truncates Validation After 4 Options
+- **Locations**: `src/sys/sys-io/netstack/src/wire/ipv6hbh.rs:64-92`;
+  `src/sys/sys-io/netstack/src/iface/interface/ipv6.rs:570-605`; related to
+  `docs/plans/networking-remaining-steps.md:79-80`.
+- **Mechanism**: `Ipv6HopByHopRepr::parse` breaks out of its loop and returns `Ok(...)` as soon as
+  `heapless::Vec<_, 4>` (`IPV6_HBH_MAX_OPTIONS = 4`) fills (`ipv6hbh.rs:85`), silently skipping
+  validation of all trailing options in the header and delivering packets carrying unknown options
+  whose high action bits (`10` or `11`) require mandatory packet discard under RFC 8200 §4.2 (e.g.,
+  placed after four 1-byte `Pad1` options).
+- **Fix**: Scan and validate all options across the full Hop-by-Hop header byte slice for RFC 8200
+  §4.2 action-bit compliance without truncating at 4 options.
+
+---
+
 ## Scope & Methodology
 
 This review covers Motor OS's core subsystems under `src/sys/`:
