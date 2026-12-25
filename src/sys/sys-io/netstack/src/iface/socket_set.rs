@@ -77,6 +77,18 @@ impl DemuxIndex {
             None => {}
         }
         item.meta.demux_key = new;
+        // Clear per-peer neighbor/egress hold-down whenever a socket's demux
+        // identity changes (including SynReceived -> Listen and socket reuse),
+        // except on tcp_abort() where a Closed socket still owes one RST to
+        // its previous peer.
+        #[cfg(feature = "socket-tcp")]
+        let pending_abort_rst = new.is_none()
+            && matches!(&item.socket, Socket::Tcp(s) if s.remote_endpoint().is_some());
+        #[cfg(not(feature = "socket-tcp"))]
+        let pending_abort_rst = false;
+        if !pending_abort_rst {
+            item.meta.reset_egress();
+        }
     }
 
     /// Drop the entries `meta` holds, on removal from the set.
@@ -602,11 +614,6 @@ impl SocketSet<'_> {
     /// Panics if `handle` does not refer to a live UDP socket.
     pub fn udp_close(&mut self, handle: SocketHandle) {
         self.get_mut::<crate::socket::udp::Socket>(handle).close();
-        self.sockets
-            .get_mut(&handle.0)
-            .expect("handle does not refer to a live UDP socket")
-            .meta
-            .reset_egress();
         self.sync_demux(handle);
     }
 }

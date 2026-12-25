@@ -39,40 +39,23 @@ serving public TCP traffic (such as `httpd-axum`), excluding `vsock` and `WireGu
 
 ### Immediate Attention (Remote VM Halt, Service Freeze, or NIC Death)
 
-#### RN-1. [CRITICAL] Uncleared `SYN-RECEIVED` State on `RST` -> `LISTEN` Panics `sys-io` & Poisons Listener Options
-- **Locations**: `src/sys/sys-io/netstack/src/socket/tcp.rs:2589, 2631-2637, 2866-2899, 3284-3288`;
-  `src/sys/sys-io/netstack/src/socket/tcp/scoreboard.rs:182, 195, 207, 290-337`;
-  `src/sys/sys-io/netstack/src/wire/tcp.rs:81-89`;
-  `src/sys/sys-io/src/runtime/net/socket/tcp.rs:895-918`; tracked briefly in
-  `docs/plans/networking-remaining-steps.md:8-10, 17-18`.
-- **Mechanism**: When an exact-sequence `RST` hits a passive `SynReceived` socket,
-  `netstack/src/socket/tcp.rs:2631-2637` sets `self.tuple = None; self.set_state(State::Listen);`
-  without clearing `tx_scoreboard`, `tsval_generator`, `remote_win_shift`, `remote_mss`,
-  `congestion_controller`, `last_remote_tsval`, `timer`, or `rtte`. Because `Interface::poll()`
-  drains an entire VirtIO RX batch synchronously before `sys-io`'s `tcp_listen_task` runs:
-  1. **Remote VM halt in ~130 packets (debug & release, zero memory pressure)**: Sending `SYN_1`
-     followed by `[RST_k, SYN_{k+1}]` pairs in single RX batches re-claims the same pooled socket
-     across random RFC 6528 ISNs while accumulating `[ISN_k, ISN_k + 1)` entries in
-     `tx_scoreboard`. Once `SCOREBOARD_RUNS` (`64`) fills across `> 2^31` sequence space,
-     `degrade_merge()` (`scoreboard.rs:307-335`) creates an inverted `TxRun`, causing
-     `r.end - r.start` to panic in `wire::TcpSeqNumber::sub` (`wire/tcp.rs:86`), aborting `sys-io`
-     and halting the VM.
-  2. **2-packet listener & PAWS poisoning**: A single same-batch `[SYN(no_ts, no_wscale, mss=48),
-     RST]` permanently strips RFC 7323 Timestamps/PAWS and Window Scaling on that pooled socket; or
-     poisons `last_remote_tsval`, which — because `window_start` at `tcp.rs:2589` is `0` prior to
-     `remote_seq_no` init so `TS.Recent` at `:3285` only updates for 50% of peer ISNs — causes PAWS
-     to drop 3WHS `ACK`s for ~25% of subsequent visitors.
-- **Fix**: Reset all per-peer handshake and transmission state (`tx_scoreboard.clear()`, `rack`,
-  `rtte`, `timer`, `ack_delay_timer`, `remote_mss`, `congestion_controller`, `remote_win_scale`,
-  `remote_has_sack`, `remote_win_len`, `remote_last_win`, `remote_last_ack`, `remote_last_ts`,
-  `last_remote_tsval = 0`, and `remote_win_shift` from `win_shift_override.unwrap_or_else(||
-  win_shift_for_capacity(rx_buffer.capacity()))`) when `SynReceived` returns to `Listen`. Note
-  implementation detail: `tcp.rs:2896` currently overwrites `self.tsval_generator = None` in place
-  on a timestamp-less `SYN` (losing the configured generator fn pointer), so keep a separate
-  per-connection `timestamps_enabled: bool` (or `listen_tsval_generator`) so `SynReceived ->
-  Listen` restores timestamps cleanly. Explicitly seed `last_remote_tsval` from `repr.timestamp` on
-  passive `SYN` and active `SYN|ACK`, and add deterministic unit tests for 128 wrapped `[RST, SYN]`
-  cycles and option/PAWS preservation across all `2^32` ISN/TSval quadrants.
+#### RN-1. [FIXED] [CRITICAL] Uncleared `SYN-RECEIVED` State on `RST` -> `LISTEN` Panics `sys-io` & Poisons Listener Options
+
+Extracted `Socket::clear_connection_state` (with exhaustive `Self` destructuring) and called it on
+both `SynReceived -> Listen` resets and `Socket::reset`, clearing `tx_scoreboard`, `rtte`, `timer`,
+`rack`, `congestion_controller`, `ack_delay_timer`, `last_remote_tsval`, and all peer-negotiated
+options while preserving listener-configured properties (`listen_endpoint`, `win_shift_override`,
+latched ring-growth targets, `tsval_generator`, `challenge_ack_timer`, and socket timers/options).
+Cleared `Meta::neighbor_state` in `DemuxIndex::resync` on demux-identity transitions (except pending
+`tcp_abort` RSTs) so an unresolved peer cannot leave a pooled listener silenced across `SynReceived
+-> Listen`. Split per-connection `timestamps_enabled` from the configured `tsval_generator`,
+changed `last_remote_tsval` (`TS.Recent`) from a `0`-sentinel `u32` to `Option<u32>` so `TSval == 0`
+retains full PAWS and RFC 7323 §4.3 `TSecr` protection, and explicitly seeded `TS.Recent` from
+`repr.timestamp` on passive `SYN` and active `SYN`/`SYN|ACK`. Unit tests in `moto-netstack` cover
+128 wrapped `[RST, SYN]` cycles spanning `> 2^31` sequence space, option/timestamp/growth
+preservation after stripped `[SYN, RST]` cycles, `TS.Recent`/PAWS handshake behavior across all
+`2^32` ISN and `TSval` quadrants (including `0x0000_0000`), and Ethernet neighbor-silence clearing
+on `SynReceived -> Listen`.
 
 #### RN-2. [CRITICAL] Synchronous `shutdown(Write)` Hang Against Zero-Window Peers Freezes `httpd-axum` (**IO-25**)
 - **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:1525-1595, 2524-2576`;

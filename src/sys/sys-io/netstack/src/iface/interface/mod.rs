@@ -1585,7 +1585,6 @@ impl Interface {
                     && socket.state() == crate::socket::tcp::State::SynSent
                 {
                     socket.fail_connect();
-                    item.meta.reset_egress();
                     demux.resync(item);
                     refresh_poll_at(&mut self.inner, poll_index, item);
                     result = PollResult::SocketStateChanged;

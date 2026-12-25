@@ -8,19 +8,32 @@ locations under **RN-1**–**RN-10** in [active backlog](active-backlog.md#remot
 - Use a monotonic clock for netstack timers. `time::Instant::now` reads
   `SystemTime`, so a clock correction can advance or suspend timeouts.
 - Keep TCP timestamps monotonic across SYN-cookie restoration and obtain an
-  initial RTT sample for the restored connection. Seed TS.Recent from the
-  incoming SYN on ordinary passive and active handshakes.
+  initial RTT sample for the restored connection.
 - Use saturating header subtraction wherever a path MTU determines the TCP
   payload. Define a usable IPv4 floor that accounts for TCP options.
 - Process in-window payload independently of an old ACK field. Apply
   SND.WL1/SND.WL2 when updating the send window. Give mandatory ACKs and
   RFC 5961 challenge ACKs separate budgets.
-- Clear per-peer options when a reset returns a SYN-RECEIVED socket to
-  LISTEN. Distinguish acknowledgement of the SYN from acknowledgement of
+- Distinguish acknowledgement of the SYN from acknowledgement of
   a FIN if a socket is closed during the handshake.
 - Apply Karn's rule to RTT samples when RACK or a tail-loss probe
   retransmits the sampled segment. Include the delayed-ACK allowance in
   the probe timeout for a single-segment flight.
+- **Low priority** — Use `Last.ACK.sent` when updating `TS.Recent` in
+  `Socket::process` ([RFC 7323 §4.3](https://www.rfc-editor.org/rfc/rfc7323.html#section-4.3)).
+  `RCV.NXT` advances before a delayed ACK goes out, so the ACK can echo
+  the second segment's timestamp instead of the first. A peer relying on
+  `TSecr` may underestimate RTT and retransmit early, reducing throughput.
+  Motor times its own sends. No direct effect on connection setup or
+  initial slow start is expected.
+- **Very low priority** — Have `Socket::ack_reply` include negotiated
+  timestamps on challenge ACKs even when the triggering RST lacks one.
+  A strict peer may discard the ACK, delaying recovery, but must not
+  abort the connection for a missing timestamp alone
+  ([RFC 7323 §3.2](https://www.rfc-editor.org/rfc/rfc7323.html#section-3.2)).
+  A peer that already reset the connection normally has no timestamp
+  state left and replies with a second RST
+  ([RFC 5961 §3.2](https://www.rfc-editor.org/rfc/rfc5961.html#section-3.2)).
 
 ## IP and the device driver
 

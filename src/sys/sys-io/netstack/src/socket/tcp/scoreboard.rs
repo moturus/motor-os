@@ -324,6 +324,7 @@ impl Scoreboard {
         let b = self.runs[best + 1];
         let a = &mut self.runs[best];
         a.end = b.end;
+        debug_assert!(a.start < a.end);
         a.xmit_ts = if b.xmit_ts > a.xmit_ts {
             b.xmit_ts
         } else {

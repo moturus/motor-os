@@ -762,11 +762,15 @@ pub struct Socket<'a> {
     /// The congestion control algorithm.
     congestion_controller: congestion::Cubic,
 
-    /// tsval generator - if some, tcp timestamp is enabled
+    /// Configured timestamp generator (socket-level; preserved across resets).
     tsval_generator: Option<TcpTimestampGenerator>,
 
-    /// 0 if not seen or timestamp not enabled
-    last_remote_tsval: u32,
+    /// Whether TCP timestamps are active for the current connection.
+    timestamps_enabled: bool,
+
+    /// Most recent peer timestamp accepted (`TS.Recent`, RFC 7323), or `None`
+    /// before one has been observed on this connection.
+    last_remote_tsval: Option<u32>,
 
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
@@ -880,7 +884,8 @@ impl<'a> Socket<'a> {
             challenge_ack_timer: Instant::from_secs(0),
             nagle: true,
             tsval_generator: None,
-            last_remote_tsval: 0,
+            timestamps_enabled: false,
+            last_remote_tsval: None,
             congestion_controller: congestion::Cubic::new(),
 
             #[cfg(feature = "async")]
@@ -923,11 +928,29 @@ impl<'a> Socket<'a> {
     /// Enable or disable TCP Timestamp.
     pub fn set_tsval_generator(&mut self, generator: Option<TcpTimestampGenerator>) {
         self.tsval_generator = generator;
+        self.timestamps_enabled = generator.is_some();
     }
 
     /// Return whether TCP Timestamp is enabled.
     pub fn timestamp_enabled(&self) -> bool {
-        self.tsval_generator.is_some()
+        self.active_tsval_generator().is_some()
+    }
+
+    #[inline]
+    fn active_tsval_generator(&self) -> Option<TcpTimestampGenerator> {
+        if self.timestamps_enabled {
+            self.tsval_generator
+        } else {
+            None
+        }
+    }
+
+    fn negotiate_timestamp(&mut self, peer_tsval: Option<u32>) {
+        match peer_tsval {
+            Some(tsval) if self.timestamp_enabled() => self.last_remote_tsval = Some(tsval),
+            None => self.timestamps_enabled = false,
+            _ => {}
+        }
     }
 
     /// Register a waker for receive operations.
@@ -1176,12 +1199,7 @@ impl<'a> Socket<'a> {
             IpAddress::Ipv6(_) => crate::wire::IPV6_HEADER_LEN,
         };
         // A timestamp option occupies ten bytes plus two bytes of padding.
-        let tcp_header_len = TCP_HEADER_LEN
-            + if self.tsval_generator.is_some() {
-                12
-            } else {
-                0
-            };
+        let tcp_header_len = TCP_HEADER_LEN + if self.timestamp_enabled() { 12 } else { 0 };
         self.remote_mss
             .min(path_mtu - ip_header_len - tcp_header_len)
     }
@@ -1214,53 +1232,130 @@ impl<'a> Socket<'a> {
         self.connect_timed_out
     }
 
+    /// Clear all per-connection and per-peer state while preserving
+    /// socket-level and listener-configured properties. Exhaustively
+    /// destructures `Self` so any new field must be classified explicitly.
+    fn clear_connection_state(&mut self) {
+        let rx_capacity = self.rx_buffer.capacity();
+        let Self {
+            state: _,
+            timeout: _,
+            keep_alive: _,
+            hop_limit: _,
+            listen_endpoint: _,
+            win_shift_override,
+            pending_rx_capacity: _,
+            pending_tx_capacity: _,
+            ack_delay: _,
+            challenge_ack_timer: _,
+            nagle: _,
+            tsval_generator,
+            #[cfg(feature = "async")]
+                rx_waker: _,
+            #[cfg(feature = "async")]
+                tx_waker: _,
+            #[cfg(feature = "socket-tcp-pause-synack")]
+                synack_paused: _,
+            timer,
+            rtte,
+            assembler,
+            rx_buffer,
+            rx_fin_received,
+            rst_received,
+            connect_timed_out,
+            syn_retransmits,
+            rx_shutdown,
+            tx_buffer,
+            tuple,
+            local_seq_no,
+            remote_seq_no,
+            remote_last_seq,
+            local_seq_max,
+            remote_last_ack,
+            remote_last_win,
+            remote_win_shift,
+            remote_win_len,
+            remote_win_scale,
+            remote_has_sack,
+            remote_mss,
+            remote_last_ts,
+            local_rx_last_seq,
+            local_rx_last_ack,
+            local_rx_dup_acks,
+            recovery_point,
+            retransmit_resume,
+            retransmit_cap,
+            last_rto_una,
+            tx_scoreboard,
+            rx_dsack_count,
+            rack,
+            rack_reo_timeout,
+            recent_sacks,
+            pending_dsack,
+            ack_yields_to_data,
+            tlp_pto,
+            tlp_high_seq,
+            ack_delay_timer,
+            congestion_controller,
+            timestamps_enabled,
+            last_remote_tsval,
+        } = self;
+
+        *timer = Timer::new();
+        *rtte = RttEstimator::default();
+        *assembler = Assembler::new();
+        assembler.set_bound(Self::assembler_bound(rx_capacity));
+        tx_buffer.clear();
+        rx_buffer.clear();
+        *rx_fin_received = false;
+        *rst_received = false;
+        *connect_timed_out = false;
+        *syn_retransmits = 0;
+        *rx_shutdown = false;
+        *tuple = None;
+        *local_seq_no = TcpSeqNumber::default();
+        *remote_seq_no = TcpSeqNumber::default();
+        *remote_last_seq = TcpSeqNumber::default();
+        *local_seq_max = TcpSeqNumber::default();
+        *remote_last_ack = None;
+        *remote_last_win = 0;
+        *remote_win_shift =
+            win_shift_override.unwrap_or_else(|| win_shift_for_capacity(rx_capacity));
+        *remote_win_len = 0;
+        *remote_win_scale = None;
+        *remote_has_sack = false;
+        *remote_mss = DEFAULT_MSS;
+        *remote_last_ts = None;
+        *local_rx_last_seq = None;
+        *local_rx_last_ack = None;
+        *local_rx_dup_acks = 0;
+        *recovery_point = None;
+        *retransmit_resume = None;
+        *retransmit_cap = None;
+        *last_rto_una = None;
+        tx_scoreboard.clear();
+        *rx_dsack_count = 0;
+        *rack = RackState::new();
+        *rack_reo_timeout = None;
+        *recent_sacks = [None; 3];
+        *pending_dsack = None;
+        *ack_yields_to_data = false;
+        *tlp_pto = None;
+        *tlp_high_seq = None;
+        *ack_delay_timer = AckDelayTimer::Idle;
+        *congestion_controller = congestion::Cubic::new();
+        *timestamps_enabled = tsval_generator.is_some();
+        *last_remote_tsval = None;
+    }
+
     fn reset(&mut self) {
+        self.clear_connection_state();
         self.state = State::Closed;
-        self.timer = Timer::new();
-        self.rtte = RttEstimator::default();
-        self.assembler = Assembler::new();
-        self.assembler
-            .set_bound(Self::assembler_bound(self.rx_buffer.capacity()));
-        self.tx_buffer.clear();
-        self.rx_buffer.clear();
-        self.rx_fin_received = false;
-        self.rst_received = false;
-        self.connect_timed_out = false;
-        self.syn_retransmits = 0;
-        self.rx_shutdown = false;
         self.listen_endpoint = IpListenEndpoint::default();
-        self.tuple = None;
-        self.local_seq_no = TcpSeqNumber::default();
-        self.remote_seq_no = TcpSeqNumber::default();
-        self.remote_last_seq = TcpSeqNumber::default();
-        self.local_seq_max = TcpSeqNumber::default();
-        self.remote_last_ack = None;
-        self.remote_last_win = 0;
-        self.remote_win_len = 0;
-        self.remote_win_scale = None;
-        self.remote_win_shift = self
-            .win_shift_override
-            .unwrap_or_else(|| win_shift_for_capacity(self.rx_buffer.capacity()));
         // A latched growth must not survive into a reused socket's next
         // connection: its owner re-decides the sizes.
         self.pending_rx_capacity = None;
         self.pending_tx_capacity = None;
-        self.recovery_point = None;
-        self.retransmit_resume = None;
-        self.retransmit_cap = None;
-        self.last_rto_una = None;
-        self.tx_scoreboard.clear();
-        self.rx_dsack_count = 0;
-        self.rack = RackState::new();
-        self.rack_reo_timeout = None;
-        self.recent_sacks = [None; 3];
-        self.pending_dsack = None;
-        self.ack_yields_to_data = false;
-        self.tlp_pto = None;
-        self.tlp_high_seq = None;
-        self.remote_mss = DEFAULT_MSS;
-        self.remote_last_ts = None;
-        self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
 
         #[cfg(feature = "async")]
@@ -1363,10 +1458,7 @@ impl<'a> Socket<'a> {
         self.congestion_controller
             .set_remote_window(self.remote_win_len);
 
-        match restore.peer_tsval {
-            Some(tsval) => self.last_remote_tsval = tsval,
-            None => self.tsval_generator = None,
-        }
+        self.negotiate_timestamp(restore.peer_tsval);
         self.remote_last_ts = Some(cx.now());
 
         self.set_state(State::Established);
@@ -2245,15 +2337,10 @@ impl<'a> Socket<'a> {
         // out-of-window arrivals whose stamps TS.Recent refuses, and echoing
         // their newer TSval back understated the peer's RTT samples right
         // when it was retransmitting. Before any in-window segment has set
-        // TS.Recent (the 0 sentinel, as in the PAWS check), the incoming
-        // TSval is the only stamp there is.
+        // TS.Recent, the incoming TSval is the only stamp there is.
         reply_repr.timestamp = repr.timestamp.and_then(|tcp_ts| {
-            let tsecr = if self.last_remote_tsval != 0 {
-                self.last_remote_tsval
-            } else {
-                tcp_ts.tsval
-            };
-            TcpTimestampRepr::generate_reply_with_tsval(self.tsval_generator, tsecr)
+            let tsecr = self.last_remote_tsval.unwrap_or(tcp_ts.tsval);
+            TcpTimestampRepr::generate_reply_with_tsval(self.active_tsval_generator(), tsecr)
         });
 
         // From RFC 793:
@@ -2635,7 +2722,7 @@ impl<'a> Socket<'a> {
                 // This SYN-RECEIVED socket came from LISTEN, so a reset returns
                 // it to the listening pool. Simultaneous open has no endpoint.
                 tcp_trace!("received RST");
-                self.tuple = None;
+                self.clear_connection_state();
                 self.set_state(State::Listen);
             } else if self.state != State::Listen {
                 tcp_trace!("received RST");
@@ -2661,21 +2748,20 @@ impl<'a> Socket<'a> {
         // The exclusions are the RFC's. LISTEN and SYN-SENT have no TS.Recent
         // to compare against; a reset is never subject to the check, since
         // refusing one would keep a connection the peer has already torn down;
-        // and a TS.Recent of zero means "not seen yet" (see
-        // `last_remote_tsval`), not "the beginning of time".
+        // and `None` means no peer timestamp has been observed yet.
         if self.timestamp_enabled()
-            && self.last_remote_tsval != 0
+            && let Some(ts_recent) = self.last_remote_tsval
             && repr.control != TcpControl::Rst
             && !matches!(self.state, State::Listen | State::SynSent)
             && let Some(timestamp) = repr.timestamp
             // Modular, not numeric: the timestamp clock wraps every 49 days,
             // and "before" has to keep meaning "before" across that.
-            && (timestamp.tsval.wrapping_sub(self.last_remote_tsval) as i32) < 0
+            && (timestamp.tsval.wrapping_sub(ts_recent) as i32) < 0
         {
             net_debug!(
                 "PAWS: timestamp {} predates {}, dropping as an old duplicate",
                 timestamp.tsval,
-                self.last_remote_tsval
+                ts_recent
             );
             return self.challenge_ack_reply(cx, ip_repr, repr);
         }
@@ -2923,10 +3009,9 @@ impl<'a> Socket<'a> {
                 if self.remote_win_scale.is_none() {
                     self.remote_win_shift = 0;
                 }
-                // Remote doesn't support timestamping, don't do it.
-                if repr.timestamp.is_none() {
-                    self.tsval_generator = None;
-                }
+                // Seed TS.Recent from the incoming SYN, or disable timestamps
+                // for this connection if the peer did not offer them.
+                self.negotiate_timestamp(repr.timestamp.map(|ts| ts.tsval));
                 self.set_state(State::SynReceived);
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
@@ -2972,10 +3057,9 @@ impl<'a> Socket<'a> {
                 if self.remote_win_scale.is_none() {
                     self.remote_win_shift = 0;
                 }
-                // Remote doesn't support timestamping, don't do it.
-                if repr.timestamp.is_none() {
-                    self.tsval_generator = None;
-                }
+                // Seed TS.Recent from the incoming SYN/SYN|ACK, or disable
+                // timestamps for this connection if the peer did not offer them.
+                self.negotiate_timestamp(repr.timestamp.map(|ts| ts.tsval));
 
                 if repr.ack_number.is_some() {
                     self.set_state(State::Established);
@@ -3281,10 +3365,12 @@ impl<'a> Socket<'a> {
         // SEG.SEQ + SEG.LEN`, which excludes segments carrying no data at all;
         // this is Linux's reading of it (`tcp_replace_ts_recent`), and keeps a
         // stream of pure ACKs from freezing TS.Recent while the clock runs on.
-        if let Some(timestamp) = repr.timestamp
+        if self.timestamp_enabled()
+            && repr.control != TcpControl::Syn
+            && let Some(timestamp) = repr.timestamp
             && segment_start <= window_start
         {
-            self.last_remote_tsval = timestamp.tsval;
+            self.last_remote_tsval = Some(timestamp.tsval);
         }
 
         // update timers.
@@ -3861,8 +3947,8 @@ impl<'a> Socket<'a> {
             sack_permitted: false,
             sack_ranges: [None, None, None],
             timestamp: TcpTimestampRepr::generate_reply_with_tsval(
-                self.tsval_generator,
-                self.last_remote_tsval,
+                self.active_tsval_generator(),
+                self.last_remote_tsval.unwrap_or(0),
             ),
             payload: &[],
         };
@@ -3956,8 +4042,8 @@ impl<'a> Socket<'a> {
             sack_permitted: false,
             sack_ranges: [None, None, None],
             timestamp: TcpTimestampRepr::generate_reply_with_tsval(
-                self.tsval_generator,
-                self.last_remote_tsval,
+                self.active_tsval_generator(),
+                self.last_remote_tsval.unwrap_or(0),
             ),
             payload: &[],
         };
@@ -5723,6 +5809,242 @@ mod test {
         assert_eq!(s.state, State::Listen);
         assert_eq!(s.listen_endpoint, LISTEN_END);
         assert_eq!(s.tuple, None);
+    }
+
+    #[test]
+    fn test_syn_received_rst_cycles_clear_scoreboard_across_wrapped_isn() {
+        let mut s = socket_listen();
+        s.set_tsval_generator(Some(|| 100));
+        let syn = |seq, ts| TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: seq,
+            ack_number: None,
+            timestamp: Some(TcpTimestampRepr::new(ts, 0)),
+            ..SEND_TEMPL
+        };
+        let syn_ack = |seq, ack, tsecr| TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: seq,
+            ack_number: Some(ack),
+            max_seg_size: Some(BASE_MSS),
+            timestamp: Some(TcpTimestampRepr::new(100, tsecr)),
+            ..RECV_TEMPL
+        };
+
+        // 128 cycles advancing ISN by 0x0300_0001 span > 1.5 full 32-bit wraps
+        // (> 2^31) and 2x SCOREBOARD_RUNS.
+        let mut time = 0i64;
+        for i in 0..128u32 {
+            let peer_isn = TcpSeqNumber((i.wrapping_mul(0x0100_0011)) as i32);
+            let local_isn = TcpSeqNumber((i.wrapping_mul(0x0300_0001)) as i32);
+            send!(s, time time, syn(peer_isn, 1000 + i));
+            assert_eq!(s.state(), State::SynReceived);
+            (s.local_seq_no, s.remote_last_seq, s.local_seq_max) =
+                (local_isn, local_isn, local_isn);
+
+            recv!(s, time time, [syn_ack(local_isn, peer_isn + 1, 1000 + i)]);
+            assert_eq!(s.tx_scoreboard.runs().len(), 1);
+            if i == 0 {
+                // Force a SYN|ACK retransmission to verify rtte backoff clears.
+                time += 1000;
+                recv!(s, time time, [syn_ack(local_isn, peer_isn + 1, 1000 + i)]);
+                assert!(
+                    s.rtte.retransmission_timeout() > Duration::from_micros(RTTE_INITIAL_RTO as _)
+                );
+            }
+
+            let rst = TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: peer_isn + 1,
+                ack_number: Some(local_isn),
+                ..SEND_TEMPL
+            };
+            send!(s, time time, rst);
+            assert_eq!(s.state(), State::Listen);
+            assert!(s.tuple.is_none() && s.tx_scoreboard.is_empty());
+            assert_eq!(
+                (s.timer, s.remote_last_ack, s.remote_last_ts),
+                (Timer::new(), None, None)
+            );
+            assert_eq!(
+                s.rtte.retransmission_timeout(),
+                Duration::from_micros(RTTE_INITIAL_RTO as _)
+            );
+            time += 10;
+        }
+
+        // Complete a normal 3WHS and bidirectional data transfer afterward.
+        let modern_syn = TcpRepr {
+            max_seg_size: Some(1460),
+            window_scale: Some(2),
+            sack_permitted: true,
+            ..syn(REMOTE_SEQ, 5000)
+        };
+        send!(s, time time, modern_syn);
+        let expected_sa = TcpRepr {
+            window_scale: Some(0),
+            sack_permitted: true,
+            ..syn_ack(LOCAL_SEQ, REMOTE_SEQ + 1, 5000)
+        };
+        recv!(s, time time, [expected_sa]);
+        send!(
+            s,
+            time time,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: b"hello",
+                timestamp: Some(TcpTimestampRepr::new(5001, 100)),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state(), State::Established);
+        let mut buf = [0u8; 5];
+        assert_eq!(s.socket.recv_slice(&mut buf), Ok(5));
+        assert_eq!(&buf, b"hello");
+
+        s.send_slice(b"world").unwrap();
+        recv!(
+            s,
+            time time,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 6),
+                payload: b"world",
+                timestamp: Some(TcpTimestampRepr::new(100, 5001)),
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    fn test_syn_received_rst_preserves_listener_options_and_growth() {
+        const STRIPPED_SYN: TcpRepr<'static> = TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: REMOTE_SEQ,
+            ack_number: None,
+            max_seg_size: Some(MIN_REMOTE_MSS),
+            ..SEND_TEMPL
+        };
+        let rst = |seq, ack| TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: seq,
+            ack_number: ack,
+            ..SEND_TEMPL
+        };
+
+        let mut s = socket_with_win_shift(64, 64, 3);
+        s.set_tsval_generator(Some(|| 0x1000));
+        s.set_timeout(Some(Duration::from_millis(15_000)));
+        s.set_keep_alive(Some(Duration::from_millis(5_000)));
+        s.socket.listen(LISTEN_END).unwrap();
+        s.socket.grow_rx_capacity(256);
+        s.socket.grow_tx_capacity(256);
+        let default_cwnd = congestion::Cubic::new().window();
+
+        // Cycle 1: same-batch stripped SYN + RST before SYN|ACK dispatch.
+        send!(s, STRIPPED_SYN);
+        assert_eq!(
+            (s.remote_win_shift, s.timestamp_enabled(), s.remote_mss),
+            (0, false, usize::from(MIN_REMOTE_MSS))
+        );
+        send!(s, rst(REMOTE_SEQ + 1, None));
+        assert_eq!(
+            (
+                s.state(),
+                s.remote_win_shift,
+                s.timestamp_enabled(),
+                s.remote_mss
+            ),
+            (State::Listen, 3, true, DEFAULT_MSS)
+        );
+        assert_eq!(s.congestion_controller.window(), default_cwnd);
+        assert_eq!(
+            (s.effective_recv_capacity(), s.effective_send_capacity()),
+            (256, 256)
+        );
+        assert_eq!(
+            (s.timeout(), s.keep_alive()),
+            (
+                Some(Duration::from_millis(15_000)),
+                Some(Duration::from_millis(5_000))
+            )
+        );
+
+        // Cycle 2: stripped SYN + SYN|ACK + challenge ACK + exact RST.
+        send!(s, time 100, STRIPPED_SYN);
+        let stripped_sa = TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: LOCAL_SEQ,
+            ack_number: Some(REMOTE_SEQ + 1),
+            max_seg_size: Some(BASE_MSS),
+            ..RECV_TEMPL
+        };
+        recv!(s, time 100, [stripped_sa]);
+        assert!(
+            send(
+                &mut s,
+                Instant::from_millis(100),
+                &rst(REMOTE_SEQ + 2, Some(LOCAL_SEQ))
+            )
+            .is_some()
+        );
+        send!(s, time 100, rst(REMOTE_SEQ + 1, Some(LOCAL_SEQ)));
+        assert_eq!(
+            (
+                s.state(),
+                s.challenge_ack_timer,
+                s.remote_win_shift,
+                s.timestamp_enabled()
+            ),
+            (State::Listen, Instant::from_millis(1100), 3, true)
+        );
+
+        // Modern peer connects: all options, latched growth, and PAWS work.
+        let modern_syn = TcpRepr {
+            max_seg_size: Some(1460),
+            window_scale: Some(4),
+            sack_permitted: true,
+            timestamp: Some(TcpTimestampRepr::new(7000, 0)),
+            ..STRIPPED_SYN
+        };
+        send!(s, time 2000, modern_syn);
+        let modern_sa = TcpRepr {
+            window_scale: Some(3),
+            sack_permitted: true,
+            timestamp: Some(TcpTimestampRepr::new(0x1000, 7000)),
+            ..stripped_sa
+        };
+        recv!(s, time 2000, [modern_sa]);
+        let seg = |payload, tsval| TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            payload,
+            timestamp: Some(TcpTimestampRepr::new(tsval, 0x1000)),
+            ..SEND_TEMPL
+        };
+        send!(s, time 2000, seg(&[], 7001));
+        assert_eq!(
+            (s.state(), s.recv_capacity(), s.send_capacity()),
+            (State::Established, 256, 256)
+        );
+        assert_eq!(
+            (
+                s.remote_mss,
+                s.remote_win_scale,
+                s.remote_win_shift,
+                s.remote_has_sack
+            ),
+            (1460, Some(4), 3, true)
+        );
+        assert_eq!(
+            (s.timestamp_enabled(), s.last_remote_tsval),
+            (true, Some(7001))
+        );
+        assert!(send(&mut s, Instant::from_millis(2000), &seg(b"stale", 6999)).is_some());
+        assert_eq!(s.recv_queue(), 0);
+        send!(s, time 2000, seg(b"ok", 7002));
+        assert_eq!(s.recv_queue(), 2);
     }
 
     // A half-open connection is as worth protecting as an established one: an
@@ -15125,7 +15447,7 @@ mod test {
                 ..SEND_TEMPL
             }
         );
-        assert_eq!(s.last_remote_tsval, tsval);
+        assert_eq!(s.last_remote_tsval, Some(tsval));
         s
     }
 
@@ -15150,7 +15472,11 @@ mod test {
             },
         )
         .expect("a disordered segment draws an immediate duplicate ACK");
-        assert_eq!(s.last_remote_tsval, 5000, "TS.Recent must not advance");
+        assert_eq!(
+            s.last_remote_tsval,
+            Some(5000),
+            "TS.Recent must not advance"
+        );
         let ts = reply
             .timestamp
             .expect("the duplicate ACK carries timestamps");
@@ -15188,7 +15514,11 @@ mod test {
             0,
             "and its payload never reaches the reader"
         );
-        assert_eq!(s.last_remote_tsval, 5000, "and it does not move TS.Recent");
+        assert_eq!(
+            s.last_remote_tsval,
+            Some(5000),
+            "and it does not move TS.Recent"
+        );
     }
 
     #[test]
@@ -15208,7 +15538,7 @@ mod test {
             }
         );
         assert_eq!(s.recv_queue(), 5);
-        assert_eq!(s.last_remote_tsval, 5001);
+        assert_eq!(s.last_remote_tsval, Some(5001));
     }
 
     /// The timestamp clock wraps every 49 days, so "before" has to survive the
@@ -15228,7 +15558,7 @@ mod test {
             }
         );
         assert_eq!(s.recv_queue(), 7, "a wrapped timestamp is newer, not older");
-        assert_eq!(s.last_remote_tsval, 2);
+        assert_eq!(s.last_remote_tsval, Some(2));
     }
 
     /// RFC 7323 section 5.2: a reset is not subject to PAWS. Refusing one would
@@ -15276,7 +15606,8 @@ mod test {
             },
         );
         assert_eq!(
-            s.last_remote_tsval, 5000,
+            s.last_remote_tsval,
+            Some(5000),
             "an out-of-order segment must not advance TS.Recent"
         );
 
@@ -15300,7 +15631,159 @@ mod test {
             16,
             "the repair is accepted and the hole closes"
         );
-        assert_eq!(s.last_remote_tsval, 5500);
+        assert_eq!(s.last_remote_tsval, Some(5500));
+    }
+
+    #[test]
+    fn test_ts_recent_seeding_and_paws_across_all_isn_and_tsval_quadrants() {
+        const QUADRANTS: [u32; 6] = [
+            0x0000_0000,
+            0x4000_0000,
+            0x7fff_ffff,
+            0x8000_0000,
+            0xc000_0000,
+            0xffff_ffff,
+        ];
+        let seg = |control, seq, ack, payload, tsval, tsecr| TcpRepr {
+            control,
+            seq_number: seq,
+            ack_number: ack,
+            payload,
+            timestamp: Some(TcpTimestampRepr::new(tsval, tsecr)),
+            ..SEND_TEMPL
+        };
+        let active_syn = TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: LOCAL_SEQ,
+            ack_number: None,
+            max_seg_size: Some(BASE_MSS),
+            window_scale: Some(0),
+            sack_permitted: true,
+            timestamp: Some(TcpTimestampRepr::new(1, 0)),
+            ..RECV_TEMPL
+        };
+
+        for &isn_raw in &QUADRANTS {
+            let isn = TcpSeqNumber(isn_raw as i32);
+            for &tsval in &QUADRANTS {
+                let (stale_ts, fresh_ts) = (tsval.wrapping_sub(1), tsval.wrapping_add(1));
+
+                // Passive open after a poisoning SYN + RST with a newer TSval.
+                let mut passive = socket_listen();
+                passive.set_tsval_generator(Some(|| 1));
+                let poison_ts = tsval.wrapping_add(0x4000_0000);
+                send!(
+                    passive,
+                    seg(TcpControl::Syn, isn + 100, None, &[], poison_ts, 0)
+                );
+                let rst = TcpRepr {
+                    control: TcpControl::Rst,
+                    seq_number: isn + 101,
+                    ack_number: None,
+                    ..SEND_TEMPL
+                };
+                send!(passive, rst);
+                assert_eq!(
+                    (passive.state(), passive.last_remote_tsval),
+                    (State::Listen, None)
+                );
+
+                send!(passive, seg(TcpControl::Syn, isn, None, &[], tsval, 0));
+                assert_eq!(passive.last_remote_tsval, Some(tsval));
+                let syn_ack = TcpRepr {
+                    control: TcpControl::Syn,
+                    seq_number: LOCAL_SEQ,
+                    ack_number: Some(isn + 1),
+                    max_seg_size: Some(BASE_MSS),
+                    timestamp: Some(TcpTimestampRepr::new(1, tsval)),
+                    ..RECV_TEMPL
+                };
+                recv!(passive, [syn_ack]);
+                let paws = send(
+                    &mut passive,
+                    Instant::from_millis(0),
+                    &seg(
+                        TcpControl::None,
+                        isn + 1,
+                        Some(LOCAL_SEQ + 1),
+                        &[],
+                        stale_ts,
+                        1,
+                    ),
+                );
+                assert_eq!(paws.unwrap().timestamp.unwrap().tsecr, tsval);
+                assert_eq!(passive.state(), State::SynReceived);
+                send!(
+                    passive,
+                    seg(
+                        TcpControl::None,
+                        isn + 1,
+                        Some(LOCAL_SEQ + 1),
+                        &[],
+                        fresh_ts,
+                        1
+                    )
+                );
+                assert_eq!(
+                    (passive.state(), passive.last_remote_tsval),
+                    (State::Established, Some(fresh_ts))
+                );
+
+                // Active open: SYN|ACK seeds TS.Recent, echoes TSecr, arms PAWS.
+                let mut active = socket();
+                active.set_tsval_generator(Some(|| 1));
+                active
+                    .socket
+                    .connect(&mut active.cx, REMOTE_END, LOCAL_END.port)
+                    .unwrap();
+                recv!(active, [active_syn]);
+                let peer_sa = TcpRepr {
+                    window_scale: Some(0),
+                    ..seg(TcpControl::Syn, isn, Some(LOCAL_SEQ + 1), &[], tsval, 1)
+                };
+                send!(active, peer_sa);
+                assert_eq!(
+                    (active.state(), active.last_remote_tsval),
+                    (State::Established, Some(tsval))
+                );
+                let client_ack = TcpRepr {
+                    seq_number: LOCAL_SEQ + 1,
+                    ack_number: Some(isn + 1),
+                    timestamp: Some(TcpTimestampRepr::new(1, tsval)),
+                    ..RECV_TEMPL
+                };
+                recv!(active, [client_ack]);
+                let paws = send(
+                    &mut active,
+                    Instant::from_millis(0),
+                    &seg(
+                        TcpControl::None,
+                        isn + 1,
+                        Some(LOCAL_SEQ + 1),
+                        b"old!",
+                        stale_ts,
+                        1,
+                    ),
+                );
+                assert_eq!(paws.unwrap().timestamp.unwrap().tsecr, tsval);
+                assert_eq!(active.recv_queue(), 0);
+                send!(
+                    active,
+                    seg(
+                        TcpControl::None,
+                        isn + 1,
+                        Some(LOCAL_SEQ + 1),
+                        b"new!",
+                        fresh_ts,
+                        1
+                    )
+                );
+                assert_eq!(
+                    (active.recv_queue(), active.last_remote_tsval),
+                    (4, Some(fresh_ts))
+                );
+            }
+        }
     }
 
     // =========================================================================================//
@@ -15442,7 +15925,7 @@ mod test {
                 },
             )
             .unwrap();
-        assert_eq!(s.last_remote_tsval, 500);
+        assert_eq!(s.last_remote_tsval, Some(500));
 
         send!(
             s,

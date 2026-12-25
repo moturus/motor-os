@@ -5918,3 +5918,115 @@ fn the_poll_index_follows_the_mutation_doors() {
     assert_eq!(device.tx_queue.len(), 1);
     assert_eq!(sockets.poll_index_min(), PollAt::Ingress);
 }
+
+/// Returning a SYN-RECEIVED listener socket to LISTEN on RST must clear any
+/// neighbor-discovery hold-down owed to the previous peer, so a subsequent
+/// SYN from a resolved peer in the same or next batch is answered immediately.
+#[test]
+#[cfg(all(feature = "medium-ethernet", feature = "socket-tcp"))]
+fn syn_received_rst_clears_neighbor_silence() {
+    use crate::socket::tcp;
+
+    let (mut iface, mut sockets, mut device) = setup(Medium::Ethernet);
+    iface.inner.discovery_silent_time = Duration::from_secs(1);
+
+    let local_ip = Ipv4Address::new(192, 168, 1, 1);
+    let local_hw = EthernetAddress([0x02, 0x02, 0x02, 0x02, 0x02, 0x02]);
+    let peer_a = Ipv4Address::new(192, 168, 1, 20);
+    let peer_a_hw = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x00, 0x20]);
+    let peer_b = Ipv4Address::new(192, 168, 1, 30);
+    let peer_b_hw = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x00, 0x30]);
+    iface.inner.neighbor_cache.fill(
+        IpAddress::Ipv4(peer_b),
+        HardwareAddress::Ethernet(peer_b_hw),
+        Instant::ZERO,
+    );
+
+    let eth_tcp = |src_hw, src_ip, src_port, control, seq| {
+        let tcp_repr = TcpRepr {
+            src_port,
+            dst_port: 80,
+            control,
+            seq_number: TcpSeqNumber(seq),
+            ack_number: None,
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: Some(1460),
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &[],
+        };
+        let ip_repr = Ipv4Repr {
+            src_addr: src_ip,
+            dst_addr: local_ip,
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp_repr.buffer_len(),
+            hop_limit: 64,
+        };
+        let eth_repr = EthernetRepr {
+            src_addr: src_hw,
+            dst_addr: local_hw,
+            ethertype: EthernetProtocol::Ipv4,
+        };
+        let mut buf =
+            vec![0u8; eth_repr.buffer_len() + ip_repr.buffer_len() + tcp_repr.buffer_len()];
+        let mut eth = EthernetFrame::new_unchecked(&mut buf);
+        eth_repr.emit(&mut eth);
+        let mut ip = Ipv4Packet::new_unchecked(eth.payload_mut());
+        ip_repr.emit(&mut ip, &ChecksumCapabilities::default());
+        let mut tcp = TcpPacket::new_unchecked(ip.payload_mut());
+        tcp_repr.emit(
+            &mut tcp,
+            &IpAddress::Ipv4(src_ip),
+            &IpAddress::Ipv4(local_ip),
+            &ChecksumCapabilities::default(),
+        );
+        buf
+    };
+
+    let handle = sockets.add(
+        0,
+        tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 64]),
+            tcp::SocketBuffer::new(vec![0; 64]),
+        ),
+    );
+    sockets.tcp_listen(handle, 80).unwrap();
+    iface.poll(Instant::ZERO, &mut device, &mut sockets);
+    device.tx_queue.clear();
+
+    // Unresolved peer A puts the pooled socket into neighbor-waiting silence.
+    device.push_rx(eth_tcp(peer_a_hw, peer_a, 40_000, TcpControl::Syn, 500));
+    iface.poll(Instant::ZERO, &mut device, &mut sockets);
+    assert_eq!(device.tx_queue.len(), 1);
+    let arp = EthernetFrame::new_checked(device.tx_queue.pop_front().unwrap()).unwrap();
+    assert_eq!(arp.ethertype(), EthernetProtocol::Arp);
+
+    // Before discovery_silent_time expires, RST(A) + SYN(B) reclaim the socket.
+    device.push_rx(eth_tcp(peer_a_hw, peer_a, 40_000, TcpControl::Rst, 501));
+    device.push_rx(eth_tcp(peer_b_hw, peer_b, 40_001, TcpControl::Syn, 900));
+    iface.poll(Instant::from_millis(10), &mut device, &mut sockets);
+
+    assert_eq!(
+        device.tx_queue.len(),
+        1,
+        "SYN|ACK to B must not be silenced"
+    );
+    let raw = device.tx_queue.pop_front().unwrap();
+    let frame = EthernetFrame::new_checked(&raw[..]).unwrap();
+    assert_eq!(frame.ethertype(), EthernetProtocol::Ipv4);
+    assert_eq!(frame.dst_addr(), peer_b_hw);
+    let ip = Ipv4Packet::new_checked(frame.payload()).unwrap();
+    assert_eq!(ip.dst_addr(), peer_b);
+    let tcp = TcpRepr::parse(
+        &TcpPacket::new_checked(ip.payload()).unwrap(),
+        &IpAddress::Ipv4(local_ip),
+        &IpAddress::Ipv4(peer_b),
+        &ChecksumCapabilities::ignored(),
+    )
+    .unwrap();
+    assert_eq!(tcp.control, TcpControl::Syn);
+    assert_eq!(tcp.dst_port, 40_001);
+    assert_eq!(tcp.ack_number, Some(TcpSeqNumber(901)));
+}

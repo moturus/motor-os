@@ -554,10 +554,11 @@ impl MotoSocket {
             ),
         };
         // RFC 7323 timestamps. Offering them is what turns them on at all --
-        // the netstack drops its own generator when a peer's SYN comes back
-        // without the option, so this decides only what we ask for. It costs 12
-        // bytes on every segment and buys PAWS, which is the only defence
-        // against a wrapped sequence number on a link fast enough to wrap one.
+        // the netstack disables timestamps for that connection when a peer's
+        // SYN comes back without the option, so this decides only what we ask
+        // for. It costs 12 bytes on every segment and buys PAWS, which is the
+        // only defence against a wrapped sequence number on a link fast enough
+        // to wrap one.
         //
         // It does *not* buy the RTT half of RFC 7323: nothing reads the peer's
         // `TSecr`, and on this path nothing should. The netstack times its own
