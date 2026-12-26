@@ -356,7 +356,7 @@ pub fn dependency_rustc_invocation_with_build_output(
         &mut arguments,
         match options.compatibility {
             CargoCompat::V1_99 => "--json=diagnostic-rendered-ansi,artifacts,future-incompat",
-            CargoCompat::V1_100 => {
+            CargoCompat::V1_100 | CargoCompat::V1_101 => {
                 "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent"
             }
         },
@@ -445,11 +445,14 @@ pub fn dependency_rustc_invocation_with_build_output(
         );
     }
     arguments.extend(planned.settings.rustflags.iter().map(OsString::from));
+    if options.compatibility == CargoCompat::V1_101 && key.kind == UnitKind::LibraryHarness {
+        push(&mut arguments, "-Adead_code_pub_in_binary");
+    }
     if let Some(remap) = &planned.source_remap {
         push(&mut arguments, "--remap-path-prefix");
         arguments.push(remap.rustc_argument());
     }
-    if options.compatibility == CargoCompat::V1_100 {
+    if options.compatibility != CargoCompat::V1_99 {
         push(&mut arguments, "--force-warn=unused_crate_dependencies");
     }
     let mut environment =
@@ -2218,7 +2221,7 @@ mod tests {
             .iter()
             .find(|key| key.package == consumer && key.kind == UnitKind::Library)
             .unwrap();
-        for compatibility in [CargoCompat::V1_99, CargoCompat::V1_100] {
+        for compatibility in [CargoCompat::V1_99, CargoCompat::V1_100, CargoCompat::V1_101] {
             let options = CommandOptions {
                 compatibility,
                 ..options
@@ -2234,12 +2237,12 @@ mod tests {
             assert_eq!(
                 args.iter()
                     .any(|arg| arg.ends_with(",unused-externs-silent")),
-                compatibility == CargoCompat::V1_100
+                compatibility != CargoCompat::V1_99
             );
             assert_eq!(
                 args.iter()
                     .any(|arg| arg == "--force-warn=unused_crate_dependencies"),
-                compatibility == CargoCompat::V1_100
+                compatibility != CargoCompat::V1_99
             );
             let mut expected = Vec::new();
             if compatibility == CargoCompat::V1_99 {

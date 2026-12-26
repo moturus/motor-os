@@ -92,11 +92,11 @@ The paired Cargo identity fixture covers a selected workspace member with a
 path dependency, its library and binary, and its library, binary, and
 integration-test harnesses and program.
 
-Lorry must infer Cargo 1.99 or 1.100 from a matching Rust release, including
-`-dev` builds. An explicit `cargo-compat-version` of `"1.99"` or `"1.100"`
-selects that family with either compiler. Reject other settings and require
+Lorry must infer Cargo 1.99, 1.100 or 1.101 from a matching Rust release, including
+`-dev` builds. An explicit `cargo-compat-version` of `"1.99"`, `"1.100"` or `"1.101"`
+selects that family. Reject other settings and require
 an explicit family when inference fails. A workspace setting overrides user
-configuration. With Rust 1.100, an unpinned workspace must use 1.100 even
+configuration. With Rust 1.100 or 1.101, an unpinned workspace must follow rustc even
 when a preserved Motor role file specifies the old 1.99 default. Report
 this choice in non-quiet builds and leave the file unchanged. Linux user
 settings have no such exception. The manifest's `rust-version` remains a
@@ -1717,10 +1717,10 @@ profile's top level after compilation.
 
 Each rustc unit writes into its deterministic unit path below the profile's
 `build` tree, directly or through a private sibling directory as described
-above. Both families pass direct artifacts through exact `--extern` paths.
+above. All families pass direct artifacts through exact `--extern` paths.
 For `-L dependency`, walk Rust dependencies, skip build scripts and stop
 at proc macros. Cargo 1.99 includes direct and indirect dependencies.
-Cargo 1.100 includes indirect dependencies, even those also reached
+Cargo 1.100 and 1.101 include indirect dependencies, even those also reached
 directly. Sort and deduplicate these directories. Cross-target units append
 the corresponding host search directory for reexported proc macros. Keep
 the full closure for runtime library paths and build-script inputs. A
@@ -1748,7 +1748,8 @@ Registry and Git dependencies receive Cargo's `--cap-lints` setting: `warn`
 in verbose builds and `allow` otherwise. A reused unit of theirs replays its
 recorded warnings only in verbose builds, as Cargo does, even when an earlier
 verbose build recorded them.
-Cargo 1.100 requests silent unused-extern reports from rustc. Both families
+Cargo 1.100 and 1.101 request silent unused-extern reports from rustc.
+Cargo 1.101 also passes `-Adead_code_pub_in_binary` for library tests. All families
 pass the diagnostic-only `--verbose` flag in verbose builds. The flag
 does not alter unit identity or executable bytes. Default output is isolated below
 `target/lorry/`, with Cargo-shaped native or explicit-target debug/release

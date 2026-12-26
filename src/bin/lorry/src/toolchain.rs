@@ -116,7 +116,7 @@ impl Toolchain {
                 "rustc release `{release}` does not identify a supported Cargo compatibility family"
             ))
             .with_help(
-                "use Rust 1.99 or 1.100, or set `cargo-compat-version` to \"1.99\" or \"1.100\" for an equivalent custom toolchain",
+                "use Rust 1.99, 1.100 or 1.101, or set `cargo-compat-version` to the matching family for a custom toolchain",
             )
         })?;
         let clippy = clippy
@@ -144,7 +144,8 @@ impl Toolchain {
             .is_some_and(|setting| setting != self.compatibility)
         {
             eprintln!(
-                "note: using Cargo 1.100 with rustc {} despite the preserved Motor role setting 1.99. Set `cargo-compat-version = \"1.99\"` in the workspace lorry.toml to keep 1.99 behavior.",
+                "note: using Cargo {} with rustc {} despite the preserved Motor role setting 1.99. Set `cargo-compat-version = \"1.99\"` in the workspace lorry.toml to keep 1.99 behavior.",
+                self.compatibility.as_str(),
                 self.release
             );
         }
@@ -870,7 +871,12 @@ mod tests {
         assert_eq!(infer_compatibility("1.100.0"), Some(CargoCompat::V1_100));
         assert_eq!(infer_compatibility("1.100"), None);
         assert_eq!(infer_compatibility("1.100.1.2"), None);
-        assert_eq!(infer_compatibility("1.101.0"), None);
+        assert_eq!(infer_compatibility("1.101.0"), Some(CargoCompat::V1_101));
+        assert_eq!(
+            infer_compatibility("1.101.0-dev"),
+            Some(CargoCompat::V1_101)
+        );
+        assert_eq!(infer_compatibility("1.102.0"), None);
         assert_eq!(infer_compatibility("1.99."), None);
         assert_eq!(infer_compatibility("1.99.x"), None);
         assert_eq!(infer_compatibility("1.98.0"), None);

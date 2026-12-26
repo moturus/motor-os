@@ -1,3 +1,4 @@
+use crate::config::CargoCompat;
 use crate::hash::StableHasher;
 use crate::manifest::{Strip as ManifestStrip, Version};
 use crate::toolchain::Toolchain;
@@ -136,28 +137,37 @@ pub struct CargoProfile<'a> {
     pub rustflags: &'a [String],
 }
 
+fn hash_package(input: &CargoUnitIdentityInput<'_>, hasher: &mut StableHasher) {
+    input.package_name.hash(hasher);
+    input.version.major.hash(hasher);
+    input.version.minor.hash(hasher);
+    input.version.patch.hash(hasher);
+    input.version.pre.hash(hasher);
+    input.version.build.hash(hasher);
+    match input.source {
+        CargoSource::Path(path) => {
+            std::mem::discriminant(&SourceKind::Path).hash(hasher);
+            path.hash(hasher);
+        }
+        CargoSource::CratesIo => {
+            std::mem::discriminant(&SourceKind::Registry).hash(hasher);
+            "https://github.com/rust-lang/crates.io-index".hash(hasher);
+        }
+        CargoSource::Git(source) => {
+            SourceKind::Git(source.to_owned()).hash(hasher);
+        }
+    }
+}
+
 pub fn cargo_unit_identity(input: &CargoUnitIdentityInput<'_>) -> Identity {
     let mut shared = StableHasher::new();
     2u8.hash(&mut shared);
 
-    input.package_name.hash(&mut shared);
-    input.version.major.hash(&mut shared);
-    input.version.minor.hash(&mut shared);
-    input.version.patch.hash(&mut shared);
-    input.version.pre.hash(&mut shared);
-    input.version.build.hash(&mut shared);
-    match input.source {
-        CargoSource::Path(path) => {
-            std::mem::discriminant(&SourceKind::Path).hash(&mut shared);
-            path.hash(&mut shared);
-        }
-        CargoSource::CratesIo => {
-            std::mem::discriminant(&SourceKind::Registry).hash(&mut shared);
-            "https://github.com/rust-lang/crates.io-index".hash(&mut shared);
-        }
-        CargoSource::Git(source) => {
-            SourceKind::Git(source.to_owned()).hash(&mut shared);
-        }
+    // Cargo 1.101 moved the package hash to the end of the shared inputs.
+    // With trim-paths disabled both hashes still use the same source path.
+    let package_last = input.rustc.compatibility == CargoCompat::V1_101;
+    if !package_last {
+        hash_package(input, &mut shared);
     }
 
     input.features.hash(&mut shared);
@@ -180,6 +190,9 @@ pub fn cargo_unit_identity(input: &CargoUnitIdentityInput<'_>) -> Identity {
     false.hash(&mut shared);
     if let Some(differs) = input.host_configuration_differs {
         differs.hash(&mut shared);
+    }
+    if package_last {
+        hash_package(input, &mut shared);
     }
 
     let mut metadata = shared.clone();
@@ -230,7 +243,7 @@ fn hash_profile(profile: &CargoProfile<'_>, hasher: &mut StableHasher) {
     (profile.incremental, profile.panic, profile.strip).hash(hasher);
     profile.rustflags.hash(hasher);
     // Lorry admits only the default trim-paths. Cargo 1.99's Option::None
-    // and 1.100's TomlTrimPaths::None hash the same zero discriminant.
+    // and later versions' TomlTrimPaths::None hash the same zero discriminant.
     Option::<&str>::None.hash(hasher);
 }
 
@@ -293,7 +306,6 @@ enum SourceKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::CargoCompat;
 
     fn version() -> Version {
         parsed_version("0.1.0")
@@ -707,12 +719,16 @@ mod tests {
     }
 
     #[test]
-    fn shared_workspace_library_matches_both_cargo_families() {
+    fn shared_workspace_library_matches_cargo_families() {
         // cross-test.sh's identity workspace, --release --workspace on Linux.
-        // Cargo 5f94df478 and 3acc79c0c produced the same pair with Motor rustc.
-        for compatibility in [CargoCompat::V1_99, CargoCompat::V1_100] {
+        // Captured with Motor rustc and Cargo 5f94df478, 3acc79c0c and 6b5fa4792.
+        for (family, metadata, suffix) in [
+            ("1.99", "d67cd1afa49f9afd", "-170e6d2328e4ae82"),
+            ("1.100", "d67cd1afa49f9afd", "-170e6d2328e4ae82"),
+            ("1.101", "d7aa71ed9a6f2da9", "-9d7e4c08ad23ed4e"),
+        ] {
             let rustc = Toolchain {
-                compatibility,
+                compatibility: CargoCompat::parse(family).unwrap(),
                 ..motor_toolchain()
             };
             let identity = cargo_unit_identity(&CargoUnitIdentityInput {
@@ -722,8 +738,8 @@ mod tests {
                 lto: CargoUnitLto::OnlyBitcode,
                 ..root_unit(&version(), "shared", "shared", &release_profile(), &rustc)
             });
-            assert_eq!(identity.metadata, "d67cd1afa49f9afd");
-            assert_eq!(identity.extra_filename, "-170e6d2328e4ae82");
+            assert_eq!(identity.metadata, metadata);
+            assert_eq!(identity.extra_filename, suffix);
         }
     }
 

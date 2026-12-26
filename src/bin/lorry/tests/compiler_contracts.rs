@@ -12,6 +12,7 @@ fn main() {
     }
     queries();
     rustflags();
+    library_test_lint();
 }
 
 fn compiler(mode: &str) {
@@ -29,7 +30,12 @@ fn compiler(mode: &str) {
         .append(true)
         .open(std::env::var_os("LORRY_COMPILER_LOG").unwrap())
         .unwrap();
-    writeln!(log, "{}", serde_json::json!({"args":args,"env":env})).unwrap();
+    // The library and its test harness can compile concurrently. Keep each
+    // record intact even on filesystems where append alone can race.
+    let record = format!("{}\n", serde_json::json!({"args":args,"env":env}));
+    log.lock().unwrap();
+    log.write_all(record.as_bytes()).unwrap();
+    drop(log);
     if mode == "query" {
         if args.iter().any(|arg| arg == "--version") {
             println!("rustc 1.99.0-dev\nrelease: 1.99.0-dev\nhost: x86_64-unknown-linux-gnu");
@@ -86,6 +92,39 @@ fn success(command: &mut Command) -> Output {
     let output = command.output().unwrap();
     assert!(output.status.success(), "{output:?}");
     output
+}
+
+fn library_test_lint() {
+    for family in ["1.100", "1.101"] {
+        let p = Project::new();
+        p.package(".", "probe", "");
+        p.write("src/lib.rs", "pub fn answer() -> u32 { 42 }\n");
+        p.write(
+            "lorry.toml",
+            format!("config-version = 1\ncargo-compat-version = \"{family}\"\n"),
+        );
+        p.lock(&[("probe", &[])]);
+        p.admit();
+        let trace = Project::new();
+        let mut command = wrapped(&p, &["check", "--offline", "--all-targets"], "flags");
+        success(command.env("LORRY_COMPILER_LOG", trace.root.join("compiler.log")));
+        let mut checked = Vec::new();
+        for record in logged(&trace) {
+            let args = record["args"].as_array().unwrap();
+            if args.iter().any(|arg| arg == "--crate-name") {
+                let harness = args.iter().any(|arg| arg == "--test");
+                assert_eq!(
+                    args.iter().any(|arg| arg == "-Adead_code_pub_in_binary"),
+                    family == "1.101" && harness,
+                    "{family}: {args:?}"
+                );
+                checked.push(harness);
+            }
+        }
+        checked.sort();
+        assert_eq!(checked, [false, true]);
+    }
+    println!("PASS: Cargo 1.101 library test lint applies only to the harness");
 }
 
 fn queries() {

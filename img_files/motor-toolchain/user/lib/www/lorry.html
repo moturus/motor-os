@@ -427,13 +427,13 @@ still build it:</p>
   <li>A clean release build is required to be byte-identical whichever tool builds it:
   Cargo on Linux, Lorry on Linux, or Lorry natively on Motor OS. Lorry's test suite
   checks this, and compares Lorry's dependency resolution against Cargo's.</li>
-  <li>Lorry infers Cargo 1.99 or 1.100 behavior from rustc. To select either
-  family's unit hashes and compiler search paths with either compiler, set
-  <code>cargo-compat-version = "1.99"</code> or <code>cargo-compat-version = "1.100"</code>
+  <li>Lorry infers Cargo 1.99, 1.100 or 1.101 behavior from rustc. To select a
+  family's unit hashes and compiler search paths, set
+  <code>cargo-compat-version</code> to <code>"1.99"</code>, <code>"1.100"</code> or <code>"1.101"</code>
   in the workspace root's <code>lorry.toml</code>. This overrides user settings.
   An unrecognized compiler release needs an explicit family.
   <code>rust-version</code> remains a minimum compiler version.</li>
-  <li>Motor preserves your role file during upgrades. With Rust 1.100, Lorry
+  <li>Motor preserves your role file during upgrades. With Rust 1.100 or 1.101, Lorry
   reports and skips the old role default of 1.99 for unpinned projects. Set
   1.99 in the workspace to keep that behavior. Linux user settings still
   apply to unpinned projects. Changing compiler or family invalidates

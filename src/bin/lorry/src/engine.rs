@@ -538,7 +538,7 @@ fn execute_inner(cli: &Cli, notes: Verbosity, reported: &mut bool) -> Result<i32
                 let executables = member
                     .bundle
                     .as_ref()
-                    .map_or_else(|| member.harnesses.as_slice(), std::slice::from_ref);
+                    .map_or(member.harnesses.as_slice(), std::slice::from_ref);
                 for harness in executables {
                     if cli.verbosity != Verbosity::Quiet {
                         eprintln!("Running {}", harness.executable.display());
