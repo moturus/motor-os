@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [target.'cfg(target_os = "motor")'.dependencies]
-moto-sdk = "0.1"
+moto-sdk = "0.3"
 wasm-smoke-suite = { path = "../wasm-smoke-suite" }
 
 [profile.release]

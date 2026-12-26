@@ -34,7 +34,7 @@ dev-tty = ["crossterm/use-dev-tty"]
 
 # Native capabilities, filesystem permissions, and unbuffered standard input.
 [target.'cfg(not(unix))'.dependencies]
-moto-sys = "0.3.2"
+moto-sys = "0.5"
 moto-rt = "0.17.6"
 
 # The Motor OS backend of crossterm, as `src/sys/Cargo.toml` patches it for the

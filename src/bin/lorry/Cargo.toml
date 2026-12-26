@@ -61,7 +61,7 @@ toml_edit = { version = "=0.22.26", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "motor")'.dependencies]
-moto-sdk = "0.2"
+moto-sdk = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "=0.2.186", default-features = false }

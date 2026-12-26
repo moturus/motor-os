@@ -138,15 +138,15 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "moto-rt"
-version = "0.17.9"
+version = "0.17.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d8ec4efe5d19efe27a3457f7fabf6a9a68f4ea51b8bc21f7ec494f27e74d1ec"
+checksum = "366bae14c126f977fccc76f8cf3ffa49e1ad3b317b1f107ddea0ee66e90cf477"
 
 [[package]]
 name = "moto-sdk"
-version = "0.1.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ae39b1639527731b4f8cb7f762f68d959ab746791a4f88999d52abf08a3a996"
+checksum = "283e5f1222868ebcd0fd83add88e7e4326fe2fe276f95b300b233e25390b79b1"
 dependencies = [
  "async-trait",
  "bytemuck",
@@ -162,9 +162,9 @@ dependencies = [
 
 [[package]]
 name = "moto-sys"
-version = "0.3.2"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c345df997a770a2935df31acc3532aae239b26915800064b0d10d954956ce22b"
+checksum = "de49198e8786fb4d56fd65fb4d961690b1081f5cd86b616f020678029930bb5e"
 dependencies = [
  "moto-rt",
 ]
