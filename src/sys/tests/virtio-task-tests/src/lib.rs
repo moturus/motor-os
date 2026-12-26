@@ -20,7 +20,7 @@ pub(crate) use real_virtio_async::vsock as vsock_wire;
 
 use std::cell::Cell;
 use std::io::ErrorKind;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::{
     Arc,
@@ -86,7 +86,7 @@ fn scenario(operation: u8, pages: usize, seg_max: usize, capacity: usize, errors
     let device = Rc::new(BlockDevice::new(capacity, seg_max));
     let stats = Rc::new(stats::FsStats::default());
     let (sender, receiver) = moto_sdk::async_runtime::channel(2);
-    let mut task = Box::pin(block_io::run(device.clone(), receiver, stats.clone()));
+    let mut task = pin!(block_io::run(device.clone(), receiver, stats.clone()));
     let drops = Rc::new(Cell::new(0));
     let addresses: Vec<_> = (0..pages).map(|n| 4096 * (n as u64 + 1)).collect();
     let mut send = Box::pin(block_io::send(&sender, Buffer(drops.clone()), |reply| {
@@ -174,10 +174,10 @@ fn admission_and_drop() {
     let mut cx = Context::from_waker(Waker::noop());
     // A closed inbox returns the buffer without arming a reply guard.
     drop(receiver);
-    let mut send = Box::pin(block_io::send(&sender, Buffer(drops.clone()), |reply| {
+    let send = pin!(block_io::send(&sender, Buffer(drops.clone()), |reply| {
         message(1, vec![4096], reply)
     }));
-    let Poll::Ready(Err((buffer, error))) = send.as_mut().poll(&mut cx) else {
+    let Poll::Ready(Err((buffer, error))) = send.poll(&mut cx) else {
         panic!("closed inbox admitted data")
     };
     assert_eq!(error.kind(), ErrorKind::NotConnected);
@@ -190,7 +190,7 @@ fn concurrent_requests() {
     let configs = [(0, 1_usize), (1, 17), (0, 3), (1, 0), (1, 8), (2, 0)];
     let device = Rc::new(BlockDevice::new(3, 2));
     let (sender, receiver) = moto_sdk::async_runtime::channel(2);
-    let mut task = Box::pin(block_io::run(
+    let mut task = pin!(block_io::run(
         device.clone(),
         receiver,
         Rc::new(stats::FsStats::default()),
@@ -346,10 +346,10 @@ fn runtime_wakeups() {
 
 pub fn test_premature_reply_drop() {
     let (sender, _receiver) = moto_sdk::async_runtime::channel(1);
-    let mut send = Box::pin(block_io::send(&sender, (), |reply| {
+    let send = pin!(block_io::send(&sender, (), |reply| {
         message(1, vec![4096], reply)
     }));
-    let Poll::Ready(Ok(reply)) = send.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+    let Poll::Ready(Ok(reply)) = send.poll(&mut Context::from_waker(Waker::noop())) else {
         panic!("admission failed")
     };
     drop(reply);

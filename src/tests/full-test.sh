@@ -1547,6 +1547,25 @@ cmp "$seed/src/untracked" "$PROGRAM_SOURCES/javy/src/untracked"
 [ "$(git -C "$seed" rev-parse HEAD)" = "$(git -C "$PROGRAM_SOURCES/javy" rev-parse HEAD)" ]
 [ ! -e "$PROGRAM_SOURCES/javy/target" ]
 
+# The compiler snapshots retain their base revision without embedding the
+# local checkout path in Clang's version string.
+mkdir "$seed/llvm"
+printf '1.101.0\n' > "$seed/src/version"
+touch "$seed/llvm/CMakeLists.txt"
+parse_options --rust "$seed" --llvm "$seed" --dev
+[ "$RUST_CHECKOUT" = "$seed" ] && [ "$LLVM_CHECKOUT" = "$seed" ] || fail 'lost compiler checkout'
+before="$(checkout_files)"
+toolchain_snapshot_compiler "$LLVM_CHECKOUT" "$WORK/llvm-copy" "$MOTOR_LLVM_REPOSITORY"
+cmp "$seed/src/bin/lorry/Cargo.toml" "$WORK/llvm-copy/src/bin/lorry/Cargo.toml"
+cmp "$seed/src/untracked" "$WORK/llvm-copy/src/untracked"
+[ ! -e "$WORK/llvm-copy/target" ]
+[ "$(git -C "$WORK/llvm-copy" rev-parse HEAD)" = "$(git -C "$seed" rev-parse HEAD)" ]
+[ "$(git -C "$WORK/llvm-copy" remote get-url origin)" = "$MOTOR_LLVM_REPOSITORY" ]
+[ "$(checkout_files)" = "$before" ] || fail 'compiler checkout was changed'
+if (parse_options --llvm "$WORK/llvm-copy") > "$temporary/error" 2>&1; then
+    fail 'accepted a compiler checkout that the build would delete'
+fi
+
 # The release builder holds the recipes of the development programs itself.
 if grep -rnE 'build-motor-os|build-scripts|make -C' "$toolchain_source/build-toolchain.sh" \
     "$toolchain_source/lib"; then

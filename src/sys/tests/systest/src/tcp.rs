@@ -495,15 +495,13 @@ fn test_parked_native_writer_reports_close_error() {
             let mut partial = stream.write_future(&partial_bufs);
             partial.written = 1;
             assert_eq!(
-                Box::pin(partial).as_mut().poll(&mut context),
+                core::pin::pin!(partial).poll(&mut context),
                 Poll::Ready(Ok(1))
             );
 
             let empty: [&[u8]; 0] = [];
             assert_eq!(
-                Box::pin(stream.write_future(&empty))
-                    .as_mut()
-                    .poll(&mut context),
+                core::pin::pin!(stream.write_future(&empty)).poll(&mut context),
                 Poll::Ready(Ok(0))
             );
 

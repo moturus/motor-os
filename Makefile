@@ -42,14 +42,16 @@ endif
 IMAGER_BIN := $(IMAGER_TARGET_DIR)/$(if $(IMAGER_TARGET),$(IMAGER_TARGET)/)$(IMG_CMD)/imager
 ASSEMBLY_IMAGE_ROOT := $(ROOT_DIR)/build/assembly/images
 DO_BUILD = cargo build --target x86_64-unknown-motor $(CARGO_RELEASE)
-ARCHIVE_CARGO_FLAGS = -Ztrim-paths --config 'profile.dev.trim-paths="all"' --config 'profile.release.trim-paths="all"'
+ARCHIVE_CARGO_FLAGS = --config 'profile.dev.trim-paths="all"' --config 'profile.release.trim-paths="all"'
 # Cargo hashes absolute paths for local dependencies outside a standalone crate.
 # Open this checkout on fd 8 so concurrent Linux builds see the same manifest path.
 # rustc still sees the physical working directory when it writes debug information.
 ARCHIVE_MANIFEST = --manifest-path "/proc/self/fd/8/$(1)/Cargo.toml" \
 	--config 'build.dep-info-basedir="/proc/self/fd/8"' -Zprofile-rustflags \
 	--config 'profile.$(if $(CARGO_RELEASE),release,dev).rustflags=["-Zremap-cwd-prefix=."]' 8<"$(ROOT_DIR)"
-ARCHIVE_HOST_CC = CC="$(HOST_LLVM_BIN)/clang" CXX="$(if $(wildcard $(HOST_LLVM_BIN)/clang++),$(HOST_LLVM_BIN)/clang++,clang++)" \
+# Match the builder's opt-in for Cargo 1.100. Cargo 1.101 warns about -Ztrim-paths.
+ARCHIVE_HOST_CC = CARGO_UNSTABLE_TRIM_PATHS=true \
+	CC="$(HOST_LLVM_BIN)/clang" CXX="$(if $(wildcard $(HOST_LLVM_BIN)/clang++),$(HOST_LLVM_BIN)/clang++,clang++)" \
 	CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="$(HOST_LLVM_BIN)/clang" \
 	CC_x86_64_unknown_motor="$(MOTOR_SYSROOT)/bin/motor-clang" CXX_x86_64_unknown_motor="$(MOTOR_SYSROOT)/bin/motor-clang++"
 

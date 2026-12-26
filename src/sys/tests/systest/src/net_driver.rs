@@ -1518,9 +1518,9 @@ fn test_reserved_cancelled_accept_redelivers() {
         // Park a caller (the donation is the outstanding request; parking
         // posts nothing), then cancel it before any connection exists.
         {
-            let mut accept = Box::pin(listener.accept());
+            let accept = core::pin::pin!(listener.accept());
             let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-            assert!(accept.as_mut().poll(&mut cx).is_pending());
+            assert!(accept.poll(&mut cx).is_pending());
         }
 
         let peer_thread = spawn_pingpong_peer(*listener.socket_addr());
