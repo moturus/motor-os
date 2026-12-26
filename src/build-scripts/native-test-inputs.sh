@@ -84,6 +84,13 @@ for name in "${external[@]}"; do
   git -C "$checkout" archive HEAD | tar -xf - -C "$staging/external-sources/$name"
 done
 
+# Motor tar accepts regular files and directories. Omit Helix's convenience
+# link from the guest copy. The themes themselves ship under runtime/themes.
+themes="$staging/external-sources/helix/contrib/themes"
+if [ -L "$themes" ] && [ "$(readlink "$themes")" = ../runtime/themes ]; then
+  unlink "$themes"
+fi
+
 # Preserve only prepared Git objects when replacing the snapshot. Each fetch
 # verifies their provenance against the current lockfile before using them.
 if [ -d "$source_tree" ]; then
