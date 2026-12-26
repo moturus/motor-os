@@ -45,6 +45,7 @@ pub fn run() {
     }
     for (tool, source, executable) in [
         ("cc", "native-fstat.c", "fstat"),
+        ("cc", "native-tcb.c", "tcb"),
         ("cc", "native-temp.c", "temp"),
         ("c++", "native-temp.cpp", "temp-cpp"),
     ] {
@@ -55,6 +56,7 @@ pub fn run() {
         );
     }
     success(&mut command(root, "./fstat"), b"");
+    success(&mut command(root, "./tcb"), b"");
     success(
         command(root, "./fstat")
             .env("MOTURUS_STDIO_IS_TERMINAL", "true")
@@ -105,6 +107,31 @@ pub fn run() {
 }
 
 const SOURCES: &[(&str, &str)] = &[
+    (
+        "native-tcb.c",
+        r####"#include <assert.h>
+#include <moto_rt.h>
+#include <pthread.h>
+
+static void *check_child(void *parent_tid) {
+    assert(moto_rt_tid() != *(const uint64_t *)parent_tid);
+    assert(moto_rt_tcb_get() == pthread_self());
+    return NULL;
+}
+
+int main(void) {
+    uint64_t tid = moto_rt_tid();
+    void *tcb = moto_rt_tcb_get();
+    // pthread_self reads the slot independently through the FS register.
+    assert(tcb && tcb == pthread_self());
+    pthread_t child;
+    assert(pthread_create(&child, NULL, check_child, &tid) == 0);
+    assert(pthread_join(child, NULL) == 0);
+    assert(moto_rt_tid() == tid);
+    assert(moto_rt_tcb_get() == tcb);
+}
+"####,
+    ),
     (
         "native-fstat.c",
         r####"#define _GNU_SOURCE
