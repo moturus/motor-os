@@ -57,29 +57,26 @@ preservation after stripped `[SYN, RST]` cycles, `TS.Recent`/PAWS handshake beha
 `2^32` ISN and `TSval` quadrants (including `0x0000_0000`), and Ethernet neighbor-silence clearing
 on `SynReceived -> Listen`.
 
-#### RN-2. [CRITICAL] Synchronous `shutdown(Write)` Hang Against Zero-Window Peers Freezes `httpd-axum` (**IO-25**)
-- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:1525-1595, 2524-2576`;
-  `src/sys/lib/rt.vdso/src/net/rt_tcp.rs:113-128`;
-  `src/sys/lib/moto-sdk/src/io/net/tcp.rs:1706-1749`;
-  `src/bin/httpd-axum/src/connections.rs:96-99`;
-  `src/bin/rnetbench/src/main.rs:393-407` (see also **IO-25**).
-- **Mechanism**: `Tokio`'s `TcpStream::poll_shutdown` invokes `std::net::TcpStream::shutdown(Write)`
-  synchronously on the Tokio worker OS thread -> `rt.vdso` `setsockopt(SO_SHUTDOWN)` ->
-  `block_on_sync(shutdown_async)` -> `sys-io` `TCP_OPTION_SHUT_WR`, which awaits `waiter.await`
-  with no deadline until `tcp_write_task` drains all `state.tx_queue` pages into the 128 KiB
-  `netstack` send ring. (In `httpd-axum`, `Admitted::poll_shutdown` at `connections.rs:97` also
-  releases its 128-connection semaphore permit *before* calling `poll_shutdown`.) An external
-  client opening just `N` connections (`N` = Tokio worker threads = VM vCPU count, e.g., 1–4),
-  requesting any static file `> 128 KiB` (up to 192 KiB queues without blocking `write`), and
-  advertising `TCP window = 0` (replying to zero-window probes so the 300 s idle timeout never
-  fires) parks every Tokio worker thread in `httpd-axum` indefinitely once Hyper calls
-  `poll_shutdown`.
-- **Fix**: Acknowledge `TCP_OPTION_SHUT_WR` immediately once `state.tx_closed = true` is recorded
-  in FIFO order behind queued TX messages (calling `sockets.tcp_close` immediately if `tx_queue` is
-  empty, otherwise letting `tcp_write_task` drain `tx_queue` and queue `FIN` asynchronously), drop
-  the unused `shutdown_waiters` vector from `TcpState`, wake blocked `TcpStream::write_async`
-  callers on `tx_closed`, add a deterministic zero-window `sys-io` self-test, and re-enable
-  `rnetbench::timed_write_interrupts_blocking_io` (resolving **IO-25**).
+#### RN-2. [FIXED] [CRITICAL] Synchronous `shutdown(Write)` Hang Against Zero-Window Peers Freezes `httpd-axum` (**IO-25**)
+
+`moto-sdk` keeps pending TCP and vsock pages on the reserved subchannel. TX markers,
+shutdown requests and close share a FIFO. Close holds the reservation until the driver
+posts it, so cancelling shutdown and dropping the last stream cannot strand accepted
+bytes. Enqueuing write shutdown closes write admission before another writer can
+stage bytes. Waiter registration, readiness callbacks and response polling run outside
+that lock.
+
+`sys-io` applies `SHUT_WR` in receive order and acknowledges it without waiting for
+peer window space. The TX task queues FIN as soon as the final byte enters the send
+ring, even if it fills the ring. Close uses available ring space first, then copies
+only the blocked tail to release the client's shared pages before linger. Allocation
+failure aborts the connection. All TCP requests for an existing stream check ownership
+and publication through the same lookup.
+
+Coverage includes `net::tcp_shutdown_write_zero_window_drains_and_sends_fin`,
+`test_native_shutdown_write_wakes_blocked_write`,
+`test_native_cancelled_shutdown_write_before_drop_preserves_tx` and the re-enabled
+`rnetbench::timed_write_interrupts_blocking_io` on Motor OS.
 
 #### RN-3. [CRITICAL] Unbounded Live-Server `FIN-WAIT` / `TIME-WAIT` Linger Accumulation Exhausts Guest RAM
 - **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:103, 1715-2040`
@@ -720,23 +717,10 @@ Dedicated listener-OOM backoff and recovery test coverage is tracked under **T-9
   in `sysbox/src/commands/ss.rs` with clean stderr diagnostics and exit status `1`, and test `ss` as
   the first SSH command after boot in `cross-test.sh`.
 
-#### IO-25. [MEDIUM-HIGH] Blocked TCP Write Deadline (`shutdown(Write)`)
-- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:1525-1556, 2524-2558`;
-  `src/sys/lib/moto-sdk/src/io/net/tcp.rs:1706-1749`;
-  `src/bin/rnetbench/src/main.rs:157-182, 242-298, 393-407`.
-- **Mechanism**: In `rnetbench`, `IoDeadline` spawns a watchdog calling `stream.shutdown(Both)` and
-  joins it on drop (`timed_write_interrupts_blocking_io` is currently `#[ignore]` on Motor). In
-  `sys-io`, `MotoSocket::tcp_setsockopt` (`socket/tcp.rs:2535-2558`) handles `TCP_OPTION_SHUT_WR` by
-  pushing a oneshot into `state.shutdown_waiters` and awaiting `waiter.await` before returning
-  `E_OK`. `tcp_tx_task` (`:1539-1541`) completes `shutdown_waiters` only after draining all
-  `state.tx_queue` pages into the netstack send ring and calling `sockets.tcp_close(handle)`. A
-  non-reading peer with a full send window therefore stalls `shutdown(Write)` indefinitely.
-- **Fix**: Acknowledge `TCP_OPTION_SHUT_WR` immediately once `state.tx_closed = true` is recorded in
-  FIFO order behind queued TX messages (calling `tcp_close` immediately if `tx_queue` is empty,
-  otherwise letting `tcp_tx_task` drain `tx_queue` and queue FIN asynchronously, matching POSIX
-  `shutdown(SHUT_WR)`). Ensure blocked `TcpStream::write_async` callers wake and return an error on
-  `tx_closed`, add a deterministic `sys-io` self-test with a full send buffer, and re-enable
-  `rnetbench::timed_write_interrupts_blocking_io` on Motor.
+#### IO-25. [FIXED] [MEDIUM-HIGH] Blocked TCP Write Deadline (`shutdown(Write)`)
+
+**RN-2** lets the deadline watchdog shut down a blocked write without waiting for
+the peer to reopen its window. The Motor OS timed-write regression test runs again.
 
 #### IO-26. [MEDIUM] Filesystem Error Codes (`DirectoryNotEmpty`, `IsADirectory`)
 - **Locations**: `src/sys/lib/moto-rt/src/error.rs:7-38, 65-91`;

@@ -31,7 +31,6 @@ pub use super::Shutdown;
 use super::channel::ChannelReservation;
 use super::channel::NetChannel;
 use super::channel::RpcWaiter;
-use super::pending_stream_tx::PendingStreamTx;
 use crate::io::net::readiness::NetEventListener;
 use crate::io::net::readiness::Readiness;
 use crate::io::net::wait::{WaitSet, WaiterId};
@@ -566,7 +565,7 @@ impl TcpListener {
             peer_reset: AtomicBool::new(false),
             subchannel_mask,
             error: AtomicU16::new(moto_rt::E_OK),
-            pending_tx: PendingStreamTx::new(),
+            write_admission: Mutex::new(()),
         });
 
         new_stream.channel().tcp_stream_created(&new_stream);
@@ -823,9 +822,10 @@ pub struct TcpStream {
 
     error: AtomicU16, // Erorr during async ops.
 
-    // Written TX bytes awaiting pickup by the IO thread. The helper owns the
-    // pages; TCP retains marker ordering and wire-message encoding here.
-    pending_tx: PendingStreamTx,
+    // Serializes byte staging + TX marker posting with SHUT_WR publication.
+    // Held only across nonblocking staging / poll steps, never across await or
+    // external callbacks (wakers / NetEventListener).
+    write_admission: Mutex<()>,
 }
 
 impl Drop for TcpStream {
@@ -838,34 +838,13 @@ impl Drop for TcpStream {
         let reservation = self.channel_reservation.take().unwrap();
         let channel = reservation.channel().clone();
 
-        // A subchannel owns at most sixteen pages, and every TX message
-        // consumes at least one. Storage for these messages and close was
-        // reserved before the stream was admitted.
-        const MAX_MESSAGES: usize =
-            io_channel::CHANNEL_PAGE_COUNT / api_net::IO_SUBCHANNELS as usize + 1;
-        let mut messages = [io_channel::Msg::new(); MAX_MESSAGES];
-        let mut num_messages = 0;
-        while let Some(msg) = self.claim_pending_tx() {
-            messages[num_messages] = msg;
-            num_messages += 1;
-        }
-
-        let mut req = io_channel::Msg::new();
-        req.command = api_net::NetCmd::TcpStreamClose as u16;
-        req.handle = self.handle();
-        messages[num_messages] = req;
-        num_messages += 1;
-
         // Clear RX queue: basically, free up server-allocated pages.
         super::channel::clear_rx_queue(&self.recv_queue, &channel);
         assert!(self.recv_queue.lock().is_empty());
 
-        channel.tcp_stream_dropped(self.handle());
-
-        if channel.is_failed() {
-            drop(reservation);
-        } else {
-            channel.enqueue_teardown_messages(reservation, &messages[..num_messages]);
+        channel.tcp_stream_dropped(handle);
+        if !channel.is_failed() {
+            channel.enqueue_teardown(reservation, super::channel::tcp_stream_close_msg(handle));
         }
     }
 }
@@ -878,6 +857,9 @@ impl TcpStream {
     }
 
     fn option_handle(&self) -> Result<u64, ErrorCode> {
+        if self.tcp_state() == api_net::TcpState::Connecting {
+            return Err(moto_rt::E_NOT_CONNECTED);
+        }
         let handle = self.handle.load(Ordering::Acquire);
         if handle == 0 {
             Err(moto_rt::E_NOT_CONNECTED)
@@ -890,8 +872,12 @@ impl TcpStream {
         self.me.clone()
     }
 
+    fn reservation(&self) -> &ChannelReservation {
+        self.channel_reservation.as_ref().unwrap()
+    }
+
     fn channel(&self) -> &NetChannel {
-        self.channel_reservation.as_ref().unwrap().channel()
+        self.reservation().channel()
     }
 
     /// Whether the receive queue holds anything (the veneer raises READABLE
@@ -1144,7 +1130,7 @@ impl TcpStream {
             peer_reset: AtomicBool::new(false),
             subchannel_mask,
             error: AtomicU16::new(moto_rt::E_OK),
-            pending_tx: PendingStreamTx::new(),
+            write_admission: Mutex::new(()),
         });
 
         (new_stream, req)
@@ -1310,15 +1296,19 @@ impl TcpStream {
     }
 
     pub(super) fn on_channel_failed(&self) {
+        debug_assert!(!self.can_write_now());
         let _ = self.error.compare_exchange(
             moto_rt::E_OK,
             moto_rt::E_NOT_CONNECTED,
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        self.rx_closed.store(true, Ordering::Release);
-        self.tx_closed.store(true, Ordering::Release);
-        self.pending_tx.clear();
+        {
+            let _admission = self.write_admission.lock();
+            self.rx_closed.store(true, Ordering::Release);
+            self.tx_closed.store(true, Ordering::Release);
+            self.reservation().pending_tx().clear();
+        }
         self.tcp_state_driver
             .store(TcpState::Closed.into(), Ordering::Release);
         self.wake_rx_waiters();
@@ -1340,10 +1330,10 @@ impl TcpStream {
         let notify_tx_done;
 
         if !new_state.can_read() {
-            self.rx_closed.store(true, Ordering::Relaxed);
+            self.rx_closed.store(true, Ordering::Release);
         }
         if !new_state.can_write() {
-            self.tx_closed.store(true, Ordering::Relaxed);
+            self.tx_closed.store(true, Ordering::Release);
         }
 
         loop {
@@ -1496,13 +1486,15 @@ impl TcpStream {
     /// `E_NOT_READY` when fully backpressured, `dead_write_error` on a
     /// closed write half.
     pub fn try_write(&self, bufs: &[&[u8]]) -> Result<usize, ErrorCode> {
-        if bufs.is_empty() {
-            return Ok(0);
+        let total = bufs.iter().map(|b| b.len()).sum();
+        let mut written = 0;
+        let result = self.stage_write(bufs, total, &mut written);
+        // A partial write is also a backpressure edge. Tokio can clear
+        // WRITABLE on a short write without ever seeing WouldBlock.
+        if result == Err(moto_rt::E_NOT_READY) || (written > 0 && written < total) {
+            self.maybe_can_write();
         }
-        if !self.tcp_state().can_write() || self.tx_closed.load(Ordering::Acquire) {
-            return Err(self.dead_write_error());
-        }
-        self.write_nonblocking(bufs)
+        if written > 0 { Ok(written) } else { result }
     }
 
     /// The write future the veneer parks on and a native reactor awaits. Its
@@ -1556,14 +1548,16 @@ impl TcpStream {
             return true;
         }
         // A partially-filled pending page also accepts bytes.
-        self.pending_tx.has_room()
+        self.reservation().pending_tx().has_room()
     }
 
-    /// Whether the write half is still open: not closed by a state edge and
-    /// not locally shut down. The veneer's spin loop bails to
-    /// `dead_write_error` the moment this goes false.
+    /// Whether the write half is open, ignoring backpressure.
     pub fn can_write_now(&self) -> bool {
-        self.tcp_state().can_write() && !self.tx_closed.load(Ordering::Acquire)
+        // Channel failure precedes per-stream notifications. Appending to
+        // a pending page skips the failure check in channel staging.
+        self.tcp_state().can_write()
+            && !self.tx_closed.load(Ordering::Acquire)
+            && !self.channel().is_failed()
     }
 
     /// Whether the peer reset this connection -- the recorded cause behind
@@ -1592,85 +1586,47 @@ impl TcpStream {
         }
     }
 
-    fn write_nonblocking(&self, bufs: &[&[u8]]) -> Result<usize, ErrorCode> {
-        // These are checked at the callsite.
-        debug_assert!(self.tcp_state().can_write());
-
-        let total_in: usize = bufs.iter().map(|b| b.len()).sum();
-        if total_in == 0 {
-            return Ok(0);
-        }
-
-        let mut written = self.pending_tx.append(bufs, 0);
-
-        while written < total_in {
-            let Ok(page) = self.channel().alloc_page(self.subchannel_mask) else {
-                break;
-            };
-            let Ok(filled) = self.try_push_pending_tx(page, bufs, written) else {
-                break;
-            };
-            written += filled;
-        }
-
-        if written == 0 {
-            // Registers and re-checks (see maybe_can_write): space
-            // appearing concurrently raises WRITABLE, and NOT_READY
-            // stays correct either way -- the caller polls and retries.
-            self.maybe_can_write();
-            return Err(moto_rt::E_NOT_READY);
-        }
-        if written < total_in {
-            // A partial write is a backpressure edge under epoll semantics:
-            // tokio's PollEvented clears its cached WRITABLE on `n <
-            // buf.len()` without ever seeing a WouldBlock, then parks until
-            // the next WRITABLE edge -- which only an armed write-waiter
-            // raises. Not arming here wedged the writer permanently (the
-            // russhd SFTP stall: a mid-write page-pool exhaustion under
-            // churn returned Ok(partial) and no edge was ever owed).
-            self.maybe_can_write();
-        }
-        Ok(written)
-    }
-
-    /// Pop pending TX pages and build one wire message out of them: up to
-    /// [`api_net::TCP_TX_MAX_PAGES`] pages, stopping after the first
-    /// partially-filled one (the multi-page format requires all pages full
-    /// except the last). Returns None if nothing is pending. Called by the
-    /// IO thread when it pops a marker — the late length-binding that makes
-    /// page fill adapt to load.
-    pub(super) fn claim_pending_tx(&self) -> Option<io_channel::Msg> {
-        // Multi-page messages matter in this direction — A/B-measured twice
-        // (2026-07-11): capping claims at one full page dropped bulk TX
-        // 400 -> 342 MiB/s with sys-io's per-msg task spawn in place, and
-        // 616 -> 546 after the spawn was removed and Tx dispatched inline —
-        // the residual per-message machinery (ring pop, dispatch, socket
-        // lookup, stats, notify) still costs ~1-1.5µs, which binds at bulk
-        // message rates. The reverse direction measured no difference and
-        // stays single-page.
-        let mut page_ids = [0_u16; api_net::TCP_TX_MAX_PAGES];
-        let (num_pages, total) = self.pending_tx.claim(&mut page_ids);
-
-        match num_pages {
-            0 => None,
-            1 => {
-                // Mirrors api_net::tcp_stream_tx_msg (which takes the page
-                // by value; ours is already converted).
-                let mut msg = io_channel::Msg::new();
-                msg.command = api_net::NetCmd::TcpStreamTx as u16;
-                msg.handle = self.handle();
-                msg.payload.shared_pages_mut()[0] = page_ids[0];
-                msg.payload.args_64_mut()[1] = total as u64;
-                msg.payload.args_64_mut()[2] = Instant::now().as_u64();
-                Some(msg)
+    // Keep the accepted prefix across polls. Page exhaustion returns a
+    // short write, while a full staging queue lets a blocking writer park.
+    fn stage_write(
+        &self,
+        bufs: &[&[u8]],
+        total: usize,
+        written: &mut usize,
+    ) -> Result<usize, ErrorCode> {
+        while *written < total {
+            let _admission = self.write_admission.lock();
+            if !self.can_write_now() {
+                return if *written == 0 {
+                    Err(self.dead_write_error())
+                } else {
+                    Ok(*written)
+                };
             }
-            _ => Some(api_net::tcp_stream_tx_multi_msg(
+            let reservation = self.reservation();
+            *written += reservation.pending_tx().append(bufs, *written);
+            if *written == total {
+                break;
+            }
+            let Ok(page) = self.channel().alloc_page(self.subchannel_mask) else {
+                if *written == 0 {
+                    return Err(moto_rt::E_NOT_READY);
+                }
+                break;
+            };
+            match reservation.try_push_tx(
+                api_net::NetCmd::TcpStreamTx,
                 self.handle(),
-                &page_ids[..num_pages],
-                total as u32,
-                Instant::now().as_u64(),
-            )),
+                page,
+                bufs,
+                *written,
+            ) {
+                Ok(n) => *written += n,
+                Err(moto_rt::E_NOT_CONNECTED) if *written > 0 => break,
+                Err(err) => return Err(err),
+            }
         }
+        Ok(*written)
     }
 
     pub fn peer_addr(&self) -> Result<SocketAddr, ErrorCode> {
@@ -1704,49 +1660,43 @@ impl TcpStream {
     /// unchanged. Once queued, the local shutdown remains committed even if
     /// the future is dropped, matching the request sys-io now owns.
     pub async fn shutdown_async(&self, shutdown: Shutdown) -> Result<(), ErrorCode> {
-        let (read, write) = match shutdown {
-            Shutdown::Read => (true, false),
-            Shutdown::Write => (false, true),
-            Shutdown::Both => (true, true),
+        let (option, target) = match shutdown {
+            Shutdown::Read => (api_net::TCP_OPTION_SHUT_RD, TcpState::WriteOnly),
+            Shutdown::Write => (api_net::TCP_OPTION_SHUT_WR, TcpState::ReadOnly),
+            Shutdown::Both => (
+                api_net::TCP_OPTION_SHUT_RD | api_net::TCP_OPTION_SHUT_WR,
+                TcpState::Closed,
+            ),
         };
-        let mut option = 0_u64;
-        if read {
-            option |= api_net::TCP_OPTION_SHUT_RD;
-        }
-        if write {
-            option |= api_net::TCP_OPTION_SHUT_WR;
-        }
-
         let mut req = io_channel::Msg::new();
         req.command = api_net::NetCmd::TcpStreamSetOption as u16;
         req.handle = self.option_handle()?;
         req.payload.args_64_mut()[0] = option;
-        let resp = self
-            .channel()
-            .rpc_after_send(req, || {
-                if read {
-                    self.local_rx_shutdown.store(true, Ordering::Release);
-                    self.rx_closed.store(true, Ordering::Release);
-                    // SHUT_RD is local and discards already-buffered data.
-                    // Complete it at the queue-ownership boundary so dropping
-                    // the response future cannot retain pages or lose EOF.
-                    super::channel::clear_rx_queue(&self.recv_queue, self.channel());
-                    self.set_tcp_state(TcpState::WriteOnly);
-                }
-                if write {
-                    // Every completed write queued its TX marker before this
-                    // request. The channel expands those markers in FIFO
-                    // order, so sys-io receives all committed bytes first.
-                    self.tx_closed.store(true, Ordering::Release);
-                }
-            })
-            .await;
 
-        if resp.status().is_ok() {
-            Ok(())
-        } else {
-            Err(resp.status)
-        }
+        let channel = self.channel();
+        let resp = channel
+            .rpc_with(
+                req,
+                |msg| {
+                    // No writer may publish a marker between SHUT_WR and tx_closed.
+                    let _admission = self.write_admission.lock();
+                    channel.stage_msg(msg)?;
+                    if !target.can_write() {
+                        self.tx_closed.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                },
+                || {
+                    if !target.can_read() {
+                        self.local_rx_shutdown.store(true, Ordering::Release);
+                        self.rx_closed.store(true, Ordering::Release);
+                        super::channel::clear_rx_queue(&self.recv_queue, channel);
+                    }
+                    self.set_tcp_state(target);
+                },
+            )
+            .await;
+        resp.status().map_err(ErrorCode::from)
     }
 
     /// Set the stream's linger behavior without blocking the polling thread.
@@ -1884,26 +1834,6 @@ impl TcpStream {
 // executor), never the channel runtime. The blocking spin/park/timeout that
 // drives these for the vdso lives in the veneer (rt.vdso net::blocking).
 
-impl TcpStream {
-    /// `push_pending_tx` without the blocking retry: on a full send
-    /// queue the entry is retracted (freeing the page) and Err returned;
-    /// the caller re-copies on its next attempt. Backpressure-path cost.
-    fn try_push_pending_tx(
-        &self,
-        page: io_channel::IoPage,
-        bufs: &[&[u8]],
-        offset: usize,
-    ) -> Result<usize, ()> {
-        self.pending_tx.try_push(
-            page,
-            bufs,
-            offset,
-            self.channel(),
-            super::channel::tcp_tx_marker_msg(self.handle()),
-        )
-    }
-}
-
 /// A blocking read expressed as a future. Cancel-safe (design rule 7):
 /// all RX state lives in the stream, and dropping an instance unregisters
 /// its waker immediately.
@@ -1984,64 +1914,20 @@ impl core::future::Future for TcpWriteFuture<'_, '_, '_> {
 
         let this = self.get_mut();
         let stream = this.stream;
-        loop {
-            // A zero-length write succeeds even after closure, matching
-            // try_write and the ordinary write contract.
-            if this.written == this.total {
-                stream.channel().remove_tx_waker(&mut this.waiter_id);
-                return Poll::Ready(Ok(this.written));
-            }
-            if !stream.tcp_state().can_write() || stream.tx_closed.load(Ordering::Acquire) {
-                stream.channel().remove_tx_waker(&mut this.waiter_id);
-                return Poll::Ready(if this.written == 0 {
-                    Err(stream.dead_write_error())
-                } else {
-                    Ok(this.written)
-                });
-            }
-
-            // Top up the unclaimed pending back page: no alloc, no
-            // queue traffic.
-            this.written += stream.pending_tx.append(this.bufs, this.written);
-            if this.written == this.total {
-                stream.channel().remove_tx_waker(&mut this.waiter_id);
-                return Poll::Ready(Ok(this.written));
-            }
-
-            let Ok(page) = stream.channel().alloc_page(stream.subchannel_mask) else {
-                if this.written > 0 {
-                    // Partial write: return it rather than wait for
-                    // pages (the old loop's opportunistic tail).
-                    stream.channel().remove_tx_waker(&mut this.waiter_id);
-                    return Poll::Ready(Ok(this.written));
-                }
-                // The failed alloc set the subchannel's page-wait bits;
-                // sys-io will wake the channel, whose next pass drains
-                // TX waiters. Register, then re-check via the loop.
-                stream
-                    .channel()
-                    .add_tx_waker(&mut this.waiter_id, cx.waker());
-                if stream.channel().may_alloc_page(stream.subchannel_mask) {
-                    continue;
-                }
+        let mut result = stream.stage_write(this.bufs, this.total, &mut this.written);
+        if result == Err(moto_rt::E_NOT_READY) {
+            // A failed page allocation arms the channel's page-wait bits.
+            // Recheck after registering for page, queue, or closure progress.
+            stream
+                .channel()
+                .add_tx_waker(&mut this.waiter_id, cx.waker());
+            result = stream.stage_write(this.bufs, this.total, &mut this.written);
+            if result == Err(moto_rt::E_NOT_READY) {
                 return Poll::Pending;
-            };
-
-            match stream.try_push_pending_tx(page, this.bufs, this.written) {
-                Ok(filled) => this.written += filled,
-                Err(()) => {
-                    // Full send queue. Register, re-check, park; the
-                    // page was freed and is re-allocated on retry.
-                    stream
-                        .channel()
-                        .add_tx_waker(&mut this.waiter_id, cx.waker());
-                    if !stream.channel().send_queue_is_full() {
-                        continue;
-                    }
-                    return Poll::Pending;
-                }
             }
         }
+        stream.channel().remove_tx_waker(&mut this.waiter_id);
+        Poll::Ready(result)
     }
 }
 
@@ -2122,7 +2008,7 @@ impl core::future::Future for Writable<'_> {
 
         let this = self.get_mut();
         let stream = this.stream;
-        if !stream.tcp_state().can_write() || stream.tx_closed.load(Ordering::Acquire) {
+        if !stream.can_write_now() {
             // A closed write half never blocks; the write returns an error.
             stream.channel().remove_tx_waker(&mut this.waiter_id);
             return Poll::Ready(());
@@ -2144,7 +2030,7 @@ impl core::future::Future for Writable<'_> {
                 Poll::Ready(())
             }
             Err(_) => {
-                if stream.have_write_buffer_space() {
+                if !stream.can_write_now() || stream.have_write_buffer_space() {
                     stream.channel().remove_tx_waker(&mut this.waiter_id);
                     Poll::Ready(())
                 } else {

@@ -390,10 +390,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(
-        target_os = "motor",
-        ignore = "a blocked write outlives its shutdown deadline; see docs/plans/future-work.md"
-    )]
     fn timed_write_interrupts_blocking_io() {
         let (client, release, peer) = stalled_connection();
         let (elapsed, bytes) =

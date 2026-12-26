@@ -1,15 +1,12 @@
 use alloc::collections::VecDeque;
 
 use crate::ipc::io_channel;
+use crate::sys_io::api_net;
 use moto_rt::mutex::Mutex;
+use moto_sys::ErrorCode;
 
-use super::channel::NetChannel;
-
-/// IPC pages containing stream bytes not yet claimed by the channel driver.
-///
-/// The protocol owner supplies marker and wire messages. This helper owns the
-/// pages and keeps adding a page plus publishing its marker under one lock, so
-/// the driver cannot claim a partially-published entry.
+/// IPC pages awaiting pickup by the driver. A subchannel keeps the same
+/// owner until all of its TX markers and its close have been sent.
 pub(super) struct PendingStreamTx {
     pages: Mutex<VecDeque<PendingTxPage>>,
 }
@@ -53,50 +50,59 @@ impl PendingStreamTx {
     }
 
     /// Add a new page and publish its marker atomically with respect to the
-    /// channel driver's claim. A full staging queue retracts and frees it.
+    /// channel driver's claim. A full staging queue leaves no pending page.
     pub(super) fn try_push(
         &self,
         page: io_channel::IoPage,
         bufs: &[&[u8]],
         offset: usize,
-        channel: &NetChannel,
-        marker: io_channel::Msg,
-    ) -> Result<usize, ()> {
+        stage: impl FnOnce() -> Result<(), ErrorCode>,
+    ) -> Result<usize, ErrorCode> {
         let filled = copy_at(bufs, offset, page.bytes_mut());
         debug_assert!(filled > 0);
 
         let mut pages = self.pages.lock();
+        stage()?;
         pages.push_back(PendingTxPage { page, filled });
-        if channel.post_msg(marker).is_ok() {
-            return Ok(filled);
-        }
-
-        // The lock stayed held, so this entry is still the back. Dropping it
-        // returns the page to the channel.
-        let _ = pages.pop_back();
-        Err(())
+        Ok(filled)
     }
 
-    /// Transfer up to `page_ids.len()` leading pages to a wire message. The
-    /// shared-page wire format requires every page except the last to be full,
-    /// so a partial page ends this claim.
-    pub(super) fn claim(&self, page_ids: &mut [u16]) -> (usize, usize) {
+    /// Bind lengths when the marker reaches the driver. Batching amortizes
+    /// ring and dispatch costs. Only the last page can be partially filled.
+    pub(super) fn claim(&self, command: api_net::NetCmd, handle: u64) -> Option<io_channel::Msg> {
         let mut pages = self.pages.lock();
-        let mut count = 0;
-        let mut total = 0;
-        while count < page_ids.len() {
-            let Some(entry) = pages.pop_front() else {
-                break;
-            };
-            let filled = entry.filled;
-            total += filled;
-            page_ids[count] = io_channel::IoPage::into_u16(entry.page);
+        let first = pages.pop_front()?;
+        let timestamp = moto_rt::time::Instant::now().as_u64();
+        if first.filled < io_channel::PAGE_SIZE || pages.is_empty() {
+            return Some(api_net::stream_page_msg(
+                command,
+                handle,
+                first.page,
+                first.filled,
+                timestamp,
+            ));
+        }
+        let mut ids = [0; api_net::TCP_TX_MAX_PAGES];
+        ids[0] = io_channel::IoPage::into_u16(first.page);
+        let mut count = 1;
+        let mut total = first.filled;
+        while count < ids.len()
+            && let Some(entry) = pages.pop_front()
+        {
+            ids[count] = io_channel::IoPage::into_u16(entry.page);
             count += 1;
-            if filled < io_channel::PAGE_SIZE {
+            total += entry.filled;
+            if entry.filled < io_channel::PAGE_SIZE {
                 break;
             }
         }
-        (count, total)
+        Some(api_net::stream_tx_multi_msg(
+            command,
+            handle,
+            &ids[..count],
+            total as u32,
+            timestamp,
+        ))
     }
 }
 

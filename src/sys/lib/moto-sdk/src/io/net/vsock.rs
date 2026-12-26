@@ -1,7 +1,6 @@
 //! Native virtio-vsock streams driven by the existing networking channel.
 
 use alloc::sync::{Arc, Weak};
-use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll};
 
@@ -12,7 +11,6 @@ use moto_sys::ErrorCode;
 
 use super::channel::{ChannelReservation, NetChannel, Reservation};
 use super::inner_rx_stream::InnerRxStream;
-use super::pending_stream_tx::PendingStreamTx;
 use super::wait::{WaitSet, WaiterId};
 
 pub use super::Shutdown;
@@ -163,7 +161,6 @@ pub struct VsockStream {
     // Serializes byte acceptance with publication of SEND shutdown. It is
     // held only during one nonblocking staging attempt, never across await.
     write_admission: Mutex<()>,
-    pending_tx: PendingStreamTx,
 }
 
 impl VsockStream {
@@ -201,7 +198,6 @@ impl VsockStream {
             local_receive_shutdown: AtomicBool::new(false),
             subchannel_mask,
             write_admission: Mutex::new(()),
-            pending_tx: PendingStreamTx::new(),
         })
     }
 
@@ -286,41 +282,41 @@ impl VsockStream {
         };
         let request =
             api_vsock::shutdown_request(self.handle()?, flags).map_err(ErrorCode::from)?;
-        let committed = AtomicBool::new(false);
-        let mut rpc = core::pin::pin!(self.channel().rpc_after_send(request, || {
-            if flags & api_vsock::SHUTDOWN_RECEIVE != 0 {
-                let mut queue = self.recv_queue.lock();
-                self.local_receive_shutdown.store(true, Ordering::Release);
-                self.state
-                    .fetch_or(api_vsock::STATE_READ_CLOSED as u64, Ordering::AcqRel);
-                super::channel::clear_vsock_rx_queue_locked(&mut queue, self.channel());
-            }
-            if flags & api_vsock::SHUTDOWN_SEND != 0 {
-                self.state
-                    .fetch_or(api_vsock::STATE_WRITE_CLOSED as u64, Ordering::AcqRel);
-            }
-            committed.store(true, Ordering::Release);
-        }));
-        let response = core::future::poll_fn(|cx| {
-            let result = {
-                let _admission = self.write_admission.lock();
-                if self.device_failed() {
-                    Poll::Ready(Err(moto_rt::E_INTERNAL_ERROR))
-                } else {
-                    rpc.as_mut().poll(cx).map(Ok)
-                }
-            };
-            if committed.swap(false, Ordering::AcqRel) {
-                if flags & api_vsock::SHUTDOWN_RECEIVE != 0 {
-                    self.wake_rx_waiters();
-                }
-                if flags & api_vsock::SHUTDOWN_SEND != 0 {
-                    self.channel().wake_tx_wakers();
-                }
-            }
-            result
-        })
-        .await?;
+        let channel = self.channel();
+        let response = channel
+            .rpc_with(
+                request,
+                |msg| {
+                    let _admission = self.write_admission.lock();
+                    if self.device_failed() {
+                        return Err(moto_rt::E_INTERNAL_ERROR);
+                    }
+                    channel.stage_msg(msg)?;
+                    if flags & api_vsock::SHUTDOWN_SEND != 0 {
+                        self.state
+                            .fetch_or(api_vsock::STATE_WRITE_CLOSED as u64, Ordering::AcqRel);
+                    }
+                    Ok(())
+                },
+                || {
+                    if flags & api_vsock::SHUTDOWN_RECEIVE != 0 {
+                        let mut queue = self.recv_queue.lock();
+                        self.local_receive_shutdown.store(true, Ordering::Release);
+                        self.state
+                            .fetch_or(api_vsock::STATE_READ_CLOSED as u64, Ordering::AcqRel);
+                        super::channel::clear_vsock_rx_queue_locked(&mut queue, channel);
+                        drop(queue);
+                        self.wake_rx_waiters();
+                    }
+                    if flags & api_vsock::SHUTDOWN_SEND != 0 {
+                        channel.wake_tx_wakers();
+                    }
+                },
+            )
+            .await;
+        if self.device_failed() {
+            return Err(moto_rt::E_INTERNAL_ERROR);
+        }
         match response.status().map_err(ErrorCode::from) {
             // sys-io reclaims a stream once it has published its terminal
             // state, and that ordered notification precedes this reply: as
@@ -387,7 +383,7 @@ impl VsockStream {
     pub(super) fn on_channel_failed(&self) {
         {
             let _admission = self.write_admission.lock();
-            self.pending_tx.clear();
+            self.reservation().pending_tx().clear();
             self.store_terminal(moto_rt::E_NOT_CONNECTED);
         }
         self.wake_rx_waiters();
@@ -445,21 +441,8 @@ impl VsockStream {
         }
     }
 
-    pub(super) fn claim_pending_tx(&self) -> Option<io_channel::Msg> {
-        let mut page_ids = [0_u16; api_vsock::STREAM_TX_MAX_PAGES];
-        let (num_pages, total) = self.pending_tx.claim(&mut page_ids);
-        if num_pages == 0 {
-            return None;
-        }
-        // PendingStreamTx has already transferred each IoPage to its raw ID.
-        // The multi format is valid for one page too and avoids reconstructing
-        // ownership merely to select the classic encoding.
-        Some(api_vsock::stream_tx_multi_msg(
-            self.handle_value(),
-            &page_ids[..num_pages],
-            total as u32,
-            moto_rt::time::Instant::now().as_u64(),
-        ))
+    fn reservation(&self) -> &ChannelReservation {
+        self.channel_reservation.as_ref().unwrap()
     }
 
     fn handle(&self) -> Result<u64, ErrorCode> {
@@ -472,7 +455,7 @@ impl VsockStream {
     }
 
     fn channel(&self) -> &NetChannel {
-        self.channel_reservation.as_ref().unwrap().channel()
+        self.reservation().channel()
     }
 
     fn state(&self) -> u32 {
@@ -494,7 +477,7 @@ impl VsockStream {
 
     fn record_device_failure(&self) {
         let admission = self.write_admission.lock();
-        self.pending_tx.clear();
+        self.reservation().pending_tx().clear();
         let mut queue = self.recv_queue.lock();
         super::channel::clear_vsock_rx_queue_locked(&mut queue, self.channel());
         let flags = api_vsock::STATE_READ_CLOSED
@@ -622,13 +605,13 @@ impl VsockStream {
     }
 
     fn have_write_buffer_space(&self) -> bool {
-        self.pending_tx.has_room()
+        self.reservation().pending_tx().has_room()
             || (!self.channel().send_queue_is_full()
                 && self.channel().may_alloc_page(self.subchannel_mask))
     }
 
     fn write_nonblocking(&self, bufs: &[&[u8]], total: usize) -> Result<usize, ErrorCode> {
-        let mut written = self.pending_tx.append(bufs, 0);
+        let mut written = self.reservation().pending_tx().append(bufs, 0);
         while written < total {
             if self.channel().send_queue_is_full() {
                 break;
@@ -636,16 +619,17 @@ impl VsockStream {
             let Ok(page) = self.channel().alloc_page(self.subchannel_mask) else {
                 break;
             };
-            let Ok(filled) = self.pending_tx.try_push(
+            match self.reservation().try_push_tx(
+                api_net::NetCmd::VsockStreamTx,
+                self.handle()?,
                 page,
                 bufs,
                 written,
-                self.channel(),
-                super::channel::vsock_tx_marker_msg(self.handle()?),
-            ) else {
-                break;
-            };
-            written += filled;
+            ) {
+                Ok(n) => written += n,
+                Err(_) if written > 0 => break,
+                Err(err) => return Err(err),
+            }
         }
         if written == 0 {
             Err(moto_rt::E_NOT_READY)
@@ -671,25 +655,11 @@ impl Drop for VsockStream {
         }
         let reservation = self.channel_reservation.take().unwrap();
         let channel = reservation.channel().clone();
-        // One message per reserved TX page, plus close, bounds teardown storage.
-        const MAX_MESSAGES: usize =
-            io_channel::CHANNEL_PAGE_COUNT / api_net::IO_SUBCHANNELS as usize + 1;
-        let mut messages = [io_channel::Msg::new(); MAX_MESSAGES];
-        let mut num_messages = 0;
-        while let Some(msg) = self.claim_pending_tx() {
-            messages[num_messages] = msg;
-            num_messages += 1;
-        }
-        messages[num_messages] = api_vsock::close_request(handle);
-        num_messages += 1;
-
         super::channel::clear_vsock_rx_queue(&self.recv_queue, &channel);
         debug_assert!(self.recv_queue.lock().is_empty());
         channel.vsock_stream_dropped(handle);
-        if channel.is_failed() {
-            drop(reservation);
-        } else {
-            channel.enqueue_teardown_messages(reservation, &messages[..num_messages]);
+        if !channel.is_failed() {
+            channel.enqueue_teardown(reservation, api_vsock::close_request(handle));
         }
     }
 }
@@ -847,7 +817,10 @@ impl core::future::Future for Writable<'_> {
                     Poll::Pending
                 }
             }
-            Err(_) if !this.stream.can_write() || this.stream.pending_tx.has_room() => {
+            Err(_)
+                if !this.stream.can_write()
+                    || this.stream.reservation().pending_tx().has_room() =>
+            {
                 this.stream.channel().remove_tx_waker(&mut this.waiter_id);
                 Poll::Ready(())
             }

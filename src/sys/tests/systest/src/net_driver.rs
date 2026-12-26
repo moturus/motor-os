@@ -2165,6 +2165,7 @@ fn test_dropped_futures_leave_no_waiters() {
 /// Losing sys-io fails every kind of work parked on the channel and retires
 /// the driver instead of spinning on the dead server handle.
 fn test_channel_failure_wakes_every_waiter() {
+    use moto_sdk::ipc::io_channel::PAGE_SIZE;
     use std::future::Future;
     use std::sync::atomic::AtomicBool;
     use std::task::Poll;
@@ -2231,7 +2232,15 @@ fn test_channel_failure_wakes_every_waiter() {
         assert_eq!(udp.rx_waiter_count(), 1);
         assert_eq!(listener.channel_rpc_waiter_count_for_test(), 3);
 
+        // Accept a prefix into the pending page, then park on the full queue.
+        assert_eq!(stream.try_write(&[b"x"]), Ok(1));
+        stream.fill_stream_drop_send_queue_for_test();
+        let mut write = stream.write_future(&[&[0; PAGE_SIZE]]);
+        assert!(futures::poll!(&mut write).is_pending());
         client.fail_for_test();
+        assert_eq!(futures::poll!(write), Poll::Ready(Ok(PAGE_SIZE - 1)));
+        assert_eq!(stream.try_write(&[b"x"]), Err(moto_rt::E_NOT_CONNECTED));
+        assert_eq!(stream.tx_waiter_count(), 0);
 
         core::future::poll_fn(|cx| {
             assert_eq!(

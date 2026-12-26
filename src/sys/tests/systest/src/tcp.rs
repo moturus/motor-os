@@ -680,6 +680,162 @@ fn test_native_async_shutdown() {
     println!("test_native_async_shutdown() PASS");
 }
 
+fn test_native_shutdown_write_wakes_blocked_write() {
+    use std::future::Future;
+
+    struct WakeFlag(AtomicBool);
+    impl std::task::Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    let (start_read_tx, start_read_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        start_read_rx.recv().unwrap();
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).unwrap();
+        let _ = done_rx.recv();
+        received
+    });
+
+    let mut expected = Vec::new();
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let (client, driver_task) = crate::net_harness::host_channel().await;
+        let stream = NativeTcpStream::connect_reserved(
+            client.try_reserve().unwrap(),
+            &listener_addr,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Fill the send path against a non-reading peer until try_write blocks.
+        let chunk = [0x6b_u8; 4096];
+        loop {
+            match stream.try_write(&[&chunk]) {
+                Ok(n) => {
+                    assert!(n > 0);
+                    expected.extend_from_slice(&chunk[..n]);
+                }
+                Err(moto_rt::E_NOT_READY) => break,
+                Err(err) => panic!("unexpected try_write error: {err}"),
+            }
+        }
+        assert!(!expected.is_empty());
+
+        let write_wake = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let write_waker = std::task::Waker::from(write_wake.clone());
+        let mut write_cx = Context::from_waker(&write_waker);
+        let bufs: [&[u8]; 1] = [b"blocked"];
+        let mut write_fut = Box::pin(stream.write_future(&bufs));
+        assert!(matches!(
+            write_fut.as_mut().poll(&mut write_cx),
+            Poll::Pending
+        ));
+
+        let writable_wake = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let writable_waker = std::task::Waker::from(writable_wake.clone());
+        let mut writable_cx = Context::from_waker(&writable_waker);
+        let mut writable_fut = Box::pin(stream.writable());
+        assert!(matches!(
+            writable_fut.as_mut().poll(&mut writable_cx),
+            Poll::Pending
+        ));
+
+        // Check the local wakes before the driver can deliver a reply.
+        let mut shutdown = Box::pin(stream.shutdown_async(NativeShutdown::Write));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(shutdown.as_mut().poll(&mut cx).is_pending());
+        assert!(write_wake.0.load(Ordering::Acquire));
+        assert!(writable_wake.0.load(Ordering::Acquire));
+        assert_eq!(
+            write_fut.as_mut().poll(&mut write_cx),
+            Poll::Ready(Err(moto_rt::E_NOT_CONNECTED))
+        );
+        assert_eq!(
+            writable_fut.as_mut().poll(&mut writable_cx),
+            Poll::Ready(())
+        );
+        assert_eq!(stream.tx_waiter_count(), 0);
+        drop(write_fut);
+        drop(writable_fut);
+        shutdown.await.unwrap();
+
+        // Once the peer begins reading, all accepted bytes must arrive intact
+        // followed by a clean EOF from the deferred FIN.
+        start_read_tx.send(()).unwrap();
+        drop(stream);
+        crate::net_harness::drain_host_channel(client, driver_task).await;
+    });
+    let _ = done_tx.send(());
+    assert_eq!(peer.join().unwrap(), expected);
+    println!("test_native_shutdown_write_wakes_blocked_write() PASS");
+}
+
+fn test_native_cancelled_shutdown_write_before_drop_preserves_tx() {
+    use std::future::Future;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    let expected: Vec<u8> = (0..moto_sdk::sys_io::api_net::TCP_TX_MAX_BYTES + 37)
+        .map(|i| (i ^ (i >> 12)) as u8)
+        .collect();
+    let peer = std::thread::spawn(move || {
+        let (mut primary, _) = listener.accept().unwrap();
+        let (_other, _) = listener.accept().unwrap();
+        let mut received = Vec::new();
+        primary.read_to_end(&mut received).unwrap();
+        received
+    });
+
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let (client, driver_task) = crate::net_harness::host_channel().await;
+        let stream = NativeTcpStream::connect_reserved(
+            client.try_reserve().unwrap(),
+            &listener_addr,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let other = NativeTcpStream::connect_reserved(
+            client.try_reserve().unwrap(),
+            &listener_addr,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Queue a full TX batch and a partial tail, cancel SHUT_WR, and
+        // drop both streams before the driver gets to run.
+        assert_eq!(stream.try_write(&[&expected]), Ok(expected.len()));
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut shut = Box::pin(stream.shutdown_async(NativeShutdown::Write));
+        assert!(matches!(shut.as_mut().poll(&mut cx), Poll::Pending));
+        drop(shut);
+        drop(other);
+        drop(stream);
+
+        crate::net_harness::drain_host_channel(client, driver_task).await;
+    });
+    assert_eq!(peer.join().unwrap(), expected);
+    println!("test_native_cancelled_shutdown_write_before_drop_preserves_tx() PASS");
+}
+
 /// Dropping a stream with pending bytes must neither block on a full staging
 /// queue nor let its close overtake those bytes.
 fn test_native_stream_drop_under_backpressure() {
@@ -1909,6 +2065,8 @@ pub fn test_native_net_cancellation() {
     test_parked_native_writer_reports_close_error();
     test_cancelled_native_rpc_response_is_tolerated();
     test_native_async_shutdown();
+    test_native_shutdown_write_wakes_blocked_write();
+    test_native_cancelled_shutdown_write_before_drop_preserves_tx();
     test_native_stream_drop_under_backpressure();
     test_cancelled_native_bind_releases_addr();
     test_delivered_then_cancelled_native_bind_releases_addr();

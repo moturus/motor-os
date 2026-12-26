@@ -38,6 +38,10 @@ pub(super) const TESTS: &[SelfTest] = &[
         "net::tcp_deferred_rx_shutdown_rst_waits_for_tx_capacity",
         tcp_deferred_rx_shutdown_rst_waits_for_tx_capacity,
     ),
+    (
+        "net::tcp_shutdown_write_zero_window_drains_and_sends_fin",
+        tcp_shutdown_write_zero_window_drains_and_sends_fin,
+    ),
 ];
 
 pub(super) fn runtime() -> std::result::Result<NetRuntime, String> {
@@ -954,65 +958,80 @@ fn udp_tx_dispatches_inline_and_yields_to_io() -> std::result::Result<(), String
     })
 }
 
+async fn packet_outbound(dev: &packet_device::PacketDevice) -> packet_device::Token {
+    loop {
+        if let Some(pkt) = dev.take_outbound() {
+            return pkt;
+        }
+        dev.tx_ready.notified().await;
+    }
+}
+
+fn emit_ipv4_tcp(
+    src: moto_netstack::wire::Ipv4Address,
+    dst: moto_netstack::wire::Ipv4Address,
+    tcp: moto_netstack::wire::TcpRepr<'_>,
+) -> Vec<u8> {
+    use moto_netstack::phy::ChecksumCapabilities;
+    use moto_netstack::wire::{IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket};
+
+    let ip = Ipv4Repr {
+        src_addr: src,
+        dst_addr: dst,
+        next_header: IpProtocol::Tcp,
+        payload_len: tcp.buffer_len(),
+        hop_limit: 64,
+    };
+    let mut bytes = vec![0u8; ip.buffer_len() + tcp.buffer_len()];
+    ip.emit(
+        &mut Ipv4Packet::new_unchecked(&mut bytes),
+        &ChecksumCapabilities::default(),
+    );
+    tcp.emit(
+        &mut TcpPacket::new_unchecked(&mut bytes[ip.buffer_len()..]),
+        &src.into(),
+        &dst.into(),
+        &ChecksumCapabilities::default(),
+    );
+    bytes
+}
+
+fn add_packet_device(
+    runtime: &NetRuntime,
+    address: &str,
+) -> std::result::Result<(usize, packet_device::PacketDevice), String> {
+    let packet_dev =
+        packet_device::PacketDevice::new(1420, runtime.stats.clone()).map_err(|e| e.to_string())?;
+    let config: config::NetConfig =
+        toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices]\n").unwrap();
+    let mut cfg = config::DeviceCfg::new("02:00:00:00:00:01");
+    cfg.cidrs.push(address.parse().unwrap());
+    let dev = device::NetDev::new(
+        "wg0",
+        &cfg,
+        &config,
+        device::NetstackDevice::Packet(packet_dev.clone()),
+    );
+    let device = runtime.inner.borrow_mut().devices.push(dev);
+    runtime
+        .stats
+        .num_devices
+        .set(runtime.stats.num_devices.get() + 1);
+    runtime.rebuild_ip_addresses();
+    runtime.spawn_device_runtime(device);
+    Ok((device, packet_dev))
+}
+
 fn tcp_deferred_rx_shutdown_rst_waits_for_tx_capacity() -> std::result::Result<(), String> {
-    use moto_netstack::phy::{ChecksumCapabilities, Device};
+    use moto_netstack::phy::Device;
     use moto_netstack::wire::{
-        IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
+        Ipv4Address, Ipv4Packet, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
     };
     use moto_sdk::async_runtime::LocalRuntime;
 
-    async fn outbound(dev: &packet_device::PacketDevice) -> packet_device::Token {
-        loop {
-            if let Some(pkt) = dev.take_outbound() {
-                return pkt;
-            }
-            dev.tx_ready.notified().await;
-        }
-    }
-
-    fn emit_ipv4_tcp(src: Ipv4Address, dst: Ipv4Address, tcp: TcpRepr<'_>) -> Vec<u8> {
-        let ip = Ipv4Repr {
-            src_addr: src,
-            dst_addr: dst,
-            next_header: IpProtocol::Tcp,
-            payload_len: tcp.buffer_len(),
-            hop_limit: 64,
-        };
-        let mut bytes = vec![0u8; ip.buffer_len() + tcp.buffer_len()];
-        ip.emit(
-            &mut Ipv4Packet::new_unchecked(&mut bytes),
-            &ChecksumCapabilities::default(),
-        );
-        tcp.emit(
-            &mut TcpPacket::new_unchecked(&mut bytes[ip.buffer_len()..]),
-            &src.into(),
-            &dst.into(),
-            &ChecksumCapabilities::default(),
-        );
-        bytes
-    }
-
     LocalRuntime::new().block_on(async {
         let runtime = runtime()?;
-        let packet_dev = packet_device::PacketDevice::new(1420, runtime.stats.clone())
-            .map_err(|e| e.to_string())?;
-        let config: config::NetConfig =
-            toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices]\n").unwrap();
-        let mut cfg = config::DeviceCfg::new("02:00:00:00:00:01");
-        cfg.cidrs.push("10.21.0.1/24".parse().unwrap());
-        let dev = device::NetDev::new(
-            "wg0",
-            &cfg,
-            &config,
-            device::NetstackDevice::Packet(packet_dev.clone()),
-        );
-        let device = runtime.inner.borrow_mut().devices.push(dev);
-        runtime
-            .stats
-            .num_devices
-            .set(runtime.stats.num_devices.get() + 1);
-        runtime.rebuild_ip_addresses();
-        runtime.spawn_device_runtime(device);
+        let (device, packet_dev) = add_packet_device(&runtime, "10.21.0.1/24")?;
 
         let local_ip = Ipv4Address::new(10, 21, 0, 1);
         let remote_ip = Ipv4Address::new(10, 21, 0, 2);
@@ -1022,7 +1041,7 @@ fn tcp_deferred_rx_shutdown_rst_waits_for_tx_capacity() -> std::result::Result<(
         connect.id = 1;
         let server_task = serve(&runtime, sender, connect, requests);
 
-        let syn_pkt = outbound(&packet_dev).await;
+        let syn_pkt = packet_outbound(&packet_dev).await;
         let syn_ip = Ipv4Packet::new_checked(syn_pkt.bytes()).unwrap();
         let syn_tcp = TcpPacket::new_checked(syn_ip.payload()).unwrap();
         let local_port = syn_tcp.src_port();
@@ -1063,7 +1082,7 @@ fn tcp_deferred_rx_shutdown_rst_waits_for_tx_capacity() -> std::result::Result<(
                 .now_or_never(),
             Some(Ok(()))
         );
-        let data_pkt = outbound(&packet_dev).await;
+        let data_pkt = packet_outbound(&packet_dev).await;
         drop(data_pkt);
 
         let mut close = Msg::new();
@@ -1078,7 +1097,7 @@ fn tcp_deferred_rx_shutdown_rst_waits_for_tx_capacity() -> std::result::Result<(
                 break;
             }
         }
-        let fin_pkt = outbound(&packet_dev).await;
+        let fin_pkt = packet_outbound(&packet_dev).await;
         let fin_ip = Ipv4Packet::new_checked(fin_pkt.bytes()).unwrap();
         let fin_tcp = TcpPacket::new_checked(fin_ip.payload()).unwrap();
         st_assert!(fin_tcp.fin());
@@ -1135,7 +1154,7 @@ fn tcp_deferred_rx_shutdown_rst_waits_for_tx_capacity() -> std::result::Result<(
         st_assert_eq!(runtime.stats.tcp_abort_failed.get(), 0);
 
         drop(held_tx.pop());
-        let rst_pkt = outbound(&packet_dev).await;
+        let rst_pkt = packet_outbound(&packet_dev).await;
         let rst_ip = Ipv4Packet::new_checked(rst_pkt.bytes()).unwrap();
         let rst_tcp = TcpPacket::new_checked(rst_ip.payload()).unwrap();
         st_assert!(rst_tcp.rst());
@@ -1150,6 +1169,446 @@ fn tcp_deferred_rx_shutdown_rst_waits_for_tx_capacity() -> std::result::Result<(
 
         drop((client, replies));
         server_task.await;
+        runtime.remove_device(device).await;
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn tcp_shutdown_write_zero_window_drains_and_sends_fin() -> std::result::Result<(), String> {
+    use moto_netstack::socket::tcp::State as TcpProtoState;
+    use moto_netstack::wire::{
+        Ipv4Address, Ipv4Packet, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
+    };
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now, yield_to_io};
+
+    const TX_BUF_BYTES: usize = 32 * 1024;
+    const TX_BUF_PAGES: usize = TX_BUF_BYTES / io_channel::PAGE_SIZE;
+    const SUBCHANNEL_PAGES: usize =
+        io_channel::CHANNEL_PAGE_COUNT / api_net::IO_SUBCHANNELS as usize;
+
+    fn pattern_byte(offset: usize) -> u8 {
+        ((offset.wrapping_mul(31)) ^ (offset >> 8)) as u8
+    }
+
+    fn tcp_socket_snapshot(runtime: &NetRuntime, device: usize) -> Option<(TcpProtoState, usize)> {
+        let inner = runtime.inner.borrow();
+        inner.devices[device]
+            .sockets
+            .iter()
+            .find_map(|(_, socket)| match socket {
+                moto_netstack::socket::Socket::Tcp(tcp) => Some((tcp.state(), tcp.send_queue())),
+                _ => None,
+            })
+    }
+
+    async fn wait_for_tx_state(
+        runtime: &NetRuntime,
+        device: usize,
+        pred: impl Fn(TcpProtoState, usize) -> bool,
+    ) -> std::result::Result<(TcpProtoState, usize), String> {
+        for _ in 0..256 {
+            if let Some((state, send_q)) = tcp_socket_snapshot(runtime, device)
+                && pred(state, send_q)
+            {
+                return Ok((state, send_q));
+            }
+            yield_to_io().await;
+            yield_now().await;
+        }
+        Err(format!(
+            "timed out waiting for TCP TX state; last={:?}",
+            tcp_socket_snapshot(runtime, device)
+        ))
+    }
+
+    async fn run_case(
+        runtime: &NetRuntime,
+        packet_dev: &packet_device::PacketDevice,
+        device: usize,
+        remote_port: u16,
+        total_pages: usize,
+        close_while_zero_window: bool,
+    ) -> std::result::Result<(), String> {
+        let local_ip = Ipv4Address::new(10, 21, 0, 1);
+        let remote_ip = Ipv4Address::new(10, 21, 0, 2);
+        let (sender, client, mut replies, requests) = channel(runtime).await;
+
+        let mut connect =
+            api_net::tcp_stream_connect_request(&SocketAddr::new(remote_ip.into(), remote_port), 0);
+        connect.id = 1;
+        connect.payload.args_8_mut()[api_net::TCP_BUF_SIZE_POS_TX] =
+            api_net::tcp_buf_size_to_code(TX_BUF_BYTES as u64);
+        let server_task = serve(runtime, sender, connect, requests);
+
+        let syn_pkt = packet_outbound(packet_dev).await;
+        let syn_ip = Ipv4Packet::new_checked(syn_pkt.bytes()).unwrap();
+        let syn_tcp = TcpPacket::new_checked(syn_ip.payload()).unwrap();
+        let local_port = syn_tcp.src_port();
+        let server_isn = syn_tcp.seq_number();
+        let data_start = server_isn + 1;
+        drop(syn_pkt);
+
+        // Complete handshake advertising zero receive window so nothing leaves
+        // the netstack send buffer until the peer explicitly opens its window.
+        let peer_isn = TcpSeqNumber(90_000 + i32::from(remote_port));
+        let peer_base = TcpRepr {
+            src_port: remote_port,
+            dst_port: local_port,
+            control: TcpControl::None,
+            seq_number: peer_isn + 1,
+            ack_number: Some(data_start),
+            window_len: 0,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        };
+        packet_dev.submit(&emit_ipv4_tcp(
+            remote_ip,
+            local_ip,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: peer_isn,
+                sack_permitted: true,
+                ..peer_base
+            },
+        ));
+
+        let connected = replies.recv().await.unwrap();
+        st_assert_eq!(connected.id, 1);
+        st_assert_eq!(connected.status, moto_rt::E_OK);
+        let socket_id = connected.handle;
+        while packet_dev.take_outbound().is_some() {}
+
+        let total_bytes = total_pages * io_channel::PAGE_SIZE;
+        let subchannel_mask = api_net::io_subchannel_mask(0);
+        for page_idx in 0..total_pages {
+            let page = client.alloc_page(subchannel_mask).await.unwrap();
+            let base = page_idx * io_channel::PAGE_SIZE;
+            for (i, byte) in page.bytes_mut().iter_mut().enumerate() {
+                *byte = pattern_byte(base + i);
+            }
+            let tx = api_net::tcp_stream_tx_msg(socket_id, page, io_channel::PAGE_SIZE, 0);
+            st_assert_eq!(
+                client
+                    .send_with_owned_page(tx, tx.payload.shared_pages()[0])
+                    .now_or_never(),
+                Some(Ok(()))
+            );
+            // Let tcp_write_task drain the first TX_BUF_PAGES into the netstack
+            // ring so the remaining staged pages can occupy the entire subchannel.
+            if page_idx + 1 == TX_BUF_PAGES {
+                wait_for_tx_state(runtime, device, |state, send_q| {
+                    state == TcpProtoState::Established && send_q == TX_BUF_BYTES
+                })
+                .await?;
+            }
+        }
+
+        let (state, send_q) = wait_for_tx_state(runtime, device, |state, send_q| {
+            state == TcpProtoState::Established && send_q == TX_BUF_BYTES
+        })
+        .await?;
+        st_assert_eq!(state, TcpProtoState::Established);
+        st_assert_eq!(send_q, TX_BUF_BYTES);
+
+        // SHUT_WR must reply promptly even while peer window == 0 and the send
+        // ring is completely full.
+        let mut shut = Msg::new();
+        shut.id = 2;
+        shut.command = NetCmd::TcpStreamSetOption as u16;
+        shut.handle = socket_id;
+        shut.payload.args_64_mut()[0] = api_net::TCP_OPTION_SHUT_WR;
+        client.send(shut).await.unwrap();
+        let pipeline = total_pages == TX_BUF_PAGES + 1;
+        if pipeline {
+            let page = client.alloc_page(subchannel_mask).await.unwrap();
+            let tx = api_net::tcp_stream_tx_msg(socket_id, page, 1, 0);
+            st_assert_eq!(
+                client
+                    .send_with_owned_page(tx, tx.payload.shared_pages()[0])
+                    .now_or_never(),
+                Some(Ok(()))
+            );
+        }
+
+        let mut saw_read_only_evt = false;
+        let deadline = moto_sdk::async_runtime::sleep(std::time::Duration::from_secs(2)).fuse();
+        futures::pin_mut!(deadline);
+        let mut recv = async || {
+            futures::select! {
+                msg = replies.recv().fuse() => Ok(msg.unwrap()),
+                _ = deadline => Err("SHUT_WR or subsequent TX blocked with a full send ring"),
+            }
+        };
+        loop {
+            let msg = recv().await?;
+            if msg.id == 2 {
+                st_assert_eq!(msg.status, moto_rt::E_OK);
+                break;
+            }
+            st_assert_eq!(msg.command, NetCmd::EvtTcpStreamStateChanged as u16);
+            st_assert_eq!(
+                msg.payload.args_32()[0],
+                u32::from(api_net::TcpState::ReadOnly)
+            );
+            saw_read_only_evt = true;
+        }
+
+        let has_staged = total_pages > TX_BUF_PAGES;
+        if pipeline {
+            st_assert_eq!(recv().await?.status, moto_rt::E_NOT_CONNECTED);
+        }
+        let (state_after_shut, _) = tcp_socket_snapshot(runtime, device).unwrap();
+        if has_staged {
+            // Staged pages remain in tx_queue: FIN must wait behind them.
+            st_assert_eq!(state_after_shut, TcpProtoState::Established);
+            st_assert!(!saw_read_only_evt);
+        } else {
+            // Empty tx_queue: FIN is queued in netstack immediately even with
+            // a full send ring (!can_send()).
+            st_assert_eq!(state_after_shut, TcpProtoState::FinWait1);
+            if !saw_read_only_evt {
+                let evt = replies.recv().await.unwrap();
+                st_assert_eq!(evt.command, NetCmd::EvtTcpStreamStateChanged as u16);
+                st_assert_eq!(
+                    evt.payload.args_32()[0],
+                    u32::from(api_net::TcpState::ReadOnly)
+                );
+                saw_read_only_evt = true;
+            }
+        }
+
+        if close_while_zero_window {
+            // All 16 subchannel pages are currently pinned in tx_queue.
+            st_assert!(!client.may_alloc_page(subchannel_mask));
+
+            // Closing while peer window == 0 must detach tx_queue from client
+            // IoPages immediately so a recycled subchannel never stalls.
+            let mut close = Msg::new();
+            close.id = 3;
+            close.command = NetCmd::TcpStreamClose as u16;
+            close.handle = socket_id;
+            client.send(close).await.unwrap();
+            let close_reply = replies.recv().await.unwrap();
+            st_assert_eq!(close_reply.id, 3);
+            st_assert_eq!(close_reply.status, moto_rt::E_OK);
+
+            // A lingering socket must reject subsequent option RPCs with NotFound.
+            let mut late_opt = Msg::new();
+            late_opt.id = 4;
+            late_opt.command = NetCmd::TcpStreamGetOption as u16;
+            late_opt.handle = socket_id;
+            late_opt.payload.args_64_mut()[0] = api_net::TCP_OPTION_NODELAY;
+            client.send(late_opt).await.unwrap();
+            let late_reply = replies.recv().await.unwrap();
+            st_assert_eq!(late_reply.id, 4);
+            st_assert_eq!(late_reply.status, moto_rt::E_NOT_FOUND);
+
+            let mut recycled = Vec::with_capacity(SUBCHANNEL_PAGES);
+            for _ in 0..SUBCHANNEL_PAGES {
+                let page = client
+                    .alloc_page(subchannel_mask)
+                    .now_or_never()
+                    .ok_or("subchannel IoPage remained pinned after TcpStreamClose")?
+                    .map_err(|err| format!("alloc_page failed: {err:?}"))?;
+                recycled.push(page);
+            }
+            st_assert!(!client.may_alloc_page(subchannel_mask));
+            drop(recycled);
+        } else {
+            // Subsequent TX after SHUT_WR is rejected and returns its client page.
+            let rejected_page = client.alloc_page(subchannel_mask).await.unwrap();
+            let rejected_tx = api_net::tcp_stream_tx_msg(socket_id, rejected_page, 4, 0);
+            st_assert_eq!(
+                client
+                    .send_with_owned_page(rejected_tx, rejected_tx.payload.shared_pages()[0])
+                    .now_or_never(),
+                Some(Ok(()))
+            );
+            let rejected_reply = replies.recv().await.unwrap();
+            st_assert_eq!(rejected_reply.command, NetCmd::TcpStreamTx as u16);
+            st_assert_eq!(rejected_reply.status, moto_rt::E_NOT_CONNECTED);
+        }
+
+        let mut received = Vec::with_capacity(total_bytes);
+        let mut peer_ack = data_start;
+        let mut fin_seq: Option<TcpSeqNumber> = None;
+
+        // Drain outbound segments up to `window_limit` total payload bytes,
+        // tightening the advertised window back to 0 as `window_limit` is met.
+        #[allow(clippy::too_many_arguments)]
+        async fn drain_step(
+            packet_dev: &packet_device::PacketDevice,
+            local_ip: Ipv4Address,
+            remote_ip: Ipv4Address,
+            peer_base: TcpRepr<'_>,
+            received: &mut Vec<u8>,
+            peer_ack: &mut TcpSeqNumber,
+            fin_seq: &mut Option<TcpSeqNumber>,
+            window_limit: usize,
+            allow_fin: bool,
+        ) {
+            let initial_win = window_limit.saturating_sub(received.len()).min(32_768) as u16;
+            packet_dev.submit(&emit_ipv4_tcp(
+                remote_ip,
+                local_ip,
+                TcpRepr {
+                    ack_number: Some(*peer_ack),
+                    window_len: initial_win,
+                    ..peer_base
+                },
+            ));
+            while received.len() < window_limit || (allow_fin && fin_seq.is_none()) {
+                let pkt = packet_outbound(packet_dev).await;
+                let ip = Ipv4Packet::new_checked(pkt.bytes()).unwrap();
+                let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+                let payload = tcp.payload();
+                let seg_seq = tcp.seq_number();
+                let seg_end = seg_seq + payload.len();
+                if seg_end > *peer_ack && seg_seq <= *peer_ack {
+                    let skip = (*peer_ack - seg_seq) as usize;
+                    received.extend_from_slice(&payload[skip..]);
+                    *peer_ack = seg_end;
+                }
+                if tcp.fin() && seg_end == *peer_ack {
+                    *fin_seq = Some(seg_end);
+                    *peer_ack = seg_end + 1;
+                }
+                drop(pkt);
+                let next_win = window_limit.saturating_sub(received.len()).min(32_768) as u16;
+                packet_dev.submit(&emit_ipv4_tcp(
+                    remote_ip,
+                    local_ip,
+                    TcpRepr {
+                        ack_number: Some(*peer_ack),
+                        window_len: next_win,
+                        ..peer_base
+                    },
+                ));
+            }
+        }
+
+        if has_staged && !close_while_zero_window {
+            // Open window for exactly the excess staged bytes, then close it
+            // back to 0. Draining the last staged page refills the netstack
+            // send ring to 100%, yet FIN must still be queued immediately.
+            let step = total_bytes - TX_BUF_BYTES;
+            drain_step(
+                packet_dev,
+                local_ip,
+                remote_ip,
+                peer_base,
+                &mut received,
+                &mut peer_ack,
+                &mut fin_seq,
+                step,
+                false,
+            )
+            .await;
+            st_assert!(fin_seq.is_none());
+            let (state, send_q) = wait_for_tx_state(runtime, device, |state, send_q| {
+                state == TcpProtoState::FinWait1 && send_q == TX_BUF_BYTES
+            })
+            .await?;
+            st_assert_eq!(state, TcpProtoState::FinWait1);
+            st_assert_eq!(send_q, TX_BUF_BYTES);
+            if !saw_read_only_evt {
+                let evt = replies.recv().await.unwrap();
+                st_assert_eq!(evt.command, NetCmd::EvtTcpStreamStateChanged as u16);
+                st_assert_eq!(
+                    evt.payload.args_32()[0],
+                    u32::from(api_net::TcpState::ReadOnly)
+                );
+                saw_read_only_evt = true;
+            }
+        }
+        if !close_while_zero_window {
+            st_assert!(saw_read_only_evt);
+        }
+
+        // Open window for the rest of the stream and verify FIN follows every byte.
+        drain_step(
+            packet_dev,
+            local_ip,
+            remote_ip,
+            peer_base,
+            &mut received,
+            &mut peer_ack,
+            &mut fin_seq,
+            total_bytes,
+            true,
+        )
+        .await;
+        st_assert_eq!(received.len(), total_bytes);
+        st_assert_eq!(fin_seq, Some(data_start + total_bytes));
+        for (i, &b) in received.iter().enumerate() {
+            st_assert_eq!(b, pattern_byte(i));
+        }
+
+        // Complete peer close with RST so the socket drops without waiting on TIME-WAIT.
+        packet_dev.submit(&emit_ipv4_tcp(
+            remote_ip,
+            local_ip,
+            TcpRepr {
+                control: TcpControl::Rst,
+                ack_number: Some(peer_ack),
+                ..peer_base
+            },
+        ));
+        let polled = runtime.inner.borrow_mut().devices[device].poll_completion();
+        polled.await.map_err(|_| "device stopped before RST")?;
+        if !close_while_zero_window {
+            let mut close = Msg::new();
+            close.id = 3;
+            close.command = NetCmd::TcpStreamClose as u16;
+            close.handle = socket_id;
+            client.send(close).await.unwrap();
+            loop {
+                let msg = replies.recv().await.unwrap();
+                if msg.id == 3 {
+                    st_assert_eq!(msg.status, moto_rt::E_OK);
+                    break;
+                }
+            }
+        } else {
+            for _ in 0..64 {
+                if runtime.stats.tcp_sockets.get() == 0 {
+                    break;
+                }
+                yield_to_io().await;
+                yield_now().await;
+            }
+        }
+        drop((client, replies));
+        server_task.await;
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        Ok(())
+    }
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let (device, packet_dev) = add_packet_device(&runtime, "10.21.0.1/24")?;
+
+        // Case A: staged tx_queue page behind a full netstack send ring.
+        run_case(&runtime, &packet_dev, device, 8080, TX_BUF_PAGES + 1, false).await?;
+        // Case B: empty tx_queue with a full netstack send ring (!can_send()).
+        run_case(&runtime, &packet_dev, device, 8081, TX_BUF_PAGES, false).await?;
+        // Case C: full 16-page subchannel staged in tx_queue, closed while
+        // peer window == 0 -> all 16 IoPages detach immediately and drain + FIN.
+        run_case(
+            &runtime,
+            &packet_dev,
+            device,
+            8082,
+            TX_BUF_PAGES + SUBCHANNEL_PAGES,
+            true,
+        )
+        .await?;
+
         runtime.remove_device(device).await;
         st_assert!(runtime.inner.borrow().sockets.is_empty());
         Ok(())

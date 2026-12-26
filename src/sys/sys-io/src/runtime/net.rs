@@ -684,17 +684,29 @@ impl NetRuntime {
 
         let mut inline_data_messages = 0;
         let mut first = Some(first);
-        while let Ok(msg) = match first.take() {
+        while let Ok(mut msg) = match first.take() {
             Some(first) => Ok(first),
             None => receiver.recv().await,
         } {
-            match NetCmd::try_from(msg.command) {
+            let cmd = NetCmd::try_from(msg.command);
+            let defer = match cmd {
                 Ok(NetCmd::UdpSocketTxRx) => {
                     self.free_caches.reclaim_if_pressured();
                     log::trace!("Got msg UdpSocketTxRx for handle 0x{:x}", msg.handle);
                     if let Some(handle) = MotoSocket::udp_tx(self, msg, sender) {
                         udp_acks.send(sender, handle).await;
                     }
+                    false
+                }
+                Ok(NetCmd::TcpStreamSetOption) => {
+                    // Apply SHUT_WR between preceding and following TX. Only
+                    // delivery of a reply to a full ring may be deferred.
+                    self.free_caches.reclaim_if_pressured();
+                    msg.status = match MotoSocket::tcp_setsockopt(self, &mut msg, sender) {
+                        Ok(()) => moto_rt::E_OK,
+                        Err(err) => map_err_into_native(err).into(),
+                    };
+                    matches!(sender.try_send(msg), Err(moto_rt::Error::NotReady))
                 }
                 // Close must retire the UDP handle before the next inline TX.
                 // As with stream data, only an error reply may need to wait.
@@ -702,28 +714,36 @@ impl NetRuntime {
                     NetCmd::UdpSocketDrop
                     | NetCmd::TcpStreamTx
                     | NetCmd::TcpStreamRxAck
-                    | NetCmd::VsockStreamTx,
+                    | NetCmd::VsockStreamTx
+                    | NetCmd::VsockStreamShutdown,
                 ) => {
                     self.on_msg(msg, sender).await;
+                    false
                 }
-                _ => {
-                    ticket_rx.recv().await.unwrap();
-                    let sender = sender.clone();
-                    let this = self.clone();
-                    let ticket_tx = ticket_tx.clone();
-                    moto_sdk::async_runtime::LocalRuntime::spawn(async move {
-                        if this.client_is_active(sender.remote_handle()) {
-                            this.on_msg(msg, &sender).await;
+                _ => true,
+            };
+
+            if defer {
+                ticket_rx.recv().await.unwrap();
+                let sender = sender.clone();
+                let this = self.clone();
+                let ticket_tx = ticket_tx.clone();
+                moto_sdk::async_runtime::LocalRuntime::spawn(async move {
+                    if this.client_is_active(sender.remote_handle()) {
+                        if matches!(cmd, Ok(NetCmd::TcpStreamSetOption)) {
+                            let _ = sender.send(msg).await;
                         } else {
-                            log::debug!(
-                                "Dropping queued NET control message for closed connection 0x{:x}.",
-                                sender.remote_handle().as_u64()
-                            );
+                            this.on_msg(msg, &sender).await;
                         }
-                        let _ = ticket_tx.send(()).await;
-                    });
-                    continue;
-                }
+                    } else {
+                        log::debug!(
+                            "Dropping queued NET control message for closed connection 0x{:x}.",
+                            sender.remote_handle().as_u64()
+                        );
+                    }
+                    let _ = ticket_tx.send(()).await;
+                });
+                continue;
             }
 
             inline_data_messages += 1;
@@ -1104,9 +1124,6 @@ impl NetRuntime {
             NetCmd::TcpStreamGetOption => {
                 socket::MotoSocket::tcp_getsockopt(self, msg, sender).await
             }
-            NetCmd::TcpStreamSetOption => {
-                socket::MotoSocket::tcp_setsockopt(self, msg, sender).await
-            }
             NetCmd::TcpStreamTx => socket::MotoSocket::tcp_tx(self, msg, sender).await,
             NetCmd::TcpStreamRxAck => {
                 socket::MotoSocket::tcp_rx_ack_received(self, msg, sender).await
@@ -1123,7 +1140,9 @@ impl NetRuntime {
             NetCmd::UdpSocketGetOption => {
                 socket::MotoSocket::udp_getsockopt(self, msg, sender).await
             }
-            NetCmd::UdpSocketTxRx => unreachable!("handled inline in serve_net_client"),
+            NetCmd::TcpStreamSetOption | NetCmd::UdpSocketTxRx => {
+                unreachable!("handled inline in serve_net_client")
+            }
             NetCmd::UdpSocketDrop => socket::MotoSocket::udp_socket_drop(self, msg, sender),
             NetCmd::IcmpEcho => icmp::echo(self, msg, sender).await,
             NetCmd::VsockAvailability => {

@@ -24,6 +24,7 @@ use crossbeam::utils::CachePadded;
 use moto_rt::mutex::Mutex;
 use moto_sys::ErrorCode;
 
+use super::pending_stream_tx::PendingStreamTx;
 use super::tcp::TcpListener;
 use super::tcp::TcpStream;
 use super::udp::UdpSocket;
@@ -567,19 +568,9 @@ pub fn rpc_response_cancel_test_is_done() -> bool {
     RPC_CANCEL_TEST_STATE.load(Ordering::Acquire) == RPC_CANCEL_TEST_DONE
 }
 
-/// The `Msg::flags` value marking a client-internal stream TX marker: it
-/// tells the IO thread to claim and send the stream's pending TX pages (see
-/// `PendingStreamTx`), and never reaches sys-io. The value cannot occur
-/// in a real stream TX message: the classic format keeps `flags` zero and the
-/// multi-page format stores `total_len <= TCP_TX_MAX_BYTES` there.
-pub(super) const TCP_TX_MARKER_FLAGS: u32 = u32::MAX;
-
-/// A reservation can own at most sixteen TX pages. In the worst fragmented
-/// case they become sixteen driver messages; close and the initial RX ACK
-/// need two more credits. Accept additionally has one queued request and one
-/// late-response cleanup credit.
-const DRIVER_CREDITS_PER_RESERVATION: usize =
-    io_channel::CHANNEL_PAGE_COUNT / IO_SUBCHANNELS as usize + 4;
+/// An accept can need a request, orphan cleanup, initial RX ACK and close.
+/// TX pages already have queue entries and need no teardown storage.
+const DRIVER_CREDITS_PER_RESERVATION: usize = 4;
 
 pub(super) fn tcp_stream_close_msg(handle: u64) -> io_channel::Msg {
     debug_assert_ne!(0, handle);
@@ -589,28 +580,11 @@ pub(super) fn tcp_stream_close_msg(handle: u64) -> io_channel::Msg {
     msg
 }
 
-/// A marker message for stream `handle` (see [`TCP_TX_MARKER_FLAGS`]).
-pub(super) fn tcp_tx_marker_msg(handle: u64) -> io_channel::Msg {
-    let mut msg = io_channel::Msg::new();
-    msg.command = api_net::NetCmd::TcpStreamTx as u16;
-    msg.handle = handle;
-    msg.flags = TCP_TX_MARKER_FLAGS;
-    msg
-}
-
-pub(super) fn vsock_tx_marker_msg(handle: u64) -> io_channel::Msg {
-    let mut msg = io_channel::Msg::new();
-    msg.command = api_net::NetCmd::VsockStreamTx as u16;
-    msg.handle = handle;
-    msg.flags = TCP_TX_MARKER_FLAGS;
-    msg
-}
-
 /// How a TX send batch ended; each outcome needs a different reaction
 /// (park / await ring space / yield), so the batch reports it instead
 /// of acting on it.
 enum TxBatch {
-    /// `carry` and `send_queue` are both empty.
+    /// Both the carry and the FIFO are empty.
     Drained { sent_any: bool },
     /// `conn.send` returned NotReady; the unsent head is back in `carry`.
     RingFull,
@@ -618,37 +592,50 @@ enum TxBatch {
     BatchLimit,
 }
 
-/// Driver-owned control or teardown work. A teardown record retains its
-/// reservation until every message has reached sys-io; the driver drains
-/// control work even after the channel's last reservation requests exit.
-struct DriverRecord {
-    msg: Option<io_channel::Msg>,
-
-    /// The staging queue's push count when this record was enqueued: work
-    /// staged before it was queued for sys-io first and must reach it first.
-    /// A UDP socket's datagrams sit in the staging queue when its close is
-    /// enqueued, and sys-io discards a datagram addressed to a socket it has
-    /// already dropped. The record becomes eligible once the tx task has
-    /// drained that many messages -- never later, so nothing staged after it
-    /// (the caller's next bind of the same address) can overtake it either.
-    staged_fence: u64,
-
-    _reservation: Option<ChannelReservation>,
+enum TxEntry {
+    Message(io_channel::Msg),
+    Stream {
+        command: api_net::NetCmd,
+        handle: u64,
+        subchannel: u8,
+    },
+    // Teardown holds the subchannel until the close reaches the IPC ring.
+    Driver(io_channel::Msg, Option<ChannelReservation>),
 }
 
-/// Storage reserved before a socket operation is admitted. `reserved`
-/// counts credits which haven't become queue entries yet, so every enqueue
-/// can move one credit into `records` without allocating.
-struct DriverQueue {
-    records: VecDeque<DriverRecord>,
+/// One FIFO orders writes, shutdown, close and subsequent binds. Ordinary
+/// sends have a fixed limit. Driver entries consume separately reserved
+/// space so destructors never have to wait for room or allocate.
+struct TxQueue {
+    entries: VecDeque<TxEntry>,
+    staged: usize,
     reserved: usize,
 }
 
-impl DriverQueue {
-    fn push(&mut self, mut credit: DriverCredit, record: DriverRecord) {
-        self.reserved -= 1;
-        credit.consume();
-        self.records.push_back(record);
+impl TxQueue {
+    fn stage(&mut self, entry: TxEntry) -> Result<(), ()> {
+        if self.staged == io_channel::CHANNEL_PAGE_COUNT {
+            return Err(());
+        }
+        self.staged += 1;
+        self.entries.push_back(entry);
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<TxEntry> {
+        let entry = self.entries.pop_front()?;
+        if !matches!(entry, TxEntry::Driver(..)) {
+            self.staged -= 1;
+        }
+        Some(entry)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn remove_placeholders(&mut self, id: u64) {
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| !matches!(entry, TxEntry::Message(msg) if msg.id == id));
+        self.staged -= before - self.entries.len();
     }
 }
 
@@ -710,6 +697,10 @@ impl Drop for DriverCredit {
 /// Each ~socket~ has a dedicated "subchannel", so that sockets don't interfere
 /// with each other.
 pub(crate) struct NetChannel {
+    // Markers must remain usable while the last stream reference is being
+    // dropped. Each slot belongs to its reservation through the queued close.
+    // Drop any remaining pages before unmapping the connection on failure.
+    pending_tx: [PendingStreamTx; IO_SUBCHANNELS as usize],
     conn: io_channel::ClientConnection,
     reservations: AtomicU8,
 
@@ -733,19 +724,7 @@ pub(crate) struct NetChannel {
     tcp_listeners: Mutex<BTreeMap<u64, Weak<TcpListener>>>,
     udp_sockets: Mutex<BTreeMap<u64, Weak<UdpSocket>>>,
 
-    // This is a multi-producer, single-consumer queue.
-    send_queue: crate::mpmc::Sender<io_channel::Msg>,
-    send_queue_rx: crate::mpmc::Receiver<io_channel::Msg>,
-
-    // Lifetime push/pop counts for `send_queue`, maintained by stage_msg and
-    // unstage_msg. They order a driver record against the work staged
-    // before it (see DriverRecord::staged_fence); nothing else reads them.
-    staged_pushed: AtomicU64,
-    staged_popped: AtomicU64,
-
-    // Destructors and inline response dispatch cannot await send-queue room.
-    // They transfer guaranteed work here for the channel driver to deliver.
-    driver_queue: Mutex<DriverQueue>,
+    tx_queue: Mutex<TxQueue>,
 
     // Streams waiting for "can write" notification.
     write_waiters: Mutex<VecDeque<Weak<TcpStream>>>,
@@ -773,42 +752,14 @@ pub(crate) struct NetChannel {
     failed: CachePadded<AtomicBool>,
 }
 
-/// Cancellation-aware wait to place one message in the staging queue.
-pub(super) struct SendFuture<'a> {
+struct TxWaiter<'a> {
     channel: &'a NetChannel,
-    msg: Option<io_channel::Msg>,
-    waiter_id: Option<WaiterId>,
+    id: Option<WaiterId>,
 }
 
-impl Drop for SendFuture<'_> {
+impl Drop for TxWaiter<'_> {
     fn drop(&mut self) {
-        self.channel.remove_tx_waker(&mut self.waiter_id);
-    }
-}
-
-impl Future for SendFuture<'_> {
-    type Output = ();
-
-    fn poll(
-        self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        loop {
-            let msg = this.msg.take().expect("polled SendFuture after completion");
-            match this.channel.post_msg(msg) {
-                Ok(()) => {
-                    this.channel.remove_tx_waker(&mut this.waiter_id);
-                    return Poll::Ready(());
-                }
-                Err(msg) => this.msg = Some(msg),
-            }
-
-            this.channel.add_tx_waker(&mut this.waiter_id, cx.waker());
-            if this.channel.send_queue_is_full() {
-                return Poll::Pending;
-            }
-        }
+        self.channel.remove_tx_waker(&mut self.id);
     }
 }
 
@@ -1088,7 +1039,7 @@ impl NetChannel {
         placeholder.command = u16::MAX;
         placeholder.handle = u64::MAX;
         while self.stage_msg(placeholder).is_ok() {}
-        assert!(self.send_queue.is_full());
+        assert!(self.send_queue_is_full());
 
         // Release the rx task's Arc before publishing HELD. The test can now
         // perform the last listener drop from a different thread while this
@@ -1099,17 +1050,9 @@ impl NetChannel {
             core::hint::spin_loop();
         }
 
-        // The nonblocking destructor returned. Remove only this hook's
-        // placeholders, preserving real closes that were already queued.
-        let mut retained = VecDeque::new();
-        while let Some(msg) = self.unstage_msg() {
-            if msg.id != LISTENER_DROP_TEST_MSG_ID {
-                retained.push_back(msg);
-            }
-        }
-        for msg in retained {
-            self.stage_msg(msg).unwrap();
-        }
+        self.tx_queue
+            .lock()
+            .remove_placeholders(LISTENER_DROP_TEST_MSG_ID);
         LISTENER_DROP_TEST_STATE.store(LISTENER_DROP_TEST_DONE, Ordering::Release);
         self.maybe_wake_io_thread();
     }
@@ -1138,18 +1081,9 @@ impl NetChannel {
             core::hint::spin_loop();
         }
 
-        // Remove only the hook's placeholders. Preserve real TX markers
-        // queued before the stream was dropped; they become harmless no-ops
-        // after the teardown record claims all pending pages.
-        let mut retained = VecDeque::new();
-        while let Some(msg) = self.unstage_msg() {
-            if msg.id != STREAM_DROP_TEST_MSG_ID {
-                retained.push_back(msg);
-            }
-        }
-        for msg in retained {
-            self.stage_msg(msg).unwrap();
-        }
+        self.tx_queue
+            .lock()
+            .remove_placeholders(STREAM_DROP_TEST_MSG_ID);
         STREAM_DROP_TEST_STATE.store(STREAM_DROP_TEST_DONE, Ordering::Release);
         self.maybe_wake_io_thread();
     }
@@ -1170,54 +1104,43 @@ impl NetChannel {
         }
     }
 
-    /// Send one batch from `carry` + `send_queue`, expanding TX markers.
-    /// `carry` holds messages already popped from `send_queue` but not yet
-    /// sent; they are older than anything in the queue and are sent first.
+    // Release the FIFO lock before claiming pages or dropping a reservation.
+    // Producers can hold the page lock and reservation Drop returns credits.
+    fn next_tx(&self) -> Option<(io_channel::Msg, Option<ChannelReservation>)> {
+        loop {
+            let entry = self.tx_queue.lock().pop()?;
+            match entry {
+                TxEntry::Message(msg) => return Some((msg, None)),
+                TxEntry::Driver(msg, reservation) => return Some((msg, reservation)),
+                TxEntry::Stream {
+                    command,
+                    handle,
+                    subchannel,
+                } => {
+                    // A preceding marker may already have batched these pages.
+                    if let Some(msg) = self.pending_tx[subchannel as usize].claim(command, handle) {
+                        return Some((msg, None));
+                    }
+                }
+            }
+        }
+    }
+
     fn tx_send_batch(
         &self,
-        carry: &mut Option<io_channel::Msg>,
-        driver_record: &mut Option<DriverRecord>,
+        carry: &mut Option<(io_channel::Msg, Option<ChannelReservation>)>,
     ) -> TxBatch {
         let mut sent_messages = 0;
-        while let Some(msg) = carry
-            .take()
-            // Driver work outranks the staging work queued after it, so a
-            // reservation-pinning record cannot starve under sustained send
-            // load; work staged before it still goes first (see
-            // DriverRecord::staged_fence). This may put a close ahead of an
-            // already-queued, subsequently-cancelled RPC for the same handle.
-            // sys-io allocates handles monotonically and does not reuse them;
-            // its option handlers return NotFound after close, and the
-            // resulting response safely completes the cancelled RPC.
-            .or_else(|| self.next_driver_msg(driver_record))
-            .or_else(|| self.unstage_msg())
-        {
-            let msg = if matches!(
-                api_net::NetCmd::try_from(msg.command),
-                Ok(api_net::NetCmd::TcpStreamTx | api_net::NetCmd::VsockStreamTx)
-            ) && msg.flags == TCP_TX_MARKER_FLAGS
-            {
-                // A TX marker: claim the stream's pending pages and send
-                // them as one message, binding their lengths now (see
-                // tcp::PendingTxPage). An empty pending queue — an
-                // earlier marker or the stream's drop claimed the pages
-                // already — is a no-op.
-                match self.claim_stream_tx(msg.command, msg.handle) {
-                    Some(msg) => msg,
-                    None => continue,
-                }
-            } else {
-                msg
-            };
+        while let Some((msg, reservation)) = carry.take().or_else(|| self.next_tx()) {
             fence(Ordering::SeqCst);
             if let Err(err) = self.conn.send(msg) {
                 assert_eq!(err, moto_rt::Error::NotReady);
-                *carry = Some(msg);
+                *carry = Some((msg, reservation));
                 return TxBatch::RingFull;
             }
 
             sent_messages += 1;
-            if sent_messages > 32 {
+            if sent_messages == 32 {
                 return TxBatch::BatchLimit;
             }
         }
@@ -1227,62 +1150,16 @@ impl NetChannel {
         }
     }
 
-    fn next_driver_msg(&self, driver_record: &mut Option<DriverRecord>) -> Option<io_channel::Msg> {
-        loop {
-            if let Some(record) = driver_record.as_mut()
-                && record.msg.is_some()
-            {
-                if self.staged_popped.load(Ordering::Relaxed) < record.staged_fence {
-                    // The staging queue still holds work queued before this
-                    // record; the caller sends that instead and asks again.
-                    return None;
-                }
-                return record.msg.take();
-            }
-
-            // Replacing an exhausted record drops its reservation only after
-            // its message (including a ring-full carry) was accepted.
-            *driver_record = self.pop_driver_record();
-            driver_record.as_ref()?;
+    fn stage_entry(&self, entry: TxEntry) -> Result<(), ErrorCode> {
+        let mut queue = self.tx_queue.lock();
+        if self.is_failed() {
+            return Err(moto_rt::E_NOT_CONNECTED);
         }
+        queue.stage(entry).map_err(|()| moto_rt::E_NOT_READY)
     }
 
-    /// Add one message to the staging queue, counting it. The count is what
-    /// a driver record is ordered against, so it must cover every push.
-    fn stage_msg(&self, msg: io_channel::Msg) -> Result<(), io_channel::Msg> {
-        self.send_queue
-            .try_send(msg)
-            .map_err(|err| err.into_inner())?;
-        self.staged_pushed.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// Take one message from the staging queue, counting it. Only the tx
-    /// task and the test-support drop hooks consume the queue; both come here, so
-    /// the two counts stay balanced.
-    fn unstage_msg(&self) -> Option<io_channel::Msg> {
-        let msg = self.send_queue_rx.try_recv().ok()?;
-        self.staged_popped.fetch_add(1, Ordering::Relaxed);
-        Some(msg)
-    }
-
-    /// Claim stream `handle`'s pending TX pages in response to a marker.
-    /// None if the stream is gone (its drop flushed the pages) or the
-    /// pending queue is empty.
-    fn claim_stream_tx(&self, command: u16, handle: u64) -> Option<io_channel::Msg> {
-        // Release the map before taking a stream's pending-page lock. Stream
-        // Drop takes those in the opposite lifetime phase and then removes
-        // its map entry.
-        let stream = self.streams.lock().get(&handle).cloned()?;
-        match (api_net::NetCmd::try_from(command).ok()?, stream) {
-            (api_net::NetCmd::TcpStreamTx, WeakStream::Tcp(stream)) => {
-                stream.upgrade()?.claim_pending_tx()
-            }
-            (api_net::NetCmd::VsockStreamTx, WeakStream::Vsock(stream)) => {
-                stream.upgrade()?.claim_pending_tx()
-            }
-            _ => None,
-        }
+    pub(super) fn stage_msg(&self, msg: io_channel::Msg) -> Result<(), ErrorCode> {
+        self.stage_entry(TxEntry::Message(msg))
     }
 
     fn socket_snapshot<T>(
@@ -1311,7 +1188,7 @@ impl NetChannel {
     /// the IO thread (and, after the C2 flip, at every rx/tx task edge),
     /// so waiters registered against any progress event get re-checked.
     fn wake_waiters(&self) {
-        if !self.send_queue.is_full() {
+        if !self.send_queue_is_full() {
             // Take waiters because maybe_can_write() may push into write_waiters.
             let mut waiters = VecDeque::new();
             core::mem::swap(&mut waiters, &mut *self.write_waiters.lock());
@@ -1422,23 +1299,21 @@ impl NetChannel {
     }
 
     /// The tx task: the send half of the old IO thread loop as a resident
-    /// of the channel runtime. Drains the send and driver queues; on ring-full
+    /// of the channel runtime. Drains the send queue; on ring-full
     /// awaits the connection handle (sys-io signals as it consumes); at batch
     /// boundaries yields to the rx task; when drained, parks until a caller
     /// queues work (see `park_until_send_work`).
     async fn tx_task(&self) {
         // One message was removed from its queue but rejected by a full
         // ring. It must be sent before any later work.
-        let mut carry: Option<io_channel::Msg> = None;
-        let mut driver_record = None;
+        let mut carry = None;
 
         loop {
             if self.failed.load(Ordering::Acquire) {
-                drop(driver_record.take());
                 self.discard_queued_work();
                 return;
             }
-            let batch = self.tx_send_batch(&mut carry, &mut driver_record);
+            let batch = self.tx_send_batch(&mut carry);
 
             match batch {
                 TxBatch::Drained { sent_any } => {
@@ -1469,7 +1344,7 @@ impl NetChannel {
                         // empty pass is a sub-microsecond re-poll.
                         for _ in 0..16 {
                             crate::async_runtime::yield_now().await;
-                            if !self.send_queue.is_empty() {
+                            if !self.tx_queue.lock().entries.is_empty() {
                                 break;
                             }
                         }
@@ -1477,16 +1352,7 @@ impl NetChannel {
                     }
                     self.finish_tx_batch();
                     if self.exiting.load(Ordering::Acquire) {
-                        // Teardown (design 5.5): all work is delivered once
-                        // the send queue, carry, and driver records are
-                        // drained. Records are checked explicitly rather than
-                        // inferred from the batch: one can be held back by its
-                        // staging fence.
-                        if carry.is_none()
-                            && self.send_queue.is_empty()
-                            && self.driver_queue_is_empty()
-                            && driver_record.is_none()
-                        {
+                        if self.tx_queue.lock().entries.is_empty() {
                             return;
                         }
                         crate::async_runtime::yield_now().await;
@@ -1522,10 +1388,7 @@ impl NetChannel {
             *self.tx_task_waker.lock() = Some(cx.waker().clone());
             // Teardown wakes this waker after setting `exiting`; return so the
             // tx loop re-checks its exit condition instead of re-parking.
-            if !self.send_queue.is_empty()
-                || !self.driver_queue_is_empty()
-                || self.exiting.load(Ordering::Acquire)
-            {
+            if !self.tx_queue.lock().entries.is_empty() || self.exiting.load(Ordering::Acquire) {
                 return Poll::Ready(());
             }
             Poll::Pending
@@ -1558,7 +1421,7 @@ impl NetChannel {
     }
 
     pub(super) fn send_queue_is_full(&self) -> bool {
-        self.send_queue.is_full()
+        self.tx_queue.lock().staged == io_channel::CHANNEL_PAGE_COUNT
     }
 
     /// Wake the tx task: callers do this after queuing send work. The
@@ -1578,13 +1441,14 @@ impl NetChannel {
         self: &Arc<Self>,
         count: usize,
     ) -> Result<DriverCredits, ReserveError> {
-        let mut queue = self.driver_queue.lock();
+        let mut queue = self.tx_queue.lock();
+        // Keep every unused ordinary slot available as well as all credits.
         let additional = queue
             .reserved
-            .checked_add(count)
+            .checked_add(count + io_channel::CHANNEL_PAGE_COUNT - queue.staged)
             .ok_or(ReserveError::OutOfMemory)?;
         queue
-            .records
+            .entries
             .try_reserve(additional)
             .map_err(|_| ReserveError::OutOfMemory)?;
         queue.reserved += count;
@@ -1596,17 +1460,9 @@ impl NetChannel {
     }
 
     fn release_driver_credits(&self, count: usize) {
-        let mut queue = self.driver_queue.lock();
+        let mut queue = self.tx_queue.lock();
         debug_assert!(queue.reserved >= count);
         queue.reserved -= count;
-    }
-
-    fn pop_driver_record(&self) -> Option<DriverRecord> {
-        self.driver_queue.lock().records.pop_front()
-    }
-
-    fn driver_queue_is_empty(&self) -> bool {
-        self.driver_queue.lock().records.is_empty()
     }
 
     /// Reserve one host-side slot (see `client_state`). The count and the
@@ -1802,9 +1658,14 @@ impl NetChannel {
     }
 
     fn discard_queued_work(&self) {
-        while self.unstage_msg().is_some() {}
-        while let Some(record) = self.pop_driver_record() {
-            drop(record);
+        loop {
+            let entry = self.tx_queue.lock().pop();
+            if entry.is_none() {
+                break;
+            }
+        }
+        for pending in &self.pending_tx {
+            pending.clear();
         }
     }
 
@@ -1816,13 +1677,16 @@ impl NetChannel {
     /// spawned and no global state is touched: the caller decides who hosts
     /// the channel's [`NetDriver`].
     fn with_conn(conn: io_channel::ClientConnection) -> moto_rt::Result<Arc<Self>> {
-        let (send_queue, send_queue_rx) = crate::mpmc::try_bounded(io_channel::CHANNEL_PAGE_COUNT)?;
-        let mut driver_records = VecDeque::new();
-        driver_records
-            .try_reserve_exact(DRIVER_CREDITS_PER_RESERVATION * IO_SUBCHANNELS as usize)
+        let mut entries = VecDeque::new();
+        entries
+            .try_reserve_exact(
+                io_channel::CHANNEL_PAGE_COUNT
+                    + DRIVER_CREDITS_PER_RESERVATION * IO_SUBCHANNELS as usize,
+            )
             .map_err(|_| moto_rt::Error::OutOfMemory)?;
 
         Arc::try_new(NetChannel {
+            pending_tx: core::array::from_fn(|_| PendingStreamTx::new()),
             conn,
             client_state: AtomicU32::new(0),
             subchannels_in_use: [const { AtomicBool::new(false) }; IO_SUBCHANNELS as usize],
@@ -1830,12 +1694,9 @@ impl NetChannel {
             tcp_listeners: Mutex::new(BTreeMap::new()),
             udp_sockets: Mutex::new(BTreeMap::new()),
             reservations: AtomicU8::new(0),
-            send_queue,
-            send_queue_rx,
-            staged_pushed: AtomicU64::new(0),
-            staged_popped: AtomicU64::new(0),
-            driver_queue: Mutex::new(DriverQueue {
-                records: driver_records,
+            tx_queue: Mutex::new(TxQueue {
+                entries,
+                staged: 0,
                 reserved: 0,
             }),
             write_waiters: Mutex::new(VecDeque::new()),
@@ -1941,32 +1802,45 @@ impl NetChannel {
         );
     }
 
-    /// Enqueue one message without parking the polling thread.
-    pub(super) fn send(&self, msg: io_channel::Msg) -> SendFuture<'_> {
-        SendFuture {
+    /// Only the nonblocking staging attempt may hold a stream's write lock.
+    /// Registering, replacing or dropping a waker can run caller code.
+    async fn send_with(&self, stage: impl Fn() -> Result<(), ErrorCode>) -> Result<(), ErrorCode> {
+        let mut waiter = TxWaiter {
             channel: self,
-            msg: Some(msg),
-            waiter_id: None,
-        }
+            id: None,
+        };
+        core::future::poll_fn(|cx| {
+            let mut result = stage();
+            if result == Err(moto_rt::E_NOT_READY) {
+                self.add_tx_waker(&mut waiter.id, cx.waker());
+                // Recheck both queue space and any stream-specific failure.
+                result = stage();
+                if result == Err(moto_rt::E_NOT_READY) {
+                    return Poll::Pending;
+                }
+            }
+            if result.is_ok() {
+                self.maybe_wake_io_thread();
+            }
+            Poll::Ready(result)
+        })
+        .await
     }
 
-    /// Send an ordinary request and await its response without blocking.
-    ///
-    /// Cancellation before queueing removes the RPC-map entry. Once queued,
-    /// response dispatch owns completion and tolerates a dropped receiver.
+    async fn send(&self, msg: io_channel::Msg) {
+        let _ = self.send_with(|| self.stage_msg(msg)).await;
+    }
+
     pub(super) async fn rpc(&self, req: io_channel::Msg) -> io_channel::Msg {
-        self.rpc_after_send(req, || {}).await
+        self.rpc_with(req, |msg| self.stage_msg(msg), || {}).await
     }
 
-    /// Send an ordinary request, run `after_send` once the staging queue owns
-    /// it, then await its response.
-    ///
-    /// There is no suspension point between the successful queue insertion
-    /// and `after_send`, so cancellation either leaves both untouched or
-    /// leaves the queued request and its local commit in place.
-    pub(super) async fn rpc_after_send(
+    /// Cancellation before staging removes the RPC waiter. Successful staging
+    /// commits the operation and runs `after_send` before waiting for a reply.
+    pub(super) async fn rpc_with(
         &self,
         mut req: io_channel::Msg,
+        stage: impl Fn(io_channel::Msg) -> Result<(), ErrorCode>,
         after_send: impl FnOnce(),
     ) -> io_channel::Msg {
         let (tx, rx) = crate::async_runtime::oneshot();
@@ -1987,7 +1861,10 @@ impl NetChannel {
             id: req.id,
             sent: false,
         };
-        self.send(req).await;
+        if let Err(err) = self.send_with(|| stage(req)).await {
+            req.status = err;
+            return req;
+        }
         registration.sent = true;
         after_send();
 
@@ -2216,12 +2093,12 @@ impl NetChannel {
         }
         assert!(rpc_map.insert(req.id, waiter).is_none());
         drop(rpc_map);
-        if self.post_msg(req).is_ok() {
-            Ok(())
-        } else {
+        if let Err(err) = self.stage_msg(req) {
             self.rpc_map.lock().remove(&req.id);
-            Err(moto_rt::E_NOT_READY)
+            return Err(err);
         }
+        self.maybe_wake_io_thread();
+        Ok(())
     }
 
     /// Allocate a request id. Process-global rather than per-channel: a
@@ -2237,47 +2114,14 @@ impl NetChannel {
     }
 
     pub fn post_msg(&self, req: io_channel::Msg) -> Result<(), io_channel::Msg> {
-        if self.stage_msg(req).is_ok() {
-            self.maybe_wake_io_thread();
-            Ok(())
-        } else {
-            Err(req)
-        }
+        self.stage_msg(req).map_err(|_| req)?;
+        self.maybe_wake_io_thread();
+        Ok(())
     }
 
     pub(super) fn enqueue_teardown(&self, reservation: ChannelReservation, msg: io_channel::Msg) {
-        self.enqueue_teardown_messages(reservation, &[msg]);
-    }
-
-    pub(super) fn enqueue_teardown_messages(
-        &self,
-        reservation: ChannelReservation,
-        messages: &[io_channel::Msg],
-    ) {
         debug_assert!(core::ptr::eq(self, reservation.channel().as_ref()));
-        debug_assert!(!messages.is_empty());
-        let mut queue = self.driver_queue.lock();
-        let staged_fence = self.staged_pushed.load(Ordering::Relaxed);
-        for msg in &messages[..messages.len() - 1] {
-            queue.push(
-                reservation.driver_credit(),
-                DriverRecord {
-                    msg: Some(*msg),
-                    staged_fence,
-                    _reservation: None,
-                },
-            );
-        }
-        queue.push(
-            reservation.driver_credit(),
-            DriverRecord {
-                msg: Some(*messages.last().unwrap()),
-                staged_fence,
-                _reservation: Some(reservation),
-            },
-        );
-        drop(queue);
-        self.driver_work_queued();
+        self.enqueue_driver_message(reservation.driver_credit(), msg, Some(reservation));
     }
 
     /// Queue driver-owned control work using storage reserved before the
@@ -2288,22 +2132,15 @@ impl NetChannel {
 
     fn enqueue_driver_message(
         &self,
-        credit: DriverCredit,
+        mut credit: DriverCredit,
         msg: io_channel::Msg,
         reservation: Option<ChannelReservation>,
     ) {
-        let mut queue = self.driver_queue.lock();
-        let record = DriverRecord {
-            msg: Some(msg),
-            staged_fence: self.staged_pushed.load(Ordering::Relaxed),
-            _reservation: reservation,
-        };
-        queue.push(credit, record);
+        let mut queue = self.tx_queue.lock();
+        queue.reserved -= 1;
+        credit.consume();
+        queue.entries.push_back(TxEntry::Driver(msg, reservation));
         drop(queue);
-        self.driver_work_queued();
-    }
-
-    fn driver_work_queued(&self) {
         if self.is_failed() {
             self.discard_queued_work();
         }
@@ -2317,7 +2154,7 @@ impl NetChannel {
         placeholder.command = u16::MAX;
         placeholder.handle = u64::MAX;
         while self.stage_msg(placeholder).is_ok() {}
-        assert!(self.send_queue.is_full());
+        assert!(self.send_queue_is_full());
     }
 
     // Note: this is called from the IO thread, so must not sleep/block.
@@ -2419,6 +2256,7 @@ pub(crate) struct ChannelReservation {
 impl Drop for ChannelReservation {
     fn drop(&mut self) {
         if let Some(idx) = self.subchannel_idx {
+            self.channel.pending_tx[idx as usize].clear();
             self.channel.release_subchannel(idx);
         }
 
@@ -2433,6 +2271,29 @@ impl ChannelReservation {
 
     pub(super) fn driver_credit(&self) -> DriverCredit {
         self.driver_credits.take()
+    }
+
+    pub(super) fn pending_tx(&self) -> &PendingStreamTx {
+        &self.channel.pending_tx[self.subchannel_idx() as usize]
+    }
+
+    pub(super) fn try_push_tx(
+        &self,
+        command: api_net::NetCmd,
+        handle: u64,
+        page: io_channel::IoPage,
+        bufs: &[&[u8]],
+        offset: usize,
+    ) -> Result<usize, ErrorCode> {
+        let filled = self.pending_tx().try_push(page, bufs, offset, || {
+            self.channel.stage_entry(TxEntry::Stream {
+                command,
+                handle,
+                subchannel: self.subchannel_idx(),
+            })
+        })?;
+        self.channel.maybe_wake_io_thread();
+        Ok(filled)
     }
 
     pub fn reserve_subchannel(&mut self) {
