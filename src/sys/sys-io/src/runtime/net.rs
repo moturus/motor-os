@@ -23,6 +23,7 @@ mod devices;
 mod dhcp;
 mod half_open;
 mod icmp;
+mod linger;
 mod packet_device;
 mod registration;
 #[cfg(debug_assertions)]
@@ -45,6 +46,7 @@ pub(crate) const SELF_TESTS: &[&[crate::self_test::SelfTest]] = &[
     dhcp::TESTS,
     half_open::self_test::TESTS,
     icmp::self_test::TESTS,
+    linger::self_test::TESTS,
     packet_device::self_test::TESTS,
     registration::self_test::TESTS,
     self_test::TESTS,
@@ -252,6 +254,9 @@ struct NetRuntime {
     // Bounds established sockets waiting for accept().
     completed: Rc<completed::CompletedBacklog>,
 
+    // Bounds detached closing TCP sockets (pre-TIME-WAIT and TIME-WAIT).
+    linger: Rc<linger::LingerBudget>,
+
     // Reclaim unused filesystem cache blocks when requests observe pressure.
     free_caches: Rc<super::fs::memory::FreeCaches>,
 
@@ -284,6 +289,54 @@ impl Drop for DeviceTask {
 }
 
 impl NetRuntime {
+    pub(super) fn reclaim_if_pressured(&self) {
+        if !moto_sys::low_memory() {
+            return;
+        }
+        self.free_caches.reclaim();
+        if moto_sys::low_memory() {
+            self.evict_detached_for_pressure();
+        }
+    }
+
+    pub(super) fn evict_detached_for_pressure(&self) -> bool {
+        let mut evicted_any = false;
+        for _ in 0..linger::LOW_MEMORY_TIME_WAIT_BATCH {
+            let Some(socket_id) = self.linger.pop_oldest(linger::LingerPhase::TimeWait) else {
+                break;
+            };
+            self.cancel_detached_socket(socket_id);
+            evicted_any = true;
+        }
+        if evicted_any {
+            return true;
+        }
+        let started_low = moto_sys::low_memory();
+        for _ in 0..linger::LOW_MEMORY_FIN_WAIT_BATCH {
+            let Some(socket_id) = self.linger.pop_oldest(linger::LingerPhase::FinWait) else {
+                break;
+            };
+            self.cancel_detached_socket(socket_id);
+            evicted_any = true;
+            // Synchronous ring release updates free_pages immediately; stop
+            // aborting peers once low-memory pressure clears.
+            if started_low && !moto_sys::low_memory() {
+                break;
+            }
+        }
+        evicted_any
+    }
+
+    pub(super) fn cancel_detached_socket(&self, socket_id: u64) {
+        let socket = self.inner.borrow().sockets.get(&socket_id).cloned();
+        let Some(socket) = socket else {
+            return;
+        };
+        if let Some(cancel) = MotoSocket::cancel_detached_tcp(&socket) {
+            let _ = cancel.send(());
+        }
+    }
+
     fn spawn_device_task(&self, device_idx: usize, task: impl Future<Output = ()> + 'static) {
         {
             let mut inner = self.inner.borrow_mut();
@@ -577,7 +630,7 @@ impl NetRuntime {
         // instead -- dropping the refused connection frees its channel pages,
         // which is exactly what this task's backoff retry needs to re-arm.
         let at_floor = self.stats.net_listeners_armed.get() == 0;
-        self.free_caches.reclaim_if_pressured();
+        self.reclaim_if_pressured();
         if at_floor {
             self.stats
                 .clients_refused
@@ -691,7 +744,7 @@ impl NetRuntime {
             let cmd = NetCmd::try_from(msg.command);
             let defer = match cmd {
                 Ok(NetCmd::UdpSocketTxRx) => {
-                    self.free_caches.reclaim_if_pressured();
+                    self.reclaim_if_pressured();
                     log::trace!("Got msg UdpSocketTxRx for handle 0x{:x}", msg.handle);
                     if let Some(handle) = MotoSocket::udp_tx(self, msg, sender) {
                         udp_acks.send(sender, handle).await;
@@ -701,7 +754,7 @@ impl NetRuntime {
                 Ok(NetCmd::TcpStreamSetOption) => {
                     // Apply SHUT_WR between preceding and following TX. Only
                     // delivery of a reply to a full ring may be deferred.
-                    self.free_caches.reclaim_if_pressured();
+                    self.reclaim_if_pressured();
                     msg.status = match MotoSocket::tcp_setsockopt(self, &mut msg, sender) {
                         Ok(()) => moto_rt::E_OK,
                         Err(err) => map_err_into_native(err).into(),
@@ -1075,7 +1128,7 @@ impl NetRuntime {
         msg: moto_sdk::ipc::io_channel::Msg,
         sender: &channel_budget::ClientSender,
     ) {
-        self.free_caches.reclaim_if_pressured();
+        self.reclaim_if_pressured();
         let Ok(net_cmd) = NetCmd::try_from(msg.command) else {
             let remote_handle = sender.remote_handle();
 
@@ -1274,6 +1327,10 @@ pub(super) async fn init(
             net_stats.clone(),
             config::ram_scaled(completed::DEFAULT_MAX_GLOBAL),
             config::ram_scaled(completed::DEFAULT_MAX_PER_LISTENER),
+        )),
+        linger: Rc::new(linger::LingerBudget::new(
+            config::ram_scaled(linger::DEFAULT_MAX_FIN_WAIT),
+            config::ram_scaled(linger::DEFAULT_MAX_TIME_WAIT),
         )),
         orphan_lingers: Rc::new(Cell::new(0)),
         free_caches: fs.free_caches.clone(),

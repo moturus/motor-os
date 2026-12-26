@@ -591,6 +591,20 @@ impl Timer {
     }
 }
 
+/// Local receive-half closure state.
+///
+/// `Shutdown` models POSIX `SHUT_RD` on a live socket: before our FIN the
+/// receive ring stays intact and absorbs data (Linux `RCV_SHUTDOWN` semantics).
+/// `Orphaned` models a closed/detached socket: no reader will ever return, so
+/// empty rings shrink immediately and any new peer payload resets even while
+/// `Established` (e.g., while draining staged TX writes before `FIN`).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum RxClosure {
+    Open,
+    Shutdown,
+    Orphaned,
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum AckDelayTimer {
     Idle,
@@ -635,10 +649,8 @@ pub struct Socket<'a> {
     /// SYN retransmissions emitted by the current active open. The initial
     /// SYN is not included.
     syn_retransmits: u8,
-    /// The local receive half is gone: the owner closed or shut down
-    /// reading. New data after our FIN earns an RST (Linux RCV_SHUTDOWN
-    /// semantics), and the close-handshake states release the rings.
-    rx_shutdown: bool,
+    /// Local receive-half closure state (live `SHUT_RD` vs. detached `close`).
+    rx_closure: RxClosure,
     tx_buffer: SocketBuffer<'a>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
@@ -842,7 +854,7 @@ impl<'a> Socket<'a> {
             rst_received: false,
             connect_timed_out: false,
             syn_retransmits: 0,
-            rx_shutdown: false,
+            rx_closure: RxClosure::Open,
             timeout: None,
             keep_alive: None,
             hop_limit: None,
@@ -1264,7 +1276,7 @@ impl<'a> Socket<'a> {
             rst_received,
             connect_timed_out,
             syn_retransmits,
-            rx_shutdown,
+            rx_closure,
             tx_buffer,
             tuple,
             local_seq_no,
@@ -1311,7 +1323,7 @@ impl<'a> Socket<'a> {
         *rst_received = false;
         *connect_timed_out = false;
         *syn_retransmits = 0;
-        *rx_shutdown = false;
+        *rx_closure = RxClosure::Open;
         *tuple = None;
         *local_seq_no = TcpSeqNumber::default();
         *remote_seq_no = TcpSeqNumber::default();
@@ -1608,18 +1620,28 @@ impl<'a> Socket<'a> {
         }
     }
 
-    /// Mark the receive half as gone: the owner closed the socket or shut
-    /// down reading and will never read again.
+    /// Mark the receive half shut down on a live socket (POSIX `SHUT_RD`).
     ///
-    /// New data arriving after our FIN is then answered with an RST rather
-    /// than absorbed (Linux RCV_SHUTDOWN semantics), and the rings shrink
-    /// to a floor once the close handshake reaches FIN-WAIT-2 or
-    /// TIME-WAIT, or at once if it already has: a server that shuts down
-    /// writing and then reads the peer's FIN closes in TIME-WAIT. Cleared
-    /// by a reset. This is a local marker; it does not itself change the
-    /// connection state.
+    /// While `Established`, the receive ring stays intact and keeps absorbing
+    /// peer data (Linux `RCV_SHUTDOWN` semantics). Once the send half closes
+    /// (or peer FIN arrives), un-ACKed out-of-order segments are reneged,
+    /// empty rings shrink to their floors, and new data in `FinWait1 |
+    /// FinWait2` triggers an RST. Does not downgrade `Orphaned`.
     pub fn set_rx_shutdown(&mut self) {
-        self.rx_shutdown = true;
+        if self.rx_closure == RxClosure::Open {
+            self.rx_closure = RxClosure::Shutdown;
+        }
+        self.release_orphan_rings();
+    }
+
+    /// Mark the socket orphaned (owner closed and detached it).
+    ///
+    /// Immediately reneges un-ACKed out-of-order segments, shrinks an empty
+    /// receive ring even in `Established`, shrinks both rings to 1 byte on
+    /// `Closed`, and answers any new incoming payload before the peer's FIN
+    /// with an RST so detached TX drains never silently swallow unread data.
+    pub fn set_orphaned(&mut self) {
+        self.rx_closure = RxClosure::Orphaned;
         self.release_orphan_rings();
     }
 
@@ -1631,6 +1653,7 @@ impl<'a> Socket<'a> {
     /// In terms of the TCP state machine, the socket may be in any state and is moved to
     /// the `CLOSED` state.
     pub(crate) fn abort(&mut self) {
+        self.finish_staged_retransmit();
         self.set_state(State::Closed);
     }
 
@@ -1793,6 +1816,10 @@ impl<'a> Socket<'a> {
     /// out. A request at or below the current capacity clears any pending growth
     /// (shrinking is not supported).
     pub fn grow_rx_capacity(&mut self, bytes: usize) {
+        if self.rx_ring_reclaimable() {
+            self.pending_rx_capacity = None;
+            return;
+        }
         let target = bytes.min(65535usize << self.remote_win_shift);
         if target <= self.rx_buffer.capacity() {
             self.pending_rx_capacity = None;
@@ -1808,6 +1835,10 @@ impl<'a> Socket<'a> {
     /// ring is fully acked and drained; latches until then. A request at
     /// or below the current capacity clears any pending growth.
     pub fn grow_tx_capacity(&mut self, bytes: usize) {
+        if self.orphan_tx_closed() {
+            self.pending_tx_capacity = None;
+            return;
+        }
         if bytes <= self.tx_buffer.capacity() {
             self.pending_tx_capacity = None;
             return;
@@ -1816,7 +1847,32 @@ impl<'a> Socket<'a> {
         self.apply_pending_tx_growth();
     }
 
+    fn rx_ring_reclaimable(&self) -> bool {
+        match self.rx_closure {
+            RxClosure::Open => false,
+            RxClosure::Shutdown => !self.may_send() || self.state == State::CloseWait,
+            RxClosure::Orphaned => true,
+        }
+    }
+
+    fn orphan_tx_closed(&self) -> bool {
+        self.rx_closure != RxClosure::Open
+            && matches!(
+                self.state,
+                State::FinWait1
+                    | State::FinWait2
+                    | State::Closing
+                    | State::LastAck
+                    | State::TimeWait
+                    | State::Closed
+            )
+    }
+
     fn apply_pending_rx_growth(&mut self) {
+        if self.rx_ring_reclaimable() {
+            self.pending_rx_capacity = None;
+            return;
+        }
         if self.growth_deferred() || !self.rx_buffer.is_empty() || !self.assembler.is_empty() {
             return;
         }
@@ -1838,6 +1894,10 @@ impl<'a> Socket<'a> {
     }
 
     fn apply_pending_tx_growth(&mut self) {
+        if self.orphan_tx_closed() {
+            self.pending_tx_capacity = None;
+            return;
+        }
         if self.growth_deferred() || !self.tx_buffer.is_empty() {
             return;
         }
@@ -2239,32 +2299,56 @@ impl<'a> Socket<'a> {
         }
     }
 
-    /// An orphaned socket's rings are dead once our FIN is acked: no reader
-    /// ever again, and everything sent is acknowledged. A small window is
-    /// needed through FIN-WAIT-2 so the peer's FIN remains acceptable. Once
-    /// that FIN is consumed, TIME-WAIT only acknowledges duplicates. The
-    /// assembler check matters: out-of-order octets live in the ring past
-    /// the readable region, invisible to `is_empty`.
+    /// Release ring memory once `rx_ring_reclaimable()` guarantees no reader
+    /// will return.
+    ///
+    /// On `Closed`, both rings are cleared (preserving `RCV.NXT`) and dropped
+    /// to `TIME_WAIT_RING_FLOOR` synchronously so eviction immediately returns
+    /// physical pages. Otherwise an empty receive ring shrinks to
+    /// `ORPHAN_RING_FLOOR` (keeping a nonzero scaled window for the peer's FIN)
+    /// or `TIME_WAIT_RING_FLOOR` once the peer's FIN is consumed, and an empty
+    /// send-closed transmit ring shrinks to `TIME_WAIT_RING_FLOOR`.
     fn release_orphan_rings(&mut self) {
-        if self.rx_shutdown
-            && matches!(self.state, State::FinWait2 | State::TimeWait)
-            && self.rx_buffer.is_empty()
-            && self.assembler.is_empty()
-            && self.tx_buffer.is_empty()
-        {
-            // Dispatch retries latched growth. The orphan no longer needs it.
+        if !self.rx_ring_reclaimable() {
+            return;
+        }
+
+        if self.state == State::Closed {
+            self.remote_seq_no += self.rx_buffer.len();
+            self.rx_buffer.clear();
+            self.tx_buffer.clear();
+        }
+
+        if self.rx_buffer.is_empty() {
             self.pending_rx_capacity = None;
-            self.pending_tx_capacity = None;
-            let floor = if self.state == State::TimeWait {
+            let rx_floor = if matches!(
+                self.state,
+                State::CloseWait
+                    | State::Closing
+                    | State::LastAck
+                    | State::TimeWait
+                    | State::Closed
+            ) {
                 TIME_WAIT_RING_FLOOR
             } else {
                 ORPHAN_RING_FLOOR
             };
-            if self.rx_buffer.capacity() > floor {
-                self.rx_buffer.release_to(floor);
+            if self.rx_buffer.capacity() > rx_floor {
+                self.rx_buffer.release_to(rx_floor);
             }
-            if self.tx_buffer.capacity() > floor {
-                self.tx_buffer.release_to(floor);
+        }
+
+        // Unconditionally reset the assembler (freeing any grown heap vector
+        // even when empty) and renege un-ACKed out-of-order segments (RFC 2018 §8).
+        self.assembler = Assembler::new();
+        self.assembler
+            .set_bound(Self::assembler_bound(self.rx_buffer.capacity()));
+        self.recent_sacks = [None; 3];
+
+        if self.orphan_tx_closed() && self.tx_buffer.is_empty() {
+            self.pending_tx_capacity = None;
+            if self.tx_buffer.capacity() > TIME_WAIT_RING_FLOOR {
+                self.tx_buffer.release_to(TIME_WAIT_RING_FLOOR);
             }
         }
     }
@@ -2849,11 +2933,8 @@ impl<'a> Socket<'a> {
 
                     (payload, payload_offset)
                 } else {
-                    // If we're in the TIME-WAIT state, restart the TIME-WAIT timeout, since
-                    // the remote end may not have realized we've closed the connection.
-                    if self.state == State::TimeWait {
-                        self.timer.set_for_close(cx.now());
-                    }
+                    // Keep TIME-WAIT fixed to CLOSE_DELAY from entry so remote
+                    // out-of-window or duplicate segments cannot extend it.
 
                     // RFC 2883: data entirely below the window arrived
                     // twice; the ACK reports the duplicate span.
@@ -2879,18 +2960,20 @@ impl<'a> Socket<'a> {
             }
         };
 
-        // New data after our FIN on a socket whose reader is gone earns an
-        // RST, as on Linux (RCV_SHUTDOWN): the writing peer must learn
-        // promptly rather than hang against a window that never reopens.
-        // `payload` is already clipped to the window, so non-empty means
-        // octets at or past RCV.NXT; a retransmit entirely below RCV.NXT
-        // never reaches this point. Only FIN-WAIT-1/2 qualify: everywhere
-        // else the peer's own FIN already bounds its sequence space.
-        if self.rx_shutdown
-            && !payload.is_empty()
-            && matches!(self.state, State::FinWait1 | State::FinWait2)
-        {
-            net_debug!("new data after FIN on an rx-shutdown socket, sending RST");
+        // New data on a socket whose reader is gone earns an RST: for live
+        // SHUT_RD after our FIN (Linux RCV_SHUTDOWN), and for an orphaned
+        // closed socket even while Established (draining staged TX before FIN)
+        // so unread data is never silently ACKed and lost.
+        let rst_on_payload = match self.rx_closure {
+            RxClosure::Open => false,
+            RxClosure::Shutdown => matches!(self.state, State::FinWait1 | State::FinWait2),
+            RxClosure::Orphaned => matches!(
+                self.state,
+                State::SynReceived | State::Established | State::FinWait1 | State::FinWait2
+            ),
+        };
+        if rst_on_payload && !payload.is_empty() {
+            net_debug!("new data on an rx-closed socket, sending RST");
             self.finish_staged_retransmit();
             if let Some(ack_number) = repr.ack_number {
                 self.remote_last_seq = ack_number;
@@ -2904,7 +2987,7 @@ impl<'a> Socket<'a> {
         // Text past the peer's FIN is invalid, and RFC 9293 ignores it. An
         // orphan must not take it: the ACK below may release the rings it was
         // admitted to.
-        let payload = if self.rx_shutdown
+        let payload = if self.rx_closure != RxClosure::Open
             && matches!(
                 self.state,
                 State::CloseWait | State::Closing | State::LastAck | State::TimeWait
@@ -8684,16 +8767,21 @@ mod test {
     #[test]
     fn test_rx_shutdown_rings_released_at_fin_wait_2() {
         let mut s = socket_established_with_buffer_sizes(32768, 32768);
+        // Live SHUT_RD keeps RX ring/SO_RCVBUF intact while Established.
         s.set_rx_shutdown();
+        assert_eq!(s.rx_buffer.capacity(), 32768);
+        assert_eq!(s.tx_buffer.capacity(), 32768);
         s.close();
         assert_eq!(s.state, State::FinWait1);
+        assert_eq!(s.rx_buffer.capacity(), ORPHAN_RING_FLOOR);
+        assert_eq!(s.tx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
         recv!(
             s,
             [TcpRepr {
                 control: TcpControl::Fin,
                 seq_number: LOCAL_SEQ + 1,
                 ack_number: Some(REMOTE_SEQ + 1),
-                window_len: 32768,
+                window_len: 16384,
                 ..RECV_TEMPL
             }]
         );
@@ -8706,8 +8794,8 @@ mod test {
             }
         );
         assert_eq!(s.state, State::FinWait2);
-        assert_eq!(s.rx_buffer.capacity(), 16384);
-        assert_eq!(s.tx_buffer.capacity(), 16384);
+        assert_eq!(s.rx_buffer.capacity(), ORPHAN_RING_FLOOR);
+        assert_eq!(s.tx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
 
         // The handshake still completes against the floor rings.
         send!(
@@ -8720,8 +8808,8 @@ mod test {
             }
         );
         assert_eq!(s.state, State::TimeWait);
-        assert_eq!(s.rx_buffer.capacity(), 1);
-        assert_eq!(s.tx_buffer.capacity(), 1);
+        assert_eq!(s.rx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
+        assert_eq!(s.tx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
         recv!(
             s,
             [TcpRepr {
@@ -8778,10 +8866,10 @@ mod test {
         .unwrap();
 
         // Giving up reading once the data is drained releases the rings to
-        // the floor, and the peer's FIN then releases them to TIME-WAIT's.
+        // their floors, and the peer's FIN then shrinks RX to TIME-WAIT's.
         s.set_rx_shutdown();
-        assert_eq!(s.rx_buffer.capacity(), 16384);
-        assert_eq!(s.tx_buffer.capacity(), 16384);
+        assert_eq!(s.rx_buffer.capacity(), ORPHAN_RING_FLOOR);
+        assert_eq!(s.tx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
         send!(
             s,
             TcpRepr {
@@ -8792,8 +8880,8 @@ mod test {
             }
         );
         assert_eq!(s.state, State::TimeWait);
-        assert_eq!(s.rx_buffer.capacity(), 1);
-        assert_eq!(s.tx_buffer.capacity(), 1);
+        assert_eq!(s.rx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
+        assert_eq!(s.tx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
     }
 
     // A server that shuts down writing, reads the peer's FIN and only then
@@ -8874,7 +8962,9 @@ mod test {
         for peer_fin in [false, true] {
             let mut s = socket_established_with_buffer_sizes(32768, 32768);
             s.send_slice(b"abcdef").unwrap();
-            s.set_rx_shutdown();
+            s.set_orphaned();
+            assert_eq!(s.rx_buffer.capacity(), ORPHAN_RING_FLOOR);
+            assert_eq!(s.tx_buffer.capacity(), 32768);
             s.close();
             recv!(
                 s,
@@ -8883,15 +8973,17 @@ mod test {
                     seq_number: LOCAL_SEQ + 1,
                     ack_number: Some(REMOTE_SEQ + 1),
                     payload: &b"abcdef"[..],
-                    window_len: 32768,
+                    window_len: 16384,
                     ..RECV_TEMPL
                 }]
             );
-            // RX growth was refused on an earlier pass. TX growth is still
-            // waiting for the ACK of the payload and FIN.
+            // Latched growth is ignored once the orphan half is shut down.
             s.pending_rx_capacity = Some(65535);
+            s.grow_rx_capacity(65535);
+            assert_eq!(s.pending_rx_capacity, None);
+            s.pending_tx_capacity = Some(65535);
             s.grow_tx_capacity(65535);
-            assert_eq!(s.pending_tx_capacity, Some(65535));
+            assert_eq!(s.pending_tx_capacity, None);
             send!(
                 s,
                 TcpRepr {
@@ -8905,10 +8997,10 @@ mod test {
                     ..SEND_TEMPL
                 }
             );
-            let (state, floor) = if peer_fin {
-                (State::TimeWait, 1)
+            let (state, rx_floor) = if peer_fin {
+                (State::TimeWait, TIME_WAIT_RING_FLOOR)
             } else {
-                (State::FinWait2, 16384)
+                (State::FinWait2, ORPHAN_RING_FLOOR)
             };
             assert_eq!(s.state, state);
             if peer_fin {
@@ -8924,10 +9016,10 @@ mod test {
             } else {
                 recv_nothing!(s);
             }
-            assert_eq!(s.rx_buffer.capacity(), floor);
-            assert_eq!(s.tx_buffer.capacity(), floor);
-            assert_eq!(s.effective_recv_capacity(), floor);
-            assert_eq!(s.effective_send_capacity(), floor);
+            assert_eq!(s.rx_buffer.capacity(), rx_floor);
+            assert_eq!(s.tx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
+            assert_eq!(s.effective_recv_capacity(), rx_floor);
+            assert_eq!(s.effective_send_capacity(), TIME_WAIT_RING_FLOOR);
         }
     }
 
@@ -8949,7 +9041,7 @@ mod test {
                     seq_number: LOCAL_SEQ + 1,
                     ack_number: Some(REMOTE_SEQ + 1),
                     payload: &b"abcdef"[..],
-                    window_len: 32768,
+                    window_len: 16384,
                     ..RECV_TEMPL
                 }]
             );
@@ -8964,6 +9056,15 @@ mod test {
                 }
             );
             assert_eq!(s.state, State::Closing);
+            assert_eq!(s.rx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
+            assert_eq!(
+                s.tx_buffer.capacity(),
+                if data_acked_with_fin {
+                    TIME_WAIT_RING_FLOOR
+                } else {
+                    32768
+                }
+            );
             send!(
                 s,
                 TcpRepr {
@@ -8980,10 +9081,107 @@ mod test {
     }
 
     #[test]
-    fn test_rx_shutdown_release_skipped_when_assembler_holds_data() {
+    fn test_rx_shutdown_shrinks_rx_while_tx_drains_in_fin_wait_1() {
+        let mut s = socket_established_with_buffer_sizes(65536, 65536);
+        s.send_slice(b"abcdef").unwrap();
+        s.set_orphaned();
+        assert_eq!(s.state, State::Established);
+        assert_eq!(s.rx_buffer.capacity(), ORPHAN_RING_FLOOR);
+        assert_eq!(s.tx_buffer.capacity(), 65536);
+        s.close();
+        assert_eq!(s.state, State::FinWait1);
+        assert_eq!(s.rx_buffer.capacity(), ORPHAN_RING_FLOOR);
+        assert_eq!(s.tx_buffer.capacity(), 65536);
+
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: &b"abcdef"[..],
+                // 65536-byte RX ring negotiated win_shift = 1, so 16384 >> 1.
+                window_len: 8192,
+                ..RECV_TEMPL
+            }]
+        );
+
+        // Partial ACK leaves bytes in tx_buffer: TX stays allocated.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 3),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::FinWait1);
+        assert_eq!(s.tx_buffer.capacity(), 65536);
+
+        // ACK covering all payload (FIN still unacked) shrinks TX immediately.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1 + 6),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::FinWait1);
+        assert_eq!(s.rx_buffer.capacity(), ORPHAN_RING_FLOOR);
+        assert_eq!(s.tx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
+    }
+
+    #[test]
+    fn test_orphaned_established_rst_and_abort_releases_rings() {
+        // An orphaned Established socket (DrainThenFinish) must RST incoming
+        // peer payload instead of silently ACKing and losing it, and shrink
+        // both rings synchronously on transition to Closed.
+        let mut s = socket_established_with_buffer_sizes(65536, 65536);
+        s.send_slice(b"queued").unwrap();
+        s.set_orphaned();
+        assert_eq!(s.rx_buffer.capacity(), ORPHAN_RING_FLOOR);
+        assert_eq!(s.tx_buffer.capacity(), 65536);
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"unread"[..],
+                ..SEND_TEMPL
+            },
+            Some(TcpRepr {
+                control: TcpControl::Rst,
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: None,
+                window_len: 0,
+                ..RECV_TEMPL
+            })
+        );
+        assert_eq!(s.state, State::Closed);
+        assert_eq!(s.rx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
+        assert_eq!(s.tx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
+
+        // Aborting an orphaned FinWait1 socket with unread TX synchronously
+        // drops both rings to 1 byte while preserving RCV.NXT and pending RST.
+        let mut s = socket_established_with_buffer_sizes(65536, 65536);
+        s.send_slice(b"queued").unwrap();
+        s.set_orphaned();
+        s.close();
+        let rcv_nxt = s.remote_seq_no + s.rx_buffer.len();
+        s.abort();
+        assert_eq!(s.state, State::Closed);
+        assert_eq!(s.remote_seq_no, rcv_nxt);
+        assert_eq!(s.rx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
+        assert_eq!(s.tx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
+        assert!(s.tuple.is_some());
+    }
+
+    #[test]
+    fn test_rx_shutdown_reneges_assembler_and_preserves_unread_rx_buffer() {
+        // Out-of-order octets stashed ahead of a hole are un-ACKed and must
+        // not pin a large ring past close or into TIME-WAIT.
         let mut s = socket_established_with_buffer_sizes(32768, 32768);
-        // Out-of-order octets stashed before the close: the readable region
-        // is empty, but the ring is not reusable.
         send(
             &mut s,
             Instant::from_millis(0),
@@ -8995,7 +9193,12 @@ mod test {
             },
         );
         assert!(!s.assembler.is_empty());
-        s.set_rx_shutdown();
+        let rcv_nxt = s.remote_seq_no + s.rx_buffer.len();
+        s.set_orphaned();
+        assert!(s.assembler.is_empty());
+        assert_eq!(s.remote_seq_no + s.rx_buffer.len(), rcv_nxt);
+        assert_eq!(s.rx_buffer.capacity(), ORPHAN_RING_FLOOR);
+
         s.close();
         recv!(
             s,
@@ -9003,21 +9206,55 @@ mod test {
                 control: TcpControl::Fin,
                 seq_number: LOCAL_SEQ + 1,
                 ack_number: Some(REMOTE_SEQ + 1),
-                window_len: 32768,
+                window_len: 16384,
                 ..RECV_TEMPL
             }]
         );
         send!(
             s,
             TcpRepr {
+                control: TcpControl::Fin,
                 seq_number: REMOTE_SEQ + 1,
                 ack_number: Some(LOCAL_SEQ + 1 + 1),
                 ..SEND_TEMPL
             }
         );
-        assert_eq!(s.state, State::FinWait2);
+        assert_eq!(s.state, State::TimeWait);
+        assert_eq!(s.rx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
+        assert_eq!(s.tx_buffer.capacity(), TIME_WAIT_RING_FLOOR);
+
+        // Live SHUT_RD in Established keeps absorbing data and leaves rx_buffer
+        // intact, whereas set_orphaned preserves contiguous unread rx_buffer
+        // bytes while reneging out-of-order assembler ranges.
+        let mut s = socket_established_with_buffer_sizes(32768, 32768);
+        s.set_rx_shutdown();
+        send(
+            &mut s,
+            Instant::from_millis(0),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abc"[..],
+                ..SEND_TEMPL
+            },
+        );
+        assert_eq!(s.state, State::Established);
+        assert_eq!(s.recv_queue(), 3);
         assert_eq!(s.rx_buffer.capacity(), 32768);
-        assert_eq!(s.tx_buffer.capacity(), 32768);
+        send(
+            &mut s,
+            Instant::from_millis(0),
+            &TcpRepr {
+                seq_number: REMOTE_SEQ + 1 + 10,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"xyz"[..],
+                ..SEND_TEMPL
+            },
+        );
+        s.set_orphaned();
+        assert!(s.assembler.is_empty());
+        assert_eq!(s.recv_queue(), 3);
+        assert_eq!(s.rx_buffer.capacity(), 32768);
     }
 
     // =========================================================================================//
@@ -9101,6 +9338,7 @@ mod test {
     #[test]
     fn test_time_wait_retransmit() {
         let mut s = socket_time_wait(false);
+        let entry_timer = s.timer;
         recv!(
             s,
             [TcpRepr {
@@ -9109,6 +9347,8 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+        // Duplicate FIN still earns an ACK, but TIME-WAIT stays bounded to its
+        // fixed CLOSE_DELAY from entry.
         send!(s, time 5_000, TcpRepr {
             control: TcpControl::Fin,
             seq_number: REMOTE_SEQ + 1,
@@ -9119,12 +9359,35 @@ mod test {
             ack_number: Some(REMOTE_SEQ + 1 + 1),
             ..RECV_TEMPL
         }));
-        assert_eq!(
-            s.timer,
-            Timer::Close {
-                expires_at: Instant::from_secs(5) + CLOSE_DELAY
-            }
-        );
+        assert_eq!(s.timer, entry_timer);
+
+        // Out-of-window data and keep-alive probes right before expiry cannot
+        // push the timer forward either.
+        send!(s, time 8_000, TcpRepr {
+            seq_number: REMOTE_SEQ + 1 + 500,
+            ack_number: Some(LOCAL_SEQ + 1 + 1),
+            payload: &b"stale"[..],
+            ..SEND_TEMPL
+        }, Some(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 1,
+            ack_number: Some(REMOTE_SEQ + 1 + 1),
+            ..RECV_TEMPL
+        }));
+        send!(s, time 10_500, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 1),
+            ..SEND_TEMPL
+        }, Some(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 1,
+            ack_number: Some(REMOTE_SEQ + 1 + 1),
+            ..RECV_TEMPL
+        }));
+        assert_eq!(s.timer, entry_timer);
+        assert_eq!(s.state, State::TimeWait);
+
+        // At entry (1s) + CLOSE_DELAY (10s) = 11s, TIME-WAIT closes.
+        recv_nothing!(s, time 11_000);
+        assert_eq!(s.state, State::Closed);
     }
 
     // TIME-WAIT is a synchronized state as well. An out-of-window reset used to

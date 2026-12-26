@@ -111,7 +111,11 @@ demand-grown pools of listening sockets behind listeners. All four values must
 be nonzero; each socket reserves receive and transmit rings, so large values
 have a direct memory cost. They default to 128 globally and 32 per listener, as
 does the limit on connections waiting to be accepted; below 256 MiB of RAM each
-is a quarter of that. A listening pool starts at the size the program asked for
+is a quarter of that. Detached closing TCP sockets are likewise bounded globally
+to 256 pre-TIME-WAIT and 512 TIME-WAIT sockets (quartered below 256 MiB of RAM):
+reaching either cap evicts its oldest entry (dropping TIME-WAIT silently and
+aborting pre-TIME-WAIT with RST), and low memory evicts oldest TIME-WAIT entries
+before aborting oldest pre-TIME-WAIT entries. A listening pool starts at the size the program asked for
 (4 by default) and doubles when a burst empties it; while a listener's pool is
 drained, incoming SYNs are dropped so the peer retransmits once the pool is
 replenished and deepened (only a closed port with no listener replies with RST).

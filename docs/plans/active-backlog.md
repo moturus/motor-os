@@ -78,31 +78,27 @@ Coverage includes `net::tcp_shutdown_write_zero_window_drains_and_sends_fin`,
 `test_native_cancelled_shutdown_write_before_drop_preserves_tx` and the re-enabled
 `rnetbench::timed_write_interrupts_blocking_io` on Motor OS.
 
-#### RN-3. [CRITICAL] Unbounded Live-Server `FIN-WAIT` / `TIME-WAIT` Linger Accumulation Exhausts Guest RAM
-- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:103, 1715-2040`
-  (`close_tcp_socket_inner`, `DEFAULT_LINGER_SECS = 60`, `MAX_ORPHAN_LINGERS = 8`);
-  `src/sys/sys-io/netstack/src/socket/tcp.rs:2156-2188` (`release_orphan_rings`),
-  `2772-2774` (`TimeWait` timer reset); related to **P-47**, **INV-7**, and
-  `docs/plans/networking-remaining-steps.md:44-48`.
-- **Mechanism**: `MAX_ORPHAN_LINGERS = 8` (`socket/tcp.rs:2006`) only runs when an entire
-  `io_channel` disconnects (`reclaim_tcp_socket`). When a live server (`httpd-axum`) closes a
-  stream after writing `>= 1` response byte, `TcpStreamClose` frees the server's `NetChannel`
-  subchannel immediately while `sys-io` lingers the detached `FinWait1` socket for 60 s with **no
-  global cap** and both 128 KiB rings unshrunk (~262 KiB/socket, because `release_orphan_rings`
-  requires `FinWait2 | TimeWait` and `tx_buffer.is_empty()`). An external client sending `GET /`
-  with `TCP window = 0` at 20 req/s (~305 MiB in 60 s) exhausts a 256 MiB VM (70 req/s on 1 GiB),
-  aborting `sys-io` via OOM (**RN-4** / **INV-7**) and halting the VM. Separately, out-of-window
-  segments in `State::TimeWait` reset the 10 s `CLOSE_DELAY` timer up to `sys-io`'s 60 s
-  `protocol_deadline` (`netstack/src/socket/tcp.rs:2773`).
-- **Fix**: (1) Shrink `rx_buffer` to `ORPHAN_RING_FLOOR` immediately on `set_rx_shutdown()` when
-  `rx_buffer` and `assembler` are empty (even while `state == State::FinWait1` and `tx_buffer` is
-  still draining, immediately halving `FinWait1` ring memory); (2) stop remote out-of-window
-  packets from extending `TimeWait` beyond a fixed lifetime from `TimeWait` entry; and (3) track
-  detached closing sockets in two FIFO lists on `NetRuntime` (`detached_time_wait` and
-  `detached_fin_wait`) with RAM-scaled caps (e.g., `512` `TIME-WAIT` and `256` detached
-  `FIN-WAIT-*`/`CLOSING`/`LAST-ACK` on `>= 256 MiB` RAM; quartered to `128` and `64` below `256
-  MiB`), evicting oldest `TIME-WAIT` entries first and then signaling `linger_cancel` (`RST` +
-  `drop_tcp_socket_inner`) on oldest `detached_fin_wait` when full or under low memory.
+#### RN-3. [FIXED] [CRITICAL] Unbounded Live-Server `FIN-WAIT` / `TIME-WAIT` Linger Accumulation Exhausts Guest RAM
+
+Split receive-half closure in `moto-netstack` into `RxClosure::{Open, Shutdown, Orphaned}` so
+live `SHUT_RD` preserves `SO_RCVBUF` and Linux pre-FIN absorption while `Established`, whereas
+detached `close()` (`set_orphaned()`) immediately reneges un-ACKed out-of-order `assembler`
+segments (RFC 2018 §8), shrinks an empty `rx_buffer` to `ORPHAN_RING_FLOOR` (16 KiB, or 1 byte once
+the peer's FIN is consumed or the socket is `Closed`) even while `tx_buffer` or `DrainThenFinish`
+drains, shrinks an empty send-closed `tx_buffer` to 1 byte, and aborts (`RST`) on incoming peer
+payload during `DrainThenFinish` so unread bytes are never silently ACKed and lost. Changed
+`RingBuffer::release_to` to drop the old buffer first and fallibly reserve the floor (preventing
+OOM aborts on shrink), and removed the `State::TimeWait` timer reset on out-of-window segments so
+`TIME-WAIT` expires at a fixed `CLOSE_DELAY` (10 s) from entry.
+
+Added pre-allocated `VecDeque`-backed `LingerBudget` (`src/sys/sys-io/src/runtime/net/linger.rs`)
+on `NetRuntime` with RAM-scaled caps (256 pre-`TIME-WAIT` and 512 `TIME-WAIT` on `>= 256 MiB` RAM;
+quartered to 64 and 128 below `256 MiB`) and zero runtime heap allocations. Evicting a
+pre-`TIME-WAIT` socket synchronously drops `tx_queue` and aborts/shrinks its rings to 1 byte before
+signaling `linger_cancel` (`RST` + teardown), while `TIME-WAIT` evicts silently; low-memory
+pressure and `create_tcp_socket` / detached-TX OOM evict oldest `TIME-WAIT` first and then oldest
+pre-`TIME-WAIT` synchronously. Coverage includes `moto-netstack` ring/TCP unit tests,
+`net::linger::*`, and `net::tcp_detached_linger_bounds_and_eviction` in `sys-io`.
 
 #### RN-4. [HIGH] Infallible Heap Allocation in `VirtioTxToken::consume` OOM Fallback Aborts `sys-io` (**IO-15**)
 - **Locations**: `src/sys/sys-io/src/runtime/net/device.rs:647-686` (see also **IO-15**, **INV-7**).
@@ -1950,11 +1946,12 @@ after each completed wait (with **IO-7** / **RT-10**).
   (`CLOSE_DELAY = 10_000 ms`, `TIME_WAIT_RING_FLOOR = 1`, `release_orphan_rings`);
   `docs/plans/networking-remaining-steps.md:116-120`.
 - **Mechanism**: **Partially mitigated**: on `TIME-WAIT` entry, `sys-io` already drops the client
-  IPC channel (`release_client_sender()`, `socket/tcp.rs:2016`), shrinks RX/TX rings to 1 byte
-  (`release_orphan_rings()`), and decrements `orphan_linger` (`:2023-2040`). However, for the full
-  10 s `CLOSE_DELAY`, each `TIME-WAIT` connection still retains a full `moto_netstack::tcp::Socket`
-  in `SocketSet`, a `MotoSocket` (`TcpState`) in `runtime.inner.sockets`, and a live
-  `tcp_linger_task` + 60 s fallback timer.
+  IPC channel (`release_client_sender()`), shrinks RX/TX rings to 1 byte
+  (`release_orphan_rings()`), bounds `TIME-WAIT` to a fixed 10 s `CLOSE_DELAY` and RAM-scaled FIFO
+  cap (`LingerBudget`, **RN-3**), and decrements `orphan_linger`. However, for the full 10 s
+  `CLOSE_DELAY` (unless evicted), each `TIME-WAIT` connection still retains a full
+  `moto_netstack::tcp::Socket` in `SocketSet`, a `MotoSocket` (`TcpState`) in
+  `runtime.inner.sockets`, and a live `tcp_linger_task` + 60 s fallback timer.
 - **Fix**: Keep low priority unless high short-lived connection-churn benchmarks show `SocketSet`
   scan or memory pressure. When needed, add a compact `TimeWaitTable` in `moto-netstack` storing
   only `(4-tuple, rcv_nxt, snd_nxt, ts_recent, expiry)` swept on one timer so `sys-io` can drop the

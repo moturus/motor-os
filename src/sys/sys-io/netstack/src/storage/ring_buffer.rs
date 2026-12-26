@@ -129,8 +129,12 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         match &mut self.storage {
             ManagedSlice::Borrowed(_) => panic!("release_to on borrowed ring storage"),
             ManagedSlice::Owned(vec) => {
-                vec.truncate(new_capacity);
-                vec.shrink_to_fit();
+                // Drop the old backing first so physical pages return without
+                // requiring `old + new` peak RAM or copying dead bytes.
+                *vec = Vec::new();
+                if new_capacity > 0 && vec.try_reserve_exact(new_capacity).is_ok() {
+                    vec.resize(new_capacity, T::default());
+                }
             }
         }
         self.read_at = 0;
@@ -950,6 +954,16 @@ mod test {
         let mut ring = RingBuffer::new(vec![b'.'; 4]);
         ring.release_to(4);
         assert_eq!(ring.capacity(), 4);
+    }
+
+    #[test]
+    fn test_buffer_release_to_zero() {
+        let mut ring = RingBuffer::new(vec![b'.'; 16]);
+        ring.release_to(0);
+        assert_eq!(ring.capacity(), 0);
+        assert_eq!(ring.window(), 0);
+        assert!(ring.is_empty());
+        assert_eq!(ring.get_allocated(0, 4), &[]);
     }
 
     #[test]

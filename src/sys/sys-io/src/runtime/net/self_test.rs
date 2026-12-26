@@ -42,6 +42,10 @@ pub(super) const TESTS: &[SelfTest] = &[
         "net::tcp_shutdown_write_zero_window_drains_and_sends_fin",
         tcp_shutdown_write_zero_window_drains_and_sends_fin,
     ),
+    (
+        "net::tcp_detached_linger_bounds_and_eviction",
+        tcp_detached_linger_bounds_and_eviction,
+    ),
 ];
 
 pub(super) fn runtime() -> std::result::Result<NetRuntime, String> {
@@ -73,6 +77,10 @@ pub(super) fn runtime() -> std::result::Result<NetRuntime, String> {
             stats.clone(),
             16.try_into().unwrap(),
             8.try_into().unwrap(),
+        )),
+        linger: Rc::new(linger::LingerBudget::new(
+            linger::DEFAULT_MAX_FIN_WAIT,
+            linger::DEFAULT_MAX_TIME_WAIT,
         )),
         stats,
         free_caches: fs.free_caches.clone(),
@@ -1609,6 +1617,374 @@ fn tcp_shutdown_write_zero_window_drains_and_sends_fin() -> std::result::Result<
         )
         .await?;
 
+        runtime.remove_device(device).await;
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn tcp_detached_linger_bounds_and_eviction() -> std::result::Result<(), String> {
+    use moto_netstack::socket::tcp::State as TcpProtoState;
+    use moto_netstack::wire::{
+        Ipv4Address, Ipv4Packet, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
+    };
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now, yield_to_io};
+
+    const LOCAL_IP: Ipv4Address = Ipv4Address::new(10, 21, 0, 1);
+    const REMOTE_IP: Ipv4Address = Ipv4Address::new(10, 21, 0, 2);
+
+    struct PeerFlow {
+        id: u64,
+        local_port: u16,
+        remote_port: u16,
+        peer_isn: TcpSeqNumber,
+        data_start: TcpSeqNumber,
+    }
+
+    fn peer_seg(
+        src_port: u16,
+        dst_port: u16,
+        control: TcpControl,
+        seq_number: TcpSeqNumber,
+        ack_number: TcpSeqNumber,
+        window_len: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        emit_ipv4_tcp(
+            REMOTE_IP,
+            LOCAL_IP,
+            TcpRepr {
+                src_port,
+                dst_port,
+                control,
+                seq_number,
+                ack_number: Some(ack_number),
+                window_len,
+                window_scale: None,
+                max_seg_size: None,
+                sack_permitted: false,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload,
+            },
+        )
+    }
+
+    fn socket_rings(runtime: &NetRuntime, device: usize, id: u64) -> (TcpProtoState, usize, usize) {
+        let inner = runtime.inner.borrow();
+        let tcp = inner.devices[device]
+            .sockets
+            .get::<moto_netstack::socket::tcp::Socket>(id.into());
+        (tcp.state(), tcp.recv_capacity(), tcp.send_capacity())
+    }
+
+    struct Harness<'a> {
+        runtime: &'a NetRuntime,
+        packet_dev: &'a packet_device::PacketDevice,
+        device: usize,
+        client: &'a io_channel::Sender,
+    }
+
+    async fn open_and_close(
+        h: &Harness<'_>,
+        replies: &mut io_channel::Receiver,
+        remote_port: u16,
+        tx_buf_bytes: u64,
+        tx_bytes: usize,
+        req_id: &mut u64,
+    ) -> std::result::Result<PeerFlow, String> {
+        let mut connect =
+            api_net::tcp_stream_connect_request(&SocketAddr::new(REMOTE_IP.into(), remote_port), 0);
+        *req_id += 1;
+        let connect_id = *req_id;
+        connect.id = connect_id;
+        connect.payload.args_8_mut()[api_net::TCP_BUF_SIZE_POS_RX] =
+            api_net::tcp_buf_size_to_code(64 * 1024);
+        connect.payload.args_8_mut()[api_net::TCP_BUF_SIZE_POS_TX] =
+            api_net::tcp_buf_size_to_code(tx_buf_bytes);
+        h.client.send(connect).await.unwrap();
+
+        let (local_port, server_isn) = loop {
+            let pkt = packet_outbound(h.packet_dev).await;
+            let ip = Ipv4Packet::new_checked(pkt.bytes()).unwrap();
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            if tcp.syn() && tcp.dst_port() == remote_port {
+                break (tcp.src_port(), tcp.seq_number());
+            }
+        };
+        let data_start = server_isn + 1;
+        let peer_isn = TcpSeqNumber(50_000 + i32::from(remote_port));
+        h.packet_dev.submit(&peer_seg(
+            remote_port,
+            local_port,
+            TcpControl::Syn,
+            peer_isn,
+            data_start,
+            0,
+            &[],
+        ));
+        let id = loop {
+            let msg = replies.recv().await.unwrap();
+            if msg.id == connect_id {
+                st_assert_eq!(msg.status, moto_rt::E_OK);
+                break msg.handle;
+            }
+        };
+        while h.packet_dev.take_outbound().is_some() {}
+
+        let mask = api_net::io_subchannel_mask(0);
+        let mut remaining = tx_bytes;
+        while remaining > 0 {
+            let chunk = remaining.min(io_channel::PAGE_SIZE);
+            remaining -= chunk;
+            let page = h.client.alloc_page(mask).await.unwrap();
+            page.bytes_mut()[..chunk].fill(b'x');
+            let tx = api_net::tcp_stream_tx_msg(id, page, chunk, 0);
+            st_assert_eq!(
+                h.client
+                    .send_with_owned_page(tx, tx.payload.shared_pages()[0])
+                    .now_or_never(),
+                Some(Ok(()))
+            );
+        }
+        let expect_ring = tx_bytes.min(tx_buf_bytes as usize);
+        for _ in 0..64 {
+            let queued = h.runtime.inner.borrow().devices[h.device]
+                .sockets
+                .get::<moto_netstack::socket::tcp::Socket>(id.into())
+                .send_queue();
+            if queued == expect_ring {
+                break;
+            }
+            yield_to_io().await;
+            yield_now().await;
+        }
+
+        let mut close = Msg::new();
+        *req_id += 1;
+        let close_id = *req_id;
+        close.id = close_id;
+        close.command = NetCmd::TcpStreamClose as u16;
+        close.handle = id;
+        h.client.send(close).await.unwrap();
+        loop {
+            let msg = replies.recv().await.unwrap();
+            if msg.id == close_id {
+                st_assert_eq!(msg.status, moto_rt::E_OK);
+                break;
+            }
+        }
+        Ok(PeerFlow {
+            id,
+            local_port,
+            remote_port,
+            peer_isn,
+            data_start,
+        })
+    }
+
+    async fn wait_rst_and_count(
+        runtime: &NetRuntime,
+        packet_dev: &packet_device::PacketDevice,
+        local_port: u16,
+        expected_sockets: u64,
+    ) -> std::result::Result<(), String> {
+        let mut saw_rst = false;
+        for _ in 0..128 {
+            while let Some(pkt) = packet_dev.take_outbound() {
+                let ip = Ipv4Packet::new_checked(pkt.bytes()).unwrap();
+                let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+                if tcp.src_port() == local_port && tcp.rst() {
+                    saw_rst = true;
+                }
+            }
+            if saw_rst && runtime.stats.tcp_sockets.get() == expected_sockets {
+                return Ok(());
+            }
+            yield_to_io().await;
+            yield_now().await;
+        }
+        Err(format!(
+            "port {local_port}: saw_rst={saw_rst}, sockets={}",
+            runtime.stats.tcp_sockets.get()
+        ))
+    }
+
+    async fn finish_to_time_wait(
+        runtime: &NetRuntime,
+        packet_dev: &packet_device::PacketDevice,
+        device: usize,
+        flow: &PeerFlow,
+    ) -> std::result::Result<(), String> {
+        packet_dev.submit(&peer_seg(
+            flow.remote_port,
+            flow.local_port,
+            TcpControl::None,
+            flow.peer_isn + 1,
+            flow.data_start,
+            16_384,
+            &[],
+        ));
+        let fin_end = loop {
+            let pkt = packet_outbound(packet_dev).await;
+            let ip = Ipv4Packet::new_checked(pkt.bytes()).unwrap();
+            let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+            if tcp.src_port() == flow.local_port && tcp.fin() {
+                break tcp.seq_number() + tcp.segment_len();
+            }
+        };
+        packet_dev.submit(&peer_seg(
+            flow.remote_port,
+            flow.local_port,
+            TcpControl::Fin,
+            flow.peer_isn + 1,
+            fin_end,
+            16_384,
+            &[],
+        ));
+        let polled = runtime.inner.borrow_mut().devices[device].poll_completion();
+        polled
+            .await
+            .map_err(|_| "device stopped before TIME-WAIT")?;
+        for _ in 0..64 {
+            if socket_rings(runtime, device, flow.id) == (TcpProtoState::TimeWait, 1, 1) {
+                break;
+            }
+            yield_to_io().await;
+            yield_now().await;
+        }
+        while packet_dev.take_outbound().is_some() {}
+        Ok(())
+    }
+
+    LocalRuntime::new().block_on(async {
+        let mut runtime = runtime()?;
+        runtime.linger = Rc::new(linger::LingerBudget::new(
+            2.try_into().unwrap(),
+            2.try_into().unwrap(),
+        ));
+        let (device, packet_dev) = add_packet_device(&runtime, "10.21.0.1/24")?;
+        let (sender, client, mut replies, requests) = channel(&runtime).await;
+
+        let mut req_id = 1u64;
+        let mut kick = Msg::new();
+        kick.id = req_id;
+        kick.command = NetCmd::TcpStreamGetOption as u16;
+        kick.handle = 0xdead;
+        let server_task = serve(&runtime, sender, kick, requests);
+        st_assert_eq!(replies.recv().await.unwrap().status, moto_rt::E_NOT_FOUND);
+        let h = Harness {
+            runtime: &runtime,
+            packet_dev: &packet_dev,
+            device,
+            client: &client,
+        };
+
+        // (a) Zero-window FinWait1 shrinks RX to 16 KiB floor immediately; a 3rd
+        // FinWait1 evicts the oldest (flow_a) FIFO with an RST.
+        let flow_a = open_and_close(&h, &mut replies, 9001, 64 * 1024, 4, &mut req_id).await?;
+        st_assert_eq!(
+            socket_rings(&runtime, device, flow_a.id),
+            (TcpProtoState::FinWait1, 16 * 1024, 64 * 1024)
+        );
+        let flow_b = open_and_close(&h, &mut replies, 9002, 64 * 1024, 4, &mut req_id).await?;
+        while packet_dev.take_outbound().is_some() {}
+        let flow_c = open_and_close(&h, &mut replies, 9003, 64 * 1024, 4, &mut req_id).await?;
+        wait_rst_and_count(&runtime, &packet_dev, flow_a.local_port, 2).await?;
+        st_assert_eq!(runtime.linger.counts(), (2, 0));
+
+        // (b) FinWait -> TimeWait promotion + silent FIFO TimeWait eviction.
+        finish_to_time_wait(&runtime, &packet_dev, device, &flow_b).await?;
+        finish_to_time_wait(&runtime, &packet_dev, device, &flow_c).await?;
+        for _ in 0..64 {
+            if runtime.linger.counts() == (0, 2) {
+                break;
+            }
+            yield_to_io().await;
+            yield_now().await;
+        }
+        st_assert_eq!(runtime.linger.counts(), (0, 2));
+        let flow_d = open_and_close(&h, &mut replies, 9004, 64 * 1024, 4, &mut req_id).await?;
+        finish_to_time_wait(&runtime, &packet_dev, device, &flow_d).await?;
+        for _ in 0..128 {
+            if runtime.stats.tcp_sockets.get() == 2 {
+                break;
+            }
+            yield_to_io().await;
+            yield_now().await;
+        }
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 2);
+        st_assert!(!runtime.inner.borrow().sockets.contains_key(&flow_b.id));
+        while let Some(pkt) = packet_dev.take_outbound() {
+            let tcp =
+                TcpPacket::new_checked(Ipv4Packet::new_checked(pkt.bytes()).unwrap().payload())
+                    .unwrap();
+            st_assert!(!(tcp.src_port() == flow_b.local_port && tcp.rst()));
+        }
+
+        // (c) DrainThenFinish (detached Established socket) shrinks RX to 16 KiB
+        // and resets on incoming peer payload instead of silently ACKing it.
+        let flow_drain = open_and_close(
+            &h,
+            &mut replies,
+            9005,
+            32 * 1024,
+            9 * io_channel::PAGE_SIZE,
+            &mut req_id,
+        )
+        .await?;
+        st_assert_eq!(
+            socket_rings(&runtime, device, flow_drain.id),
+            (TcpProtoState::Established, 16 * 1024, 32 * 1024)
+        );
+        while packet_dev.take_outbound().is_some() {}
+        packet_dev.submit(&peer_seg(
+            flow_drain.remote_port,
+            flow_drain.local_port,
+            TcpControl::None,
+            flow_drain.peer_isn + 1,
+            flow_drain.data_start,
+            0,
+            b"late",
+        ));
+        wait_rst_and_count(&runtime, &packet_dev, flow_drain.local_port, 2).await?;
+        st_assert_eq!(runtime.linger.counts(), (0, 2));
+
+        // (d) Pressure eviction drops TIME-WAIT silently first, then aborts
+        // FinWait1 synchronously (shrinking both rings to 1 B before yielding).
+        let flow_e = open_and_close(&h, &mut replies, 9006, 64 * 1024, 4, &mut req_id).await?;
+        st_assert_eq!(runtime.linger.counts(), (1, 2));
+        while packet_dev.take_outbound().is_some() {}
+
+        st_assert!(runtime.evict_detached_for_pressure());
+        for _ in 0..128 {
+            if runtime.stats.tcp_sockets.get() == 1 {
+                break;
+            }
+            yield_to_io().await;
+            yield_now().await;
+        }
+        st_assert_eq!(runtime.linger.counts(), (1, 0));
+        while let Some(pkt) = packet_dev.take_outbound() {
+            let tcp =
+                TcpPacket::new_checked(Ipv4Packet::new_checked(pkt.bytes()).unwrap().payload())
+                    .unwrap();
+            st_assert!(!tcp.rst());
+        }
+
+        st_assert!(runtime.evict_detached_for_pressure());
+        // Synchronous reclamation: rings are already 1 B and state is Closed
+        // before the executor even yields to tcp_linger_task.
+        st_assert_eq!(
+            socket_rings(&runtime, device, flow_e.id),
+            (TcpProtoState::Closed, 1, 1)
+        );
+        wait_rst_and_count(&runtime, &packet_dev, flow_e.local_port, 0).await?;
+        st_assert!(!runtime.evict_detached_for_pressure());
+        st_assert_eq!(runtime.linger.counts(), (0, 0));
+
+        drop((client, replies));
+        server_task.await;
         runtime.remove_device(device).await;
         st_assert!(runtime.inner.borrow().sockets.is_empty());
         Ok(())

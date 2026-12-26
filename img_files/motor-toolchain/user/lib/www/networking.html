@@ -473,7 +473,11 @@ I/O failure that follows when the old address is no longer usable.</p>
 128 and 32) bound sockets in SYN-RECEIVED. <code>max_backlog_global</code> and
 <code>max_backlog_per_listener</code> (defaults 128 and 32) bound the demand-grown pools of
 listening sockets behind listeners. Below 256 MiB of RAM each default is a quarter of that,
-and so is the limit on connections waiting to be accepted (128, and 32 per listener). A pool
+and so is the limit on connections waiting to be accepted (128, and 32 per listener).
+Detached closing TCP sockets are likewise bounded globally to 256 pre-TIME-WAIT and 512
+TIME-WAIT sockets (quartered below 256 MiB of RAM): reaching either cap evicts its oldest
+entry (dropping TIME-WAIT silently and aborting pre-TIME-WAIT with RST), and low memory
+evicts oldest TIME-WAIT entries before aborting oldest pre-TIME-WAIT entries. A pool
 starts at the size the program asked for, 4 by default, and doubles whenever a burst of
 simultaneous connections empties it. While a listener's pool is drained, incoming SYNs are
 dropped so the peer retransmits once the pool has been replenished and deepened; only a
