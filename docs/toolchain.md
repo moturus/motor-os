@@ -4,7 +4,7 @@ Motor OS is built with a Motor OS toolchain that is built and released outside
 this repository, by
 [motor-os-toolchain](https://github.com/moturus/motor-os-toolchain), whose
 README describes how it is built, packaged, and changed. This checkout's toolchain,
-`x86_64-unknown-motor-1.100.1-2`, is based on Rust 1.100.1 and comes as two
+`x86_64-unknown-motor-1.101.0`, is based on Rust 1.101.0 and comes as two
 archives. Its imager uses Motor FS version 2. Build both archives from
 source if this version has yet to be published. The
 prebuilt-image quick start is in [quick-start.md](quick-start.md), the short
@@ -19,8 +19,8 @@ resolves that name to the Motor toolchain installed last, and its compiler
 reports the release it was built as; the build takes the native archive of
 that version. A published release is immutable. A Motor OS-side change under
 the same Rust version gets a release number, for example
-`x86_64-unknown-motor-1.100.1-2`. Local builds add `-dev`. A beta baseline may
-be named `x86_64-unknown-motor-1.100.0-beta`.
+`x86_64-unknown-motor-1.101.0-2`. Local builds add `-dev`. A beta baseline may
+be named `x86_64-unknown-motor-1.101.0-beta`.
 
 The toolchain builder fetches the heads of the Rust, mlibc, Motor OS, and
 motor-os-tar branches in `versions.sh`, along with the development programs'
@@ -34,6 +34,17 @@ Lorry, `packager`, mdbg, the imager, the documentation site, and the
 configuration defaults. `build-toolchain.sh --motor-os PATH` copies the working
 tree of an existing checkout instead of cloning Motor OS. The builder runs no
 script of this repository and writes nothing into the checkout.
+
+To test uncommitted compiler changes, run this in the toolchain checkout
+with the three source checkouts alongside it.
+
+```sh
+./build-toolchain.sh --dev --install --rust ../rust --llvm ../llvm-project --motor-os ../motor-os
+```
+
+The builder copies the Rust and LLVM working trees. The reported commit
+IDs identify their base revisions. Rust's HEAD still selects Cargo and the
+other submodules. Omit `--llvm` to use the LLVM commit selected by Rust.
 
 System Clang bootstraps LLVM. The newly built Clang compiles C and C++ for
 Linux and Motor OS. The static Linux tools use the pinned musl SDK. Rust
@@ -100,9 +111,9 @@ install it by hand:
 
 ```sh
 cd "$MOTORH"
-tar -xaf motor-toolchain-x86_64-unknown-motor-1.100.1-2-x86_64-linux.tar.zst &&
-  motor-toolchain-x86_64-unknown-motor-1.100.1-2-x86_64-linux/install.sh &&
-  rm -rf motor-toolchain-x86_64-unknown-motor-1.100.1-2-x86_64-linux
+tar -xaf motor-toolchain-x86_64-unknown-motor-1.101.0-x86_64-linux.tar.zst &&
+  motor-toolchain-x86_64-unknown-motor-1.101.0-x86_64-linux/install.sh &&
+  rm -rf motor-toolchain-x86_64-unknown-motor-1.101.0-x86_64-linux
 ```
 
 GNU tar needs the `zstd` program for `-a` with a `.zst` archive.
@@ -243,8 +254,8 @@ empty directory and run its installer:
 ```sh
 mkdir /user/toolchain
 cd /user/toolchain
-tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.100.1-2.tar.zst
-motor-toolchain-x86_64-unknown-motor-1.100.1-2/install.sh
+tar -x -f /user/motor-toolchain-x86_64-unknown-motor-1.101.0.tar.zst
+motor-toolchain-x86_64-unknown-motor-1.101.0/install.sh
 ```
 
 `install.sh` replaces the owned library trees, installs commands through

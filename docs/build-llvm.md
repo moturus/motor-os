@@ -7,10 +7,10 @@ the toolchain provides for C and C++ on Linux and on Motor OS.
 
 ## Sources
 
-The current toolchain, `x86_64-unknown-motor-1.100.1-2`, is Rust 1.100.1 on LLVM
-23.1.5:
+The current toolchain, `x86_64-unknown-motor-1.101.0`, is Rust 1.101.0 on LLVM
+23.1.8:
 
-- Motor OS LLVM (branch `motor-os-toolchain-1.100.1`), at the commit that the Motor OS Rust
+- Motor OS LLVM (branch `motor-os-toolchain-1.101.0`), at the commit that the Motor OS Rust
   branch's `src/llvm-project` gitlink names, so the host compilers and rustc's
   LLVM come from the same commit;
 - Motor OS mlibc (branch `motor-os-rustc`), including its C-ABI shim and
