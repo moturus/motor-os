@@ -2319,11 +2319,14 @@ impl Socket {
         if self.tlp_high_seq.is_some()
             || self.tx_scoreboard.has_lost()
             || self.recovery_point.is_some()
+            || matches!(self.timer, Timer::FastRetransmit)
             || self.remote_last_seq <= self.local_seq_no
         {
+            self.tlp_pto = None;
             return;
         }
         let Some(srtt) = self.rtte.smoothed_rtt() else {
+            self.tlp_pto = None;
             return;
         };
         let pto = (srtt + srtt)
@@ -3415,7 +3418,6 @@ impl Socket {
             self.rack_update(cx.now(), ack_number);
             self.tx_scoreboard.on_cumulative_ack(ack_number);
             self.rack_detect_loss(cx.now());
-            self.tlp_arm(cx.now());
         }
 
         if let Some(ack_number) = repr.ack_number {
@@ -3530,6 +3532,10 @@ impl Socket {
             if self.remote_last_seq < self.local_seq_no {
                 self.remote_last_seq = self.local_seq_no
             }
+            // Arm or disarm TLP after SND.UNA, remote_last_seq, and recovery
+            // state reflect this ACK so an emptied flight never schedules a
+            // spurious PTO wake.
+            self.tlp_arm(cx.now());
         }
 
         // RFC 7323 section 5.3, check R3: TS.Recent advances only for a segment

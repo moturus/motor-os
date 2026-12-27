@@ -159,6 +159,20 @@ fn three_way_handshake_data_transfer_and_graceful_close_v4_and_v6() {
             .unwrap();
         assert_eq!(&buf[..n], b"hello client");
 
+        // Flush delayed ACKs; once the flight is acknowledged, idle Established
+        // sockets must have no spurious TLP PTO timer armed.
+        settle(
+            millis(20),
+            &mut ia,
+            &mut sa,
+            &mut da,
+            &mut ib,
+            &mut sb,
+            &mut db,
+        );
+        assert_eq!(ia.poll_at(millis(20), &sa), None);
+        assert_eq!(ib.poll_at(millis(20), &sb), None);
+
         // Active close -> FinWait2 / CloseWait -> passive close -> TimeWait / Closed.
         sa.tcp_close(client);
         settle(
@@ -172,6 +186,7 @@ fn three_way_handshake_data_transfer_and_graceful_close_v4_and_v6() {
         );
         assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::FinWait2);
         assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::CloseWait);
+        assert_eq!(ia.poll_at(millis(20), &sa), None);
 
         sb.tcp_close(server);
         settle(
@@ -653,6 +668,13 @@ fn run_black_box_transfer(
 
         if recv_offset >= total_bytes {
             break;
+        }
+        if sent < total_bytes
+            && sa.get::<tcp::Socket>(sender).state() == tcp::State::Established
+            && sb.get::<tcp::Socket>(receiver).state() == tcp::State::Established
+            && sa.get::<tcp::Socket>(sender).can_send()
+        {
+            continue;
         }
 
         let next_wire = wire.peek().map(|Reverse((at, _, _, _))| *at);
@@ -2313,11 +2335,8 @@ fn orphan_deadline_auto_aborts_into_rst_outbox_open_and_tx_exhausted() {
         &mut db,
     );
     assert_eq!(sa.get::<tcp::Socket>(c1).state(), tcp::State::FinWait2);
+    assert_eq!(ia.poll_at(millis(1020), &sa), Some(secs(5)));
     assert_eq!(ia.poll_maintenance_at(millis(1020), &sa), Some(secs(5)));
-    // Advance past any post-ACK TLP PTO so poll_at reflects orphan_deadline alone.
-    ia.poll(millis(1100), &mut da, &mut sa);
-    assert_eq!(ia.poll_at(millis(1100), &sa), Some(secs(5)));
-    assert_eq!(ia.poll_maintenance_at(millis(1100), &sa), Some(secs(5)));
 
     assert_eq!(
         ia.poll(secs(5), &mut da, &mut sa),
