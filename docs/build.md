@@ -23,7 +23,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
 
 ## 2. Download the toolchain and build Motor OS
 
-This checkout needs the version 2 Motor FS imager in toolchain 1.100.1-2.
+Toolchain 1.101.0 includes the version 2 Motor FS imager this checkout needs.
 If the tag is unavailable, [build both archives locally](toolchain.md)
 from the matching Motor OS checkout.
 
@@ -36,7 +36,7 @@ newer), install the Linux-host toolchain, clone Motor OS, and build:
 mkdir motor-dev
 cd motor-dev
 
-TAG=1.100.1-2
+TAG=1.101.0
 BASE="https://github.com/moturus/motor-os-toolchain/releases/download/$TAG"
 HOST="motor-toolchain-x86_64-unknown-motor-$TAG-x86_64-linux"
 NATIVE="motor-toolchain-x86_64-unknown-motor-$TAG"

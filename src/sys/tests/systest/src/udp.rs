@@ -679,13 +679,13 @@ fn test_native_close_ends_udp_io() {
             let send_waker = Waker::from(send_wake.clone());
             let mut send_cx = Context::from_waker(&send_waker);
             let pending = [2_u8];
-            let mut send = Box::pin(socket.send_to_future(&pending, &destination));
+            let mut send = core::pin::pin!(socket.send_to_future(&pending, &destination));
             assert!(matches!(send.as_mut().poll(&mut send_cx), Poll::Pending));
 
             let writable_wake = Arc::new(WakeFlag(AtomicBool::new(false)));
             let writable_waker = Waker::from(writable_wake.clone());
             let mut writable_cx = Context::from_waker(&writable_waker);
-            let mut writable = Box::pin(socket.writable());
+            let mut writable = core::pin::pin!(socket.writable());
             assert!(matches!(
                 writable.as_mut().poll(&mut writable_cx),
                 Poll::Pending

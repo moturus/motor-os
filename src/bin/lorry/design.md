@@ -115,12 +115,14 @@ feature references too; selected compilation can leave those optional edges
 inactive. Acquisition and admission project their feature/platform closures
 from the complete graph.
 
-Lorry infers Cargo 1.99 or 1.100 from rustc. A workspace can select either
+Lorry infers Cargo 1.99, 1.100 or 1.101 from rustc. A workspace can select a
 family explicitly. Configuration tracks whether a 1.99 setting came from a
-Motor role file, so upgraded unpinned workspaces can follow rustc 1.100
+Motor role file, so upgraded unpinned workspaces can follow rustc 1.100 or 1.101
 without rewriting user policy or grants. The effective family and compiler
 identity enter build-cache keys and freshness checks. Only the test
-infrastructure invokes Cargo to verify identities and resolution.
+infrastructure invokes Cargo to verify identities and resolution. Cargo
+1.101 hashes the package identity after the unit settings. Earlier versions
+hash it first. Lorry preserves this order for each family.
 
 ## Resolution and source identity
 
@@ -399,7 +401,7 @@ Compilation units use private output directories. A single traversal keeps
 the full Rust dependency closure for the loader and build scripts. For
 rustc search paths, a route through a proc macro stops at the macro. A
 direct route also supplies `--extern`. Cargo 1.99 searches direct and
-indirect directories. Cargo 1.100 searches only indirect ones. Revisiting
+indirect directories. Cargo 1.100 and 1.101 search only indirect ones. Revisiting
 a unit by a stronger route preserves indirect paths even when the same
 unit is also a direct dependency.
 

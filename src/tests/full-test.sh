@@ -346,6 +346,7 @@ full_host_checks() {
   (cd "$ROOT_DIR/src/sys/tools/wg/host-peer" && cargo test --locked --offline "${PROFILE_ARGS[@]}")
   host_build_base_networking
   host_make_driver
+  host_clean
   host_kloader_image "${PROFILE_ARGS[@]}"
   host_external_sources
   host_toolchain_unpack
@@ -670,6 +671,81 @@ replacement=$(cache_dir)
 [ "$first" != "$replacement" ] || fail 'replacing rustc reused the old Cargo cache'
 
 echo 'test-make-driver PASS'
+
+)
+
+host_clean() (
+set -euo pipefail
+temporary="$(mktemp -d)"
+trap 'rm -rf "$temporary"' EXIT
+fail() { echo "test-clean: $*" >&2; exit 1; }
+
+repo="$temporary/repo"
+mkdir -p "$repo/src/build-scripts" "$repo/src/bin/demo/.lorry" \
+  "$repo/src/bin/other" "$repo/src/sys/lib/rt.vdso"
+cp "$ROOT_DIR/Makefile" "$repo/Makefile"
+cp "$ROOT_DIR/src/build-scripts/clean.sh" "$repo/src/build-scripts/clean.sh"
+cp "$ROOT_DIR/.gitignore" "$repo/.gitignore"
+
+git init -q --template= -b main "$repo"
+printf 'tracked lock\n' > "$repo/src/bin/demo/Cargo.lock"
+printf 'tracked admission\n' > "$repo/src/bin/demo/.lorry/dependencies-v2.toml"
+git -C "$repo" add Makefile .gitignore src
+git -C "$repo" add -f src/bin/demo/.lorry/dependencies-v2.toml
+git -C "$repo" -c user.name=Test -c user.email=test@example.invalid \
+  -c commit.gpgsign=false commit -qm fixture
+
+mkdir -p "$repo/build/cross-test-release.test/packages/repo" \
+  "$repo/target/debug" "$repo/vm_images/release" "$repo/external-sources/gix" \
+  "$repo/src/bin/demo/target/debug" "$repo/src/bin/demo/.lorry/vendor"
+printf 'artifact\n' > "$repo/build/artifact"
+printf 'hidden\n' > "$repo/build/.hidden"
+printf 'artifact\n' > "$repo/target/debug/artifact"
+printf 'key\n' > "$repo/vm_images/release/test.key"
+chmod 400 "$repo/vm_images/release/test.key"
+for nested in "$repo/build/cross-test-release.test/packages/repo" "$repo/external-sources/gix"; do
+  git init -q --template= -b main "$nested"
+  printf 'nested\n' > "$nested/data"
+  git -C "$nested" add data
+  git -C "$nested" -c user.name=Test -c user.email=test@example.invalid \
+    -c commit.gpgsign=false commit -qm nested
+done
+printf 'out\n' > "$repo/src/bin/demo/target/debug/demo"
+printf 'cache\n' > "$repo/src/bin/demo/.lorry/vendor/crate"
+printf 'untracked lock\n' > "$repo/src/bin/other/Cargo.lock"
+printf 'vdso\n' > "$repo/src/sys/lib/rt.vdso/rt.vdso"
+printf 'tmp\n' > "$repo/src/sys/lib/rt.vdso/rt.vdso.tmp"
+
+output="$(make -C "$repo" clean 2>&1)"
+! printf '%s\n' "$output" | grep -q 'Skipping repository' ||
+  fail "make clean skipped a nested repository: $output"
+
+for removed in build target vm_images external-sources \
+  src/bin/demo/target src/bin/demo/.lorry/vendor \
+  src/bin/other/Cargo.lock src/sys/lib/rt.vdso/rt.vdso \
+  src/sys/lib/rt.vdso/rt.vdso.tmp; do
+  [ ! -e "$repo/$removed" ] && [ ! -L "$repo/$removed" ] ||
+    fail "make clean left $removed behind"
+done
+
+[ "$(cat "$repo/src/bin/demo/Cargo.lock")" = 'tracked lock' ] ||
+  fail 'make clean modified or removed a tracked Cargo.lock'
+[ "$(cat "$repo/src/bin/demo/.lorry/dependencies-v2.toml")" = 'tracked admission' ] ||
+  fail 'make clean modified or removed a tracked Lorry admission record'
+
+# Symlinked output directories are unlinked without touching their targets.
+linked="$temporary/linked-target"
+mkdir -p "$linked"
+printf 'keep\n' > "$linked/keep"
+ln -s "$linked" "$repo/build"
+ln -s "$linked" "$repo/external-sources"
+make -C "$repo" clean >/dev/null
+[ ! -L "$repo/build" ] && [ ! -L "$repo/external-sources" ] ||
+  fail 'make clean left symlinked output directories behind'
+[ "$(cat "$linked/keep")" = keep ] ||
+  fail 'make clean traversed a symlinked output directory'
+
+echo 'test-clean PASS'
 
 )
 
@@ -1547,6 +1623,25 @@ cmp "$seed/src/untracked" "$PROGRAM_SOURCES/javy/src/untracked"
 [ "$(git -C "$seed" rev-parse HEAD)" = "$(git -C "$PROGRAM_SOURCES/javy" rev-parse HEAD)" ]
 [ ! -e "$PROGRAM_SOURCES/javy/target" ]
 
+# The compiler snapshots retain their base revision without embedding the
+# local checkout path in Clang's version string.
+mkdir "$seed/llvm"
+printf '1.101.0\n' > "$seed/src/version"
+touch "$seed/llvm/CMakeLists.txt"
+parse_options --rust "$seed" --llvm "$seed" --dev
+[ "$RUST_CHECKOUT" = "$seed" ] && [ "$LLVM_CHECKOUT" = "$seed" ] || fail 'lost compiler checkout'
+before="$(checkout_files)"
+toolchain_snapshot_compiler "$LLVM_CHECKOUT" "$WORK/llvm-copy" "$MOTOR_LLVM_REPOSITORY"
+cmp "$seed/src/bin/lorry/Cargo.toml" "$WORK/llvm-copy/src/bin/lorry/Cargo.toml"
+cmp "$seed/src/untracked" "$WORK/llvm-copy/src/untracked"
+[ ! -e "$WORK/llvm-copy/target" ]
+[ "$(git -C "$WORK/llvm-copy" rev-parse HEAD)" = "$(git -C "$seed" rev-parse HEAD)" ]
+[ "$(git -C "$WORK/llvm-copy" remote get-url origin)" = "$MOTOR_LLVM_REPOSITORY" ]
+[ "$(checkout_files)" = "$before" ] || fail 'compiler checkout was changed'
+if (parse_options --llvm "$WORK/llvm-copy") > "$temporary/error" 2>&1; then
+    fail 'accepted a compiler checkout that the build would delete'
+fi
+
 # The release builder holds the recipes of the development programs itself.
 if grep -rnE 'build-motor-os|build-scripts|make -C' "$toolchain_source/build-toolchain.sh" \
     "$toolchain_source/lib"; then
@@ -1576,13 +1671,11 @@ fi
     done
 )
 # Builds and the core gate never use external-sources/; only the full gate
-# fetches into it, and make clean removes it.
+# fetches into it (host_clean verifies that make clean removes it).
 if grep -n 'external-sources' "$ROOT/Makefile" "$ROOT/src/build-motor-os.sh" "$ROOT/src/tests/core-test.sh" \
     "$ROOT/src/build-scripts/"{build-base,make-driver,toolchain-archive,toolchain-overlays,toolchain-version}.sh; then
     fail 'a build script or the core gate refers to external-sources/'
 fi
-grep -q 'rm -rf external-sources' "$ROOT/src/build-scripts/clean.sh" ||
-    fail 'make clean does not remove external-sources/'
 echo 'test-toolchain-bootstrap PASS'
 
 )

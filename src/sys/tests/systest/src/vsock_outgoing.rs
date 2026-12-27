@@ -212,8 +212,7 @@ fn poll_pending<F: Future>(future: F) -> Arc<CountWake> {
     let counter = Arc::new(CountWake(AtomicUsize::new(0)));
     let waker = Waker::from(counter.clone());
     let mut context = Context::from_waker(&waker);
-    let mut future = Box::pin(future);
-    assert!(matches!(future.as_mut().poll(&mut context), Poll::Pending));
+    assert!(core::pin::pin!(future).poll(&mut context).is_pending());
     counter
 }
 

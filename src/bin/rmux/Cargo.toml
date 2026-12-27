@@ -39,7 +39,7 @@ libc = "0.2"
 # through the SDK, as `moto_sdk::rt` and `moto_sdk::sys`; crossterm takes the
 # same moto-rt from crates.io.
 [target.'cfg(not(unix))'.dependencies]
-moto-sdk = "0.1"
+moto-sdk = "0.3"
 
 # The Motor OS backend of crossterm, as `src/sys/Cargo.toml` patches it for the
 # rest of the tree.

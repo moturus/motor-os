@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use moto_sdk::io::fs::AccessPermissions as Access;
+use moto_sdk::io::fs::{AccessPermissions as Access, FsClient};
 use moto_sdk::sys::caps::ProcessRole;
 use russh::keys::PublicKey;
 use russhd::auth_store::AuthStore;
@@ -82,7 +82,7 @@ fn registry() -> String {
 /// Changes what None may do with `path`, and nothing else.
 fn set_none(path: &Path, access: Access) {
     moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
-        let client = russhd::motor_fs::connect().unwrap();
+        let client = FsClient::connect_with_backoff().await.unwrap();
         let (id, _) = client.stat(path.to_str().unwrap()).await.unwrap();
         let mut permissions = client.metadata(id).await.unwrap().permissions().unwrap();
         permissions.none = access;

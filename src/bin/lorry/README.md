@@ -589,7 +589,7 @@ A leading rustup-style selector chooses an installed compiler on Linux:
 
 ```sh
 lorry +x86_64-unknown-motor-1.99.1-6 build
-lorry +x86_64-unknown-motor-1.100.1 \
+lorry +x86_64-unknown-motor-1.101.0 \
   build --target x86_64-unknown-motor
 ```
 
@@ -597,15 +597,15 @@ Without a selector, `RUSTC` takes precedence over `rustc` from `PATH` on
 Linux. Motor OS normally uses `/user/bin/dev/rustc`. Only installed
 target triples are supported; custom JSON targets are rejected.
 
-Lorry infers Cargo 1.99 or 1.100 behavior from the selected Rust compiler,
+Lorry infers Cargo 1.99, 1.100 or 1.101 behavior from the selected Rust compiler,
 including Motor's `-dev` builds. To keep a particular family's unit hashes
-and compiler search paths, set `cargo-compat-version = "1.99"` or
-`cargo-compat-version = "1.100"` in the workspace root's `lorry.toml`.
-This overrides the user setting with either compiler. A compiler with an
+and compiler search paths, set `cargo-compat-version` to `"1.99"`, `"1.100"` or
+`"1.101"` in the workspace root's `lorry.toml`.
+This overrides the user setting. A compiler with an
 unrecognized release needs an explicit setting. A manifest's `rust-version`
 is a minimum compiler version and does not select Cargo behavior.
 
-Motor preserves role configuration during upgrades. With Rust 1.100, Lorry
+Motor preserves role configuration during upgrades. With Rust 1.100 or 1.101, Lorry
 reports and skips a preserved role-level 1.99 setting unless the workspace
 selects 1.99. Use a workspace setting to keep 1.99 deliberately. New role
 files leave the choice to the compiler. Linux user settings still apply to

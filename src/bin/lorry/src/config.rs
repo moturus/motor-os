@@ -17,6 +17,7 @@ mod wire;
 pub enum CargoCompat {
     V1_99,
     V1_100,
+    V1_101,
 }
 
 impl CargoCompat {
@@ -24,6 +25,7 @@ impl CargoCompat {
         match family {
             "1.99" => Some(Self::V1_99),
             "1.100" => Some(Self::V1_100),
+            "1.101" => Some(Self::V1_101),
             _ => None,
         }
     }
@@ -32,6 +34,7 @@ impl CargoCompat {
         match self {
             Self::V1_99 => "1.99",
             Self::V1_100 => "1.100",
+            Self::V1_101 => "1.101",
         }
     }
 }
@@ -314,8 +317,8 @@ enum LayerKind {
 
 impl Config {
     pub fn compatibility(&self, inferred: Option<CargoCompat>) -> Option<CargoCompat> {
-        if self.legacy_motor_compat && inferred == Some(CargoCompat::V1_100) {
-            inferred
+        if self.legacy_motor_compat {
+            inferred.or(self.cargo_compat)
         } else {
             self.cargo_compat.or(inferred)
         }
@@ -796,7 +799,7 @@ fn merge_lorry_file(
                 path,
                 document.line_of_item(item),
                 format!("unsupported Cargo compatibility family `{value}`"),
-                "use `1.99` or `1.100`",
+                "use `1.99`, `1.100` or `1.101`",
             )
         })?;
         config.cargo_compat = Some(family);
@@ -2596,12 +2599,12 @@ mod tests {
         .unwrap();
         let error = merge_lorry_file(&path, LayerKind::LinuxBase, None, &mut Config::default())
             .unwrap_err();
-        assert!(error.render().contains("use `1.99` or `1.100`"));
+        assert!(error.render().contains("use `1.99`, `1.100` or `1.101`"));
     }
 
     #[test]
-    fn only_the_old_motor_role_default_defers_to_cargo_1_100() {
-        use CargoCompat::{V1_99, V1_100};
+    fn only_the_old_motor_role_default_defers_to_the_compiler() {
+        use CargoCompat::{V1_99, V1_100, V1_101};
         let temp = TempDir::new();
         let path = temp.0.join("lorry.toml");
         let merge = |config: &mut Config, kind, setting: &str| {
@@ -2613,16 +2616,20 @@ mod tests {
         let mut config = Config::default();
         merge(&mut config, LayerKind::MotorUser, "");
         assert_eq!(config.compatibility(None), None);
-        for family in [V1_99, V1_100] {
+        for family in [V1_99, V1_100, V1_101] {
             assert_eq!(config.compatibility(Some(family)), Some(family));
         }
         merge(&mut config, LayerKind::MotorUser, old);
         merge(&mut config, LayerKind::Local, "");
         assert_eq!(config.compatibility(Some(V1_99)), Some(V1_99));
         assert_eq!(config.compatibility(Some(V1_100)), Some(V1_100));
+        assert_eq!(config.compatibility(Some(V1_101)), Some(V1_101));
         assert_eq!(config.compatibility(None), Some(V1_99));
         merge(&mut config, LayerKind::Local, old);
         assert_eq!(config.compatibility(Some(V1_100)), Some(V1_99));
+        assert_eq!(config.compatibility(Some(V1_101)), Some(V1_99));
+        merge(&mut config, LayerKind::MotorUser, new);
+        assert_eq!(config.compatibility(Some(V1_101)), Some(V1_100));
 
         let mut config = Config::default();
         merge(&mut config, LayerKind::LinuxBase, old);

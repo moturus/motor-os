@@ -1,3 +1,5 @@
+#[cfg(target_os = "motor")]
+use moto_sdk::io::fs::FsClient;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
@@ -94,7 +96,7 @@ pub fn safe_identity(path: &Path) -> io::Result<()> {
 
         let path = absolute_utf8(path)?;
         motor_io(async {
-            let client = crate::motor_fs::connect()?;
+            let client = FsClient::connect_with_backoff().await?;
             let (entry, kind) = client.stat(&path).await?;
             if kind != EntryKind::File {
                 return Err(moto_sdk::rt::Error::InvalidArgument);
@@ -126,7 +128,7 @@ pub fn file_mode(path: &Path, directory: bool) -> io::Result<u32> {
 
         let path = absolute_utf8(path)?;
         let permissions = motor_io(async {
-            let client = crate::motor_fs::connect()?;
+            let client = FsClient::connect_with_backoff().await?;
             let (entry, _) = client.stat(&path).await?;
             client.metadata(entry).await
         })?
@@ -161,7 +163,7 @@ pub fn set_mode(path: &Path, mode: u32, directory: bool) -> io::Result<()> {
     {
         let path = absolute_utf8(path)?;
         motor_io(async {
-            let client = crate::motor_fs::connect()?;
+            let client = FsClient::connect_with_backoff().await?;
             let (entry, _) = client.stat(&path).await?;
             client
                 .set_all_permissions(entry, permissions(mode, directory))
@@ -221,7 +223,7 @@ fn ensure_motor_dir(path: &Path) -> io::Result<()> {
     }
     let path = absolute_utf8(path)?;
     motor_io(async {
-        let client = crate::motor_fs::connect()?;
+        let client = FsClient::connect_with_backoff().await?;
         let (entry, kind) = client.stat(&path).await?;
         if kind != EntryKind::Directory {
             return Err(moto_sdk::rt::Error::InvalidArgument);
@@ -257,7 +259,7 @@ fn create_motor_entry(
         .ok_or_else(|| io::Error::other("path is not UTF-8"))?;
     let parent = absolute_utf8(parent)?;
     motor_io(async {
-        let client = crate::motor_fs::connect()?;
+        let client = FsClient::connect_with_backoff().await?;
         let (parent, parent_kind) = client.stat(&parent).await?;
         if parent_kind != EntryKind::Directory {
             return Err(moto_sdk::rt::Error::InvalidArgument);
