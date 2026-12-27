@@ -2717,9 +2717,16 @@ fn test_read_after_peer_reset_reports_error() {
     assert_reset(client.read(&mut [0_u8; 1]), "immediate peer reset");
 
     let (mut client, mut peer) = connected_pair();
+    client
+        .set_write_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
     peer.write_all(b"x").unwrap();
-    abort(peer);
     let mut byte = [0_u8; 1];
+    assert_eq!(client.peek(&mut byte).unwrap(), 1);
+    assert_eq!(&byte, b"x");
+    abort(peer);
+    wait_for_reset(&mut client);
+    byte = [0_u8; 1];
     client.read_exact(&mut byte).unwrap();
     assert_eq!(&byte, b"x");
     assert_reset(client.read(&mut byte), "peer reset after queued data");
