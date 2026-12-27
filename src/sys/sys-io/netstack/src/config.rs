@@ -23,3 +23,6 @@ pub const REASSEMBLY_BUFFER_SIZE: usize = 65_536;
 
 /// Capacity of the per-interface TCP RST outbox for synchronous aborts.
 pub const TCP_RST_OUTBOX_CAPACITY: usize = 64;
+
+/// Default capacity of the per-interface TCP `TIME-WAIT` table.
+pub const DEFAULT_TIME_WAIT_CAPACITY: usize = 512;

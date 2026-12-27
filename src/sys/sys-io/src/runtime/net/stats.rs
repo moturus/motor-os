@@ -822,6 +822,8 @@ fn query_external_net_device_pids() -> Result<Vec<u64>, moto_rt::ErrorCode> {
 /// id, capped at [`MAX_TCP_SOCKET_STATS`]. Runs in the net runtime.
 fn collect_tcp_socket_stats(runtime: &super::NetRuntime, start_id: u64) -> Vec<TcpSocketStatsV1> {
     use super::socket::MotoSocket;
+    use moto_sdk::sys_io::api_net::TcpState;
+    use moto_sdk::sys_io::stats::TcpProtocolState;
 
     // Snapshot the socket handles, then drop the borrow: building each socket's
     // stats re-borrows the runtime inner (to read the netstack state).
@@ -833,6 +835,35 @@ fn collect_tcp_socket_stats(runtime: &super::NetRuntime, start_id: u64) -> Vec<T
         .map(MotoSocket::collect_tcp_stats)
         .filter(|stat| stat.id >= start_id)
         .collect();
+
+    // Include retired TIME-WAIT entries owned by active interfaces, deduplicating
+    // by id so a still-attached client socket in TIME-WAIT appears once.
+    let attached_ids: std::collections::HashSet<u64> = stats.iter().map(|s| s.id).collect();
+    {
+        let inner = runtime.inner.borrow();
+        for (device_idx, device) in inner.devices.iter() {
+            for entry in device.iface.time_wait_entries() {
+                if entry.id < start_id || attached_ids.contains(&entry.id) {
+                    continue;
+                }
+                let local = super::config::socket_addr_from_endpoint(entry.local);
+                let remote = super::config::socket_addr_from_endpoint(entry.remote);
+                let (local_addr, local_port) = super::socket::tcp::addr_to_octets(&local);
+                let (remote_addr, remote_port) = super::socket::tcp::addr_to_octets(&remote);
+                stats.push(TcpSocketStatsV1 {
+                    id: entry.id,
+                    device_id: device_idx as u64,
+                    pid: 0,
+                    local_addr,
+                    local_port,
+                    remote_addr,
+                    remote_port,
+                    tcp_state: TcpState::Closed,
+                    protocol_state: TcpProtocolState::TimeWait,
+                });
+            }
+        }
+    }
 
     // Ordered by id so clients can page through via start_id.
     stats.sort_by_key(|stat| stat.id);

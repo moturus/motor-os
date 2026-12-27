@@ -108,7 +108,7 @@ impl Stack {
         self.service_udp();
         for service in &mut self.services {
             let socket = self.sockets.get_mut::<tcp::Socket>(service.handle);
-            if socket.state() == tcp::State::Closed {
+            if !socket.is_open() && !socket.can_recv() {
                 service.bench = bench::Session::default();
                 service.started = None;
                 self.sockets

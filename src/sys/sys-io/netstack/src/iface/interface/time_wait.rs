@@ -1,0 +1,405 @@
+use alloc::vec::Vec;
+use std::collections::HashMap;
+
+use crate::time::{Duration, Instant};
+use crate::wire::{
+    IpEndpoint, IpProtocol, IpRepr, TcpControl, TcpRepr, TcpSeqNumber, TcpTimestampGenerator,
+    TcpTimestampRepr,
+};
+
+/// Fixed 10-second `TIME-WAIT` lifetime from entry (not extended by duplicate FINs).
+pub(crate) const TIME_WAIT_DURATION: Duration = Duration::from_secs(10);
+
+/// RFC 5961 per-entry challenge-ACK rate limit.
+const CHALLENGE_ACK_INTERVAL: Duration = Duration::from_secs(1);
+
+const NONE_IDX: u32 = u32::MAX;
+
+fn saturating_add(now: Instant, dur: Duration) -> Instant {
+    let delta = dur.total_micros().min(i64::MAX as u64) as i64;
+    Instant::from_micros(now.total_micros().saturating_add(delta))
+}
+
+/// Read-only view of a retired TCP connection held in an interface's `TIME-WAIT` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeWaitInfo {
+    pub id: u64,
+    pub local: IpEndpoint,
+    pub remote: IpEndpoint,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TimeWaitEntry {
+    pub(crate) id: u64,
+    pub(crate) local: IpEndpoint,
+    pub(crate) remote: IpEndpoint,
+    pub(crate) snd_nxt: TcpSeqNumber,
+    pub(crate) rcv_nxt: TcpSeqNumber,
+    pub(crate) rcv_wnd: u32,
+    pub(crate) ts_recent: Option<u32>,
+    pub(crate) tsval_generator: Option<TcpTimestampGenerator>,
+    pub(crate) hop_limit: u8,
+    pub(crate) expires_at: Instant,
+    pub(crate) challenge_ack_at: Instant,
+    pub(crate) pending_ack: bool,
+}
+
+impl TimeWaitEntry {
+    pub(crate) const INITIAL_CHALLENGE_ACK_AT: Instant = Instant::from_micros_const(i64::MIN);
+
+    pub(crate) fn expires_from(now: Instant) -> Instant {
+        saturating_add(now, TIME_WAIT_DURATION)
+    }
+
+    pub(crate) fn build_ack_with_tsecr(
+        &self,
+        fallback_tsval: Option<u32>,
+    ) -> (IpRepr, TcpRepr<'static>) {
+        let timestamp = self.tsval_generator.and_then(|tsgen| {
+            let tsecr = self.ts_recent.or(fallback_tsval)?;
+            TcpTimestampRepr::generate_reply_with_tsval(Some(tsgen), tsecr)
+        });
+        let reply_repr = TcpRepr {
+            src_port: self.local.port,
+            dst_port: self.remote.port,
+            control: TcpControl::None,
+            seq_number: self.snd_nxt,
+            ack_number: Some(self.rcv_nxt),
+            window_len: 0,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp,
+            payload: &[],
+        };
+        let ip_reply_repr = IpRepr::new(
+            self.local.addr,
+            self.remote.addr,
+            IpProtocol::Tcp,
+            reply_repr.buffer_len(),
+            self.hop_limit,
+        );
+        (ip_reply_repr, reply_repr)
+    }
+
+    pub(crate) fn build_ack(&self, repr: &TcpRepr) -> (IpRepr, TcpRepr<'static>) {
+        self.build_ack_with_tsecr(repr.timestamp.map(|ts| ts.tsval))
+    }
+
+    fn challenge_ack(
+        &mut self,
+        now: Instant,
+        can_reply: bool,
+        repr: &TcpRepr,
+    ) -> Option<(IpRepr, TcpRepr<'static>)> {
+        if !can_reply || now < self.challenge_ack_at {
+            return None;
+        }
+        self.challenge_ack_at = saturating_add(now, CHALLENGE_ACK_INTERVAL);
+        Some(self.build_ack(repr))
+    }
+}
+
+struct Slot {
+    entry: TimeWaitEntry,
+    prev: u32,
+    next: u32,
+}
+
+/// Fixed-capacity pre-allocated FIFO table of TCP connections in `TIME-WAIT`.
+///
+/// Entries share a fixed 10-second lifetime from insertion under a monotonic
+/// clock, so FIFO order (`head` -> `tail`) matches expiry order in O(1).
+pub(crate) struct TimeWaitTable {
+    capacity: usize,
+    slots: Vec<Option<Slot>>,
+    free: Vec<u32>,
+    by_tuple: HashMap<(IpEndpoint, IpEndpoint), u32>,
+    local_ports: HashMap<u16, u32>,
+    head: u32,
+    tail: u32,
+    len: usize,
+    pending_acks: usize,
+}
+
+impl TimeWaitTable {
+    pub(crate) fn new(capacity: usize) -> Self {
+        let capacity = capacity.min(NONE_IDX as usize);
+        Self {
+            capacity,
+            slots: (0..capacity).map(|_| None).collect(),
+            free: (0..capacity as u32).rev().collect(),
+            by_tuple: HashMap::with_capacity(capacity),
+            local_ports: HashMap::with_capacity(capacity),
+            head: NONE_IDX,
+            tail: NONE_IDX,
+            len: 0,
+            pending_acks: 0,
+        }
+    }
+
+    pub(crate) fn insert(&mut self, entry: TimeWaitEntry) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(&existing) = self.by_tuple.get(&(entry.local, entry.remote)) {
+            self.remove_slot(existing);
+        } else if self.len == self.capacity && self.head != NONE_IDX {
+            self.remove_slot(self.head);
+        }
+
+        let idx = self.free.pop().expect("TimeWaitTable free list exhausted");
+        let prev = self.tail;
+        if prev != NONE_IDX {
+            self.slots[prev as usize].as_mut().unwrap().next = idx;
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+        if entry.pending_ack {
+            self.pending_acks += 1;
+        }
+        self.slots[idx as usize] = Some(Slot {
+            entry,
+            prev,
+            next: NONE_IDX,
+        });
+        let evicted = self.by_tuple.insert((entry.local, entry.remote), idx);
+        debug_assert!(evicted.is_none());
+        *self.local_ports.entry(entry.local.port).or_insert(0) += 1;
+        self.len += 1;
+    }
+
+    fn remove_slot(&mut self, idx: u32) {
+        let slot = self.slots[idx as usize]
+            .take()
+            .expect("TimeWaitTable removing empty slot");
+        let removed = self.by_tuple.remove(&(slot.entry.local, slot.entry.remote));
+        debug_assert_eq!(removed, Some(idx));
+        match self.local_ports.get_mut(&slot.entry.local.port) {
+            Some(count) if *count > 1 => *count -= 1,
+            Some(_) => {
+                self.local_ports.remove(&slot.entry.local.port);
+            }
+            None => debug_assert!(false, "TimeWaitTable missing local_ports count"),
+        }
+        if slot.entry.pending_ack {
+            self.pending_acks -= 1;
+        }
+
+        if slot.prev != NONE_IDX {
+            self.slots[slot.prev as usize].as_mut().unwrap().next = slot.next;
+        } else {
+            self.head = slot.next;
+        }
+        if slot.next != NONE_IDX {
+            self.slots[slot.next as usize].as_mut().unwrap().prev = slot.prev;
+        } else {
+            self.tail = slot.prev;
+        }
+        self.len -= 1;
+        self.free.push(idx);
+    }
+
+    pub(crate) fn contains(&self, local: IpEndpoint, remote: IpEndpoint) -> bool {
+        self.by_tuple.contains_key(&(local, remote))
+    }
+
+    pub(crate) fn contains_local_port(&self, port: u16) -> bool {
+        self.local_ports.contains_key(&port)
+    }
+
+    pub(crate) fn remove_by_id(&mut self, id: u64) -> bool {
+        let mut cur = self.head;
+        while cur != NONE_IDX {
+            let slot = self.slots[cur as usize].as_ref().unwrap();
+            let next = slot.next;
+            if slot.entry.id == id {
+                self.remove_slot(cur);
+                return true;
+            }
+            cur = next;
+        }
+        false
+    }
+
+    pub(crate) fn next_expiry(&self) -> Option<Instant> {
+        (self.head != NONE_IDX).then(|| {
+            self.slots[self.head as usize]
+                .as_ref()
+                .unwrap()
+                .entry
+                .expires_at
+        })
+    }
+
+    pub(crate) fn remove_expired(&mut self, now: Instant) {
+        while self.head != NONE_IDX {
+            if self.slots[self.head as usize]
+                .as_ref()
+                .unwrap()
+                .entry
+                .expires_at
+                <= now
+            {
+                self.remove_slot(self.head);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn has_pending_ack(&self) -> bool {
+        self.pending_acks > 0
+    }
+
+    pub(crate) fn peek_pending_ack_local_addr(&self) -> Option<crate::wire::IpAddress> {
+        if self.pending_acks == 0 {
+            return None;
+        }
+        let mut cur = self.head;
+        while cur != NONE_IDX {
+            let slot = self.slots[cur as usize].as_ref().unwrap();
+            if slot.entry.pending_ack {
+                return Some(slot.entry.local.addr);
+            }
+            cur = slot.next;
+        }
+        None
+    }
+
+    /// Clear and return the next deferred FIN-ACK that could not be transmitted
+    /// during ingress because the device TX ring was exhausted.
+    pub(crate) fn pop_pending_ack(&mut self) -> Option<(IpRepr, TcpRepr<'static>)> {
+        if self.pending_acks == 0 {
+            return None;
+        }
+        let mut cur = self.head;
+        while cur != NONE_IDX {
+            let slot = self.slots[cur as usize].as_mut().unwrap();
+            let next = slot.next;
+            if slot.entry.pending_ack {
+                slot.entry.pending_ack = false;
+                self.pending_acks -= 1;
+                return Some(slot.entry.build_ack_with_tsecr(None));
+            }
+            cur = next;
+        }
+        None
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = TimeWaitInfo> + '_ {
+        let mut cur = self.head;
+        core::iter::from_fn(move || {
+            if cur == NONE_IDX {
+                return None;
+            }
+            let slot = self.slots[cur as usize].as_ref().unwrap();
+            cur = slot.next;
+            Some(TimeWaitInfo {
+                id: slot.entry.id,
+                local: slot.entry.local,
+                remote: slot.entry.remote,
+            })
+        })
+    }
+
+    /// Process a segment matching `(local, remote)` if held in `TIME-WAIT`.
+    ///
+    /// Returns `None` when `(local, remote)` is not in the table, `Some(None)`
+    /// when handled silently (or retired by an exact-sequence `RST`), and
+    /// `Some(Some(reply))` when an ACK / challenge-ACK reply should be emitted.
+    pub(crate) fn process(
+        &mut self,
+        local: IpEndpoint,
+        remote: IpEndpoint,
+        now: Instant,
+        can_reply: bool,
+        repr: &TcpRepr,
+    ) -> Option<Option<(IpRepr, TcpRepr<'static>)>> {
+        let &idx = self.by_tuple.get(&(local, remote))?;
+        if self.slots[idx as usize].as_ref().unwrap().entry.expires_at <= now {
+            self.remove_slot(idx);
+            return None;
+        }
+
+        let entry = &mut self.slots[idx as usize].as_mut().unwrap().entry;
+
+        // RFC 5961 §3: RST at exact RCV.NXT retires TIME-WAIT; in-window RST
+        // gets a rate-limited challenge ACK; out-of-window RST drops silently.
+        if repr.control == TcpControl::Rst {
+            if repr.seq_number == entry.rcv_nxt {
+                self.remove_slot(idx);
+                return Some(None);
+            }
+            let in_window = entry.rcv_nxt < repr.seq_number
+                && repr.seq_number < entry.rcv_nxt + entry.rcv_wnd as usize;
+            return Some(if in_window {
+                entry.challenge_ack(now, can_reply, repr)
+            } else {
+                None
+            });
+        }
+
+        // RFC 5961 §4.2: SYN matching an active TIME-WAIT tuple draws a
+        // rate-limited challenge ACK rather than reaching a listener.
+        if repr.control == TcpControl::Syn {
+            return Some(entry.challenge_ack(now, can_reply, repr));
+        }
+
+        // RFC 7323 §5.3 R1 (PAWS): drop stale-timestamp segments with a
+        // rate-limited challenge ACK.
+        if let (Some(ts_recent), Some(ts)) = (entry.ts_recent, repr.timestamp)
+            && (ts.tsval.wrapping_sub(ts_recent) as i32) < 0
+        {
+            return Some(entry.challenge_ack(now, can_reply, repr));
+        }
+
+        let Some(ack_number) = repr.ack_number else {
+            return Some(None);
+        };
+
+        // RFC 5961 §5.2: ACK past SND.NXT draws a rate-limited challenge ACK.
+        if ack_number > entry.snd_nxt {
+            return Some(entry.challenge_ack(now, can_reply, repr));
+        }
+
+        // Exact retransmitted peer FIN (bare or coalesced with final data,
+        // acknowledging our FIN or from simultaneous-close CLOSING): re-ACK
+        // immediately without extending the fixed 10 s expiry deadline. Other
+        // FINs fall through to rate-limited challenge ACK without updating
+        // ts_recent so blind off-path packets cannot bypass rate limiting or
+        // poison PAWS.
+        if repr.control == TcpControl::Fin
+            && repr.seq_number + repr.segment_len() == entry.rcv_nxt
+            && (ack_number == entry.snd_nxt || ack_number + 1 == entry.snd_nxt)
+        {
+            if entry.ts_recent.is_some()
+                && let Some(ts) = repr.timestamp
+            {
+                entry.ts_recent = Some(ts.tsval);
+            }
+            if can_reply {
+                if entry.pending_ack {
+                    entry.pending_ack = false;
+                    self.pending_acks -= 1;
+                }
+                return Some(Some(entry.build_ack(repr)));
+            }
+            if !entry.pending_ack {
+                entry.pending_ack = true;
+                self.pending_acks += 1;
+            }
+            return Some(None);
+        }
+
+        // Pure duplicate ACK at RCV.NXT: drop silently to avoid ACK loops.
+        if repr.payload.is_empty() && repr.seq_number == entry.rcv_nxt {
+            return Some(None);
+        }
+
+        // Retransmitted old data or out-of-window segment: rate-limited ACK.
+        Some(entry.challenge_ack(now, can_reply, repr))
+    }
+}

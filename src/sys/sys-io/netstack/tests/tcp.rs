@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use common::{TestDevice, build_tcp_ip, make_iface, millis, parse_tcp_ip, secs};
 use moto_netstack::config::TCP_RST_OUTBOX_CAPACITY;
-use moto_netstack::iface::{Interface, PollResult, SocketHandle, SocketSet, TcpSynCookieConfig};
+use moto_netstack::iface::{
+    Interface, PollResult, SocketHandle, SocketSet, TcpSynCookieConfig, TimeWaitInfo,
+};
 use moto_netstack::phy::{Medium, PacketMeta};
 use moto_netstack::socket::tcp;
 use moto_netstack::time::{Duration, Instant};
@@ -183,12 +185,16 @@ fn three_way_handshake_data_transfer_and_graceful_close_v4_and_v6() {
         );
         assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::TimeWait);
         assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::Closed);
+        let tw_local = IpEndpoint::new(a_cidr.address(), 40000);
+        let tw_remote = IpEndpoint::new(b_cidr.address(), 8080);
+        assert!(ia.has_time_wait_tuple(tw_local, tw_remote));
 
-        // TIME-WAIT expires on its poll_at deadline.
+        // TIME-WAIT table entry expires on its poll_at deadline (10 s).
         let tw_done = ia.poll_at(millis(30), &sa).unwrap();
-        assert!(tw_done > millis(30));
+        assert_eq!(tw_done, millis(10_030));
         ia.poll(tw_done, &mut da, &mut sa);
-        assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::Closed);
+        assert!(!ia.has_time_wait_tuple(tw_local, tw_remote));
+        assert_eq!(ia.poll_at(tw_done, &sa), None);
     }
 }
 
@@ -907,7 +913,7 @@ fn tx_backpressure_reply_holdback_and_crossed_fins() {
     }
     ia.poll(millis(41), &mut da, &mut sa);
     ib.poll(millis(41), &mut db, &mut sb);
-    // Drop both ACKs on the floor and advance via poll_at until both leave Closing.
+    // Drop both ACKs on the floor and advance via poll_at until both reach TIME-WAIT and expire.
     da.drain_tx();
     db.drain_tx();
     let mut t = millis(41);
@@ -919,14 +925,11 @@ fn tx_backpressure_reply_holdback_and_crossed_fins() {
         let Some(at) = next else { break };
         t = at.max(t + Duration::from_millis(1));
         settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
-        if sa.get::<tcp::Socket>(client).state() == tcp::State::Closed
-            && sb.get::<tcp::Socket>(server).state() == tcp::State::Closed
-        {
-            break;
-        }
     }
-    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::Closed);
-    assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::Closed);
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::TimeWait);
+    assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::TimeWait);
+    assert_eq!(ia.time_wait_entries().count(), 0);
+    assert_eq!(ib.time_wait_entries().count(), 0);
 }
 
 #[test]
@@ -1231,6 +1234,7 @@ fn syn_sent_timeout_close_and_abort_do_not_emit_rst() {
     ia.poll(millis(20), &mut da, &mut sa);
     assert!(da.drain_tx().is_empty());
     assert_eq!(sa.get::<tcp::Socket>(c).state(), tcp::State::Closed);
+    assert!(ia.remove_time_wait_by_id(u64::from(c)));
     assert_eq!(ia.poll_at(millis(20), &sa), None);
 }
 
@@ -1359,6 +1363,7 @@ fn rst_outbox_sync_abort_tuple_reuse_states_and_dispatch_failures() {
     assert!(!ia.tcp_abort_and_remove(&mut sa, c3));
     ia.poll(millis(3020), &mut da, &mut sa);
     assert!(da.drain_tx().is_empty());
+    assert!(ia.remove_time_wait_by_id(u64::from(c3)));
     assert_eq!(ia.poll_at(millis(3020), &sa), None);
 
     // Revoking the source address before poll drops silently without counting failure.
@@ -1714,12 +1719,12 @@ fn maintenance_deadlines_advance_time_wait_syn_sent_and_fragments_under_tx_exhau
         Some(millis(10_020))
     );
 
-    // At 10_020ms under tx_capacity == 0, TIME-WAIT expires.
-    assert_eq!(
-        ia.poll(millis(10_020), &mut da, &mut sa),
-        PollResult::SocketStateChanged
-    );
-    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::Closed);
+    // At 10_020ms under tx_capacity == 0, TIME-WAIT table entry expires.
+    let tw_local = IpEndpoint::new(LOCAL_V4.into(), 40002);
+    let tw_remote = IpEndpoint::new(PEER_V4.into(), 8081);
+    assert!(ia.has_time_wait_tuple(tw_local, tw_remote));
+    ia.poll(millis(10_020), &mut da, &mut sa);
+    assert!(!ia.has_time_wait_tuple(tw_local, tw_remote));
 
     #[cfg(feature = "proto-ipv4-fragmentation")]
     {
@@ -1739,4 +1744,446 @@ fn maintenance_deadlines_advance_time_wait_syn_sent_and_fragments_under_tx_exhau
         ia.poll_at(millis(60_020), &sa),
         Some(Instant::from_millis(0))
     );
+}
+
+#[test]
+fn time_wait_table_wire_ownership_unread_rx_paws_and_rfc5961() {
+    static TW_CLOCK: AtomicU32 = AtomicU32::new(5000);
+    TW_CLOCK.store(5000, Ordering::Relaxed);
+
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    let mut c_sock = tcp_sock(4096, 4096);
+    c_sock.set_tsval_generator(Some(|| TW_CLOCK.load(Ordering::Relaxed)));
+    let mut s_sock = tcp_sock(4096, 4096);
+    s_sock.set_tsval_generator(Some(|| TW_CLOCK.load(Ordering::Relaxed) + 100));
+    let client = sa.add(77, c_sock);
+    let server = sb.add(1, s_sock);
+
+    sb.tcp_listen(server, 8080).unwrap();
+    sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), 42000)
+        .unwrap();
+    settle(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    // Client shuts down write -> FinWait2; server holds CloseWait.
+    sa.tcp_close(client);
+    settle(
+        secs(1),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::FinWait2);
+
+    // Server sends final payload + FIN in a single segment.
+    TW_CLOCK.store(5200, Ordering::Relaxed);
+    sb.get_mut::<tcp::Socket>(server)
+        .send_slice(b"final-rx-bytes")
+        .unwrap();
+    sb.tcp_close(server);
+    ib.poll(secs(2), &mut db, &mut sb);
+    let fin_frames = db.drain_tx();
+    assert_eq!(fin_frames.len(), 1);
+    let (_, fin_seg) = parse_tcp_ip(&fin_frames[0]);
+    assert_eq!(fin_seg.control, TcpControl::Fin);
+    assert_eq!(fin_seg.payload, b"final-rx-bytes");
+
+    // Client processes data+FIN -> enters TimeWait, immediately ACKs server,
+    // detaches off the wire, and preserves unread rx_buffer bytes for the app.
+    da.push_rx(fin_frames[0].clone());
+    ia.poll(secs(2), &mut da, &mut sa);
+    let acks = da.drain_tx();
+    assert_eq!(acks.len(), 1);
+    let (_, ack_seg) = parse_tcp_ip(&acks[0]);
+    assert_eq!(ack_seg.control, TcpControl::None);
+    assert_eq!(
+        ack_seg.ack_number,
+        Some(fin_seg.seq_number + fin_seg.segment_len())
+    );
+    db.push_rx(acks[0].clone());
+    ib.poll(secs(2), &mut db, &mut sb);
+    assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::Closed);
+
+    // Attached client socket stays readable off the wire until drained.
+    let local = IpEndpoint::new(LOCAL_V4.into(), 42000);
+    let remote = IpEndpoint::new(PEER_V4.into(), 8080);
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::TimeWait);
+    assert_eq!(sa.get::<tcp::Socket>(client).local_endpoint(), None);
+    assert_eq!(sa.get::<tcp::Socket>(client).remote_endpoint(), None);
+    let mut buf = [0u8; 32];
+    let n = sa
+        .get_mut::<tcp::Socket>(client)
+        .recv_slice(&mut buf)
+        .unwrap();
+    assert_eq!(&buf[..n], b"final-rx-bytes");
+    assert!(!sa.get::<tcp::Socket>(client).can_recv());
+    assert!(!sa.get::<tcp::Socket>(client).may_recv());
+
+    // Dropping the socket leaves TimeWaitTable owning the 4-tuple and id.
+    let _ = sa.remove(client);
+    assert!(ia.has_time_wait_tuple(local, remote));
+    assert_eq!(
+        ia.time_wait_entries().collect::<Vec<_>>(),
+        vec![TimeWaitInfo {
+            id: 77,
+            local,
+            remote
+        }]
+    );
+
+    // Active open on the same 4-tuple is refused while in TIME-WAIT.
+    let dup = sa.add(78, tcp_sock(1024, 1024));
+    assert_eq!(
+        sa.tcp_connect(dup, ia.context(), remote, local),
+        Err(tcp::ConnectError::Unaddressable)
+    );
+    let _ = sa.remove(dup);
+
+    // Duplicate FIN at t = 7s draws an immediate ACK with timestamps, and does
+    // NOT extend the fixed 10 s expiry deadline (stays at t = 12s).
+    da.push_rx(fin_frames[0].clone());
+    ia.poll(secs(7), &mut da, &mut sa);
+    let dup_acks = da.drain_tx();
+    assert_eq!(dup_acks.len(), 1);
+    let (_, dup_ack) = parse_tcp_ip(&dup_acks[0]);
+    assert_eq!(dup_ack.control, TcpControl::None);
+    assert_eq!(dup_ack.seq_number, ack_seg.seq_number);
+    assert_eq!(dup_ack.ack_number, ack_seg.ack_number);
+    assert_eq!(dup_ack.window_len, 0);
+    assert_eq!(dup_ack.timestamp.unwrap().tsecr, 5300);
+    assert_eq!(ia.poll_at(secs(7), &sa), Some(secs(12)));
+
+    // Off-path spoofed old-sequence FIN must NOT bypass CHALLENGE_ACK_INTERVAL
+    // or poison ts_recent (tsecr remains 5300, second packet within 1s dropped).
+    let bogus_fin = build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 8080,
+            dst_port: 42000,
+            control: TcpControl::Fin,
+            seq_number: ack_seg.ack_number.unwrap() - 100,
+            ack_number: Some(ack_seg.seq_number),
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: Some(TcpTimestampRepr::new(99_999, 5000)),
+            payload: &[],
+        },
+    );
+    da.push_rx(bogus_fin.clone());
+    da.push_rx(bogus_fin);
+    ia.poll(secs(7), &mut da, &mut sa);
+    let bogus_tx = da.drain_tx();
+    assert_eq!(bogus_tx.len(), 1);
+    assert_eq!(parse_tcp_ip(&bogus_tx[0]).1.timestamp.unwrap().tsecr, 5300);
+
+    // PAWS: stale TSval triggers a rate-limited challenge ACK; second within 1s suppressed.
+    let stale_pkt = build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 8080,
+            dst_port: 42000,
+            control: TcpControl::None,
+            seq_number: ack_seg.ack_number.unwrap(),
+            ack_number: Some(ack_seg.seq_number),
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: Some(TcpTimestampRepr::new(4000, 5000)),
+            payload: b"old",
+        },
+    );
+    da.push_rx(stale_pkt.clone());
+    da.push_rx(stale_pkt);
+    ia.poll(secs(8), &mut da, &mut sa);
+    let paws_tx = da.drain_tx();
+    assert_eq!(paws_tx.len(), 1);
+    assert_eq!(parse_tcp_ip(&paws_tx[0]).1.timestamp.unwrap().tsecr, 5300);
+
+    // RFC 5961 SYN matching a TIME-WAIT tuple draws a challenge ACK and does not reach a listener.
+    let listener = sa.add(79, tcp_sock(1024, 1024));
+    sa.tcp_listen(listener, 42000).unwrap();
+    da.push_rx(build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 8080,
+            dst_port: 42000,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(999_999),
+            ack_number: None,
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: Some(1460),
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        },
+    ));
+    ia.poll(secs(9), &mut da, &mut sa);
+    assert_eq!(sa.get::<tcp::Socket>(listener).state(), tcp::State::Listen);
+    let syn_tx = da.drain_tx();
+    assert_eq!(syn_tx.len(), 1);
+    assert_eq!(parse_tcp_ip(&syn_tx[0]).1.control, TcpControl::None);
+    let _ = sa.remove(listener);
+
+    // RFC 5961 RST: out-of-window drops silently; in-window gets challenge ACK; exact RCV.NXT retires.
+    let rcv_nxt = ack_seg.ack_number.unwrap();
+    let make_rst = |seq: TcpSeqNumber| {
+        build_tcp_ip(
+            PEER_V4.into(),
+            LOCAL_V4.into(),
+            TcpRepr {
+                src_port: 8080,
+                dst_port: 42000,
+                control: TcpControl::Rst,
+                seq_number: seq,
+                ack_number: None,
+                window_len: 0,
+                window_scale: None,
+                max_seg_size: None,
+                sack_permitted: false,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload: &[],
+            },
+        )
+    };
+    // Out-of-window RST: silent drop, entry stays.
+    da.push_rx(make_rst(rcv_nxt - 10));
+    ia.poll(secs(10), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+    assert!(ia.has_time_wait_tuple(local, remote));
+
+    // In-window non-exact RST: challenge ACK, entry stays.
+    da.push_rx(make_rst(rcv_nxt + 1));
+    ia.poll(secs(10), &mut da, &mut sa);
+    assert_eq!(da.drain_tx().len(), 1);
+    assert!(ia.has_time_wait_tuple(local, remote));
+
+    // Exact RCV.NXT RST: retires TIME-WAIT entry silently.
+    da.push_rx(make_rst(rcv_nxt));
+    ia.poll(secs(11), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+    assert!(!ia.has_time_wait_tuple(local, remote));
+    assert_eq!(ia.poll_at(secs(11), &sa), None);
+}
+
+#[test]
+fn time_wait_table_fifo_eviction_and_remove_by_id() {
+    let mut da = TestDevice::new(Medium::Ip);
+    let mut db = TestDevice::new(Medium::Ip);
+    let mut ia = make_iface(
+        &mut da,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |cfg| {
+            cfg.tcp_isn_key = [1; 16];
+            cfg.time_wait_capacity = 3;
+        },
+    );
+    let mut ib = make_iface(
+        &mut db,
+        HardwareAddress::Ip,
+        &[IpCidr::new(PEER_V4.into(), 24)],
+        secs(0),
+        |cfg| cfg.tcp_isn_key = [2; 16],
+    );
+    let mut sa = SocketSet::new();
+    let mut sb = SocketSet::new();
+
+    for i in 1u64..=4 {
+        let port = 43_000 + i as u16;
+        let c = sa.add(i, tcp_sock(1024, 1024));
+        let s = sb.add(i, tcp_sock(1024, 1024));
+        sb.tcp_listen(s, 8080).unwrap();
+        sa.tcp_connect(c, ia.context(), (PEER_V4, 8080), port)
+            .unwrap();
+        settle(
+            secs(i as i64),
+            &mut ia,
+            &mut sa,
+            &mut da,
+            &mut ib,
+            &mut sb,
+            &mut db,
+        );
+        sa.tcp_close(c);
+        settle(
+            secs(i as i64),
+            &mut ia,
+            &mut sa,
+            &mut da,
+            &mut ib,
+            &mut sb,
+            &mut db,
+        );
+        sb.tcp_close(s);
+        settle(
+            secs(i as i64),
+            &mut ia,
+            &mut sa,
+            &mut da,
+            &mut ib,
+            &mut sb,
+            &mut db,
+        );
+        assert_eq!(sa.get::<tcp::Socket>(c).state(), tcp::State::TimeWait);
+        let _ = sa.remove(c);
+        let _ = sb.remove(s);
+    }
+
+    // Capacity 3 evicted id 1 FIFO, retaining [2, 3, 4].
+    let ids: Vec<u64> = ia.time_wait_entries().map(|e| e.id).collect();
+    assert_eq!(ids, vec![2, 3, 4]);
+    assert!(!ia.has_time_wait_local_port(43_001));
+    assert!(ia.has_time_wait_local_port(43_002));
+    assert!(ia.has_time_wait_local_port(43_003));
+    assert!(ia.has_time_wait_local_port(43_004));
+    assert_eq!(ia.poll_at(secs(4), &sa), Some(secs(12)));
+
+    // Explicit remove_time_wait_by_id(2) evicts silently, frees tuple + port, advances poll_at.
+    assert!(ia.remove_time_wait_by_id(2));
+    assert!(!ia.remove_time_wait_by_id(2));
+    assert!(!ia.has_time_wait_local_port(43_002));
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_at(secs(4), &sa), Some(secs(13)));
+    let reuse = sa.add(99, tcp_sock(1024, 1024));
+    assert!(
+        sa.tcp_connect(reuse, ia.context(), (PEER_V4, 8080), 43_002)
+            .is_ok()
+    );
+    let _ = sa.remove(reuse);
+
+    // Remaining entries [3, 4] expire on schedule even under TX exhaustion.
+    da.tx_capacity = Some(0);
+    assert_eq!(ia.poll_maintenance_at(secs(4), &sa), Some(secs(13)));
+    ia.poll(secs(13), &mut da, &mut sa);
+    assert_eq!(
+        ia.time_wait_entries().map(|e| e.id).collect::<Vec<_>>(),
+        vec![4]
+    );
+    assert!(!ia.has_time_wait_local_port(43_003));
+    assert!(ia.has_time_wait_local_port(43_004));
+    assert_eq!(ia.poll_maintenance_at(secs(13), &sa), Some(secs(14)));
+    ia.poll(secs(14), &mut da, &mut sa);
+    assert_eq!(ia.time_wait_entries().count(), 0);
+    assert!(!ia.has_time_wait_local_port(43_004));
+    assert_eq!(ia.poll_at(secs(14), &sa), None);
+    assert_eq!(ia.poll_maintenance_at(secs(14), &sa), None);
+
+    // FIN arriving while TX is exhausted enters TIME-WAIT with a deferred ACK
+    // that drains as soon as TX reopens without blocking poll_maintenance_at.
+    da.tx_capacity = None;
+    let c = sa.add(5, tcp_sock(1024, 1024));
+    let s = sb.add(5, tcp_sock(1024, 1024));
+    sb.tcp_listen(s, 8080).unwrap();
+    sa.tcp_connect(c, ia.context(), (PEER_V4, 8080), 43_005)
+        .unwrap();
+    settle(
+        secs(15),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sa.tcp_close(c);
+    settle(
+        secs(15),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sb.tcp_close(s);
+    ib.poll(secs(15), &mut db, &mut sb);
+    let peer_fin = db.drain_tx();
+    assert_eq!(peer_fin.len(), 1);
+    da.tx_capacity = Some(0);
+    for frame in peer_fin {
+        da.push_rx(frame);
+    }
+    ia.poll(secs(15), &mut da, &mut sa);
+    assert_eq!(sa.get::<tcp::Socket>(c).state(), tcp::State::TimeWait);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_at(secs(15), &sa), Some(Instant::from_millis(0)));
+    assert_eq!(ia.poll_maintenance_at(secs(15), &sa), Some(secs(25)));
+    da.tx_capacity = None;
+    ia.poll(secs(15), &mut da, &mut sa);
+    let acks = da.drain_tx();
+    assert_eq!(acks.len(), 1);
+    for frame in acks {
+        db.push_rx(frame);
+    }
+    ib.poll(secs(15), &mut db, &mut sb);
+    assert_eq!(sb.get::<tcp::Socket>(s).state(), tcp::State::Closed);
+    assert_eq!(ia.poll_at(secs(15), &sa), Some(secs(25)));
+    let _ = sa.remove(c);
+    let _ = sb.remove(s);
+
+    // Two TIME-WAIT entries sharing local port 43_005 keep the port reserved until both leave.
+    let c2 = sa.add(6, tcp_sock(1024, 1024));
+    let s2 = sb.add(6, tcp_sock(1024, 1024));
+    sb.tcp_listen(s2, 8081).unwrap();
+    sa.tcp_connect(c2, ia.context(), (PEER_V4, 8081), 43_005)
+        .unwrap();
+    settle(
+        secs(16),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sa.tcp_close(c2);
+    settle(
+        secs(16),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sb.tcp_close(s2);
+    settle(
+        secs(16),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert!(ia.has_time_wait_local_port(43_005));
+    assert!(ia.remove_time_wait_by_id(5));
+    assert!(ia.has_time_wait_local_port(43_005));
+    assert!(ia.remove_time_wait_by_id(6));
+    assert!(!ia.has_time_wait_local_port(43_005));
 }

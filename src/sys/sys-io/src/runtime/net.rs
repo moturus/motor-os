@@ -199,12 +199,13 @@ impl NetRuntimeInner {
         ip_addr: IpAddr,
     ) -> Option<Rc<EphemeralTcpPort>> {
         let listeners = &self.tcp_listeners;
-        let local_port = self.devices[device_idx].get_ephemeral_tcp_port(&ip_addr, |port| {
-            let endpoint = SocketAddr::new(ip_addr, port);
-            listeners
-                .values()
-                .any(|listener| listener.borrow().listens_on(endpoint, device_idx))
-        })?;
+        let local_port =
+            self.devices[device_idx].get_ephemeral_tcp_port(&ip_addr, None, |port| {
+                let endpoint = SocketAddr::new(ip_addr, port);
+                listeners
+                    .values()
+                    .any(|listener| listener.borrow().listens_on(endpoint, device_idx))
+            })?;
         Some(Rc::new(EphemeralTcpPort {
             dev_idx: device_idx,
             port: local_port,
@@ -276,19 +277,9 @@ impl NetRuntime {
 
     pub(super) fn evict_detached_for_pressure(&self) -> bool {
         let mut evicted_any = false;
-        for _ in 0..linger::LOW_MEMORY_TIME_WAIT_BATCH {
-            let Some(socket_id) = self.linger.pop_oldest(linger::LingerPhase::TimeWait) else {
-                break;
-            };
-            self.cancel_detached_socket(socket_id);
-            evicted_any = true;
-        }
-        if evicted_any {
-            return true;
-        }
         let started_low = moto_sys::low_memory();
         for _ in 0..linger::LOW_MEMORY_FIN_WAIT_BATCH {
-            let Some(socket_id) = self.linger.pop_oldest(linger::LingerPhase::FinWait) else {
+            let Some(socket_id) = self.linger.pop_oldest() else {
                 break;
             };
             self.cancel_detached_socket(socket_id);
@@ -1081,22 +1072,23 @@ impl NetRuntime {
             tcp_listeners,
             ..
         } = &mut *inner;
-        let local_port = devices[device_idx].get_ephemeral_tcp_port(&ip_addr, |port| {
-            let local_addr = SocketAddr::new(ip_addr, port);
-            // Explicit listener ports have no ephemeral reservation. Exclude
-            // their endpoints too, including each address of a wildcard bind.
-            tcp_listeners
-                .values()
-                .any(|listener| listener.borrow().listens_on(local_addr, device_idx))
-                || sockets.values().any(|socket| {
-                    socket::MotoSocket::occupies_tcp_tuple(
-                        socket,
-                        device_idx,
-                        local_addr,
-                        remote_addr,
-                    )
-                })
-        })?;
+        let local_port =
+            devices[device_idx].get_ephemeral_tcp_port(&ip_addr, Some(remote_addr), |port| {
+                let local_addr = SocketAddr::new(ip_addr, port);
+                // Explicit listener ports have no ephemeral reservation. Exclude
+                // their endpoints too, including each address of a wildcard bind.
+                tcp_listeners
+                    .values()
+                    .any(|listener| listener.borrow().listens_on(local_addr, device_idx))
+                    || sockets.values().any(|socket| {
+                        socket::MotoSocket::occupies_tcp_tuple(
+                            socket,
+                            device_idx,
+                            local_addr,
+                            remote_addr,
+                        )
+                    })
+            })?;
         Some(Rc::new(EphemeralTcpPort {
             dev_idx: device_idx,
             port: local_port,
@@ -1309,10 +1301,9 @@ pub(super) async fn init(
             config::ram_scaled(completed::DEFAULT_MAX_GLOBAL),
             config::ram_scaled(completed::DEFAULT_MAX_PER_LISTENER),
         )),
-        linger: Rc::new(linger::LingerBudget::new(
-            config::ram_scaled(linger::DEFAULT_MAX_FIN_WAIT),
-            config::ram_scaled(linger::DEFAULT_MAX_TIME_WAIT),
-        )),
+        linger: Rc::new(linger::LingerBudget::new(config::ram_scaled(
+            linger::DEFAULT_MAX_FIN_WAIT,
+        ))),
         orphan_lingers: Rc::new(Cell::new(0)),
         free_caches: fs.free_caches.clone(),
         fs: fs.root_fs(),

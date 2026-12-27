@@ -383,13 +383,9 @@ enum Timer {
         expires_at: Instant,
         delay: Duration,
     },
-    Close {
-        expires_at: Instant,
-    },
 }
 
 const ACK_DELAY_DEFAULT: Duration = Duration::from_millis(10);
-const CLOSE_DELAY: Duration = Duration::from_millis(10_000);
 
 /// RACK-TLP per-connection state (RFC 8985): the most recently sent
 /// segment known delivered, the RTT that delivery measured, and the
@@ -474,13 +470,6 @@ impl Timer {
         }
     }
 
-    fn should_close(&self, timestamp: Instant) -> bool {
-        match *self {
-            Timer::Close { expires_at } if timestamp >= expires_at => true,
-            _ => false,
-        }
-    }
-
     fn should_zero_window_probe(&self, timestamp: Instant) -> bool {
         match *self {
             Timer::ZeroWindowProbe { expires_at, .. } if timestamp >= expires_at => true,
@@ -499,7 +488,6 @@ impl Timer {
             Timer::ZeroWindowProbe { expires_at, .. } => PollAt::Time(expires_at),
             Timer::Retransmit { expires_at, .. } => PollAt::Time(expires_at),
             Timer::FastRetransmit => PollAt::Now,
-            Timer::Close { expires_at } => PollAt::Time(expires_at),
         }
     }
 
@@ -524,27 +512,13 @@ impl Timer {
     }
 
     fn set_for_retransmit(&mut self, timestamp: Instant, delay: Duration) {
-        match *self {
-            Timer::Idle { .. }
-            | Timer::FastRetransmit
-            | Timer::Retransmit { .. }
-            | Timer::ZeroWindowProbe { .. } => {
-                *self = Timer::Retransmit {
-                    expires_at: timestamp + delay,
-                }
-            }
-            Timer::Close { .. } => (),
-        }
+        *self = Timer::Retransmit {
+            expires_at: timestamp + delay,
+        };
     }
 
     fn set_for_fast_retransmit(&mut self) {
         *self = Timer::FastRetransmit
-    }
-
-    fn set_for_close(&mut self, timestamp: Instant) {
-        *self = Timer::Close {
-            expires_at: timestamp + CLOSE_DELAY,
-        }
     }
 
     fn set_for_zero_window_probe(&mut self, timestamp: Instant, delay: Duration) {
@@ -1134,7 +1108,7 @@ impl Socket {
     pub(crate) fn demux_key(&self) -> Option<crate::socket::DemuxKey> {
         use crate::socket::DemuxKey;
 
-        if self.state == State::Closed {
+        if matches!(self.state, State::Closed | State::TimeWait) {
             return None;
         }
         if let Some(tuple) = &self.tuple {
@@ -1408,6 +1382,9 @@ impl Socket {
         {
             return Err(ListenError::Unaddressable);
         }
+        if cx.has_time_wait_tuple(restore.local, restore.remote) {
+            return Err(ListenError::InvalidState);
+        }
 
         self.reset();
         self.tuple = Some(Tuple {
@@ -1534,6 +1511,9 @@ impl Socket {
         if local_endpoint.addr.version() != remote_endpoint.addr.version() {
             return Err(ConnectError::Unaddressable);
         }
+        if cx.has_time_wait_tuple(local_endpoint, remote_endpoint) {
+            return Err(ConnectError::Unaddressable);
+        }
 
         self.reset();
         self.tuple = Some(Tuple {
@@ -1654,6 +1634,65 @@ impl Socket {
                 ))
             }
         }
+    }
+
+    /// Hand wire ownership to `Interface::time_wait`, detaching this socket
+    /// from wire demux and timers while keeping `State::TimeWait` and any
+    /// unread bytes in `rx_buffer` readable by an attached client.
+    ///
+    /// Returns `(entry, need_ack)` where `need_ack` is true when peer's `FIN`
+    /// still requires an immediate `ACK`.
+    pub(crate) fn detach_to_time_wait(
+        &mut self,
+        id: u64,
+        now: Instant,
+    ) -> Option<(crate::iface::TimeWaitEntry, bool)> {
+        self.finish_staged_retransmit();
+        let tuple = self.tuple.take()?;
+        let snd_nxt = self.local_seq_no.max(self.remote_last_seq);
+        let rcv_nxt = self.remote_seq_no + self.rx_buffer.len();
+        let need_ack = self.ack_to_transmit();
+        let rcv_wnd = match self.remote_last_ack {
+            Some(last_ack) => {
+                (last_ack + self.remote_last_win as usize)
+                    .max(rcv_nxt)
+                    .min(rcv_nxt + self.rx_buffer.window())
+                    - rcv_nxt
+            }
+            None => self.rx_buffer.window(),
+        }
+        .min(u32::MAX as usize) as u32;
+        let ts_recent = if self.timestamp_enabled() {
+            self.last_remote_tsval
+        } else {
+            None
+        };
+        let tsval_generator = self.active_tsval_generator();
+        let hop_limit = self.hop_limit.unwrap_or(64);
+
+        self.timer = Timer::new();
+        self.assembler = Assembler::new();
+        self.recent_sacks = [None; 3];
+        self.ack_delay_timer = AckDelayTimer::Idle;
+        self.rack_reo_timeout = None;
+        self.tlp_pto = None;
+        self.remote_last_ack = Some(rcv_nxt);
+
+        let entry = crate::iface::TimeWaitEntry {
+            id,
+            local: tuple.local,
+            remote: tuple.remote,
+            snd_nxt,
+            rcv_nxt,
+            rcv_wnd,
+            ts_recent,
+            tsval_generator,
+            hop_limit,
+            expires_at: crate::iface::TimeWaitEntry::expires_from(now),
+            challenge_ack_at: crate::iface::TimeWaitEntry::INITIAL_CHALLENGE_ACK_AT,
+            pending_ack: false,
+        };
+        Some((entry, need_ack))
     }
 
     /// Fail an active open before its SYN reached the peer.
@@ -2541,7 +2580,7 @@ impl Socket {
     }
 
     pub(crate) fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr) -> bool {
-        if self.state == State::Closed {
+        if matches!(self.state, State::Closed | State::TimeWait) {
             return false;
         }
 
@@ -2932,9 +2971,6 @@ impl Socket {
 
                     (payload, payload_offset)
                 } else {
-                    // Keep TIME-WAIT fixed to CLOSE_DELAY from entry so remote
-                    // out-of-window or duplicate segments cannot extend it.
-
                     // RFC 2883: data entirely below the window arrived
                     // twice; the ACK reports the duplicate span.
                     if self.remote_has_sack
@@ -2989,7 +3025,7 @@ impl Socket {
         let payload = if self.rx_closure != RxClosure::Open
             && matches!(
                 self.state,
-                State::CloseWait | State::Closing | State::LastAck | State::TimeWait
+                State::CloseWait | State::Closing | State::LastAck
             ) {
             &[][..]
         } else {
@@ -3174,7 +3210,6 @@ impl Socket {
                 self.rx_fin_received = true;
                 if ack_of_fin {
                     self.set_state(State::TimeWait);
-                    self.timer.set_for_close(cx.now());
                 } else {
                     self.set_state(State::Closing);
                 }
@@ -3187,14 +3222,12 @@ impl Socket {
                 self.remote_seq_no += 1;
                 self.rx_fin_received = true;
                 self.set_state(State::TimeWait);
-                self.timer.set_for_close(cx.now());
             }
 
             // ACK packets in CLOSING state change it to TIME-WAIT.
             (State::Closing, TcpControl::None) => {
                 if ack_of_fin {
                     self.set_state(State::TimeWait);
-                    self.timer.set_for_close(cx.now());
                 }
             }
 
@@ -3862,7 +3895,7 @@ impl Socket {
     }
 
     fn stage_retransmits(&mut self, cx: &mut Context) -> Option<Instant> {
-        if self.state == State::Closed {
+        if matches!(self.state, State::Closed | State::TimeWait) {
             return None;
         }
 
@@ -4100,10 +4133,6 @@ impl Socket {
             }
         } else if self.timer.should_keep_alive(cx.now()) {
             tcp_trace!("keep-alive timer expired");
-        } else if self.timer.should_close(cx.now()) {
-            tcp_trace!("TIME-WAIT timer expired");
-            self.reset();
-            return Ok(());
         } else {
             return Ok(());
         }
@@ -4448,33 +4477,22 @@ impl Socket {
         Ok(())
     }
 
-    /// Earliest non-TX expiry deadline (`TIME-WAIT` close or `SYN-SENT` timeout).
+    /// Earliest non-TX expiry deadline (`SYN-SENT` timeout).
     pub(crate) fn maintenance_poll_at(&self) -> Option<Instant> {
+        if self.state != State::SynSent {
+            return None;
+        }
         let timeout_at = match (self.remote_last_ts, self.timeout) {
             (Some(ts), Some(timeout)) => Some(ts + timeout),
             _ => None,
         };
-        match self.state {
-            State::TimeWait => {
-                let close_at = match self.timer {
-                    Timer::Close { expires_at } => Some(expires_at),
-                    _ => None,
-                };
-                crate::time::earlier_instant(close_at, timeout_at)
-            }
-            State::SynSent => {
-                let syn_at = match self.timer {
-                    Timer::Retransmit { expires_at }
-                        if self.syn_retransmits >= MAX_SYN_RETRANSMISSIONS =>
-                    {
-                        Some(expires_at)
-                    }
-                    _ => None,
-                };
-                crate::time::earlier_instant(syn_at, timeout_at)
+        let syn_at = match self.timer {
+            Timer::Retransmit { expires_at } if self.syn_retransmits >= MAX_SYN_RETRANSMISSIONS => {
+                Some(expires_at)
             }
             _ => None,
-        }
+        };
+        crate::time::earlier_instant(syn_at, timeout_at)
     }
 
     /// Advance non-TX expiry transitions when egress is blocked on TX capacity.
@@ -4486,36 +4504,26 @@ impl Socket {
             self.reset();
             return true;
         }
-        match self.state {
-            State::TimeWait => {
-                if self.timer.should_close(now) || self.timed_out(now) {
-                    tcp_trace!("TIME-WAIT timer expired");
-                    self.reset();
-                    return true;
-                }
-                false
-            }
-            State::SynSent => {
-                // If TX was already exhausted before this socket's first
-                // dispatch(), anchor its connect timeout at the first poll.
-                if self.tuple.is_some() && self.remote_last_ts.is_none() {
-                    self.remote_last_ts = Some(now);
-                }
-                let syn_retries_exhausted = self.syn_retransmits >= MAX_SYN_RETRANSMISSIONS
-                    && matches!(
-                        self.timer,
-                        Timer::Retransmit { expires_at } if now >= expires_at
-                    );
-                if self.timed_out(now) || syn_retries_exhausted {
-                    net_debug!("timeout exceeded");
-                    self.reset();
-                    self.connect_timed_out = true;
-                    return true;
-                }
-                false
-            }
-            _ => false,
+        if self.state != State::SynSent {
+            return false;
         }
+        // If TX was already exhausted before this socket's first
+        // dispatch(), anchor its connect timeout at the first poll.
+        if self.tuple.is_some() && self.remote_last_ts.is_none() {
+            self.remote_last_ts = Some(now);
+        }
+        let syn_retries_exhausted = self.syn_retransmits >= MAX_SYN_RETRANSMISSIONS
+            && matches!(
+                self.timer,
+                Timer::Retransmit { expires_at } if now >= expires_at
+            );
+        if self.timed_out(now) || syn_retries_exhausted {
+            net_debug!("timeout exceeded");
+            self.reset();
+            self.connect_timed_out = true;
+            return true;
+        }
+        false
     }
 
     #[allow(clippy::if_same_then_else)]

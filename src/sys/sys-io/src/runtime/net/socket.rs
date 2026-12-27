@@ -373,7 +373,7 @@ impl MotoSocket {
         }
         let pending_connect = Self::prepare_removed_tcp(&socket);
         let notice = socket.borrow_mut().removal_notice(pending_connect);
-        Self::drop_tcp_socket(socket);
+        Self::drop_tcp_socket_evicting_time_wait(socket);
         notice
     }
 

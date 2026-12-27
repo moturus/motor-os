@@ -888,6 +888,7 @@ pub(crate) fn iface_config(
     config.random_seed = u64::from_ne_bytes(random_bytes());
     config.tcp_isn_key = random_bytes();
     config.tcp_cookie_key = random_bytes();
+    config.time_wait_capacity = config::ram_scaled(super::linger::DEFAULT_MAX_TIME_WAIT).get();
     config.loopback = !external;
     config.auto_icmp_echo_reply = auto_icmp_echo_reply;
     // Keep lost-request latency low without sys-io's old 5 ms request rate;
@@ -1225,7 +1226,22 @@ impl NetDev {
 
     /// Synchronously abort and remove `handle`, queuing any owed RST into the
     /// interface's outbox and waking the device poll loop when one is queued.
-    pub(super) fn tcp_abort_and_remove(&mut self, handle: moto_netstack::iface::SocketHandle) {
+    /// When `evict_time_wait` is true (explicit `SO_LINGER(0)` / device
+    /// teardown), also evict any `TimeWaitTable` entry owned by `handle`.
+    pub(super) fn tcp_abort_and_remove(
+        &mut self,
+        handle: moto_netstack::iface::SocketHandle,
+        evict_time_wait: bool,
+    ) {
+        if evict_time_wait
+            && self
+                .sockets
+                .get::<moto_netstack::socket::tcp::Socket>(handle)
+                .state()
+                == moto_netstack::socket::tcp::State::TimeWait
+        {
+            self.iface.remove_time_wait_by_id(u64::from(handle));
+        }
         if self.iface.tcp_abort_and_remove(&mut self.sockets, handle) {
             self.device_runtime_notify.notify_one();
         }
@@ -1598,11 +1614,19 @@ impl NetDev {
 
     pub(super) fn get_ephemeral_tcp_port(
         &mut self,
-        _local_ip_addr: &IpAddr,
+        local_ip_addr: &IpAddr,
+        remote_addr: Option<SocketAddr>,
         is_reserved: impl Fn(u16) -> bool,
     ) -> Option<u16> {
         let port = find_ephemeral_port(ephemeral_scan_start(self.external), |port| {
-            self.tcp_ports_in_use.contains(&port) || is_reserved(port)
+            self.tcp_ports_in_use.contains(&port)
+                || self.iface.has_time_wait_local_port(port)
+                || remote_addr.is_some_and(|remote| {
+                    let local = SocketAddr::new(*local_ip_addr, port);
+                    self.iface.has_time_wait_tuple(local.into(), remote.into())
+                        || self.iface.has_time_wait_tuple(remote.into(), local.into())
+                })
+                || is_reserved(port)
         })?;
         self.tcp_ports_in_use.insert(port);
         Some(port)

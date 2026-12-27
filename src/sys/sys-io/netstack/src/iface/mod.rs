@@ -16,12 +16,16 @@ mod socket_set;
 
 mod packet;
 
+#[cfg(feature = "socket-tcp")]
+pub(crate) use self::interface::TimeWaitEntry;
 pub use self::interface::{
     Config, Interface, InterfaceInner as Context, IpPacketStats, PollIngressSingleResult,
     PollResult,
 };
 #[cfg(feature = "socket-tcp")]
-pub use self::interface::{MAX_COOKIE_RESTORES, MAX_SYN_COOKIE_LISTENERS, TcpSynCookieConfig};
+pub use self::interface::{
+    MAX_COOKIE_RESTORES, MAX_SYN_COOKIE_LISTENERS, TcpSynCookieConfig, TimeWaitInfo,
+};
 
 pub use self::route::{Route, Routes};
 #[cfg(feature = "proto-ipv6-slaac")]

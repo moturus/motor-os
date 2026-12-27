@@ -17,8 +17,15 @@ mod rate_limit;
 mod syn_cookies;
 #[cfg(feature = "socket-tcp")]
 mod tcp;
+#[cfg(feature = "socket-tcp")]
+mod time_wait;
 #[cfg(feature = "socket-udp")]
 mod udp;
+
+#[cfg(feature = "socket-tcp")]
+pub(crate) use self::time_wait::TimeWaitEntry;
+#[cfg(feature = "socket-tcp")]
+pub use self::time_wait::TimeWaitInfo;
 
 use super::packet::*;
 
@@ -324,6 +331,11 @@ pub struct InterfaceInner {
     #[cfg(feature = "socket-tcp")]
     tcp_abort_failed: u64,
 
+    /// Compact per-interface `TIME-WAIT` table taking over wire handling once
+    /// a TCP socket completes its close handshake.
+    #[cfg(feature = "socket-tcp")]
+    time_wait: time_wait::TimeWaitTable,
+
     /// From [`Config::loopback`].
     #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
     loopback: bool,
@@ -426,6 +438,11 @@ pub struct Config {
     #[cfg(feature = "socket-tcp")]
     pub tcp_cookie_rate_limit: u32,
 
+    /// Fixed capacity of the per-interface TCP `TIME-WAIT` table (defaults to
+    /// [`crate::config::DEFAULT_TIME_WAIT_CAPACITY`]).
+    #[cfg(feature = "socket-tcp")]
+    pub time_wait_capacity: usize,
+
     /// Set the Hardware address the interface will use.
     ///
     /// # Panics
@@ -483,6 +500,8 @@ impl Config {
             tcp_rst_rate_limit: 0,
             #[cfg(feature = "socket-tcp")]
             tcp_cookie_rate_limit: 0,
+            #[cfg(feature = "socket-tcp")]
+            time_wait_capacity: crate::config::DEFAULT_TIME_WAIT_CAPACITY,
             hardware_addr,
             #[cfg(feature = "proto-ipv6")]
             slaac: false,
@@ -610,6 +629,8 @@ impl Interface {
                 tcp_cookie_restores_dropped: 0,
                 #[cfg(feature = "socket-tcp")]
                 tcp_abort_failed: 0,
+                #[cfg(feature = "socket-tcp")]
+                time_wait: time_wait::TimeWaitTable::new(config.time_wait_capacity),
                 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
                 loopback: config.loopback,
                 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
@@ -819,6 +840,32 @@ impl Interface {
     #[cfg(feature = "socket-tcp")]
     pub fn take_tcp_abort_failed(&mut self) -> u64 {
         core::mem::take(&mut self.inner.tcp_abort_failed)
+    }
+
+    /// Whether `(local, remote)` is currently reserved in the interface's
+    /// `TIME-WAIT` table.
+    #[cfg(feature = "socket-tcp")]
+    pub fn has_time_wait_tuple(&self, local: IpEndpoint, remote: IpEndpoint) -> bool {
+        self.inner.has_time_wait_tuple(local, remote)
+    }
+
+    /// Whether any active `TIME-WAIT` entry on this interface uses local `port`.
+    #[cfg(feature = "socket-tcp")]
+    pub fn has_time_wait_local_port(&self, port: u16) -> bool {
+        self.inner.time_wait.contains_local_port(port)
+    }
+
+    /// Iterate all active entries in the interface's `TIME-WAIT` table (FIFO order).
+    #[cfg(feature = "socket-tcp")]
+    pub fn time_wait_entries(&self) -> impl Iterator<Item = TimeWaitInfo> + '_ {
+        self.inner.time_wait.iter()
+    }
+
+    /// Evict the `TIME-WAIT` entry originating from socket `id`, if present,
+    /// without emitting an `RST` (for explicit `SO_LINGER(0)` / device teardown).
+    #[cfg(feature = "socket-tcp")]
+    pub fn remove_time_wait_by_id(&mut self, id: u64) -> bool {
+        self.inner.time_wait.remove_by_id(id)
     }
 
     /// Cookie SYN|ACKs sent. Reading the count clears it, so the caller
@@ -1225,6 +1272,20 @@ impl Interface {
             };
         }
 
+        #[cfg(feature = "socket-tcp")]
+        let tw_ack_emitted = self.time_wait_ack_egress(device);
+        #[cfg(feature = "socket-tcp")]
+        if self.inner.time_wait.has_pending_ack() {
+            if !tw_ack_emitted {
+                self.egress_exhausted = true;
+            }
+            return if rst_emitted || tw_ack_emitted {
+                PollResult::SocketStateChanged
+            } else {
+                PollResult::None
+            };
+        }
+
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled {
             self.ndisc_rs_egress(device);
@@ -1232,7 +1293,7 @@ impl Interface {
 
         let socket_res = self.socket_egress(device, sockets);
         #[cfg(feature = "socket-tcp")]
-        if rst_emitted {
+        if rst_emitted || tw_ack_emitted {
             return PollResult::SocketStateChanged;
         }
         socket_res
@@ -1264,6 +1325,9 @@ impl Interface {
         #[cfg(feature = "_proto-fragmentation")]
         self.remove_expired_fragments(timestamp);
 
+        #[cfg(feature = "socket-tcp")]
+        self.inner.time_wait.remove_expired(timestamp);
+
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled && self.inner.slaac.sync_required(timestamp) {
             self.sync_slaac_state(timestamp)
@@ -1287,7 +1351,7 @@ impl Interface {
         }
 
         #[cfg(feature = "socket-tcp")]
-        if !self.rst_outbox.is_empty() {
+        if !self.rst_outbox.is_empty() || self.inner.time_wait.has_pending_ack() {
             return Some(Instant::from_millis(0));
         }
 
@@ -1323,6 +1387,11 @@ impl Interface {
         #[cfg(feature = "_proto-fragmentation")]
         {
             res = earlier_instant(res, self.fragments.assembler.next_expiry());
+        }
+
+        #[cfg(feature = "socket-tcp")]
+        {
+            res = earlier_instant(res, self.inner.time_wait.next_expiry());
         }
 
         #[cfg(feature = "proto-ipv6-slaac")]
@@ -1388,6 +1457,11 @@ impl Interface {
         #[cfg(feature = "_proto-fragmentation")]
         {
             res = earlier_instant(res, self.fragments.assembler.next_expiry());
+        }
+
+        #[cfg(feature = "socket-tcp")]
+        {
+            res = earlier_instant(res, self.inner.time_wait.next_expiry());
         }
 
         #[cfg(feature = "proto-ipv6-slaac")]
@@ -1495,13 +1569,47 @@ impl Interface {
         sent_any
     }
 
+    #[cfg(feature = "socket-tcp")]
+    fn time_wait_ack_egress(&mut self, device: &mut (impl Device + ?Sized)) -> bool {
+        let mut sent_any = false;
+        while let Some(local_addr) = self.inner.time_wait.peek_pending_ack_local_addr() {
+            #[cfg(feature = "_proto-fragmentation")]
+            if !self.fragmenter.is_empty() {
+                break;
+            }
+            if !self.inner.has_ip_addr(local_addr) {
+                self.inner.time_wait.pop_pending_ack();
+                continue;
+            }
+            let Some(tx_token) = device.transmit(self.inner.now) else {
+                net_debug!("failed to transmit deferred TIME-WAIT ACK: device exhausted");
+                break;
+            };
+            let Some((ip_repr, tcp_repr)) = self.inner.time_wait.pop_pending_ack() else {
+                break;
+            };
+            match self.inner.dispatch_ip(
+                tx_token,
+                PacketMeta::default(),
+                Packet::new(ip_repr, IpPayload::Tcp(tcp_repr)),
+                &mut self.fragmenter,
+            ) {
+                Ok(()) => sent_any = true,
+                Err(err) => {
+                    Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err);
+                }
+            }
+        }
+        sent_any
+    }
+
     fn reservation_needed(&mut self, sockets: &mut SocketSet) -> bool {
         #[cfg(feature = "_proto-fragmentation")]
         if !self.fragmenter.is_empty() {
             return true;
         }
         #[cfg(feature = "socket-tcp")]
-        if !self.rst_outbox.is_empty() {
+        if !self.rst_outbox.is_empty() || self.inner.time_wait.has_pending_ack() {
             return true;
         }
         #[cfg(feature = "proto-ipv6-slaac")]
@@ -1858,6 +1966,11 @@ fn refresh_poll_at(
 }
 
 impl InterfaceInner {
+    /// Whether `(local, remote)` is held in this interface's `TIME-WAIT` table.
+    #[cfg(feature = "socket-tcp")]
+    pub(crate) fn has_time_wait_tuple(&self, local: IpEndpoint, remote: IpEndpoint) -> bool {
+        self.time_wait.contains(local, remote)
+    }
     fn has_neighbor_learned(&self) -> bool {
         #[cfg(feature = "medium-ethernet")]
         {

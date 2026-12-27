@@ -84,10 +84,7 @@ pub(super) fn runtime() -> Result<NetRuntime, String> {
             16.try_into().unwrap(),
             8.try_into().unwrap(),
         )),
-        linger: Rc::new(linger::LingerBudget::new(
-            linger::DEFAULT_MAX_FIN_WAIT,
-            linger::DEFAULT_MAX_TIME_WAIT,
-        )),
+        linger: Rc::new(linger::LingerBudget::new(linger::DEFAULT_MAX_FIN_WAIT)),
         stats,
         free_caches: fs.free_caches.clone(),
         orphan_lingers: Rc::new(Cell::new(0)),

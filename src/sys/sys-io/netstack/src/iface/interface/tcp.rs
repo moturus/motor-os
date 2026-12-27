@@ -102,6 +102,13 @@ impl InterfaceInner {
         let local = IpEndpoint::new(ip_repr.dst_addr(), tcp_repr.dst_port);
         let remote = IpEndpoint::new(ip_repr.src_addr(), tcp_repr.src_port);
         let mut taker = sockets.tcp_tuple(local, remote);
+        if taker.is_none()
+            && let Some(reply) =
+                self.time_wait
+                    .process(local, remote, self.now, self.ingress_can_reply(), &tcp_repr)
+        {
+            return reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+        }
         // What no connection claims may reach a listener -- but only what a
         // Listen socket would accept: nothing carrying an ACK and no RST.
         // The gate matters beyond SYNs: a bare FIN probe is *swallowed* by a
@@ -139,12 +146,30 @@ impl InterfaceInner {
         // connection), so its recorded demux key is re-derived after.
         if let Some(handle) = taker {
             let socket = sockets.get_mut::<Socket>(handle);
-            let was_listening = socket.state() == State::Listen;
+            let prev_state = socket.state();
             let reply = socket.process(self, &ip_repr, &tcp_repr);
             // Count the transition here: a poll can finish the handshake before
             // the listener task gets to observe SynReceived.
-            if was_listening && socket.state() == State::SynReceived {
+            if prev_state == State::Listen && socket.state() == State::SynReceived {
                 self.tcp_half_open_total = self.tcp_half_open_total.wrapping_add(1);
+            }
+            if prev_state != State::TimeWait && socket.state() == State::TimeWait {
+                let tw_reply = if let Some((mut entry, need_ack)) =
+                    socket.detach_to_time_wait(u64::from(handle), self.now)
+                {
+                    let ack = reply.or_else(|| {
+                        (need_ack && self.ingress_can_reply()).then(|| entry.build_ack(&tcp_repr))
+                    });
+                    if need_ack && ack.is_none() {
+                        entry.pending_ack = true;
+                    }
+                    self.time_wait.insert(entry);
+                    ack
+                } else {
+                    reply
+                };
+                sockets.sync_demux(handle);
+                return tw_reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
             }
             if let Some((_, tcp)) = &reply {
                 self.ingress_reply = IngressReply::Tcp(handle, tcp.control, tcp.sack_ranges);
