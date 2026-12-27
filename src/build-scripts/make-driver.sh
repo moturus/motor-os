@@ -49,7 +49,8 @@ done
 			next
 		}
 		/^make(\[[0-9]+\])?: / { next }
-		/^[ \t]*$/ { next }
+		# Keep one blank separator without counting it toward the 25 lines.
+		/^[ \t]*$/ { if (!m) blank_before[c + 1] = 1; next }
 		/^[ \t]*(Blocking waiting for file lock|Compiling|Checking|Downloading|Downloaded|Fresh|Locking|Updating|Finished|Running) / { next }
 		{ line[++c] = $0 }
 		END {
@@ -60,7 +61,11 @@ done
 			from = first - tail + 1
 			if (from < 1) from = 1
 			if (first == 0) print "  (none)"
-			for (i = from; i <= first; i++) print "  " line[i]
+			for (i = from; i <= first; i++) {
+				if (blank_before[i]) print ""
+				print "  " line[i]
+			}
+			if (first && blank_before[first + 1]) print ""
 		}' "$errors"
 	echo "Full log: $log"
 	if [ "$color" = 1 ]; then

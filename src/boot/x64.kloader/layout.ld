@@ -37,11 +37,14 @@ SECTIONS
   .got          : { *(.got .got.*) }
   .data   : { *(.data .data.*)     }
   data_size = . - data_start;
+  ASSERT(kloader_boot == 1M + 512, "BIOS entry moved")
+  ASSERT((L3_TABLE & 4095) == 0 && (L4_TABLE & 4095) == 0, "unaligned table")
+  ASSERT(. <= 0xe80000, "loader overlaps boot stacks")
 
   /* The kernel ELF, as its own PT_LOAD at the kernel's physical load
      address, so a PVH loader (cloud-hypervisor, Firecracker, QEMU -kernel)
      places it. kloader.bin drops this section: the BIOS path loads the
-     kernel from the initrd. Keep in sync with KERNEL_PHYS_START in mm.rs. */
+     kernel from the initrd. See stacks.rs. */
   . = 16M;
   .kernel_image : { KEEP(*(.kernel_image)) }
 

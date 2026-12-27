@@ -14,6 +14,8 @@ if [[ ! -f "$MOTO_KERNEL_ELF" ]] ; then
     exit 1
 fi
 
+export MOTO_KERNEL_ELF="$(readlink -f "$MOTO_KERNEL_ELF")"
+
 # kloader.bin (the flat image for the BIOS path) takes every allocated
 # section except .kernel_image. Listing them is what keeps objcopy from
 # padding the output up to the removed section's segment.
@@ -41,12 +43,12 @@ if [[ $# == 0 ]] ; then
 echo "kloader debug build"
 
 RUSTFLAGS="-C force-frame-pointers=yes " \
-cargo build --target kloader.json -Zjson-target-spec \
-    -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
+cargo build --locked --target kloader.json -Zjson-target-spec \
+    -Zbuild-std=core -Zbuild-std-features=compiler-builtins-mem \
     --color=always 2>&1
 
-cargo clippy --target kloader.json -Zjson-target-spec \
-    -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
+cargo clippy --locked --target kloader.json -Zjson-target-spec \
+    -Zbuild-std=core -Zbuild-std-features=compiler-builtins-mem \
     --color=always 2>&1
 
 # The binary is used inside initd.
@@ -72,12 +74,12 @@ else
 echo "kloader release build"
 
 
-cargo build --release --no-default-features --target kloader.json -Zjson-target-spec \
-    -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
+cargo build --locked --release --no-default-features --target kloader.json -Zjson-target-spec \
+    -Zbuild-std=core -Zbuild-std-features=compiler-builtins-mem \
     --color=always 2>&1
 
-cargo clippy --release --no-default-features --target kloader.json -Zjson-target-spec \
-    -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
+cargo clippy --locked --release --no-default-features --target kloader.json -Zjson-target-spec \
+    -Zbuild-std=core -Zbuild-std-features=compiler-builtins-mem \
     --color=always 2>&1
 
 # The binary is used inside initd.

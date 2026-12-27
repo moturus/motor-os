@@ -148,6 +148,14 @@ follow-up patch rather than bundling it into a functional fix.
 * Before running multi-pass validation (`3+3 core-test.sh`), review `git diff` with
   a fresh adversarial pass (e.g. via a review subagent) to simplify and catch gaps.
 
+## Markdown rules (documentation)
+
+  - **Tables:** Keep table columns vertically aligned across every row (matching `+` and `|` column                                                        
+  positions), whether using ASCII grid tables inside ```` ```text ```` fenced blocks or GFM pipe                                                         
+  tables.                                                                                                                                                
+  - **Line width and naming:** Wrap Markdown lines at ≤ 100 columns. Always write **"Motor OS"**                                                           
+  (never bare "Motor"). Keep documentation concise and omit easily derived boilerplate. 
+
 ## Important Notes:
 
 (1) Do not add retries, longer timeouts, ignored failures, or other workarounds

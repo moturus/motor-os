@@ -450,6 +450,18 @@ src/build-motor-os.sh</code></pre>
 networking, then builds the base and standard release images in
 <code>vm_images/release/</code>.</p>
 
+<h3 id="motor-os-payloads-changed">Motor OS payloads changed</h3>
+<p>The build also prepares a native toolchain archive in <code>build/toolchain/release/</code>.
+The files listed above this error differ from the downloaded release. This can
+happen on a clean checkout when a tool or one of its dependencies has changed.
+Completed VM images remain usable.</p>
+<p>To finish the archive, get the packaging helper and rerun the archive target
+from the Motor OS repository root.</p>
+<pre><code>git clone https://github.com/moturus/motor-os-toolchain.git ../motor-os-toolchain
+make toolchain-archive BUILD=release -j"$(nproc)"</code></pre>
+<p>If you already have a <code>motor-os-toolchain</code> checkout, set <code>MOTOR_TOOLCHAIN_SOURCE</code>
+to its absolute path and run just the <code>make</code> command.</p>
+
 <h2>3. Run Motor OS</h2>
 <pre><code>cd vm_images/release
 ./run-qemu.sh</code></pre>
