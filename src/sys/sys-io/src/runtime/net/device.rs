@@ -888,7 +888,7 @@ pub(crate) fn iface_config(
     config.random_seed = u64::from_ne_bytes(random_bytes());
     config.tcp_isn_key = random_bytes();
     config.tcp_cookie_key = random_bytes();
-    config.time_wait_capacity = config::ram_scaled(super::linger::DEFAULT_MAX_TIME_WAIT).get();
+    config.time_wait_capacity = config::ram_scaled(super::orphan::DEFAULT_MAX_TIME_WAIT).get();
     config.loopback = !external;
     config.auto_icmp_echo_reply = auto_icmp_echo_reply;
     // Keep lost-request latency low without sys-io's old 5 ms request rate;
@@ -1245,6 +1245,26 @@ impl NetDev {
         if self.iface.tcp_abort_and_remove(&mut self.sockets, handle) {
             self.device_runtime_notify.notify_one();
         }
+    }
+
+    /// Detach `handle` into a netstack-owned closing orphan bounded by `linger`,
+    /// appending `tail` onto its transmit ring. Returns `false` if OOM aborted
+    /// and removed `handle` via `RstOutbox`.
+    pub(super) fn tcp_close_orphaned(
+        &mut self,
+        handle: moto_netstack::iface::SocketHandle,
+        tail: &[u8],
+        linger: std::time::Duration,
+    ) -> bool {
+        let now = netstack_now();
+        let delta_us = linger.as_micros().min(i64::MAX as u128) as i64;
+        let deadline =
+            moto_netstack::time::Instant::from_micros(now.total_micros().saturating_add(delta_us));
+        let ok = self
+            .iface
+            .tcp_close_orphaned(&mut self.sockets, handle, tail, deadline);
+        self.device_runtime_notify.notify_one();
+        ok
     }
 
     // Have to have this as a method here because it borrows self twice: for the socket and for the iface.

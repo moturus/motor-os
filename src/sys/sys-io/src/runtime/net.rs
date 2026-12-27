@@ -23,7 +23,7 @@ pub(crate) mod devices;
 pub(crate) mod dhcp;
 mod half_open;
 pub(crate) mod icmp;
-pub(crate) mod linger;
+pub(crate) mod orphan;
 pub(crate) mod packet_device;
 mod registration;
 pub(crate) mod socket;
@@ -230,14 +230,11 @@ pub(crate) struct NetRuntime {
     // Bounds established sockets waiting for accept().
     pub(crate) completed: Rc<completed::CompletedBacklog>,
 
-    // Bounds detached closing TCP sockets (pre-TIME-WAIT and TIME-WAIT).
-    pub(crate) linger: Rc<linger::LingerBudget>,
+    // Bounds detached pre-TIME-WAIT closing TCP sockets synchronously.
+    pub(crate) orphans: Rc<orphan::OrphanQueue>,
 
     // Reclaim unused filesystem cache blocks when requests observe pressure.
     pub(crate) free_caches: Rc<super::fs::memory::FreeCaches>,
-
-    // Bounds sockets that finish a graceful close after their client exits.
-    pub(crate) orphan_lingers: Rc<Cell<usize>>,
 
     // DHCP state is published through the mounted filesystem namespace.
     pub(crate) fs: super::fs::RootFs,
@@ -278,13 +275,13 @@ impl NetRuntime {
     pub(super) fn evict_detached_for_pressure(&self) -> bool {
         let mut evicted_any = false;
         let started_low = moto_sys::low_memory();
-        for _ in 0..linger::LOW_MEMORY_FIN_WAIT_BATCH {
-            let Some(socket_id) = self.linger.pop_oldest() else {
+        for _ in 0..orphan::LOW_MEMORY_ORPHAN_BATCH {
+            let Some(socket_id) = self.orphans.pop_oldest() else {
                 break;
             };
-            self.cancel_detached_socket(socket_id);
+            self.evict_orphan_socket(socket_id);
             evicted_any = true;
-            // Synchronous ring release updates free_pages immediately; stop
+            // Synchronous drop releases netstack rings immediately; stop
             // aborting peers once low-memory pressure clears.
             if started_low && !moto_sys::low_memory() {
                 break;
@@ -293,13 +290,45 @@ impl NetRuntime {
         evicted_any
     }
 
-    pub(super) fn cancel_detached_socket(&self, socket_id: u64) {
+    pub(super) fn evict_orphan_socket(&self, socket_id: u64) {
         let socket = self.inner.borrow().sockets.get(&socket_id).cloned();
-        let Some(socket) = socket else {
+        if let Some(socket) = socket {
+            socket::MotoSocket::drop_tcp_socket(socket);
+        }
+    }
+
+    /// Reap every orphan on `device_idx` whose netstack socket is no longer
+    /// open (entered `TimeWait` where `Interface::time_wait` owns wire state,
+    /// or reached `Closed` via `LastAck`, peer `RST`, peer data, or
+    /// `orphan_deadline` expiry into `RstOutbox`).
+    pub(super) fn reap_orphans(&self, device_idx: usize) {
+        if self.orphans.is_empty() {
             return;
-        };
-        if let Some(cancel) = MotoSocket::cancel_detached_tcp(&socket) {
-            let _ = cancel.send(());
+        }
+        loop {
+            let next = {
+                let inner = self.inner.borrow();
+                let device = inner.devices.get(device_idx);
+                self.orphans
+                    .pop_finished_for_device(device_idx, |socket_id| {
+                        let Some(device) = device else {
+                            return true;
+                        };
+                        if !inner.sockets.contains_key(&socket_id) {
+                            return true;
+                        }
+                        let handle: moto_netstack::iface::SocketHandle = socket_id.into();
+                        !device
+                            .sockets
+                            .get::<moto_netstack::socket::tcp::Socket>(handle)
+                            .is_open()
+                    })
+                    .and_then(|socket_id| inner.sockets.get(&socket_id).cloned())
+            };
+            let Some(socket) = next else {
+                break;
+            };
+            socket::MotoSocket::drop_tcp_socket(socket);
         }
     }
 
@@ -410,6 +439,7 @@ impl NetRuntime {
                     };
                     device.poll(&this.stats, &this.backlog)
                 };
+                this.reap_orphans(device_idx);
                 if outcome.addresses_changed {
                     this.rebuild_ip_addresses();
                 }
@@ -733,6 +763,13 @@ impl NetRuntime {
                     };
                     matches!(sender.try_send(msg), Err(moto_rt::Error::NotReady))
                 }
+                Ok(NetCmd::TcpStreamClose) => {
+                    // Fire-and-forget inline close: ordered strictly after
+                    // preceding TX and setsockopt messages with zero task spawn.
+                    self.reclaim_if_pressured();
+                    MotoSocket::tcp_close(self, &msg, sender);
+                    false
+                }
                 // Close must retire the UDP handle before the next inline TX.
                 // As with stream data, only an error reply may need to wait.
                 Ok(
@@ -828,8 +865,14 @@ impl NetRuntime {
         }
         // All listeners should be dropped by now.
 
-        // Then remove sockets. Client death cancels any pending linger and
-        // makes every active TCP socket take the immediate reclaim path.
+        // Account already-detached orphans from this client against the
+        // dead-client orphan cap, aborting any excess synchronously.
+        while let Some(socket_id) = self.orphans.mark_dead_client_or_evict(conn_id) {
+            self.evict_orphan_socket(socket_id);
+        }
+
+        // Then remove sockets. Client death reclaims active TCP sockets
+        // synchronously within the dead-client orphan cap.
         let socket_cnt = {
             let mut socket_ids = {
                 let mut inner = self.inner.borrow_mut();
@@ -884,7 +927,7 @@ impl NetRuntime {
                     } else if is_vsock {
                         self.disconnect_vsock_client(&moto_socket);
                     } else {
-                        MotoSocket::reclaim_tcp_socket(moto_socket).await;
+                        MotoSocket::reclaim_tcp_socket(moto_socket);
                     }
                 }
             }
@@ -1154,7 +1197,6 @@ impl NetRuntime {
             NetCmd::TcpStreamRxAck => {
                 socket::MotoSocket::tcp_rx_ack_received(self, msg, sender).await
             }
-            NetCmd::TcpStreamClose => socket::MotoSocket::tcp_close(self, msg, sender).await,
 
             NetCmd::UdpSocketBind => socket::MotoSocket::udp_bind(self, msg, sender).await,
             NetCmd::UdpSocketBindForRemote => {
@@ -1166,7 +1208,7 @@ impl NetRuntime {
             NetCmd::UdpSocketGetOption => {
                 socket::MotoSocket::udp_getsockopt(self, msg, sender).await
             }
-            NetCmd::TcpStreamSetOption | NetCmd::UdpSocketTxRx => {
+            NetCmd::TcpStreamSetOption | NetCmd::TcpStreamClose | NetCmd::UdpSocketTxRx => {
                 unreachable!("handled inline in serve_net_client")
             }
             NetCmd::UdpSocketDrop => socket::MotoSocket::udp_socket_drop(self, msg, sender),
@@ -1301,10 +1343,9 @@ pub(super) async fn init(
             config::ram_scaled(completed::DEFAULT_MAX_GLOBAL),
             config::ram_scaled(completed::DEFAULT_MAX_PER_LISTENER),
         )),
-        linger: Rc::new(linger::LingerBudget::new(config::ram_scaled(
-            linger::DEFAULT_MAX_FIN_WAIT,
+        orphans: Rc::new(orphan::OrphanQueue::new(config::ram_scaled(
+            orphan::DEFAULT_MAX_ORPHANS,
         ))),
-        orphan_lingers: Rc::new(Cell::new(0)),
         free_caches: fs.free_caches.clone(),
         fs: fs.root_fs(),
         dhcp_write_lock: Rc::new(moto_sdk::async_runtime::LocalMutex::new(())),

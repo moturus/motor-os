@@ -442,9 +442,11 @@ impl RackState {
 /// octet of sequence space) is not acceptable.
 const ORPHAN_RING_FLOOR: usize = 16 * 1024;
 
-/// TIME-WAIT has already consumed the peer's FIN and needs only a nonzero
-/// receive window while it acknowledges duplicates of that FIN.
-const TIME_WAIT_RING_FLOOR: usize = 1;
+/// Empty send-closed orphan TX rings and post-peer-FIN orphan RX rings shrink
+/// all the way to zero capacity, releasing their `Vec` backing completely.
+const ORPHAN_EMPTY_RING_FLOOR: usize = 0;
+
+pub(crate) type AbortRst = (IpEndpoint, IpEndpoint, TcpSeqNumber, TcpSeqNumber, u8);
 
 impl Timer {
     fn new() -> Timer {
@@ -610,6 +612,8 @@ pub struct Socket {
     syn_retransmits: u8,
     /// Local receive-half closure state (live `SHUT_RD` vs. detached `close`).
     rx_closure: RxClosure,
+    /// Deadline after which an orphaned closing socket auto-aborts into `RstOutbox`.
+    orphan_deadline: Option<Instant>,
     tx_buffer: SocketBuffer,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
@@ -806,6 +810,7 @@ impl Socket {
             connect_timed_out: false,
             syn_retransmits: 0,
             rx_closure: RxClosure::Open,
+            orphan_deadline: None,
             timeout: None,
             keep_alive: None,
             hop_limit: None,
@@ -1220,6 +1225,7 @@ impl Socket {
             connect_timed_out,
             syn_retransmits,
             rx_closure,
+            orphan_deadline,
             tx_buffer,
             tuple,
             local_seq_no,
@@ -1267,6 +1273,7 @@ impl Socket {
         *connect_timed_out = false;
         *syn_retransmits = 0;
         *rx_closure = RxClosure::Open;
+        *orphan_deadline = None;
         *tuple = None;
         *local_seq_no = TcpSeqNumber::default();
         *remote_seq_no = TcpSeqNumber::default();
@@ -1608,11 +1615,67 @@ impl Socket {
         }
     }
 
+    /// Detach the socket as a closing orphan bounded by `deadline`.
+    ///
+    /// Fallibly appends `tail` to `tx_buffer` when the send half is still open,
+    /// transitions `SynReceived | Established -> FinWait1` and `CloseWait ->
+    /// LastAck`, shrinks empty rings (`rx_buffer` to `ORPHAN_RING_FLOOR` or `0`
+    /// once peer `FIN` is received, empty send-closed `tx_buffer` to `0`), and
+    /// arms `orphan_deadline`. Returns `false` without mutating protocol state
+    /// if `tail` cannot be allocated.
+    pub(crate) fn close_orphaned(&mut self, tail: &[u8], deadline: Instant) -> bool {
+        match self.state {
+            State::Closed | State::TimeWait => {
+                self.rx_closure = RxClosure::Orphaned;
+                self.orphan_deadline = None;
+                self.release_orphan_rings();
+                return true;
+            }
+            State::Listen | State::SynSent => {
+                self.reset();
+                return true;
+            }
+            State::SynReceived
+            | State::Established
+            | State::FinWait1
+            | State::FinWait2
+            | State::CloseWait
+            | State::Closing
+            | State::LastAck => {}
+        }
+
+        if !tail.is_empty() && self.may_send() {
+            if !self.tx_buffer.try_append_slice(tail) {
+                return false;
+            }
+            self.pending_tx_capacity = None;
+        }
+
+        self.rx_closure = RxClosure::Orphaned;
+        self.orphan_deadline = Some(deadline);
+        self.close();
+        self.release_orphan_rings();
+        true
+    }
+
+    /// Abort an expired orphan, returning `Some(rst)` (where `rst` is any owed
+    /// RST tuple for `RstOutbox`) after releasing both rings to 0 bytes and
+    /// resetting the socket to `Closed`. Returns `None` if not expired.
+    pub(crate) fn abort_expired_orphan(&mut self, now: Instant) -> Option<Option<AbortRst>> {
+        if !self.is_open() || !self.orphan_deadline.is_some_and(|d| now >= d) {
+            return None;
+        }
+        let rst = self.take_abort_rst();
+        // Keep RxClosure::Orphaned across set_state(Closed) so release_orphan_rings()
+        // drops both ring allocations to 0 bytes before reset() clears protocol state.
+        self.set_state(State::Closed);
+        self.reset();
+        Some(rst)
+    }
+
     /// Extract the `(local, remote, seq, ack, hop_limit)` reset owed on an
     /// immediate abort, or `None` when the state owes no RST (RFC 9293 §3.10.4).
-    pub(crate) fn take_abort_rst(
-        &mut self,
-    ) -> Option<(IpEndpoint, IpEndpoint, TcpSeqNumber, TcpSeqNumber, u8)> {
+    pub(crate) fn take_abort_rst(&mut self) -> Option<AbortRst> {
         self.finish_staged_retransmit();
         match self.state {
             State::Listen | State::SynSent | State::TimeWait => None,
@@ -1671,6 +1734,7 @@ impl Socket {
         let hop_limit = self.hop_limit.unwrap_or(64);
 
         self.timer = Timer::new();
+        self.orphan_deadline = None;
         self.assembler = Assembler::new();
         self.recent_sacks = [None; 3];
         self.ack_delay_timer = AckDelayTimer::Idle;
@@ -2341,11 +2405,11 @@ impl Socket {
     /// will return.
     ///
     /// On `Closed`, both rings are cleared (preserving `RCV.NXT`) and dropped
-    /// to `TIME_WAIT_RING_FLOOR` synchronously so eviction immediately returns
-    /// physical pages. Otherwise an empty receive ring shrinks to
-    /// `ORPHAN_RING_FLOOR` (keeping a nonzero scaled window for the peer's FIN)
-    /// or `TIME_WAIT_RING_FLOOR` once the peer's FIN is consumed, and an empty
-    /// send-closed transmit ring shrinks to `TIME_WAIT_RING_FLOOR`.
+    /// to `ORPHAN_EMPTY_RING_FLOOR` (0 bytes) synchronously so eviction
+    /// immediately returns physical pages. Otherwise an empty receive ring
+    /// shrinks to `ORPHAN_RING_FLOOR` (keeping a nonzero scaled window for the
+    /// peer's FIN) or `0` once the peer's FIN is consumed, and an empty
+    /// send-closed transmit ring shrinks to `0`.
     fn release_orphan_rings(&mut self) {
         if !self.rx_ring_reclaimable() {
             return;
@@ -2367,7 +2431,7 @@ impl Socket {
                     | State::TimeWait
                     | State::Closed
             ) {
-                TIME_WAIT_RING_FLOOR
+                ORPHAN_EMPTY_RING_FLOOR
             } else {
                 ORPHAN_RING_FLOOR
             };
@@ -2385,8 +2449,8 @@ impl Socket {
 
         if self.orphan_tx_closed() && self.tx_buffer.is_empty() {
             self.pending_tx_capacity = None;
-            if self.tx_buffer.capacity() > TIME_WAIT_RING_FLOOR {
-                self.tx_buffer.release_to(TIME_WAIT_RING_FLOOR);
+            if self.tx_buffer.capacity() > ORPHAN_EMPTY_RING_FLOOR {
+                self.tx_buffer.release_to(ORPHAN_EMPTY_RING_FLOOR);
             }
         }
     }
@@ -4477,10 +4541,11 @@ impl Socket {
         Ok(())
     }
 
-    /// Earliest non-TX expiry deadline (`SYN-SENT` timeout).
+    /// Earliest non-TX expiry deadline (`SYN-SENT` timeout or orphan deadline).
     pub(crate) fn maintenance_poll_at(&self) -> Option<Instant> {
+        let orphan_at = self.is_open().then_some(self.orphan_deadline).flatten();
         if self.state != State::SynSent {
-            return None;
+            return orphan_at;
         }
         let timeout_at = match (self.remote_last_ts, self.timeout) {
             (Some(ts), Some(timeout)) => Some(ts + timeout),
@@ -4492,7 +4557,7 @@ impl Socket {
             }
             _ => None,
         };
-        crate::time::earlier_instant(syn_at, timeout_at)
+        crate::time::earlier_instant(orphan_at, crate::time::earlier_instant(syn_at, timeout_at))
     }
 
     /// Advance non-TX expiry transitions when egress is blocked on TX capacity.
@@ -4575,6 +4640,11 @@ impl Socket {
                 None => PollAt::Ingress,
             };
 
+            let orphan_poll_at = match self.orphan_deadline {
+                Some(t) if self.is_open() => PollAt::Time(t),
+                _ => PollAt::Ingress,
+            };
+
             // We wait for the earliest of our timers to fire.
             *[
                 self.timer.poll_at(),
@@ -4582,6 +4652,7 @@ impl Socket {
                 delayed_ack_poll_at,
                 rack_poll_at,
                 tlp_poll_at,
+                orphan_poll_at,
             ]
             .iter()
             .min()

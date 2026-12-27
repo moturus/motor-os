@@ -2187,3 +2187,251 @@ fn time_wait_table_fifo_eviction_and_remove_by_id() {
     assert!(ia.remove_time_wait_by_id(6));
     assert!(!ia.has_time_wait_local_port(43_005));
 }
+
+#[test]
+fn close_orphaned_appends_tail_shrinks_rings_and_enters_time_wait() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    let client = sa.add(10, tcp_sock(65_536, 1024));
+    let server = sb.add(10, tcp_sock(65_536, 4096));
+    sb.tcp_listen(server, 8080).unwrap();
+    sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), 44_000)
+        .unwrap();
+    settle(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    // Fill the 1024-byte TX ring completely, then close_orphaned with a 2048-byte tail.
+    let head = vec![b'A'; 1024];
+    let tail: Vec<u8> = (0..2048).map(|i| (i % 251) as u8).collect();
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(client).send_slice(&head),
+        Ok(1024)
+    );
+    assert!(!sa.get::<tcp::Socket>(client).can_send());
+    assert!(ia.tcp_close_orphaned(&mut sa, client, &tail, secs(30)));
+
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::FinWait1);
+    assert_eq!(sa.get::<tcp::Socket>(client).recv_capacity(), 16 * 1024);
+    assert_eq!(sa.get::<tcp::Socket>(client).send_capacity(), 3072);
+
+    // Settle all 3072 bytes + FIN to server.
+    settle(
+        secs(1),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    let mut got = vec![0u8; 4096];
+    let n = sb
+        .get_mut::<tcp::Socket>(server)
+        .recv_slice(&mut got)
+        .unwrap();
+    assert_eq!(n, 3072);
+    assert_eq!(&got[..1024], &head[..]);
+    assert_eq!(&got[1024..3072], &tail[..]);
+    assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::CloseWait);
+
+    // Once ACKed, orphan TX ring shrinks all the way to 0 bytes while RX holds 16 KiB for FIN.
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::FinWait2);
+    assert_eq!(sa.get::<tcp::Socket>(client).send_capacity(), 0);
+    assert_eq!(sa.get::<tcp::Socket>(client).recv_capacity(), 16 * 1024);
+
+    // Peer closes -> client enters TimeWait (0 B rings) and TimeWaitTable owns wire state.
+    sb.tcp_close(server);
+    settle(
+        secs(2),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::TimeWait);
+    assert_eq!(sa.get::<tcp::Socket>(client).recv_capacity(), 0);
+    assert_eq!(sa.get::<tcp::Socket>(client).send_capacity(), 0);
+    assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::Closed);
+    assert!(ia.has_time_wait_tuple(
+        IpEndpoint::new(LOCAL_V4.into(), 44_000),
+        IpEndpoint::new(PEER_V4.into(), 8080),
+    ));
+}
+
+#[test]
+fn orphan_deadline_auto_aborts_into_rst_outbox_open_and_tx_exhausted() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+
+    // Case 1: TX open, stalled peer (never closes) -> orphan_deadline fires and
+    // auto-aborts into RstOutbox in the same poll(), releasing both rings to 0 B.
+    let c1 = sa.add(1, tcp_sock(65_536, 1024));
+    let s1 = sb.add(1, tcp_sock(1024, 1024));
+    sb.tcp_listen(s1, 8080).unwrap();
+    sa.tcp_connect(c1, ia.context(), (PEER_V4, 8080), 45_001)
+        .unwrap();
+    settle(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sa.get_mut::<tcp::Socket>(c1).send_slice(b"hi").unwrap();
+    assert!(ia.tcp_close_orphaned(&mut sa, c1, b"", secs(5)));
+    settle(
+        secs(1),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    settle(
+        millis(1020),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sa.get::<tcp::Socket>(c1).state(), tcp::State::FinWait2);
+    assert_eq!(ia.poll_maintenance_at(millis(1020), &sa), Some(secs(5)));
+    // Advance past any post-ACK TLP PTO so poll_at reflects orphan_deadline alone.
+    ia.poll(millis(1100), &mut da, &mut sa);
+    assert_eq!(ia.poll_at(millis(1100), &sa), Some(secs(5)));
+    assert_eq!(ia.poll_maintenance_at(millis(1100), &sa), Some(secs(5)));
+
+    assert_eq!(
+        ia.poll(secs(5), &mut da, &mut sa),
+        PollResult::SocketStateChanged
+    );
+    assert_eq!(sa.get::<tcp::Socket>(c1).state(), tcp::State::Closed);
+    assert_eq!(sa.get::<tcp::Socket>(c1).recv_capacity(), 0);
+    assert_eq!(sa.get::<tcp::Socket>(c1).send_capacity(), 0);
+    let captured = da.drain_tx_captured();
+    assert_eq!(captured.len(), 1);
+    assert!(captured[0].meta.tcp_reset);
+    assert_eq!(parse_tcp_ip(&captured[0].bytes).1.control, TcpControl::Rst);
+    db.push_rx(captured[0].bytes.clone());
+    ib.poll(secs(5), &mut db, &mut sb);
+    assert_eq!(sb.get::<tcp::Socket>(s1).state(), tcp::State::Closed);
+    assert!(sb.get::<tcp::Socket>(s1).reset_received());
+    let _ = sa.remove(c1);
+    let _ = sb.remove(s1);
+
+    // Case 2: TX exhausted (tx_capacity == Some(0)) -> orphan_deadline still fires
+    // via poll_maintenance_at, resets socket + queues RST in RstOutbox, drains on reopen.
+    let c2 = sa.add(2, tcp_sock(65_536, 1024));
+    let s2 = sb.add(2, tcp_sock(1024, 1024));
+    sb.tcp_listen(s2, 8081).unwrap();
+    sa.tcp_connect(c2, ia.context(), (PEER_V4, 8081), 45_002)
+        .unwrap();
+    settle(
+        secs(6),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sa.get_mut::<tcp::Socket>(c2)
+        .send_slice(b"blocked")
+        .unwrap();
+    da.tx_capacity = Some(0);
+    assert!(ia.tcp_close_orphaned(&mut sa, c2, b"tail", secs(10)));
+    ia.poll(secs(6), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_at(secs(6), &sa), Some(Instant::from_millis(0)));
+    assert_eq!(ia.poll_maintenance_at(secs(6), &sa), Some(secs(10)));
+
+    assert_eq!(
+        ia.poll(secs(10), &mut da, &mut sa),
+        PollResult::SocketStateChanged
+    );
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::Closed);
+    assert_eq!(sa.get::<tcp::Socket>(c2).recv_capacity(), 0);
+    assert_eq!(sa.get::<tcp::Socket>(c2).send_capacity(), 0);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_at(secs(10), &sa), Some(Instant::from_millis(0)));
+    assert_eq!(ia.poll_maintenance_at(secs(10), &sa), None);
+
+    da.tx_capacity = None;
+    ia.poll(secs(10), &mut da, &mut sa);
+    let captured = da.drain_tx_captured();
+    assert_eq!(captured.len(), 1);
+    assert!(captured[0].meta.tcp_reset);
+    db.push_rx(captured[0].bytes.clone());
+    ib.poll(secs(10), &mut db, &mut sb);
+    assert_eq!(sb.get::<tcp::Socket>(s2).state(), tcp::State::Closed);
+    assert!(sb.get::<tcp::Socket>(s2).reset_received());
+    let _ = sa.remove(c2);
+    let _ = sb.remove(s2);
+
+    // Case 3: Orphan receiving new peer payload before FIN immediately emits RST.
+    let c3 = sa.add(3, tcp_sock(65_536, 1024));
+    let s3 = sb.add(3, tcp_sock(1024, 1024));
+    sb.tcp_listen(s3, 8082).unwrap();
+    sa.tcp_connect(c3, ia.context(), (PEER_V4, 8082), 45_003)
+        .unwrap();
+    settle(
+        secs(11),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert!(ia.tcp_close_orphaned(&mut sa, c3, b"x", secs(30)));
+    settle(
+        secs(12),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    settle(
+        millis(12_020),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sa.get::<tcp::Socket>(c3).state(), tcp::State::FinWait2);
+    sb.get_mut::<tcp::Socket>(s3).send_slice(b"unread").unwrap();
+    settle(
+        secs(13),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sa.get::<tcp::Socket>(c3).state(), tcp::State::Closed);
+    assert_eq!(sb.get::<tcp::Socket>(s3).state(), tcp::State::Closed);
+    assert!(sb.get::<tcp::Socket>(s3).reset_received());
+}

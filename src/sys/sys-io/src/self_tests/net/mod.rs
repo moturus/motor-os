@@ -8,7 +8,7 @@ use super::{SelfTest, st_assert, st_assert_eq};
 use crate::runtime::channel_budget;
 use crate::runtime::net::{
     ClientConnection, HalfOpenBudget, INLINE_DATA_YIELD_BUDGET, MAX_IN_FLIGHT, NetRuntime,
-    NetRuntimeInner, backlog, completed, config as net_config, device as net_device, icmp, linger,
+    NetRuntimeInner, backlog, completed, config as net_config, device as net_device, icmp, orphan,
     socket::MotoSocket, stats, tcp_listener, vsock,
 };
 use futures::FutureExt;
@@ -84,10 +84,9 @@ pub(super) fn runtime() -> Result<NetRuntime, String> {
             16.try_into().unwrap(),
             8.try_into().unwrap(),
         )),
-        linger: Rc::new(linger::LingerBudget::new(linger::DEFAULT_MAX_FIN_WAIT)),
+        orphans: Rc::new(orphan::OrphanQueue::new(orphan::DEFAULT_MAX_ORPHANS)),
         stats,
         free_caches: fs.free_caches.clone(),
-        orphan_lingers: Rc::new(Cell::new(0)),
         fs: fs.root_fs(),
         dhcp_write_lock: Rc::new(moto_sdk::async_runtime::LocalMutex::new(())),
         channel_budget: Default::default(),

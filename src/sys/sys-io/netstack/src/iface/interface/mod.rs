@@ -797,6 +797,33 @@ impl Interface {
         }
     }
 
+    #[cfg(feature = "socket-tcp")]
+    fn queue_abort_rst(
+        inner: &mut InterfaceInner,
+        rst_outbox: &mut tcp::RstOutbox,
+        rst: Option<crate::socket::tcp::AbortRst>,
+    ) -> bool {
+        let Some((local, remote, seq_number, ack_number, hop_limit)) = rst else {
+            return false;
+        };
+        if !inner.has_ip_addr(local.addr) {
+            return false;
+        }
+        let entry = tcp::RstEntry {
+            local,
+            remote,
+            seq_number,
+            ack_number,
+            hop_limit,
+        };
+        if rst_outbox.push(entry) {
+            true
+        } else {
+            inner.tcp_abort_failed = inner.tcp_abort_failed.wrapping_add(1);
+            false
+        }
+    }
+
     /// Abort the TCP socket `handle`, queuing any owed `RST` in the interface's
     /// fixed-capacity outbox, and remove it from `sockets` synchronously.
     ///
@@ -813,24 +840,36 @@ impl Interface {
         let Socket::Tcp(mut socket) = sockets.remove(handle) else {
             panic!("handle does not refer to a TCP socket");
         };
-        let Some((local, remote, seq_number, ack_number, hop_limit)) = socket.take_abort_rst()
-        else {
-            return false;
-        };
-        if !self.inner.has_ip_addr(local.addr) {
-            return false;
-        }
-        let entry = tcp::RstEntry {
-            local,
-            remote,
-            seq_number,
-            ack_number,
-            hop_limit,
-        };
-        if self.rst_outbox.push(entry) {
+        let rst = socket.take_abort_rst();
+        Self::queue_abort_rst(&mut self.inner, &mut self.rst_outbox, rst)
+    }
+
+    /// Close TCP socket `handle` as a netstack-owned closing orphan bounded by
+    /// `deadline`, fallibly appending `tail` onto its transmit buffer.
+    ///
+    /// Returns `true` if `handle` remains in `sockets` as an orphan (or was
+    /// already closed/TIME-WAIT/unsynchronized), or `false` if OOM prevented
+    /// appending `tail` — in which case `handle` has already been aborted into
+    /// `RstOutbox` and removed from `sockets`.
+    ///
+    /// # Panics
+    /// Panics if `handle` does not refer to a live TCP socket in `sockets`.
+    #[cfg(feature = "socket-tcp")]
+    pub fn tcp_close_orphaned(
+        &mut self,
+        sockets: &mut SocketSet,
+        handle: crate::iface::SocketHandle,
+        tail: &[u8],
+        deadline: Instant,
+    ) -> bool {
+        let ok = sockets
+            .get_mut::<crate::socket::tcp::Socket>(handle)
+            .close_orphaned(tail, deadline);
+        if ok {
+            sockets.sync_demux(handle);
             true
         } else {
-            self.inner.tcp_abort_failed = self.inner.tcp_abort_failed.wrapping_add(1);
+            let _ = self.tcp_abort_and_remove(sockets, handle);
             false
         }
     }
@@ -1141,7 +1180,19 @@ impl Interface {
         let mut changed = false;
         let (items, demux, poll_index) = sockets.parts_mut();
         for item in items.values_mut() {
+            #[cfg(feature = "socket-tcp")]
+            if let Socket::Tcp(socket) = &mut item.socket
+                && let Some(rst) = socket.abort_expired_orphan(timestamp)
+            {
+                Self::queue_abort_rst(&mut self.inner, &mut self.rst_outbox, rst);
+                item.meta.reset_egress();
+                demux.resync(item);
+                refresh_poll_at(&mut self.inner, poll_index, item);
+                changed = true;
+                continue;
+            }
             if item.socket.maintain(&self.inner, timestamp) {
+                item.meta.reset_egress();
                 demux.resync(item);
                 refresh_poll_at(&mut self.inner, poll_index, item);
                 changed = true;
@@ -1171,10 +1222,7 @@ impl Interface {
         let (items, _demux, poll_index) = sockets.parts_mut();
         assert!(poll_index.stale_is_empty());
         for item in items.values_mut() {
-            let socket_poll_at = item.socket.poll_at(&mut self.inner);
-            let truth =
-                item.meta
-                    .poll_at(socket_poll_at, |addr| self.inner.has_neighbor(&addr), now);
+            let truth = item_poll_at(&mut self.inner, item, now);
             let cached = item.meta.poll_at_cache;
             let wake = |value: PollAt| match value {
                 PollAt::Now => Some(now),
@@ -1369,18 +1417,13 @@ impl Interface {
             // yet, so this caller pays the recomputation the edge would.
             sockets
                 .items()
-                .filter_map(|item| {
-                    let socket_poll_at = item.socket.poll_at(&mut self.inner);
-                    match item.meta.poll_at(
-                        socket_poll_at,
-                        |ip_addr| self.inner.has_neighbor(&ip_addr),
-                        timestamp,
-                    ) {
+                .filter_map(
+                    |item| match item_poll_at(&mut self.inner, item, timestamp) {
                         PollAt::Ingress => None,
                         PollAt::Time(instant) => Some(instant),
                         PollAt::Now => Some(Instant::from_millis(0)),
-                    }
-                })
+                    },
+                )
                 .min()
         };
 
@@ -1406,18 +1449,13 @@ impl Interface {
             let promised = res.map(|instant| instant.max(timestamp));
             let socket_wake = sockets
                 .items()
-                .filter_map(|item| {
-                    let socket_poll_at = item.socket.poll_at(&mut self.inner);
-                    match item.meta.poll_at(
-                        socket_poll_at,
-                        |ip_addr| self.inner.has_neighbor(&ip_addr),
-                        timestamp,
-                    ) {
+                .filter_map(
+                    |item| match item_poll_at(&mut self.inner, item, timestamp) {
                         PollAt::Ingress => None,
                         PollAt::Time(instant) => Some(instant.max(timestamp)),
                         PollAt::Now => Some(timestamp),
-                    }
-                })
+                    },
+                )
                 .min();
             if let Some(true_at) = socket_wake {
                 assert!(
@@ -1739,6 +1777,17 @@ impl Interface {
             let Some(item) = items.get_mut(&id) else {
                 continue;
             };
+            #[cfg(feature = "socket-tcp")]
+            if let Socket::Tcp(socket) = &mut item.socket
+                && let Some(rst) = socket.abort_expired_orphan(self.inner.now)
+            {
+                Self::queue_abort_rst(&mut self.inner, &mut self.rst_outbox, rst);
+                item.meta.reset_egress();
+                demux.resync(item);
+                refresh_poll_at(&mut self.inner, poll_index, item);
+                result = PollResult::SocketStateChanged;
+                continue;
+            }
             if item
                 .meta
                 .neighbor_resolution_failed(self.inner.now, |ip_addr| {
@@ -1777,7 +1826,12 @@ impl Interface {
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
             {
-                // `egress_permitted` can unsilence; the cache follows.
+                if item.socket.maintain(&self.inner, self.inner.now) {
+                    item.meta.reset_egress();
+                    demux.resync(item);
+                    result = PollResult::SocketStateChanged;
+                }
+                // `egress_permitted` / `maintain` can unsilence; the cache follows.
                 refresh_poll_at(&mut self.inner, poll_index, item);
                 continue;
             }
@@ -1949,6 +2003,21 @@ impl Interface {
     }
 }
 
+fn item_poll_at(
+    inner: &mut InterfaceInner,
+    item: &crate::iface::socket_set::Item,
+    timestamp: Instant,
+) -> PollAt {
+    let socket_poll_at = item.socket.poll_at(inner);
+    let maintenance_at = item.socket.maintenance_poll_at();
+    item.meta.poll_at(
+        socket_poll_at,
+        maintenance_at,
+        |addr| inner.has_neighbor(&addr),
+        timestamp,
+    )
+}
+
 /// Recompute `item`'s poll obligation and move its index entry to match.
 /// Called wherever the interface's own loops may have changed what the
 /// socket would transmit -- the counterpart of the stale marks the
@@ -1958,10 +2027,7 @@ fn refresh_poll_at(
     poll_index: &mut crate::iface::socket_set::PollIndex,
     item: &mut crate::iface::socket_set::Item,
 ) {
-    let socket_poll_at = item.socket.poll_at(inner);
-    let value = item
-        .meta
-        .poll_at(socket_poll_at, |addr| inner.has_neighbor(&addr), inner.now);
+    let value = item_poll_at(inner, item, inner.now);
     poll_index.set(&mut item.meta, value);
 }
 

@@ -104,6 +104,26 @@ fn ring_buffer_grow_to_and_release_to() {
     assert_eq!(ring.enqueue_slice(b"abcd"), 4);
     assert_eq!(ring.dequeue_slice(&mut buf[..4]), 4);
     assert_eq!(&buf[..4], b"abcd");
+
+    // try_append_slice writes in place when room fits and grows across wraparound when full.
+    assert_eq!(ring.enqueue_slice(b"123"), 3);
+    assert_eq!(ring.dequeue_slice(&mut buf[..2]), 2);
+    assert!(ring.try_append_slice(b"45"));
+    assert_eq!(ring.capacity(), 4);
+    assert!(ring.try_append_slice(b"6789"));
+    assert_eq!(ring.capacity(), 7);
+    assert_eq!(ring.len(), 7);
+    let mut out = [0u8; 7];
+    assert_eq!(ring.dequeue_slice(&mut out), 7);
+    assert_eq!(&out, b"3456789");
+
+    ring.release_to(0);
+    assert_eq!(ring.capacity(), 0);
+    assert!(ring.try_append_slice(b""));
+    assert!(ring.try_append_slice(b"abc"));
+    assert_eq!(ring.capacity(), 3);
+    assert_eq!(ring.dequeue_slice(&mut out[..3]), 3);
+    assert_eq!(&out[..3], b"abc");
 }
 
 #[test]

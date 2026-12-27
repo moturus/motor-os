@@ -55,13 +55,14 @@ impl Meta {
     pub(crate) fn poll_at<F>(
         &self,
         socket_poll_at: PollAt,
+        maintenance_at: Option<Instant>,
         has_neighbor: F,
         timestamp: Instant,
     ) -> PollAt
     where
         F: Fn(IpAddress) -> bool,
     {
-        match self.neighbor_state {
+        let egress_at = match self.neighbor_state {
             NeighborState::Active => socket_poll_at,
             NeighborState::Waiting { neighbor, .. } if has_neighbor(neighbor) => socket_poll_at,
             NeighborState::Waiting { silent_until, .. } if timestamp >= silent_until => {
@@ -70,6 +71,10 @@ impl Meta {
             NeighborState::Waiting { silent_until, .. } => PollAt::Time(silent_until),
             NeighborState::Backoff { retry_at } if timestamp >= retry_at => socket_poll_at,
             NeighborState::Backoff { retry_at } => PollAt::Time(retry_at),
+        };
+        match maintenance_at {
+            Some(at) => egress_at.min(PollAt::Time(at)),
+            None => egress_at,
         }
     }
 
