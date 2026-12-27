@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="The complete imager command reference: create Motor OS images and data filesystems, add files, change permissions, resize data partitions, and replace SSH and TLS credentials.">
+<meta name="description" content="The complete imager command reference: create Motor OS images and data filesystems, list and extract files, add files, change permissions, resize data partitions, and replace SSH and TLS credentials.">
 <meta name="theme-color" content="#0a0a0a">
 <title>Imager | Motor OS</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ffaf00'/%3E%3Cpath d='M7 25V7h4l5 9 5-9h4v18h-4V14.5l-5 8.5-5-8.5V25z' fill='%23121212'/%3E%3C/svg%3E">
@@ -399,8 +399,9 @@ a.card h3 { color: var(--accent); }
 <h1 id="imager-command-reference">Imager command reference</h1>
 
 <p class="lead"><code>imager</code> is the host tool in <code>src/imager</code> for creating Motor
-OS disk images and data filesystems, adding guest directories and files, changing guest permissions,
-resizing the data partition, and replacing SSH or TLS credentials. It operates on image files while the VM is stopped.</p>
+OS disk images and data filesystems, listing and extracting guest files, adding guest directories
+and files, changing guest permissions, resizing the data partition, and replacing SSH or TLS
+credentials. It operates on image files while the VM is stopped.</p>
 
 <p>This imager uses <code>motor-fs 0.2.0</code>. It creates and opens only Motor FS
 version 2. Version 1 disks fail validation, including during journal recovery.
@@ -413,6 +414,8 @@ imager &lt;REPO ROOT&gt; debug|release &lt;CONFIG YAML&gt; --raw-output &lt;FILE
 imager chmod &lt;MODE&gt; &lt;IMAGE&gt; &lt;GUEST PATH&gt;
 imager mkdir [--mode &lt;MODE&gt;] &lt;IMAGE&gt; &lt;GUEST PATH&gt;
 imager put [--mode &lt;MODE&gt;] &lt;IMAGE&gt; &lt;HOST FILE&gt; &lt;GUEST PATH&gt;
+imager ls -i &lt;IMAGE&gt; &lt;DIR&gt;
+imager get -i &lt;IMAGE&gt; &lt;FILE PATH ON IMG&gt; [&lt;FILE PATH ON HOST&gt;]
 imager mkfs --size &lt;SIZE&gt; [--mode &lt;MODE&gt;] &lt;OUTPUT IMAGE&gt;
 imager resize -i &lt;INPUT IMAGE&gt; -o &lt;OUTPUT IMAGE&gt; --size &lt;SIZE&gt;
 imager set [--ssh-user &lt;NAME&gt; | --ssh-new-user &lt;NAME&gt;] --ssh-password &lt;PASSWORD&gt; -i &lt;IMAGE&gt;
@@ -611,6 +614,29 @@ grants System execute and denies write to every role.</p>
 <p>Both commands accept the images <code>chmod</code> accepts, raw or qcow2, and update them as
 <code>set</code> does: they edit a raw copy next to the image and rename the result over the
 original. Raw copies stay sparse.</p>
+
+<h2 id="list-directories-and-extract-files">List directories and extract files</h2>
+
+<pre><code>imager ls -i image.qcow2 /user/cfg
+imager get -i image.qcow2 /system/logs/kernel.log
+imager get -i image.qcow2 /user/cfg/rush.toml ./rush.toml</code></pre>
+
+<p><code>ls</code> lists the entries of <code>DIR</code> on <code>IMAGE</code> in detailed format,
+matching <code>ls -l</code> on Motor OS: entry type (<code>d</code> or <code>-</code>),
+nine-character System/Interactive/None permission mode, right-aligned file size in bytes (blank for
+directories), and entry name, with directories first and each group sorted by name. Passing a file
+path without a trailing slash lists that single file.</p>
+
+<p><code>get</code> extracts <code>FILE PATH ON IMG</code> to <code>FILE PATH ON HOST</code>. When
+<code>FILE PATH ON HOST</code> is omitted, it writes the guest file's basename in the current
+working directory; when <code>FILE PATH ON HOST</code> names an existing directory, it writes the
+file inside that directory. An existing regular host file is replaced atomically only after the read
+succeeds; overwriting the input image itself is refused.</p>
+
+<p>Both commands are read-only and never modify <code>IMAGE</code>, including when replaying an
+unapplied journal or reading sealed entries. They accept raw and qcow2 images, either
+MBR-partitioned or bare filesystems made by <code>mkfs</code>. Qcow2 inputs use a private raw
+scratch file in the host temporary directory.</p>
 
 <h2 id="create-a-data-filesystem">Create a data filesystem</h2>
 

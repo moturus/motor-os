@@ -1,9 +1,9 @@
 # Imager command reference
 
 `imager` is the host tool in `src/imager` for creating Motor OS disk images and data
-filesystems, adding guest directories and files, changing guest permissions, resizing
-the data partition, and replacing SSH or TLS credentials. It operates on image files
-while the VM is stopped.
+filesystems, listing and extracting guest files, adding guest directories and files,
+changing guest permissions, resizing the data partition, and replacing SSH or TLS
+credentials. It operates on image files while the VM is stopped.
 
 This imager uses `motor-fs 0.2.0`. It creates and opens only Motor FS version 2.
 Version 1 disks fail validation, including during journal recovery. Rebuild
@@ -17,6 +17,8 @@ imager <REPO ROOT> debug|release <CONFIG YAML> --raw-output <FILENAME>
 imager chmod <MODE> <IMAGE> <GUEST PATH>
 imager mkdir [--mode <MODE>] <IMAGE> <GUEST PATH>
 imager put [--mode <MODE>] <IMAGE> <HOST FILE> <GUEST PATH>
+imager ls -i <IMAGE> <DIR>
+imager get -i <IMAGE> <FILE PATH ON IMG> [<FILE PATH ON HOST>]
 imager mkfs --size <SIZE> [--mode <MODE>] <OUTPUT IMAGE>
 imager resize -i <INPUT IMAGE> -o <OUTPUT IMAGE> --size <SIZE>
 imager set [--ssh-user <NAME> | --ssh-new-user <NAME>] --ssh-password <PASSWORD> -i <IMAGE>
@@ -213,6 +215,31 @@ grants System execute and denies write to every role.
 Both commands accept the images `chmod` accepts, raw or qcow2, and update them as
 `set` does: they edit a raw copy next to the image and rename the result over the
 original. Raw copies stay sparse.
+
+## List directories and extract files
+
+```sh
+imager ls -i image.qcow2 /user/cfg
+imager get -i image.qcow2 /system/logs/kernel.log
+imager get -i image.qcow2 /user/cfg/rush.toml ./rush.toml
+```
+
+`ls` lists the entries of `DIR` on `IMAGE` in detailed format, matching `ls -l` on
+Motor OS: entry type (`d` or `-`), nine-character System/Interactive/None permission
+mode, right-aligned file size in bytes (blank for directories), and entry name, with
+directories first and each group sorted by name. Passing a file path without a
+trailing slash lists that single file.
+
+`get` extracts `FILE PATH ON IMG` to `FILE PATH ON HOST`. When `FILE PATH ON HOST`
+is omitted, it writes the guest file's basename in the current working directory;
+when `FILE PATH ON HOST` names an existing directory, it writes the file inside that
+directory. An existing regular host file is replaced atomically only after the read
+succeeds; overwriting the input image itself is refused.
+
+Both commands are read-only and never modify `IMAGE`, including when replaying an
+unapplied journal or reading sealed entries. They accept raw and qcow2 images,
+either MBR-partitioned or bare filesystems made by `mkfs`. Qcow2 inputs use a
+private raw scratch file in the host temporary directory.
 
 ## Create a data filesystem
 

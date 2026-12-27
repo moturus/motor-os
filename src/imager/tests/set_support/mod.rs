@@ -260,11 +260,7 @@ impl Fixture {
     }
 
     pub fn run(&self, args: &[&str]) -> Output {
-        // Unit tests share this fixture, and never run the binary.
-        let Some(imager) = option_env!("CARGO_BIN_EXE_imager") else {
-            panic!("imager's unit tests have no binary to run");
-        };
-        Command::new(imager)
+        Command::new(env!("CARGO_BIN_EXE_imager"))
             .arg("set")
             .args(args)
             .arg("-i")

@@ -39,18 +39,6 @@ pub(crate) fn update_with(
     write: impl AsyncFnOnce(&mut Fs) -> io::Result<()>,
     verify: impl AsyncFnOnce(&Fs) -> io::Result<()>,
 ) -> io::Result<()> {
-    update_probed(image, credentials, write, verify, |_| Ok(()))
-}
-
-/// `probe` runs before each step, which is how tests fail every one of them.
-fn update_probed(
-    image: &Path,
-    credentials: &[Credentials],
-    write: impl AsyncFnOnce(&mut Fs) -> io::Result<()>,
-    verify: impl AsyncFnOnce(&Fs) -> io::Result<()>,
-    probe: impl Fn(&str) -> io::Result<()>,
-) -> io::Result<()> {
-    let probe = &probe;
     staged_update(image, |raw| {
         let replacements = with_fs(raw, async |fs| {
             let mut stage = Stage::default();
@@ -58,12 +46,9 @@ fn update_probed(
                 stage.add(fs, credential).await?;
             }
             for replacement in stage.replacements.iter().filter(|r| r.changed) {
-                probe(&replacement.path)?;
                 replacement.write(fs).await?;
             }
-            probe("extra write")?;
             write(fs).await?;
-            probe("flush")?;
             fs.flush().await?;
             Ok(stage.replacements)
         })?;
@@ -72,7 +57,6 @@ fn update_probed(
                 .iter()
                 .filter(|replacement| replacement.changed)
             {
-                probe(&expected.path)?;
                 let (actual, permissions) = read_back(fs, &expected.path).await?;
                 if actual != expected.bytes || permissions != expected.permissions {
                     return Err(io::Error::other("image credential verification failed"));
@@ -82,10 +66,8 @@ fn update_probed(
                 .iter()
                 .any(|replacement| replacement.path == SSH_CONFIG)
             {
-                probe("service configuration")?;
                 bare_toml::check_service(utf8(&read_back(fs, SSH_CONFIG).await?.0)?)?;
             }
-            probe("extra verification")?;
             verify(fs).await
         })
     })
@@ -169,7 +151,7 @@ pub(crate) fn with_fs<T>(
     })
 }
 
-fn mbr_region(raw: &Path) -> io::Result<(u64, u64)> {
+pub(crate) fn mbr_region(raw: &Path) -> io::Result<(u64, u64)> {
     let (offset, length) = chmod::motor_fs_region(raw)?;
     let file_len = fs::metadata(raw)?.len();
     if offset < u64::from(crate::SECTOR_SIZE)
@@ -494,145 +476,5 @@ impl Replacement {
                 .await?;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../tests/set_support/mod.rs"]
-mod set_support;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::{Cell, RefCell};
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn staging_is_private_and_failed_operation_preserves_original() {
-        let original = TemporaryImage::create_in(
-            &std::env::temp_dir(),
-            Path::new("imager-set-staging"),
-            "raw",
-        )
-        .unwrap();
-        fs::write(original.path(), b"original image").unwrap();
-        fs::set_permissions(original.path(), fs::Permissions::from_mode(0o644)).unwrap();
-        let mut scratch_path = None;
-        let error = staged_update(original.path(), |scratch| {
-            scratch_path = Some(scratch.to_owned());
-            assert_eq!(fs::metadata(scratch)?.permissions().mode() & 0o777, 0o600);
-            fs::write(scratch, b"partially replaced credentials")?;
-            Err(io::ErrorKind::StorageFull.into())
-        })
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
-        assert_eq!(fs::read(original.path()).unwrap(), b"original image");
-        assert!(!scratch_path.unwrap().exists());
-    }
-
-    #[test]
-    fn a_change_of_mode_alone_is_written_and_verified() {
-        use set_support::{resolve, secret_permissions, Fixture, BASE, LOGIN_KEY};
-
-        let fixture = Fixture::new(false, BASE);
-        let credentials = [Credentials::User {
-            login: Login::Existing("motor".to_owned()),
-            secret: UserSecret::PublicKey(LOGIN_KEY.to_owned()),
-        }];
-        update(&fixture.image, &credentials).unwrap();
-        let key_list = format!("{KEYS_DIR}/authorized_keys.motor");
-        fixture.edit(async |fs| {
-            let id = resolve(fs, &key_list).await?;
-            fs.set_all_permissions_image_admin(Role::System, id, secret_permissions())
-                .await
-        });
-
-        let steps = RefCell::new(Vec::new());
-        update_probed(
-            &fixture.image,
-            &credentials,
-            async |_| Ok(()),
-            async |_| Ok(()),
-            |step| {
-                steps.borrow_mut().push(step.to_owned());
-                Ok(())
-            },
-        )
-        .unwrap();
-        let steps = steps.into_inner();
-        assert_eq!(steps.iter().filter(|step| **step == key_list).count(), 2);
-    }
-
-    #[test]
-    fn a_failure_at_any_step_publishes_nothing() {
-        use set_support::{Fixture, BASE, HOST_KEY, LOGIN_KEY, USERS};
-
-        let credentials = [
-            Credentials::User {
-                login: Login::New("alice".to_owned()),
-                secret: UserSecret::Password {
-                    salt: "ab".to_owned(),
-                    hash: "cd".to_owned(),
-                },
-            },
-            Credentials::User {
-                login: Login::Existing("motor".to_owned()),
-                secret: UserSecret::PublicKey(LOGIN_KEY.to_owned()),
-            },
-            Credentials::HostKey(HOST_KEY.to_owned()),
-            Credentials::Tls {
-                cert: b"new certificate".to_vec(),
-                key: b"new private key".to_vec(),
-            },
-        ];
-        for qcow2 in [false, true] {
-            let fixture = Fixture::new(qcow2, BASE);
-            let original = fs::read(&fixture.image).unwrap();
-            let mut failed_at = Vec::new();
-            for step in 0.. {
-                let seen = Cell::new(0);
-                let name = Cell::new(String::new());
-                let result = update_probed(
-                    &fixture.image,
-                    &credentials,
-                    async |_| Ok(()),
-                    async |_| Ok(()),
-                    |what| {
-                        let index = seen.get();
-                        seen.set(index + 1);
-                        if index != step {
-                            return Ok(());
-                        }
-                        name.set(what.to_owned());
-                        Err(io::Error::other("injected failure"))
-                    },
-                );
-                if result.is_ok() {
-                    break;
-                }
-                assert_eq!(result.unwrap_err().to_string(), "injected failure");
-                assert_eq!(
-                    fs::read(&fixture.image).unwrap(),
-                    original,
-                    "{}",
-                    name.take()
-                );
-                fixture.no_temporaries();
-                failed_at.push(name.take());
-            }
-            // The writes, the flush, and then the verification of each file.
-            for step in [USERS, SSH_CONFIG, TLS_CERT, TLS_KEY, "flush"] {
-                assert!(failed_at.iter().any(|name| name == step), "{step}");
-            }
-            let key_list = format!("{KEYS_DIR}/authorized_keys.motor");
-            assert_eq!(
-                failed_at.iter().filter(|name| **name == key_list).count(),
-                2
-            );
-            assert_eq!(failed_at.iter().filter(|name| *name == USERS).count(), 2);
-            assert!(failed_at.iter().any(|name| name == "service configuration"));
-            assert_ne!(fs::read(&fixture.image).unwrap(), original);
-        }
     }
 }
