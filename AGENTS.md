@@ -63,6 +63,14 @@ General guidelines:
   fails, stop and discuss.
 * Explicit user instructions may override anything stated above.
 
+## Markdown rules (documentation)
+
+  - **Tables:** Keep table columns vertically aligned across every row (matching `+` and `|` column                                                        
+  positions), whether using ASCII grid tables inside ```` ```text ```` fenced blocks or GFM pipe                                                         
+  tables.                                                                                                                                                
+  - **Line width and naming:** Wrap Markdown lines at ≤ 100 columns. Always write **"Motor OS"**                                                           
+  (never bare "Motor"). Keep documentation concise and omit easily derived boilerplate. 
+
 Patch quality & design bar:
 
 * One logical issue per patch. If a plan or review item bundles several distinct bugs,
