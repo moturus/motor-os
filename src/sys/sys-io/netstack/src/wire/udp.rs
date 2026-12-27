@@ -131,12 +131,17 @@ impl<T: AsRef<[u8]>> Packet<T> {
             return true;
         }
 
-        // From the RFC:
-        // > An all zero transmitted checksum value means that the transmitter
-        // > generated no checksum (for debugging or for higher level protocols
-        // > that don't care).
         if self.checksum() == 0 {
-            return true;
+            return match (src_addr, dst_addr) {
+                // RFC 768: an all-zero checksum on IPv4 means no checksum was generated.
+                #[cfg(feature = "proto-ipv4")]
+                (&IpAddress::Ipv4(_), &IpAddress::Ipv4(_)) => true,
+                // RFC 8200 § 8.1: IPv6 receivers must discard UDP packets with a zero checksum.
+                #[cfg(feature = "proto-ipv6")]
+                (&IpAddress::Ipv6(_), &IpAddress::Ipv6(_)) => false,
+                #[allow(unreachable_patterns)]
+                _ => unreachable!(),
+            };
         }
 
         let data = self.buffer.as_ref();
@@ -246,14 +251,9 @@ impl Repr {
         if packet.dst_port() == 0 {
             return Err(Error);
         }
-        // Valid checksum is expected...
+        // Valid checksum is expected.
         if checksum_caps.udp.rx() && !packet.verify_checksum(src_addr, dst_addr) {
-            match (src_addr, dst_addr) {
-                // ... except on UDP-over-IPv4, where it can be omitted.
-                #[cfg(feature = "proto-ipv4")]
-                (&IpAddress::Ipv4(_), &IpAddress::Ipv4(_)) if packet.checksum() == 0 => (),
-                _ => return Err(Error),
-            }
+            return Err(Error);
         }
 
         Ok(Repr {

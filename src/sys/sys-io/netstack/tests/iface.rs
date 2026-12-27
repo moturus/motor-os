@@ -1059,6 +1059,63 @@ fn l4_csum_vouched_udp_and_local_demux_and_egress_rotation() {
     assert_eq!(ports, vec![5000, 5001, 5000, 5001]);
 }
 
+#[cfg(all(feature = "medium-ip", feature = "proto-ipv6", feature = "socket-udp"))]
+#[test]
+fn udp_ipv6_zero_checksum_rejected_unless_vouched() {
+    use moto_netstack::socket::udp;
+
+    let local = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let peer = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(local.into(), 64)],
+        secs(0),
+        |_| {},
+    );
+    let mut sockets = SocketSet::new();
+    let h = sockets.add(
+        1,
+        udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 128]),
+            udp::PacketBuffer::new(vec![], vec![]),
+        ),
+    );
+    sockets.udp_bind(h, 5000).unwrap();
+    // Drain any initial control traffic (e.g. MLD reports under default features).
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    dev.drain_tx();
+
+    // RFC 8200 § 8.1: zero UDP checksum over IPv6 is dropped and counted as csum failure.
+    let mut pkt = build_udp_ip(peer.into(), local.into(), 4000, 5000, b"v6zero");
+    pkt[46] = 0;
+    pkt[47] = 0;
+    dev.push_rx(pkt.clone());
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert!(sockets.get_mut::<udp::Socket>(h).recv().is_err());
+    assert_eq!(iface.take_rx_csum_failed(), 1);
+    assert!(dev.drain_tx().is_empty());
+
+    // Zero checksum on an unbound IPv6 port is also silently dropped (no ICMPv6 Port Unreachable).
+    let mut unbound = build_udp_ip(peer.into(), local.into(), 4000, 5999, b"drop");
+    unbound[46] = 0;
+    unbound[47] = 0;
+    dev.push_rx(unbound);
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert_eq!(iface.take_rx_csum_failed(), 1);
+    assert!(dev.drain_tx().is_empty());
+
+    // When the device vouches for the L4 checksum, the datagram is accepted.
+    dev.push_rx_meta(pkt, PacketMeta::default().with_l4_csum_vouched(true));
+    iface.poll(secs(2), &mut dev, &mut sockets);
+    assert_eq!(
+        sockets.get_mut::<udp::Socket>(h).recv().unwrap().0,
+        b"v6zero"
+    );
+    assert_eq!(iface.take_rx_csum_failed(), 0);
+}
+
 #[cfg(all(feature = "medium-ethernet", feature = "socket-dhcpv4"))]
 #[test]
 fn dhcpv4_discover_lease_renew_rebind_nak_and_expiry() {

@@ -409,15 +409,9 @@ fn udp_ipv4_and_ipv6_roundtrip_and_checksum_rules() {
         let mut zero_csum = buf.clone();
         zero_csum[6] = 0;
         zero_csum[7] = 0;
-        assert!(
-            UdpRepr::parse(
-                &UdpPacket::new_checked(&zero_csum).unwrap(),
-                &src,
-                &dst,
-                &ChecksumCapabilities::default()
-            )
-            .is_ok()
-        );
+        let zero_pkt = UdpPacket::new_checked(&zero_csum).unwrap();
+        assert!(zero_pkt.verify_checksum(&src, &dst));
+        assert!(UdpRepr::parse(&zero_pkt, &src, &dst, &ChecksumCapabilities::default()).is_ok());
 
         // Non-zero corrupt checksum is rejected.
         let mut bad = buf.clone();
@@ -425,15 +419,9 @@ fn udp_ipv4_and_ipv6_roundtrip_and_checksum_rules() {
         if bad[6] == 0 && bad[7] == 0 {
             bad[7] = 1;
         }
-        assert!(
-            UdpRepr::parse(
-                &UdpPacket::new_checked(&bad).unwrap(),
-                &src,
-                &dst,
-                &ChecksumCapabilities::default()
-            )
-            .is_err()
-        );
+        let bad_pkt = UdpPacket::new_checked(&bad).unwrap();
+        assert!(!bad_pkt.verify_checksum(&src, &dst));
+        assert!(UdpRepr::parse(&bad_pkt, &src, &dst, &ChecksumCapabilities::default()).is_err());
     }
 
     #[cfg(feature = "proto-ipv6")]
@@ -450,26 +438,65 @@ fn udp_ipv4_and_ipv6_roundtrip_and_checksum_rules() {
             &ChecksumCapabilities::default(),
         );
         let pkt = UdpPacket::new_checked(&buf).unwrap();
+        assert!(pkt.verify_checksum(&src, &dst));
         assert_eq!(
             UdpRepr::parse(&pkt, &src, &dst, &ChecksumCapabilities::default()).unwrap(),
             repr
         );
 
-        // Corrupt IPv6 UDP checksum must be rejected.
+        // RFC 8200 § 8.1: zero UDP checksum over IPv6 must be rejected unless rx checks are ignored.
+        let mut zero_csum = buf.clone();
+        zero_csum[6] = 0;
+        zero_csum[7] = 0;
+        let zero_pkt = UdpPacket::new_checked(&zero_csum).unwrap();
+        assert!(!zero_pkt.verify_checksum(&src, &dst));
+        assert!(UdpRepr::parse(&zero_pkt, &src, &dst, &ChecksumCapabilities::default()).is_err());
+        assert_eq!(
+            UdpRepr::parse(&zero_pkt, &src, &dst, &ChecksumCapabilities::ignored()).unwrap(),
+            repr
+        );
+
+        // Even when the 1's-complement sum without the checksum field is 0xffff
+        // (valid wire checksum 0xffff), an all-zero checksum on IPv6 must be rejected.
+        let mut ffff_buf = vec![0u8; repr.header_len() + 2];
+        repr.emit(
+            &mut UdpPacket::new_unchecked(&mut ffff_buf),
+            &src,
+            &dst,
+            2,
+            |b| b.copy_from_slice(&[0, 0]),
+            &ChecksumCapabilities::default(),
+        );
+        let compensate = UdpPacket::new_checked(&ffff_buf)
+            .unwrap()
+            .checksum()
+            .to_be_bytes();
+        repr.emit(
+            &mut UdpPacket::new_unchecked(&mut ffff_buf),
+            &src,
+            &dst,
+            2,
+            |b| b.copy_from_slice(&compensate),
+            &ChecksumCapabilities::default(),
+        );
+        let ffff_pkt = UdpPacket::new_checked(&ffff_buf).unwrap();
+        assert_eq!(ffff_pkt.checksum(), 0xffff);
+        assert!(ffff_pkt.verify_checksum(&src, &dst));
+        ffff_buf[6] = 0;
+        ffff_buf[7] = 0;
+        let ffff_zero = UdpPacket::new_checked(&ffff_buf).unwrap();
+        assert!(!ffff_zero.verify_checksum(&src, &dst));
+        assert!(UdpRepr::parse(&ffff_zero, &src, &dst, &ChecksumCapabilities::default()).is_err());
+
+        // Non-zero corrupt IPv6 UDP checksum must also be rejected.
         let mut bad = buf.clone();
         bad[6] ^= 0xff;
         if bad[6] == 0 && bad[7] == 0 {
             bad[7] = 1;
         }
-        assert!(
-            UdpRepr::parse(
-                &UdpPacket::new_checked(&bad).unwrap(),
-                &src,
-                &dst,
-                &ChecksumCapabilities::default()
-            )
-            .is_err()
-        );
+        let bad_pkt = UdpPacket::new_checked(&bad).unwrap();
+        assert!(!bad_pkt.verify_checksum(&src, &dst));
+        assert!(UdpRepr::parse(&bad_pkt, &src, &dst, &ChecksumCapabilities::default()).is_err());
     }
 }
 
