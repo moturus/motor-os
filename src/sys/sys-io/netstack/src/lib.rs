@@ -117,10 +117,7 @@ mod rand;
 #[cfg(any(feature = "socket-tcp", feature = "proto-ipv4-fragmentation"))]
 mod siphash;
 
-pub mod config {
-    #![allow(unused)]
-    include!(concat!(env!("OUT_DIR"), "/config.rs"));
-}
+pub mod config;
 
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ip"))]
 pub mod iface;

@@ -1,0 +1,22 @@
+//! Fixed runtime capacity bounds for `moto-netstack`.
+
+/// Floor on out-of-order TCP receive holes per socket.
+pub const ASSEMBLER_MAX_SEGMENT_COUNT: usize = 32;
+
+/// Per-interface IP fragmentation staging buffer size, in bytes.
+pub const FRAGMENTATION_BUFFER_SIZE: usize = 65_536;
+
+/// Maximum number of active SLAAC prefixes tracked per interface.
+pub const IFACE_MAX_PREFIX_COUNT: usize = 4;
+
+/// Maximum number of entries in the per-interface neighbor cache.
+pub const IFACE_NEIGHBOR_CACHE_COUNT: usize = 64;
+
+/// Maximum number of IPv6 Hop-by-Hop options parsed from a single header.
+pub const IPV6_HBH_MAX_OPTIONS: usize = 4;
+
+/// Maximum number of concurrent fragmented IP packets reassembled per interface.
+pub const REASSEMBLY_BUFFER_COUNT: usize = 4;
+
+/// Maximum reassembled IP datagram payload size, in bytes.
+pub const REASSEMBLY_BUFFER_SIZE: usize = 65_536;

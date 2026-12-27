@@ -532,24 +532,6 @@ impl MotoSocket {
         if runtime.inner.borrow().devices.get(device_idx).is_none() {
             return Err(ErrorKind::NotConnected.into());
         }
-        // The out-of-order capacity this socket is built with, asserted here
-        // because the netstack's own tests cannot see it: `lib.rs` compiles
-        // `cfg(test)` against a hardcoded config, so the feature in Cargo.toml
-        // reaches the deployed build and the test suite reaches a constant that
-        // has to be edited to match. This is the half that fails loudly.
-        const _: () = assert!(
-            moto_netstack::config::ASSEMBLER_MAX_SEGMENT_COUNT == 32,
-            "sys-io deploys assembler-max-segment-count-32; if that Cargo \
-             feature changes, change the cfg(test) config in the netstack's \
-             lib.rs to match, or its tests will cover a capacity nothing runs"
-        );
-        const _: () = assert!(
-            moto_netstack::config::IFACE_NEIGHBOR_CACHE_COUNT == 64,
-            "sys-io deploys iface-neighbor-cache-count-64. Unlike the two above, \
-             the netstack's cfg(test) value is deliberately far smaller: its \
-             eviction tests have to be able to fill the cache, so they cover the \
-             policy and this assertion is the only check on the number"
-        );
         let buffer = |bytes: usize| -> std::io::Result<_> {
             let mut storage = Vec::new();
             if storage.try_reserve_exact(bytes).is_err() {

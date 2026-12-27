@@ -199,12 +199,11 @@ native_crates() {
     test_crate src/sys/tests/javy-smoke --test installed
     test_crate src/sys/tests/wasmtime-smoke --test installed
   fi
-  net_features=async,assembler-max-segment-count-32,fragmentation-buffer-size-65536,iface-neighbor-cache-count-64,medium-ethernet,medium-ip,proto-ipv4,proto-ipv4-fragmentation,proto-ipv6,proto-ipv6-fragmentation,reassembly-buffer-count-4,reassembly-buffer-size-65536,socket-dhcpv4,socket-icmp,socket-tcp,socket-udp
+  net_features=async,medium-ethernet,medium-ip,proto-ipv4,proto-ipv4-fragmentation,proto-ipv6,proto-ipv6-fragmentation,proto-ipv6-slaac,socket-dhcpv4,socket-icmp,socket-tcp,socket-udp
   # On Motor these run in debug only: Lorry needs 3.5 minutes there to build
   # them in release, and Linux runs them in both profiles.
   if [ "$OS" = linux ] || [ "$BUILD" = debug ]; then
     core_crate src/sys/sys-io/netstack --no-default-features --features "$net_features"
-    core_crate src/sys/sys-io/netstack --no-default-features --features "$net_features,proto-ipv6-slaac" --test slaac
   elif [ "$LIST" != 1 ]; then
     echo 'SKIP Motor netstack unit tests in release: they run in debug; see docs/plans/future-work.md'
   fi

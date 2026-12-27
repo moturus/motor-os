@@ -773,10 +773,6 @@ pub struct Socket<'a> {
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
     tx_waker: WakerRegistration,
-
-    /// If this is set, we will not send a SYN|ACK until this is unset.
-    #[cfg(feature = "socket-tcp-pause-synack")]
-    synack_paused: bool,
 }
 
 const DEFAULT_MSS: usize = 536;
@@ -889,9 +885,6 @@ impl<'a> Socket<'a> {
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
             tx_waker: WakerRegistration::new(),
-
-            #[cfg(feature = "socket-tcp-pause-synack")]
-            synack_paused: false,
         }
     }
 
@@ -1004,16 +997,6 @@ impl<'a> Socket<'a> {
     /// See also the [set_nagle_enabled](#method.set_nagle_enabled) method.
     pub fn nagle_enabled(&self) -> bool {
         self.nagle
-    }
-
-    /// Pause sending of SYN|ACK packets.
-    ///
-    /// When this flag is set, the socket will get stuck in `SynReceived` state without sending
-    /// any SYN|ACK packets back, until this flag is unset. This is useful for certain niche TCP
-    /// proxy usecases.
-    #[cfg(feature = "socket-tcp-pause-synack")]
-    pub fn pause_synack(&mut self, pause: bool) {
-        self.synack_paused = pause;
     }
 
     /// Return the current window field value, including scaling according to RFC 1323.
@@ -1251,8 +1234,6 @@ impl<'a> Socket<'a> {
                 rx_waker: _,
             #[cfg(feature = "async")]
                 tx_waker: _,
-            #[cfg(feature = "socket-tcp-pause-synack")]
-                synack_paused: _,
             timer,
             rtte,
             assembler,
@@ -4029,11 +4010,6 @@ impl<'a> Socket<'a> {
         let Some(tuple) = self.prepare_transmit(cx) else {
             return Ok(());
         };
-
-        #[cfg(feature = "socket-tcp-pause-synack")]
-        if matches!(self.state, State::SynReceived) && self.synack_paused {
-            return Ok(());
-        }
 
         let can_standalone_ack = !matches!(
             self.state,

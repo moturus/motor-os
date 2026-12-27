@@ -309,10 +309,29 @@ fn same_batch_packet_and_poll_ingress_single_replacement() {
         "expected reply or NS sourced from {LOCAL_A}"
     );
 
-    // At t=11s PREFIX_A is expired; poll_ingress_single reaps it before inserting PREFIX_B.
+    // Fill all remaining prefix slots (expiring at t=11s) and verify surplus is ignored.
+    let cap = moto_netstack::config::IFACE_MAX_PREFIX_COUNT;
+    let extra_prefix = |i: u16| Ipv6Address::new(0x2001, 0xdb8, 0x10 + i, 0, 0, 0, 0, 0);
+    let extra_local =
+        |i: u16| Ipv6Address::new(0x2001, 0xdb8, 0x10 + i, 0, 0x0002, 0x02ff, 0xfe02, 0x0202);
+    for i in 0..(cap - 1) {
+        dev.push_rx(ra(600, Some(pio(extra_prefix(i as u16), 64, 10))));
+    }
+    dev.push_rx(ra(600, Some(pio(extra_prefix(cap as u16), 64, 10))));
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    dev.drain_tx();
+    for i in 0..(cap - 1) {
+        assert!(iface.has_ip_addr(extra_local(i as u16)));
+    }
+    assert!(!iface.has_ip_addr(extra_local(cap as u16)));
+
+    // At t=11s all `cap` prefixes are expired; poll_ingress_single reaps them before inserting PREFIX_B.
     dev.push_rx(ra(600, Some(pio(PREFIX_B, 64, 500))));
     iface.poll_ingress_single(secs(11), &mut dev, &mut sockets);
     assert!(!iface.has_ip_addr(LOCAL_A));
+    for i in 0..(cap - 1) {
+        assert!(!iface.has_ip_addr(extra_local(i as u16)));
+    }
     assert!(iface.has_ip_addr(LOCAL_B));
     assert_eq!(iface.poll_at(secs(11), &sockets), Some(secs(511)));
 

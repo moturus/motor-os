@@ -681,17 +681,14 @@ fn ipv6_fragmentation_and_out_of_order_reassembly() {
     );
     ssockets.udp_bind(sh, 5000).unwrap();
 
-    let max_buf = moto_netstack::config::FRAGMENTATION_BUFFER_SIZE
-        .min(moto_netstack::config::REASSEMBLY_BUFFER_SIZE);
-    let payload_len = if max_buf >= 3000 { 2600 } else { 1400 };
-    let payload = vec![0xcd; payload_len];
+    let payload = vec![0xcd; 2600];
     ssockets
         .get_mut::<udp::Socket>(sh)
         .send_slice(&payload, (peer, 6000))
         .unwrap();
     siface.poll(secs(0), &mut sdev, &mut ssockets);
     let mut frags = sdev.drain_tx();
-    assert!(frags.len() >= if payload_len >= 2500 { 3 } else { 2 });
+    assert!(frags.len() >= 3);
     assert_eq!(
         siface.take_ip_packet_stats().ipv6_fragments_tx as usize,
         frags.len()
