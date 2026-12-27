@@ -983,7 +983,6 @@ pub(crate) struct NetDev {
 
     // This is the notify that drives the netstack device runtime in net.rs.
     pub(crate) device_runtime_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
-    poll_waiters: Vec<moto_sdk::async_runtime::oneshot::Sender<()>>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -1196,7 +1195,6 @@ impl NetDev {
             tcp_ports_in_use: std::collections::HashSet::new(),
             icmp_identifiers_in_use: std::collections::HashMap::new(),
             device_runtime_notify: notify,
-            poll_waiters: Vec::new(),
             pending_tasks: 0,
         })
     }
@@ -1213,23 +1211,21 @@ impl NetDev {
         &self.config
     }
 
-    /// Complete after one interface poll has attempted all currently ready
-    /// egress. This deliberately says nothing about device completion.
-    pub(super) fn poll_completion(&mut self) -> moto_sdk::async_runtime::oneshot::Receiver<()> {
-        let (waiter, completion) = moto_sdk::async_runtime::oneshot();
-        self.poll_waiters.push(waiter);
-        self.device_runtime_notify.notify_one();
-        completion
-    }
-
     pub(crate) fn stop_polling(&mut self) {
-        self.poll_waiters.clear();
         // Keep identifiers reserved until their socket guards detach, but
         // cancel the probes now, including ones waiting for their timeout.
         for cancel in self.icmp_identifiers_in_use.values_mut() {
             cancel.take();
         }
         self.device_runtime_notify.notify_one();
+    }
+
+    /// Synchronously abort and remove `handle`, queuing any owed RST into the
+    /// interface's outbox and waking the device poll loop when one is queued.
+    pub(super) fn tcp_abort_and_remove(&mut self, handle: moto_netstack::iface::SocketHandle) {
+        if self.iface.tcp_abort_and_remove(&mut self.sockets, handle) {
+            self.device_runtime_notify.notify_one();
+        }
     }
 
     // Have to have this as a method here because it borrows self twice: for the socket and for the iface.
@@ -1330,7 +1326,6 @@ impl NetDev {
             tcp_ports_in_use,
             icmp_identifiers_in_use,
             device_runtime_notify: notify,
-            poll_waiters,
             pending_tasks: _,
             external: _,
             provider_pid: _,
@@ -1339,7 +1334,6 @@ impl NetDev {
         // advanced once here rather than per segment.
         tsval::tick();
 
-        let waiters = std::mem::take(poll_waiters);
         let packet_device = matches!(device, NetstackDevice::Packet(_));
         let (result, tx_exhausted) = match device {
             NetstackDevice::Loopback(loopback) => (
@@ -1393,9 +1387,6 @@ impl NetDev {
         let dhcp_changed = dhcp_update.is_some();
         let addresses_changed = dhcp_update
             .is_some_and(|update| apply_dhcp_update(name, config, iface, dhcp_lease, update));
-        for waiter in waiters {
-            let _ = waiter.send(());
-        }
 
         // One poll drains the whole receive queue, so a batch of dropped
         // frames costs one counter update here rather than one per frame.
@@ -1523,6 +1514,12 @@ impl NetDev {
                 .tcp_cookie_restores_dropped
                 .set(stats.tcp_cookie_restores_dropped.get() + restores_dropped);
         }
+        let abort_failed = iface.take_tcp_abort_failed();
+        if abort_failed != 0 {
+            stats
+                .tcp_abort_failed
+                .set(stats.tcp_abort_failed.get() + abort_failed);
+        }
 
         PollResult {
             activity: result,
@@ -1544,7 +1541,6 @@ impl NetDev {
             tcp_ports_in_use,
             icmp_identifiers_in_use,
             device_runtime_notify: notify,
-            poll_waiters: _,
             external: _,
             ..
         } = self;

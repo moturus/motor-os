@@ -105,6 +105,21 @@ impl Socket {
             _ => None,
         }
     }
+
+    /// Wake every async waker registered on this socket.
+    #[cfg(feature = "async")]
+    pub(crate) fn wake(&mut self) {
+        match self {
+            #[cfg(feature = "socket-icmp")]
+            Socket::Icmp(s) => s.wake(),
+            #[cfg(feature = "socket-udp")]
+            Socket::Udp(s) => s.wake(),
+            #[cfg(feature = "socket-tcp")]
+            Socket::Tcp(s) => s.wake(),
+            #[cfg(feature = "socket-dhcpv4")]
+            Socket::Dhcpv4(s) => s.wake(),
+        }
+    }
 }
 
 /// A conversion trait for network sockets.

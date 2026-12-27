@@ -2,6 +2,65 @@ use super::*;
 
 use crate::socket::tcp::{Socket, State};
 
+/// Best-effort outgoing TCP reset queued by [`Interface::tcp_abort_and_remove`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RstEntry {
+    pub(crate) local: IpEndpoint,
+    pub(crate) remote: IpEndpoint,
+    pub(crate) seq_number: TcpSeqNumber,
+    pub(crate) ack_number: TcpSeqNumber,
+    pub(crate) hop_limit: u8,
+}
+
+/// Fixed-capacity FIFO ring of pending TCP resets (zero dynamic growth).
+pub(crate) struct RstOutbox {
+    entries: [Option<RstEntry>; crate::config::TCP_RST_OUTBOX_CAPACITY],
+    head: usize,
+    len: usize,
+}
+
+impl RstOutbox {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: [None; crate::config::TCP_RST_OUTBOX_CAPACITY],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn push(&mut self, entry: RstEntry) -> bool {
+        if self.len == self.entries.len() {
+            return false;
+        }
+        let idx = (self.head + self.len) % self.entries.len();
+        self.entries[idx] = Some(entry);
+        self.len += 1;
+        true
+    }
+
+    pub(crate) fn peek(&self) -> Option<RstEntry> {
+        if self.len == 0 {
+            None
+        } else {
+            self.entries[self.head]
+        }
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<RstEntry> {
+        if self.len == 0 {
+            return None;
+        }
+        let entry = self.entries[self.head].take();
+        self.head = (self.head + 1) % self.entries.len();
+        self.len -= 1;
+        entry
+    }
+}
+
 impl InterfaceInner {
     /// The initial sequence number a connection between these two endpoints
     /// starts from. See [`tcp_isn`].

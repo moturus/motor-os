@@ -174,6 +174,12 @@ impl Socket {
         self.tx_waker.register(waker)
     }
 
+    #[cfg(feature = "async")]
+    pub(crate) fn wake(&mut self) {
+        self.rx_waker.wake();
+        self.tx_waker.wake();
+    }
+
     /// Return the time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     ///
     /// See also the [set_hop_limit](#method.set_hop_limit) method

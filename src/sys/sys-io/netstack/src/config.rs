@@ -20,3 +20,6 @@ pub const REASSEMBLY_BUFFER_COUNT: usize = 4;
 
 /// Maximum reassembled IP datagram payload size, in bytes.
 pub const REASSEMBLY_BUFFER_SIZE: usize = 65_536;
+
+/// Capacity of the per-interface TCP RST outbox for synchronous aborts.
+pub const TCP_RST_OUTBOX_CAPACITY: usize = 64;

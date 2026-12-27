@@ -719,4 +719,9 @@ impl Socket {
     pub fn register_waker(&mut self, waker: &Waker) {
         self.waker.register(waker)
     }
+
+    #[cfg(feature = "async")]
+    pub(crate) fn wake(&mut self) {
+        self.waker.wake();
+    }
 }

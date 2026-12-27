@@ -1025,7 +1025,7 @@ impl NetRuntime {
         for socket in sockets {
             // A retired device cannot transmit a reset, so socket teardown
             // completes without waiting for either the device or the client.
-            if let Some(notice) = MotoSocket::invalidate_ip_socket(socket).await {
+            if let Some(notice) = MotoSocket::invalidate_ip_socket(socket) {
                 notices.push(notice);
             }
         }

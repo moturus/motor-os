@@ -7,6 +7,7 @@ use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use common::{TestDevice, build_tcp_ip, make_iface, millis, parse_tcp_ip, secs};
+use moto_netstack::config::TCP_RST_OUTBOX_CAPACITY;
 use moto_netstack::iface::{Interface, PollResult, SocketHandle, SocketSet, TcpSynCookieConfig};
 use moto_netstack::phy::{Medium, PacketMeta};
 use moto_netstack::socket::tcp;
@@ -1231,4 +1232,357 @@ fn syn_sent_timeout_close_and_abort_do_not_emit_rst() {
     assert!(da.drain_tx().is_empty());
     assert_eq!(sa.get::<tcp::Socket>(c).state(), tcp::State::Closed);
     assert_eq!(ia.poll_at(millis(20), &sa), None);
+}
+
+#[test]
+fn rst_outbox_sync_abort_tuple_reuse_states_and_dispatch_failures() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    let c = sa.add(1, tcp_sock(1024, 1024));
+    let s = sb.add(1, tcp_sock(1024, 1024));
+    sa.get_mut::<tcp::Socket>(c).set_hop_limit(Some(42));
+    sb.tcp_listen(s, 8080).unwrap();
+    sa.tcp_connect(c, ia.context(), (PEER_V4, 8080), 40000)
+        .unwrap();
+    settle(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    // Synchronous abort queues the RST and removes the socket before poll(),
+    // freeing the 4-tuple for immediate reuse.
+    assert!(ia.tcp_abort_and_remove(&mut sa, c));
+    assert_eq!(sa.iter().count(), 0);
+    assert_eq!(ia.poll_at(secs(1), &sa), Some(Instant::from_millis(0)));
+
+    let c_reuse = sa.add(2, tcp_sock(1024, 1024));
+    sa.tcp_connect(c_reuse, ia.context(), (PEER_V4, 8080), 40000)
+        .unwrap();
+
+    // RstOutbox drains first (ahead of c_reuse's SYN), with tcp_reset meta,
+    // zero window, no timestamp, and preserved hop limit.
+    assert_eq!(
+        ia.poll(secs(1), &mut da, &mut sa),
+        PollResult::SocketStateChanged
+    );
+    let tx = da.drain_tx_captured();
+    assert_eq!(tx.len(), 2);
+    assert!(tx[0].meta.tcp_reset);
+    let (ip0, rst) = parse_tcp_ip(&tx[0].bytes);
+    assert_eq!(rst.control, TcpControl::Rst);
+    assert_eq!(rst.window_len, 0);
+    assert_eq!(rst.timestamp, None);
+    assert_eq!(ip0.hop_limit(), 42);
+    let (_, syn) = parse_tcp_ip(&tx[1].bytes);
+    assert_eq!(syn.control, TcpControl::Syn);
+    assert_eq!(ia.take_tcp_abort_failed(), 0);
+
+    // Delivering the RST tears down the peer cleanly.
+    db.push_rx(tx[0].bytes.clone());
+    ib.poll(secs(1), &mut db, &mut sb);
+    assert_eq!(sb.get::<tcp::Socket>(s).state(), tcp::State::Closed);
+    assert!(sb.get::<tcp::Socket>(s).reset_received());
+
+    // Unsynchronized & TIME-WAIT states emit no RST and remove synchronously.
+    assert!(!ia.tcp_abort_and_remove(&mut sa, c_reuse)); // SynSent
+    let listen = sa.add(3, tcp_sock(1024, 1024));
+    sa.tcp_listen(listen, 9000).unwrap();
+    assert!(!ia.tcp_abort_and_remove(&mut sa, listen)); // Listen
+    assert!(!ib.tcp_abort_and_remove(&mut sb, s)); // Closed (no pending RST)
+
+    // Closed with an unsent in-poll abort still queues the owed RST.
+    let c2 = sa.add(4, tcp_sock(1024, 1024));
+    let s2 = sb.add(2, tcp_sock(1024, 1024));
+    sb.tcp_listen(s2, 8081).unwrap();
+    sa.tcp_connect(c2, ia.context(), (PEER_V4, 8081), 40001)
+        .unwrap();
+    settle(
+        secs(2),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sa.tcp_abort(c2);
+    assert!(ia.tcp_abort_and_remove(&mut sa, c2));
+    ia.poll(secs(2), &mut da, &mut sa);
+    let tx = da.drain_tx_captured();
+    assert_eq!(tx.len(), 1);
+    assert!(tx[0].meta.tcp_reset);
+    assert_eq!(parse_tcp_ip(&tx[0].bytes).1.control, TcpControl::Rst);
+
+    // TIME-WAIT emits no RST on tcp_abort_and_remove.
+    let c3 = sa.add(5, tcp_sock(1024, 1024));
+    let s3 = sb.add(3, tcp_sock(1024, 1024));
+    sb.tcp_listen(s3, 8082).unwrap();
+    sa.tcp_connect(c3, ia.context(), (PEER_V4, 8082), 40002)
+        .unwrap();
+    settle(
+        secs(3),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sa.tcp_close(c3);
+    settle(
+        millis(3010),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sb.tcp_close(s3);
+    settle(
+        millis(3020),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sa.get::<tcp::Socket>(c3).state(), tcp::State::TimeWait);
+    assert!(!ia.tcp_abort_and_remove(&mut sa, c3));
+    ia.poll(millis(3020), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_at(millis(3020), &sa), None);
+
+    // Revoking the source address before poll drops silently without counting failure.
+    let c4 = sa.add(6, tcp_sock(1024, 1024));
+    let s4 = sb.add(4, tcp_sock(1024, 1024));
+    sb.tcp_listen(s4, 8083).unwrap();
+    sa.tcp_connect(c4, ia.context(), (PEER_V4, 8083), 40003)
+        .unwrap();
+    settle(
+        secs(4),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert!(ia.tcp_abort_and_remove(&mut sa, c4));
+    ia.update_ip_addrs(|addrs| addrs.clear());
+    ia.poll(secs(4), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.take_tcp_abort_failed(), 0);
+    assert_eq!(ia.poll_at(secs(4), &sa), None);
+
+    // On Ethernet, NeighborPending (uncached on-link peer) and NoRoute (off-link
+    // peer with no route) both pop the entry, count tcp_abort_failed, and clear
+    // poll_at so neither spins.
+    #[cfg(feature = "medium-ethernet")]
+    {
+        let mut edev = TestDevice::new(Medium::Ethernet);
+        let mut eiface = make_iface(
+            &mut edev,
+            HardwareAddress::Ethernet(EthernetAddress([0x02, 0, 0, 0, 0, 1])),
+            &[IpCidr::new(LOCAL_V4.into(), 24)],
+            secs(0),
+            |_| {},
+        );
+        let mut esocks = SocketSet::new();
+        for (id, port, remote_ip) in [
+            (1u64, 45000u16, PEER_V4),
+            (2u64, 45001u16, Ipv4Address::new(198, 51, 100, 2)),
+        ] {
+            let h = esocks.add(id, tcp_sock(1024, 1024));
+            let restore = tcp::TcpCookieRestore {
+                local: IpEndpoint::new(LOCAL_V4.into(), 8080),
+                remote: IpEndpoint::new(remote_ip.into(), port),
+                snd_nxt: TcpSeqNumber(100),
+                rcv_nxt: TcpSeqNumber(200),
+                remote_mss: 1460,
+                remote_window: 4096,
+                peer_wscale: None,
+                peer_sack: false,
+                peer_tsval: None,
+            };
+            esocks
+                .tcp_restore_from_cookie(h, eiface.context(), &restore)
+                .unwrap();
+            assert!(eiface.tcp_abort_and_remove(&mut esocks, h));
+            eiface.poll(secs(0), &mut edev, &mut esocks);
+            assert_eq!(eiface.take_tcp_abort_failed(), 1);
+            assert_eq!(eiface.poll_at(secs(0), &esocks), None);
+            edev.drain_tx();
+        }
+    }
+}
+
+#[test]
+fn rst_outbox_capacity_overflow_tx_backpressure_and_reservation() {
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |cfg| {
+            cfg.tcp_cookie_key = [0x33; 16];
+            cfg.tcp_cookie_rate_limit = 100;
+        },
+    );
+    let mut sockets = SocketSet::new();
+
+    // Establish TCP_RST_OUTBOX_CAPACITY + 2 connections via restore_from_cookie.
+    let total = TCP_RST_OUTBOX_CAPACITY + 2;
+    let mut handles = Vec::with_capacity(total);
+    for i in 0..total {
+        let port = 41_000 + i as u16;
+        let h = sockets.add(i as u64 + 1, tcp_sock(512, 512));
+        let restore = tcp::TcpCookieRestore {
+            local: IpEndpoint::new(LOCAL_V4.into(), port),
+            remote: IpEndpoint::new(PEER_V4.into(), 8080),
+            snd_nxt: TcpSeqNumber(1000 + i as i32),
+            rcv_nxt: TcpSeqNumber(2000 + i as i32),
+            remote_mss: 1460,
+            remote_window: 4096,
+            peer_wscale: None,
+            peer_sack: false,
+            peer_tsval: None,
+        };
+        sockets
+            .tcp_restore_from_cookie(h, iface.context(), &restore)
+            .unwrap();
+        handles.push(h);
+    }
+
+    // Abort all 66 while TX is exhausted: first 64 enqueue, surplus 2 drop & count.
+    dev.tx_capacity = Some(0);
+    for (i, h) in handles.into_iter().enumerate() {
+        let queued = iface.tcp_abort_and_remove(&mut sockets, h);
+        assert_eq!(queued, i < TCP_RST_OUTBOX_CAPACITY);
+    }
+    assert_eq!(sockets.iter().count(), 0);
+    assert_eq!(iface.take_tcp_abort_failed(), 2);
+
+    // Polling while TX capacity is 0 retains all 64 resets and keeps poll_at == 0.
+    assert_eq!(
+        iface.poll(secs(1), &mut dev, &mut sockets),
+        PollResult::None
+    );
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(
+        iface.poll_at(secs(1), &sockets),
+        Some(Instant::from_millis(0))
+    );
+
+    // Reopening 1 TX slot prioritizes the queued RST over a fresh SYN cookie
+    // (proving reservation_needed() protects RstOutbox).
+    assert!(iface.engage_tcp_syn_cookies(
+        IpEndpoint::new(LOCAL_V4.into(), 9090),
+        TcpSynCookieConfig {
+            window_len: 4096,
+            wscale: 0,
+        },
+    ));
+    dev.tx_capacity = Some(1);
+    dev.push_rx(build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 55555,
+            dst_port: 9090,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(1),
+            ack_number: None,
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: Some(1460),
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        },
+    ));
+    assert_eq!(
+        iface.poll(secs(2), &mut dev, &mut sockets),
+        PollResult::SocketStateChanged
+    );
+    assert_eq!(iface.take_tcp_syn_cookies_sent(), 0);
+    let first = dev.drain_tx_captured();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].meta.tcp_reset);
+    assert_eq!(parse_tcp_ip(&first[0].bytes).1.src_port, 41_000);
+    assert_eq!(
+        iface.poll_at(secs(2), &sockets),
+        Some(Instant::from_millis(0))
+    );
+
+    // Opening TX drains the remaining 63 resets in FIFO order and clears poll_at.
+    dev.tx_capacity = None;
+    assert_eq!(
+        iface.poll(secs(3), &mut dev, &mut sockets),
+        PollResult::SocketStateChanged
+    );
+    let rest = dev.drain_tx_captured();
+    assert_eq!(rest.len(), TCP_RST_OUTBOX_CAPACITY - 1);
+    for (idx, frame) in rest.iter().enumerate() {
+        assert!(frame.meta.tcp_reset);
+        let (_, seg) = parse_tcp_ip(&frame.bytes);
+        assert_eq!(seg.control, TcpControl::Rst);
+        assert_eq!(seg.src_port, 41_001 + idx as u16);
+    }
+    assert_eq!(iface.take_tcp_abort_failed(), 0);
+    assert_eq!(iface.poll_at(secs(3), &sockets), None);
+
+    // Removing a socket (via tcp_abort_and_remove or SocketSet::remove) wakes
+    // both recv and send wakers synchronously so parked tasks observe removal.
+    #[cfg(feature = "async")]
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Wake, Waker};
+
+        struct CountWaker(AtomicUsize);
+        impl Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let rx_hits = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let tx_hits = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let rx_waker = Waker::from(rx_hits.clone());
+        let tx_waker = Waker::from(tx_hits.clone());
+
+        let h1 = sockets.add(1000, tcp_sock(512, 512));
+        sockets.tcp_listen(h1, 8090).unwrap();
+        sockets
+            .get_mut::<tcp::Socket>(h1)
+            .register_recv_waker(&rx_waker);
+        sockets
+            .get_mut::<tcp::Socket>(h1)
+            .register_send_waker(&tx_waker);
+        assert!(!iface.tcp_abort_and_remove(&mut sockets, h1));
+        assert_eq!(rx_hits.0.load(Ordering::Relaxed), 1);
+        assert_eq!(tx_hits.0.load(Ordering::Relaxed), 1);
+
+        let h2 = sockets.add(1001, tcp_sock(512, 512));
+        sockets
+            .get_mut::<tcp::Socket>(h2)
+            .register_recv_waker(&rx_waker);
+        sockets
+            .get_mut::<tcp::Socket>(h2)
+            .register_send_waker(&tx_waker);
+        let _ = sockets.remove(h2);
+        assert_eq!(rx_hits.0.load(Ordering::Relaxed), 2);
+        assert_eq!(tx_hits.0.load(Ordering::Relaxed), 2);
+    }
 }

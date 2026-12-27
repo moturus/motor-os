@@ -147,6 +147,8 @@ pub struct Interface {
     pub(crate) inner: InterfaceInner,
     fragments: FragmentsBuffer,
     fragmenter: Fragmenter,
+    #[cfg(feature = "socket-tcp")]
+    rst_outbox: tcp::RstOutbox,
     /// Where the next egress pass starts; see [`Interface::socket_egress`].
     egress_cursor: u64,
     /// A refused socket owns the next shared TX slot and is first at `egress_cursor`.
@@ -314,6 +316,11 @@ pub struct InterfaceInner {
     /// [`Interface::take_tcp_cookie_restores_dropped`].
     #[cfg(feature = "socket-tcp")]
     tcp_cookie_restores_dropped: u64,
+
+    /// Queued synchronous abort RSTs dropped due to outbox overflow or
+    /// terminal egress failure, since the last [`Interface::take_tcp_abort_failed`].
+    #[cfg(feature = "socket-tcp")]
+    tcp_abort_failed: u64,
 
     /// From [`Config::loopback`].
     #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
@@ -522,6 +529,8 @@ impl Interface {
                 reassembly_timeout: Duration::from_secs(60),
             },
             fragmenter: Fragmenter::new(),
+            #[cfg(feature = "socket-tcp")]
+            rst_outbox: tcp::RstOutbox::new(),
             egress_cursor: 0,
             socket_refused: false,
             egress_order: Vec::new(),
@@ -596,6 +605,8 @@ impl Interface {
                 tcp_syn_cookies_rejected: 0,
                 #[cfg(feature = "socket-tcp")]
                 tcp_cookie_restores_dropped: 0,
+                #[cfg(feature = "socket-tcp")]
+                tcp_abort_failed: 0,
                 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
                 loopback: config.loopback,
                 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
@@ -760,6 +771,51 @@ impl Interface {
         {
             entry.draining_until = Some(until);
         }
+    }
+
+    /// Abort the TCP socket `handle`, queuing any owed `RST` in the interface's
+    /// fixed-capacity outbox, and remove it from `sockets` synchronously.
+    ///
+    /// Returns `true` if a reset was queued for transmission.
+    ///
+    /// # Panics
+    /// Panics if `handle` does not refer to a live TCP socket in `sockets`.
+    #[cfg(feature = "socket-tcp")]
+    pub fn tcp_abort_and_remove(
+        &mut self,
+        sockets: &mut SocketSet,
+        handle: crate::iface::SocketHandle,
+    ) -> bool {
+        let Socket::Tcp(mut socket) = sockets.remove(handle) else {
+            panic!("handle does not refer to a TCP socket");
+        };
+        let Some((local, remote, seq_number, ack_number, hop_limit)) = socket.take_abort_rst()
+        else {
+            return false;
+        };
+        if !self.inner.has_ip_addr(local.addr) {
+            return false;
+        }
+        let entry = tcp::RstEntry {
+            local,
+            remote,
+            seq_number,
+            ack_number,
+            hop_limit,
+        };
+        if self.rst_outbox.push(entry) {
+            true
+        } else {
+            self.inner.tcp_abort_failed = self.inner.tcp_abort_failed.wrapping_add(1);
+            false
+        }
+    }
+
+    /// Synchronous abort resets dropped because the outbox was full or egress
+    /// dispatch failed. Reading the count clears it, so the caller accumulates.
+    #[cfg(feature = "socket-tcp")]
+    pub fn take_tcp_abort_failed(&mut self) -> u64 {
+        core::mem::take(&mut self.inner.tcp_abort_failed)
     }
 
     /// Cookie SYN|ACKs sent. Reading the count clears it, so the caller
@@ -1128,12 +1184,28 @@ impl Interface {
             };
         }
 
+        #[cfg(feature = "socket-tcp")]
+        let rst_emitted = self.rst_outbox_egress(device);
+        #[cfg(feature = "socket-tcp")]
+        if !self.rst_outbox.is_empty() {
+            return if rst_emitted {
+                PollResult::SocketStateChanged
+            } else {
+                PollResult::None
+            };
+        }
+
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled {
             self.ndisc_rs_egress(device);
         }
 
-        self.socket_egress(device, sockets)
+        let socket_res = self.socket_egress(device, sockets);
+        #[cfg(feature = "socket-tcp")]
+        if rst_emitted {
+            return PollResult::SocketStateChanged;
+        }
+        socket_res
     }
 
     /// Process one incoming packet queued in the device.
@@ -1181,6 +1253,11 @@ impl Interface {
 
         #[cfg(feature = "_proto-fragmentation")]
         if !self.fragmenter.is_empty() {
+            return Some(Instant::from_millis(0));
+        }
+
+        #[cfg(feature = "socket-tcp")]
+        if !self.rst_outbox.is_empty() {
             return Some(Instant::from_millis(0));
         }
 
@@ -1287,9 +1364,71 @@ impl Interface {
         net_debug!("Failed to send response: {:?}", error);
     }
 
+    #[cfg(feature = "socket-tcp")]
+    fn rst_outbox_egress(&mut self, device: &mut (impl Device + ?Sized)) -> bool {
+        let mut sent_any = false;
+        while let Some(entry) = self.rst_outbox.peek() {
+            #[cfg(feature = "_proto-fragmentation")]
+            if !self.fragmenter.is_empty() {
+                break;
+            }
+            if !self.inner.has_ip_addr(entry.local.addr) {
+                self.rst_outbox.pop();
+                continue;
+            }
+            let Some(tx_token) = device.transmit(self.inner.now) else {
+                net_debug!("failed to transmit queued TCP RST: device exhausted");
+                break;
+            };
+            self.rst_outbox.pop();
+
+            let tcp_repr = TcpRepr {
+                src_port: entry.local.port,
+                dst_port: entry.remote.port,
+                control: TcpControl::Rst,
+                seq_number: entry.seq_number,
+                ack_number: Some(entry.ack_number),
+                window_len: 0,
+                window_scale: None,
+                max_seg_size: None,
+                sack_permitted: false,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload: &[],
+            };
+            let ip_repr = IpRepr::new(
+                entry.local.addr,
+                entry.remote.addr,
+                IpProtocol::Tcp,
+                tcp_repr.buffer_len(),
+                entry.hop_limit,
+            );
+            let mut meta = PacketMeta::default();
+            meta.tcp_reset = true;
+
+            match self.inner.dispatch_ip(
+                tx_token,
+                meta,
+                Packet::new(ip_repr, IpPayload::Tcp(tcp_repr)),
+                &mut self.fragmenter,
+            ) {
+                Ok(()) => sent_any = true,
+                Err(err) => {
+                    self.inner.tcp_abort_failed = self.inner.tcp_abort_failed.wrapping_add(1);
+                    Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err);
+                }
+            }
+        }
+        sent_any
+    }
+
     fn reservation_needed(&mut self, sockets: &mut SocketSet) -> bool {
         #[cfg(feature = "_proto-fragmentation")]
         if !self.fragmenter.is_empty() {
+            return true;
+        }
+        #[cfg(feature = "socket-tcp")]
+        if !self.rst_outbox.is_empty() {
             return true;
         }
         #[cfg(feature = "proto-ipv6-slaac")]

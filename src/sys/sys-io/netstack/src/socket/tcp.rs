@@ -975,6 +975,12 @@ impl Socket {
         self.tx_waker.register(waker)
     }
 
+    #[cfg(feature = "async")]
+    pub(crate) fn wake(&mut self) {
+        self.rx_waker.wake();
+        self.tx_waker.wake();
+    }
+
     /// Return the timeout duration.
     ///
     /// See also the [set_timeout](#method.set_timeout) method.
@@ -1619,6 +1625,34 @@ impl Socket {
             | State::CloseWait
             | State::Closing
             | State::LastAck => self.set_state(State::Closed),
+        }
+    }
+
+    /// Extract the `(local, remote, seq, ack, hop_limit)` reset owed on an
+    /// immediate abort, or `None` when the state owes no RST (RFC 9293 §3.10.4).
+    pub(crate) fn take_abort_rst(
+        &mut self,
+    ) -> Option<(IpEndpoint, IpEndpoint, TcpSeqNumber, TcpSeqNumber, u8)> {
+        self.finish_staged_retransmit();
+        match self.state {
+            State::Listen | State::SynSent | State::TimeWait => None,
+            State::Closed
+            | State::SynReceived
+            | State::Established
+            | State::FinWait1
+            | State::FinWait2
+            | State::CloseWait
+            | State::Closing
+            | State::LastAck => {
+                let tuple = self.tuple.take()?;
+                Some((
+                    tuple.local,
+                    tuple.remote,
+                    self.remote_last_seq,
+                    self.remote_seq_no + self.rx_buffer.len(),
+                    self.hop_limit.unwrap_or(64),
+                ))
+            }
         }
     }
 

@@ -803,7 +803,7 @@ impl MotoSocket {
             .is_ok();
         if !restored {
             drop_restore("netstack restore failed");
-            Self::drop_tcp_socket(moto_socket).await;
+            Self::drop_tcp_socket(moto_socket);
             return;
         }
 
@@ -971,7 +971,7 @@ impl MotoSocket {
         if established {
             Self::on_incoming_connection(weak_socket).await;
         } else if let Some(moto_socket) = weak_socket.upgrade() {
-            Self::drop_tcp_socket(moto_socket).await;
+            Self::drop_tcp_socket(moto_socket);
         }
     }
 
@@ -1030,7 +1030,7 @@ impl MotoSocket {
                 "on_incoming_connection: listener gone; dropping socket 0x{:x}.",
                 moto_socket.borrow().socket_id()
             );
-            Self::drop_tcp_socket(moto_socket).await;
+            Self::drop_tcp_socket(moto_socket);
             return;
         };
 
@@ -1103,32 +1103,32 @@ impl MotoSocket {
             Self::with_tcp_netstack_socket(&moto_socket, |_socket_id, netstack_socket, _state| {
                 netstack_socket.connect_timed_out()
             });
-        Self::drop_tcp_socket(moto_socket.clone()).await;
 
-        let (sender, msg) = {
+        let reply = {
             let mut socket_ref = moto_socket.borrow_mut();
             let socket_mut = &mut *socket_ref;
             let Self { base, state } = socket_mut;
 
             let tcp_state = state.unwrap_tcp_mut();
-            let Some(mut msg) = tcp_state.connect_req.take() else {
-                return;
-            };
-            msg.handle = base.socket_id;
-            msg.status = if connect_timed_out
-                || api_net::tcp_stream_connect_timeout(&msg)
-                    .is_some_and(|deadline| deadline <= moto_rt::time::Instant::now())
-            {
-                moto_rt::E_TIMED_OUT
-            } else {
-                moto_rt::E_NOT_CONNECTED
-            };
-
-            (base.sender().clone(), msg)
+            tcp_state.connect_req.take().map(|mut msg| {
+                msg.handle = base.socket_id;
+                msg.status = if connect_timed_out
+                    || api_net::tcp_stream_connect_timeout(&msg)
+                        .is_some_and(|deadline| deadline <= moto_rt::time::Instant::now())
+                {
+                    moto_rt::E_TIMED_OUT
+                } else {
+                    moto_rt::E_NOT_CONNECTED
+                };
+                (base.sender().clone(), msg)
+            })
         };
 
-        drop(moto_socket);
-        let _ = sender.send(msg).await;
+        Self::drop_tcp_socket(moto_socket);
+
+        if let Some((sender, msg)) = reply {
+            let _ = sender.send(msg).await;
+        }
     }
 
     async fn on_socket_connected(weak_socket: Weak<RefCell<Self>>) {
@@ -1564,103 +1564,55 @@ impl MotoSocket {
         connect_req
     }
 
-    // Drop the socket fully.
-    pub async fn drop_tcp_socket(moto_socket: Rc<RefCell<Self>>) {
-        Self::drop_tcp_socket_inner(moto_socket, true).await;
-    }
-
-    async fn drop_tcp_socket_inner(moto_socket: Rc<RefCell<Self>>, reset_open: bool) {
-        // Abort all ops.
-        let (socket_id, aborted) =
-            Self::with_tcp_socket_set(&moto_socket, |socket_id, sockets, handle, state| {
-                // A CLOSED socket with a peer already owes an RST. Let the
-                // poll below dispatch it without aborting a second time.
-                let socket = sockets.get_mut::<moto_netstack::socket::tcp::Socket>(handle);
-                socket.set_orphaned();
-                let aborted = reset_open && !Self::close_handshake_complete(socket);
-                if aborted && socket.is_open() {
-                    sockets.tcp_abort(handle);
-                }
-                state.rx_closed = true;
-                state.tx_closed = true;
-                // A stream can be dropped before its client enables RX. Wake
-                // that pre-I/O gate so its task can observe socket teardown.
-                state.rx_ready.notify_one();
-                state.cancel_rx.take();
-                state.tx_queue_notify.notify_one();
-                // Linger can expire before the send buffer accepts the tail.
-                state.tx_queue.clear();
-                (socket_id, aborted)
-            });
-        log::debug!("Dropping TCP socket 0x{socket_id:x}.");
-        let runtime = moto_socket.borrow().base.runtime.clone();
-        if aborted {
-            let completion = {
-                let socket_ref = moto_socket.borrow();
-                let mut runtime_ref = socket_ref.base.runtime.inner.borrow_mut();
-                runtime_ref
-                    .devices
-                    .get_mut(socket_ref.base.ip_backend().device_idx)
-                    .map(|device| device.poll_completion())
-            };
-            if let Some(completion) = completion {
-                let _ = completion.await;
-            }
-
-            // A successful reset dispatch clears the peer tuple after calling
-            // TxToken::consume; a remaining tuple means no TX token was available.
-            let reset_pending =
-                Self::with_tcp_socket_set(&moto_socket, |_socket_id, sockets, handle, _state| {
-                    sockets
-                        .get::<moto_netstack::socket::tcp::Socket>(handle)
-                        .remote_endpoint()
-                        .is_some()
-                });
-            if reset_pending {
-                runtime
-                    .stats
-                    .tcp_abort_failed
-                    .set(runtime.stats.tcp_abort_failed.get() + 1);
-            }
-        }
-
-        {
+    /// Drop the TCP socket synchronously, queuing any owed RST into the
+    /// interface's outbox and removing the netstack socket immediately.
+    pub fn drop_tcp_socket(moto_socket: Rc<RefCell<Self>>) {
+        let (socket_id, tcp_listener) = {
             let mut socket_ref = moto_socket.borrow_mut();
-            let mut runtime_ref = socket_ref.base.runtime.inner.borrow_mut();
+            let socket_mut = &mut *socket_ref;
+            let Self { base, state } = socket_mut;
+            let socket_id = base.socket_id;
+            let client_handle = base.client_handle();
+            let device_idx = base.ip_backend().device_idx;
+            let handle = base.ip_backend().handle(socket_id);
+            let tcp_state = state.unwrap_tcp_mut();
+
+            tcp_state.rx_closed = true;
+            tcp_state.tx_closed = true;
+            // A stream can be dropped before its client enables RX. Wake
+            // that pre-I/O gate so its task can observe socket teardown.
+            tcp_state.rx_ready.notify_one();
+            tcp_state.cancel_rx.take();
+            tcp_state.tx_queue_notify.notify_one();
+            // Linger can expire before the send buffer accepts the tail.
+            tcp_state.tx_queue.clear();
+
+            let already_removed =
+                std::mem::replace(&mut base.ip_backend_mut().netstack_removed, true);
+            let mut runtime_ref = base.runtime.inner.borrow_mut();
+            if !already_removed {
+                runtime_ref.devices[device_idx].tcp_abort_and_remove(handle);
+            }
 
             // Sockets can linger long after their clients are gone.
-            if let Some(client) = runtime_ref
-                .clients
-                .get_mut(&socket_ref.base.client_handle())
-            {
-                let _ = client.sockets.remove(&socket_ref.base.socket_id);
+            if let Some(client) = runtime_ref.clients.get_mut(&client_handle) {
+                let _ = client.sockets.remove(&socket_id);
             }
-
+            runtime_ref.sockets.remove(&socket_id);
+            runtime_ref.devices.reap(device_idx);
             drop(runtime_ref);
 
-            let tcp_listener = socket_ref.unwrap_tcp_mut().tcp_listener.take();
-            log::debug!(
-                "dropping socket 0x{socket_id:x}: tcp_listener: {}",
-                tcp_listener.is_some()
-            );
+            let tcp_listener = tcp_state.tcp_listener.take();
+            (socket_id, tcp_listener)
+        };
 
-            if let Some(weak) = tcp_listener {
-                if let Some(strong) = weak.upgrade() {
-                    log::debug!("strong tcp_listener for socket 0x{socket_id:x}");
-                    TcpListener::on_socket_dropped(strong, socket_id);
-                } else {
-                    log::debug!("weak tcp_listener for socket 0x{socket_id:x}");
-                }
-            } else {
-                log::debug!("missing tcp_listener for socket 0x{socket_id:x}????");
-            }
-            // if let Some(tcp_listener) = tcp_listener.map(|weak| weak.upgrade()).flatten() {
-            //     TcpListener::on_socket_dropped(tcp_listener, socket_id);
-            // }
+        log::debug!("Dropping TCP socket 0x{socket_id:x}.");
+        drop(moto_socket);
+        if let Some(weak) = tcp_listener
+            && let Some(strong) = weak.upgrade()
+        {
+            TcpListener::on_socket_dropped(strong, socket_id);
         }
-
-        // Drop the socket.
-        runtime.inner.borrow_mut().sockets.remove(&socket_id);
     }
 
     // The socket may become detached.
@@ -1795,9 +1747,17 @@ impl MotoSocket {
             }
         };
 
-        let socket_clone = moto_socket.clone();
+        let close_reply = if !delayed_notify {
+            close_req.take().map(|mut resp| {
+                resp.status = moto_rt::E_OK;
+                (moto_socket.borrow().base.sender().clone(), resp)
+            })
+        } else {
+            None
+        };
+
         if linger_secs > 0 {
-            let (linger_cancel, lingerer) = {
+            let (linger_cancel, lingerer, delayed_req) = {
                 let mut socket_ref = moto_socket.borrow_mut();
                 socket_ref.base.lingering = true;
 
@@ -1818,13 +1778,11 @@ impl MotoSocket {
                     None
                 };
 
-                (cancel_receiver, lingerer)
-            };
+                let delayed_req = close_req
+                    .take()
+                    .map(|msg| (socket_ref.base.sender().clone(), msg));
 
-            let close_req = if delayed_notify {
-                close_req.take()
-            } else {
-                None
+                (cancel_receiver, lingerer, delayed_req)
             };
 
             if let Some(evicted) = runtime.linger.enter(socket_id, initial_phase) {
@@ -1834,19 +1792,27 @@ impl MotoSocket {
             log::debug!("TCP socket 0x{socket_id:x}: lingering for {linger_secs} seconds.");
             let deadline = moto_sdk::async_runtime::Instant::now()
                 + std::time::Duration::from_secs(linger_secs as u64);
+            let weak_socket = Rc::downgrade(&moto_socket);
+            let linger_runtime = runtime.clone();
+            drop(moto_socket);
             runtime.spawn_device_task(device_idx, async move {
-                Self::tcp_linger_task(socket_clone, deadline, linger_cancel, lingerer, close_req)
-                    .await
+                Self::tcp_linger_task(
+                    linger_runtime,
+                    socket_id,
+                    weak_socket,
+                    deadline,
+                    linger_cancel,
+                    lingerer,
+                    delayed_req,
+                )
+                .await
             });
         } else {
             log::debug!("TCP socket 0x{socket_id:x}: not lingering.");
-            Self::drop_tcp_socket(socket_clone).await;
+            Self::drop_tcp_socket(moto_socket);
         }
 
-        if !delayed_notify && let Some(msg) = close_req.take() {
-            let sender = moto_socket.borrow().base.sender().clone();
-            let mut resp = msg;
-            resp.status = moto_rt::E_OK;
+        if let Some((sender, resp)) = close_reply {
             let _ = sender.send(resp).await;
         }
     }
@@ -1855,32 +1821,24 @@ impl MotoSocket {
     /// it, bounded by `deadline`. Whatever is left when that runs out is reset
     /// by [`Self::drop_tcp_socket`].
     async fn tcp_linger_task(
-        moto_socket: Rc<RefCell<Self>>,
+        runtime: NetRuntime,
+        socket_id: u64,
+        weak_socket: Weak<RefCell<Self>>,
         deadline: moto_sdk::async_runtime::Instant,
         linger_cancel: moto_sdk::async_runtime::oneshot::Receiver<()>,
         lingerer: Option<moto_sdk::async_runtime::oneshot::Receiver<()>>,
-        close_req: Option<moto_sdk::ipc::io_channel::Msg>,
+        mut close_req: Option<(ClientSender, moto_sdk::ipc::io_channel::Msg)>,
     ) {
         use futures::FutureExt;
 
-        let (runtime, socket_id) = {
-            let socket = moto_socket.borrow();
-            (socket.base.runtime.clone(), socket.base.socket_id)
-        };
-
-        let close_replied = std::cell::Cell::new(false);
         {
-            let linger_socket = moto_socket.clone();
-            let linger = async {
-                Self::tcp_linger_inner(
-                    linger_socket,
-                    deadline,
-                    lingerer,
-                    close_req,
-                    &close_replied,
-                )
-                .await;
-            };
+            let linger = Self::tcp_linger_inner(
+                socket_id,
+                weak_socket.clone(),
+                deadline,
+                lingerer,
+                &mut close_req,
+            );
             futures::pin_mut!(linger);
             futures::pin_mut!(linger_cancel);
             futures::select_biased! {
@@ -1891,39 +1849,26 @@ impl MotoSocket {
             }
         }
 
-        // Release the budget slot before awaiting RST dispatch in drop so this
-        // socket cannot be chosen as an eviction victim while already tearing down.
         runtime.linger.remove(socket_id);
 
-        // A normal return retains the TCB through TIME-WAIT. Any cancellation
-        // or timeout before CLOSED must terminate the protocol state rather
-        // than silently discarding a live connection.
-        let reset_open =
-            Self::with_tcp_netstack_socket(&moto_socket, |_socket_id, netstack_socket, _state| {
-                !Self::protocol_close_complete(netstack_socket)
-            });
-
-        moto_socket.borrow_mut().base.lingering = false;
-        let canceled_reply = close_req.filter(|_| !close_replied.get()).map(|mut reply| {
+        if let Some(moto_socket) = weak_socket.upgrade() {
+            moto_socket.borrow_mut().base.lingering = false;
+            Self::drop_tcp_socket(moto_socket);
+        }
+        if let Some((sender, mut reply)) = close_req {
             reply.status = moto_rt::E_NOT_CONNECTED;
-            (moto_socket.borrow().base.sender().clone(), reply)
-        });
-        Self::drop_tcp_socket_inner(moto_socket, reset_open).await;
-        if let Some((sender, reply)) = canceled_reply {
             let _ = sender.send(reply).await;
         }
     }
 
     async fn tcp_linger_inner(
-        moto_socket: Rc<RefCell<Self>>,
+        socket_id: u64,
+        weak_socket: Weak<RefCell<Self>>,
         deadline: moto_sdk::async_runtime::Instant,
         lingerer: Option<moto_sdk::async_runtime::oneshot::Receiver<()>>,
-        close_req: Option<moto_sdk::ipc::io_channel::Msg>,
-        close_replied: &std::cell::Cell<bool>,
+        close_req: &mut Option<(ClientSender, moto_sdk::ipc::io_channel::Msg)>,
     ) {
         use futures::FutureExt;
-
-        let socket_id = moto_socket.borrow().socket_id();
 
         // Step 1: the TX task hands the client's remaining writes to the
         // netstack and closes. Present only when there were any (see
@@ -1956,9 +1901,12 @@ impl MotoSocket {
         // would replace the still-blocked TX task's single send waker.
         let close_handshake_complete = if tx_task_done {
             let close_handshake_complete = std::future::poll_fn(|cx| {
+                let Some(moto_socket) = weak_socket.upgrade() else {
+                    return Poll::Ready(false);
+                };
                 Self::with_tcp_netstack_socket(&moto_socket, |_, netstack_socket, _state| {
                     if Self::close_handshake_complete(netstack_socket) {
-                        Poll::Ready(())
+                        Poll::Ready(true)
                     } else {
                         netstack_socket.register_send_waker(cx.waker());
                         Poll::Pending
@@ -1967,9 +1915,11 @@ impl MotoSocket {
             });
 
             futures::select! {
-            _ = close_handshake_complete.fuse() => {
-                log::debug!("Lingering socket 0x{socket_id:x}: close handshake complete.");
-                true
+            done = close_handshake_complete.fuse() => {
+                if done {
+                    log::debug!("Lingering socket 0x{socket_id:x}: close handshake complete.");
+                }
+                done
             },
             _ = moto_sdk::async_runtime::sleep_until(deadline.into()).fuse() => {
                 log::debug!("Lingering socket 0x{socket_id:x}: close timed out.");
@@ -1980,11 +1930,10 @@ impl MotoSocket {
             false
         };
 
-        if let Some(mut resp) = close_req {
-            let sender = moto_socket.borrow().base.sender().clone();
+        if let Some((sender, mut resp)) = close_req.as_ref().map(|(s, m)| (s.clone(), *m)) {
             resp.status = moto_rt::E_OK;
             let _ = sender.send(resp).await;
-            close_replied.set(true);
+            *close_req = None;
         }
 
         if close_handshake_complete {
@@ -1993,6 +1942,9 @@ impl MotoSocket {
             // closes the socket after a fixed ten seconds from entry. The
             // client is owed nothing more, so drop its channel now: otherwise
             // the channel's shared pages outlive the client for those seconds.
+            let Some(moto_socket) = weak_socket.upgrade() else {
+                return;
+            };
             let runtime = {
                 let mut socket = moto_socket.borrow_mut();
                 socket.base.release_client_sender();
@@ -2011,6 +1963,7 @@ impl MotoSocket {
                         release_orphan_slot,
                     )
                 });
+            drop(moto_socket);
             if release_orphan_slot {
                 let orphan_lingers = runtime.orphan_lingers.get();
                 assert!(orphan_lingers > 0);
@@ -2026,6 +1979,9 @@ impl MotoSocket {
             let protocol_deadline = moto_sdk::async_runtime::Instant::now()
                 + std::time::Duration::from_secs(DEFAULT_LINGER_SECS as u64);
             let closed = std::future::poll_fn(|cx| {
+                let Some(moto_socket) = weak_socket.upgrade() else {
+                    return Poll::Ready(());
+                };
                 Self::with_tcp_netstack_socket(&moto_socket, |_, netstack_socket, _state| {
                     if Self::protocol_close_complete(netstack_socket) {
                         Poll::Ready(())
@@ -2189,7 +2145,7 @@ impl MotoSocket {
             };
             if connect_result.is_err() {
                 log::debug!("Discarding TCP socket after connect setup failed.");
-                Self::drop_tcp_socket(moto_socket).await;
+                Self::drop_tcp_socket(moto_socket);
                 return Err(ErrorKind::ConnectionRefused.into());
             }
 

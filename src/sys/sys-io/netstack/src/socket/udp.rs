@@ -186,6 +186,12 @@ impl Socket {
         self.tx_waker.register(waker)
     }
 
+    #[cfg(feature = "async")]
+    pub(crate) fn wake(&mut self) {
+        self.rx_waker.wake();
+        self.tx_waker.wake();
+    }
+
     /// Return the bound endpoint.
     #[inline]
     pub fn endpoint(&self) -> IpListenEndpoint {

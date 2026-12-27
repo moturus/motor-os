@@ -73,6 +73,7 @@ pub(super) struct IpSocketBackend {
     device_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
     local_addr: SocketAddr,
     publication: IpSocketPublication,
+    netstack_removed: bool,
 }
 
 enum IpSocketPublication {
@@ -136,6 +137,7 @@ impl SocketBase {
                 device_notify,
                 local_addr: socket_addr,
                 publication: IpSocketPublication::Private,
+                netstack_removed: false,
             }),
             client_handle: client_sender.remote_handle(),
             client_sender: Some(client_sender),
@@ -277,10 +279,12 @@ impl Drop for MotoSocket {
             assert!(client.sockets.get(&socket_id).is_none());
         }
 
-        // Will panic if not found.
-        runtime_ref.devices[device_idx]
-            .sockets
-            .remove(netstack_handle);
+        // Synchronous TCP aborts remove their netstack socket before Drop runs.
+        if !base.ip_backend().netstack_removed {
+            runtime_ref.devices[device_idx]
+                .sockets
+                .remove(netstack_handle);
+        }
         runtime_ref.devices.reap(device_idx);
     }
 }
@@ -363,13 +367,13 @@ impl MotoSocket {
         notice
     }
 
-    pub(super) async fn invalidate_ip_socket(socket: Rc<RefCell<Self>>) -> Option<RemovalNotice> {
+    pub(super) fn invalidate_ip_socket(socket: Rc<RefCell<Self>>) -> Option<RemovalNotice> {
         if !socket.borrow().is_tcp() {
             return Self::invalidate_udp_socket(socket);
         }
         let pending_connect = Self::prepare_removed_tcp(&socket);
         let notice = socket.borrow_mut().removal_notice(pending_connect);
-        Self::drop_tcp_socket(socket).await;
+        Self::drop_tcp_socket(socket);
         notice
     }
 

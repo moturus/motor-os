@@ -451,7 +451,7 @@ impl TcpListener {
             let Some(moto_socket) = maybe_socket else {
                 continue;
             };
-            MotoSocket::drop_tcp_socket(moto_socket).await;
+            MotoSocket::drop_tcp_socket(moto_socket);
         }
     }
 
@@ -530,7 +530,7 @@ impl TcpListener {
             .await
         } else if let Some(_accepted_tx) = refused {
             log::debug!("TCP accept backlog full; resetting socket 0x{socket_id:x}.");
-            MotoSocket::drop_tcp_socket(moto_socket).await;
+            MotoSocket::drop_tcp_socket(moto_socket);
         }
     }
 
@@ -578,7 +578,7 @@ impl TcpListener {
                 .borrow_mut()
                 .queue_pending_socket((socket_id, remote_addr, accepted_tx), true);
             if let Err((_, _, _accepted_tx)) = queued {
-                MotoSocket::drop_tcp_socket(moto_socket).await;
+                MotoSocket::drop_tcp_socket(moto_socket);
             }
             return;
         }

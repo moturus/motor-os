@@ -404,6 +404,13 @@ impl SocketSet {
             Some(item) => {
                 self.demux.retire(&item.meta);
                 self.poll_index.retire(&item.meta);
+                #[cfg(feature = "async")]
+                {
+                    let mut socket = item.socket;
+                    socket.wake();
+                    socket
+                }
+                #[cfg(not(feature = "async"))]
                 item.socket
             }
             None => panic!("handle does not refer to a valid socket"),
