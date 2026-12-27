@@ -1554,11 +1554,9 @@ impl Socket {
     /// data and would like to reuse the socket right away, use [abort](#method.abort).
     pub(crate) fn close(&mut self) {
         match self.state {
-            // In the LISTEN state there is no established connection.
-            State::Listen => self.set_state(State::Closed),
-            // In the SYN-SENT state the remote endpoint is not yet synchronized and, upon
-            // receiving an RST, will abort the connection.
-            State::SynSent => self.set_state(State::Closed),
+            // In LISTEN and SYN-SENT there is no synchronized connection
+            // (RFC 9293 §3.10.3); delete the TCB without sending an RST.
+            State::Listen | State::SynSent => self.reset(),
             // In the SYN-RECEIVED, ESTABLISHED and CLOSE-WAIT states the transmit half
             // of the connection is open, and needs to be explicitly closed with a FIN.
             State::SynReceived | State::Established => self.set_state(State::FinWait1),
@@ -1609,7 +1607,19 @@ impl Socket {
     /// the `CLOSED` state.
     pub(crate) fn abort(&mut self) {
         self.finish_staged_retransmit();
-        self.set_state(State::Closed);
+        match self.state {
+            State::Closed => {}
+            // RFC 9293 §3.10.4: ABORT in LISTEN, SYN-SENT, or TIME-WAIT deletes
+            // the TCB without sending an RST.
+            State::Listen | State::SynSent | State::TimeWait => self.reset(),
+            State::SynReceived
+            | State::Established
+            | State::FinWait1
+            | State::FinWait2
+            | State::CloseWait
+            | State::Closing
+            | State::LastAck => self.set_state(State::Closed),
+        }
     }
 
     /// Fail an active open before its SYN reached the peer.
@@ -3795,10 +3805,23 @@ impl Socket {
             );
         if self.timed_out(cx.now()) || syn_retries_exhausted {
             net_debug!("timeout exceeded");
-            if self.state == State::SynSent {
-                self.connect_timed_out = true;
+            match self.state {
+                State::SynSent => {
+                    // RFC 9293 §3.10.3: an unsynchronized active open must not
+                    // send an RST or retain its tuple when timing out.
+                    self.reset();
+                    self.connect_timed_out = true;
+                    return None;
+                }
+                State::TimeWait => {
+                    self.reset();
+                    return None;
+                }
+                _ => {
+                    self.finish_staged_retransmit();
+                    self.set_state(State::Closed);
+                }
             }
-            self.set_state(State::Closed);
         }
 
         Some(tuple)

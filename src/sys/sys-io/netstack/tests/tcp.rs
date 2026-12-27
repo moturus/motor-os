@@ -7,7 +7,7 @@ use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use common::{TestDevice, build_tcp_ip, make_iface, millis, parse_tcp_ip, secs};
-use moto_netstack::iface::{Interface, SocketHandle, SocketSet, TcpSynCookieConfig};
+use moto_netstack::iface::{Interface, PollResult, SocketHandle, SocketSet, TcpSynCookieConfig};
 use moto_netstack::phy::{Medium, PacketMeta};
 use moto_netstack::socket::tcp;
 use moto_netstack::time::{Duration, Instant};
@@ -1052,4 +1052,183 @@ fn abort_rst_orphan_shutdown_keepalive_timeout_and_socket_set_reuse() {
     let _: SocketHandle = c3;
     let _ = sa.remove(client);
     assert_eq!(sa.get::<tcp::Socket>(c3).state(), tcp::State::Closed);
+}
+
+#[test]
+fn syn_sent_timeout_close_and_abort_do_not_emit_rst() {
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |_| {},
+    );
+    let mut sockets = SocketSet::new();
+
+    // 1. Exhausting SYN retries closes without emitting an RST or retaining tuple.
+    let s1 = sockets.add(1, tcp_sock(1024, 1024));
+    sockets
+        .tcp_connect(s1, iface.context(), (PEER_V4, 8080), 40000)
+        .unwrap();
+    let mut now = secs(0);
+    let mut syn_count = 0usize;
+    let mut last_poll = PollResult::None;
+    for _ in 0..16 {
+        last_poll = iface.poll(now, &mut dev, &mut sockets);
+        for frame in dev.drain_tx() {
+            let (_, seg) = parse_tcp_ip(&frame);
+            assert_eq!(seg.control, TcpControl::Syn, "unexpected non-SYN: {seg:?}");
+            syn_count += 1;
+        }
+        if sockets.get::<tcp::Socket>(s1).state() == tcp::State::Closed {
+            break;
+        }
+        now = iface
+            .poll_at(now, &sockets)
+            .expect("SYN retransmit timer must be scheduled");
+    }
+    assert_eq!(syn_count, 7); // 1 initial SYN + 6 retransmissions
+    assert_eq!(last_poll, PollResult::SocketStateChanged);
+    assert_eq!(sockets.get::<tcp::Socket>(s1).state(), tcp::State::Closed);
+    assert!(sockets.get::<tcp::Socket>(s1).connect_timed_out());
+    assert_eq!(sockets.get::<tcp::Socket>(s1).local_endpoint(), None);
+    assert_eq!(sockets.get::<tcp::Socket>(s1).remote_endpoint(), None);
+    assert_eq!(iface.poll_at(now, &sockets), None);
+
+    // 2. Explicit socket timeout in SYN-SENT closes silently without RST.
+    let s2 = sockets.add(2, tcp_sock(1024, 1024));
+    sockets
+        .tcp_connect(s2, iface.context(), (PEER_V4, 8081), 40001)
+        .unwrap();
+    sockets
+        .get_mut::<tcp::Socket>(s2)
+        .set_timeout(Some(Duration::from_millis(500)));
+    iface.poll(secs(100), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 1); // initial SYN
+    let timeout_at = iface.poll_at(secs(100), &sockets).unwrap();
+    assert_eq!(timeout_at, millis(100_500));
+    assert_eq!(
+        iface.poll(timeout_at, &mut dev, &mut sockets),
+        PollResult::SocketStateChanged
+    );
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(sockets.get::<tcp::Socket>(s2).state(), tcp::State::Closed);
+    assert!(sockets.get::<tcp::Socket>(s2).connect_timed_out());
+    assert_eq!(sockets.get::<tcp::Socket>(s2).remote_endpoint(), None);
+    assert_eq!(iface.poll_at(timeout_at, &sockets), None);
+
+    // 3. On Ethernet with an unresolved neighbor, SYN-SENT timeout must not
+    //    keep neighbor discovery alive or emit an RST.
+    #[cfg(feature = "medium-ethernet")]
+    {
+        let mut eth_dev = TestDevice::new(Medium::Ethernet);
+        let mut eth_iface = make_iface(
+            &mut eth_dev,
+            HardwareAddress::Ethernet(EthernetAddress([0x02, 0, 0, 0, 0, 1])),
+            &[IpCidr::new(LOCAL_V4.into(), 24)],
+            secs(0),
+            |_| {},
+        );
+        let mut eth_socks = SocketSet::new();
+        let es = eth_socks.add(1, tcp_sock(1024, 1024));
+        eth_socks
+            .tcp_connect(es, eth_iface.context(), (PEER_V4, 8082), 40002)
+            .unwrap();
+        eth_socks
+            .get_mut::<tcp::Socket>(es)
+            .set_timeout(Some(Duration::from_secs(1)));
+        eth_iface.poll(secs(0), &mut eth_dev, &mut eth_socks);
+        assert_eq!(eth_dev.drain_tx().len(), 1); // initial ARP request
+        let retry_at = eth_iface.poll_at(secs(0), &eth_socks).unwrap();
+        assert_eq!(
+            eth_iface.poll(retry_at, &mut eth_dev, &mut eth_socks),
+            PollResult::SocketStateChanged
+        );
+        assert!(eth_dev.drain_tx().is_empty());
+        assert_eq!(eth_socks.get::<tcp::Socket>(es).state(), tcp::State::Closed);
+        assert!(eth_socks.get::<tcp::Socket>(es).connect_timed_out());
+        assert_eq!(eth_iface.poll_at(retry_at, &eth_socks), None);
+    }
+
+    // 4. tcp_close and tcp_abort in SYN-SENT, plus tcp_abort in LISTEN / TIME-WAIT,
+    //    must not emit an RST (RFC 9293 §3.10.3 / §3.10.4).
+    let s3 = sockets.add(3, tcp_sock(1024, 1024));
+    sockets
+        .tcp_connect(s3, iface.context(), (PEER_V4, 8083), 40003)
+        .unwrap();
+    iface.poll(secs(200), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 1); // initial SYN
+    sockets.tcp_close(s3);
+    iface.poll(secs(200), &mut dev, &mut sockets);
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(sockets.get::<tcp::Socket>(s3).remote_endpoint(), None);
+
+    let s4 = sockets.add(4, tcp_sock(1024, 1024));
+    sockets
+        .tcp_connect(s4, iface.context(), (PEER_V4, 8084), 40004)
+        .unwrap();
+    iface.poll(secs(201), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 1); // initial SYN
+    sockets.tcp_abort(s4);
+    iface.poll(secs(201), &mut dev, &mut sockets);
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(sockets.get::<tcp::Socket>(s4).remote_endpoint(), None);
+    assert_eq!(iface.poll_at(secs(201), &sockets), None);
+
+    let listener = sockets.add(5, tcp_sock(1024, 1024));
+    sockets.tcp_listen(listener, 8085).unwrap();
+    sockets.tcp_abort(listener);
+    iface.poll(secs(202), &mut dev, &mut sockets);
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(
+        sockets.get::<tcp::Socket>(listener).state(),
+        tcp::State::Closed
+    );
+
+    // TIME-WAIT abort and timeout must not emit an RST.
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    let c = sa.add(1, tcp_sock(1024, 1024));
+    let s = sb.add(1, tcp_sock(1024, 1024));
+    sb.tcp_listen(s, 8086).unwrap();
+    sa.tcp_connect(c, ia.context(), (PEER_V4, 8086), 40006)
+        .unwrap();
+    settle(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sa.tcp_close(c);
+    settle(
+        millis(10),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sb.tcp_close(s);
+    settle(
+        millis(20),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sa.get::<tcp::Socket>(c).state(), tcp::State::TimeWait);
+    sa.tcp_abort(c);
+    ia.poll(millis(20), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(sa.get::<tcp::Socket>(c).state(), tcp::State::Closed);
+    assert_eq!(ia.poll_at(millis(20), &sa), None);
 }

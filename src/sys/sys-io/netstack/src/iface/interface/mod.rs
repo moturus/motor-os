@@ -1549,7 +1549,9 @@ impl Interface {
             // emission was the socket's last, the next visit emits nothing
             // and parks it then. A too-ready cache costs one empty visit,
             // which is the safe side of the oracle's invariant.
-            demux.resync(item);
+            if demux.resync(item) {
+                result = PollResult::SocketStateChanged;
+            }
             if !(served && item.meta.poll_at_cache == PollAt::Now) {
                 refresh_poll_at(&mut self.inner, poll_index, item);
             }

@@ -42,11 +42,11 @@ pub(crate) struct DemuxIndex {
 
 impl DemuxIndex {
     /// Re-derive `item`'s demux key and move its map entries to match. Every
-    /// identity-changing path ends here.
-    pub(crate) fn resync(&mut self, item: &mut Item) {
+    /// identity-changing path ends here. Returns whether the key changed.
+    pub(crate) fn resync(&mut self, item: &mut Item) -> bool {
         let new = item.socket.demux_key();
         if new == item.meta.demux_key {
-            return;
+            return false;
         }
         self.retire(&item.meta);
         match new {
@@ -89,6 +89,7 @@ impl DemuxIndex {
         if !pending_abort_rst {
             item.meta.reset_egress();
         }
+        true
     }
 
     /// Drop the entries `meta` holds, on removal from the set.
