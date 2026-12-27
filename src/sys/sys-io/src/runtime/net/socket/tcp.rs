@@ -341,7 +341,7 @@ impl TcpState {
 
     fn drain_tx(
         &mut self,
-        socket: &mut moto_netstack::socket::tcp::Socket<'_>,
+        socket: &mut moto_netstack::socket::tcp::Socket,
     ) -> Result<(), moto_netstack::socket::tcp::SendError> {
         while let Some(buf) = self.tx_queue.front_mut()
             && socket.can_send()
@@ -382,12 +382,12 @@ impl MotoSocket {
                 && state.remote_addr == Some(local_addr))
     }
 
-    fn close_handshake_complete(netstack_socket: &moto_netstack::socket::tcp::Socket<'_>) -> bool {
+    fn close_handshake_complete(netstack_socket: &moto_netstack::socket::tcp::Socket) -> bool {
         netstack_socket.state() == NetstackTcpState::TimeWait
             || Self::protocol_close_complete(netstack_socket)
     }
 
-    fn protocol_close_complete(netstack_socket: &moto_netstack::socket::tcp::Socket<'_>) -> bool {
+    fn protocol_close_complete(netstack_socket: &moto_netstack::socket::tcp::Socket) -> bool {
         netstack_socket.state() == NetstackTcpState::Closed
             && netstack_socket.remote_endpoint().is_none()
     }
@@ -427,7 +427,7 @@ impl MotoSocket {
     #[inline]
     pub(super) fn with_tcp_netstack_socket<F, T>(socket: &Rc<RefCell<Self>>, f: F) -> T
     where
-        F: FnOnce(u64, &mut moto_netstack::socket::tcp::Socket<'static>, &mut TcpState) -> T,
+        F: FnOnce(u64, &mut moto_netstack::socket::tcp::Socket, &mut TcpState) -> T,
     {
         let mut socket_ref = socket.borrow_mut();
         let socket_mut = &mut *socket_ref;
@@ -439,7 +439,7 @@ impl MotoSocket {
         let device = &mut inner.devices[base.ip_backend().device_idx];
         let netstack_socket = device
             .sockets
-            .get_mut::<moto_netstack::socket::tcp::Socket<'static>>(
+            .get_mut::<moto_netstack::socket::tcp::Socket>(
                 base.ip_backend().handle(base.socket_id),
             );
         f(base.socket_id, netstack_socket, tcp_state)
@@ -455,7 +455,7 @@ impl MotoSocket {
     where
         F: FnOnce(
             u64,
-            &mut moto_netstack::iface::SocketSet<'static>,
+            &mut moto_netstack::iface::SocketSet,
             moto_netstack::iface::SocketHandle,
             &mut TcpState,
         ) -> T,

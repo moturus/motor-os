@@ -1,8 +1,7 @@
 /*! Specialized containers.
 
-The `storage` module provides containers for use in other modules.
-The containers support both pre-allocated memory, without the `std`
-or `alloc` crates being available, and heap-allocated memory.
+The `storage` module provides owned ring, packet, and reassembly buffers
+for use in other modules.
 */
 
 mod assembler;

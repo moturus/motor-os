@@ -16,7 +16,6 @@ license = "0BSD"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [dependencies]
-managed = { version = "0.8", default-features = false, features = ["map", "std", "alloc"] }
 byteorder = { version = "1.0", default-features = false }
 log = { version = "0.4.4", default-features = false, optional = true }
 bitflags = { version = "1.0", default-features = false }

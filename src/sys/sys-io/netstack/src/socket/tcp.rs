@@ -128,7 +128,7 @@ impl Display for RecvError {
 impl std::error::Error for RecvError {}
 
 /// A TCP socket ring buffer.
-pub type SocketBuffer<'a> = RingBuffer<'a, u8>;
+pub type SocketBuffer = RingBuffer<u8>;
 
 /// The state of a TCP socket, according to [RFC 793].
 ///
@@ -617,12 +617,12 @@ impl Display for Tuple {
 /// accept several connections, as many sockets must be allocated, or any new connection
 /// attempts will be reset.
 #[derive(Debug)]
-pub struct Socket<'a> {
+pub struct Socket {
     state: State,
     timer: Timer,
     rtte: RttEstimator,
     assembler: Assembler,
-    rx_buffer: SocketBuffer<'a>,
+    rx_buffer: SocketBuffer,
     rx_fin_received: bool,
     /// The peer tore the connection down with an RST, as opposed to every
     /// other way a socket reaches Closed. The owner reads it through
@@ -636,7 +636,7 @@ pub struct Socket<'a> {
     syn_retransmits: u8,
     /// Local receive-half closure state (live `SHUT_RD` vs. detached `close`).
     rx_closure: RxClosure,
-    tx_buffer: SocketBuffer<'a>,
+    tx_buffer: SocketBuffer,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -794,7 +794,7 @@ pub fn win_shift_for_capacity(capacity: usize) -> u8 {
 
 pub(crate) type WireSackRanges = [Option<(u32, u32)>; 3];
 
-impl<'a> Socket<'a> {
+impl Socket {
     #[allow(unused_comparisons)] // small usize platforms always pass rx_capacity check
     /// Create a socket using the given buffers.
     /// The out-of-order ceiling a receive ring this size earns: one
@@ -805,11 +805,7 @@ impl<'a> Socket<'a> {
         (rx_capacity / 4096).min(2048)
     }
 
-    pub fn new<T>(rx_buffer: T, tx_buffer: T) -> Socket<'a>
-    where
-        T: Into<SocketBuffer<'a>>,
-    {
-        let (rx_buffer, tx_buffer) = (rx_buffer.into(), tx_buffer.into());
+    pub fn new(rx_buffer: SocketBuffer, tx_buffer: SocketBuffer) -> Socket {
         let rx_capacity = rx_buffer.capacity();
 
         // From RFC 1323:
@@ -901,10 +897,11 @@ impl<'a> Socket<'a> {
     ///
     /// # Panics
     /// Panics if `win_shift` exceeds 14, the largest scale RFC 7323 permits.
-    pub fn new_with_win_shift<T>(rx_buffer: T, tx_buffer: T, win_shift: u8) -> Socket<'a>
-    where
-        T: Into<SocketBuffer<'a>>,
-    {
+    pub fn new_with_win_shift(
+        rx_buffer: SocketBuffer,
+        tx_buffer: SocketBuffer,
+        win_shift: u8,
+    ) -> Socket {
         assert!(
             win_shift <= 14,
             "window scale must not exceed 14 (RFC 7323)"
@@ -1875,7 +1872,7 @@ impl<'a> Socket<'a> {
 
     fn send_impl<'b, F, R>(&'b mut self, f: F) -> Result<R, SendError>
     where
-        F: FnOnce(&'b mut SocketBuffer<'a>) -> (usize, R),
+        F: FnOnce(&'b mut SocketBuffer) -> (usize, R),
     {
         if !self.may_send() {
             return Err(SendError::InvalidState);
@@ -1953,7 +1950,7 @@ impl<'a> Socket<'a> {
 
     fn recv_impl<'b, F, R>(&'b mut self, f: F) -> Result<R, RecvError>
     where
-        F: FnOnce(&'b mut SocketBuffer<'a>) -> (usize, R),
+        F: FnOnce(&'b mut SocketBuffer) -> (usize, R),
     {
         self.recv_error_check()?;
 
@@ -4458,7 +4455,7 @@ impl<'a> Socket<'a> {
     }
 }
 
-impl<'a> fmt::Write for Socket<'a> {
+impl fmt::Write for Socket {
     fn write_str(&mut self, slice: &str) -> fmt::Result {
         let slice = slice.as_bytes();
         if self.send_slice(slice) == Ok(slice.len()) {

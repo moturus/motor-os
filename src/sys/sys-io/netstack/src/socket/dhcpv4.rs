@@ -7,10 +7,9 @@ use crate::time::{Duration, Instant};
 use crate::wire::dhcpv4::field as dhcpv4_field;
 use crate::wire::{
     DHCP_CLIENT_PORT, DHCP_MAX_DNS_SERVER_COUNT, DHCP_SERVER_PORT, DhcpMessageType, DhcpPacket,
-    DhcpRepr, IpAddress, IpProtocol, Ipv4Address, Ipv4AddressExt, Ipv4Cidr, Ipv4Repr,
-    UDP_HEADER_LEN, UdpRepr,
+    DhcpRepr, HardwareAddress, IpAddress, IpProtocol, Ipv4Address, Ipv4AddressExt, Ipv4Cidr,
+    Ipv4Repr, UDP_HEADER_LEN, UdpRepr,
 };
-use crate::wire::{DhcpOption, HardwareAddress};
 
 #[cfg(feature = "async")]
 use super::WakerRegistration;
@@ -27,7 +26,7 @@ const DEFAULT_PARAMETER_REQUEST_LIST: &[u8] = &[
 
 /// IPv4 configuration data provided by the DHCP server.
 #[derive(Debug, Eq, PartialEq, Clone)]
-pub struct Config<'a> {
+pub struct Config {
     /// Information on how to reach the DHCP server that responded with DHCP
     /// configuration.
     pub server: ServerInfo,
@@ -38,8 +37,6 @@ pub struct Config<'a> {
     pub router: Option<Ipv4Address>,
     /// DNS servers (at most [`DHCP_MAX_DNS_SERVER_COUNT`]).
     pub dns_servers: Vec<Ipv4Address>,
-    /// Received DHCP packet
-    pub packet: Option<DhcpPacket<&'a [u8]>>,
 }
 
 /// Information on how to reach a DHCP server.
@@ -73,7 +70,7 @@ struct RequestState {
 #[derive(Debug)]
 struct RenewState {
     /// Active network config
-    config: Config<'static>,
+    config: Config,
 
     /// Renew timer. When reached, we will start attempting
     /// to renew this lease with the DHCP server.
@@ -135,15 +132,15 @@ impl Default for RetryConfig {
 
 /// Return value for the `Dhcpv4Socket::poll` function
 #[derive(Debug, PartialEq, Eq, Clone)]
-pub enum Event<'a> {
+pub enum Event {
     /// Configuration has been lost (for example, the lease has expired)
     Deconfigured,
     /// Configuration has been newly acquired, or modified.
-    Configured(Config<'a>),
+    Configured(Config),
 }
 
 #[derive(Debug)]
-pub struct Socket<'a> {
+pub struct Socket {
     /// State of the DHCP client.
     state: ClientState,
     /// Set to true on config/state change, cleared back to false by the `config` function.
@@ -166,15 +163,6 @@ pub struct Socket<'a> {
     /// Client port config
     pub(crate) client_port: u16,
 
-    /// A buffer contains options additional to be added to outgoing DHCP
-    /// packets.
-    outgoing_options: &'a [DhcpOption<'a>],
-    /// A buffer containing all requested parameters.
-    parameter_request_list: Option<&'a [u8]>,
-
-    /// Incoming DHCP packets are copied into this buffer, overwriting the previous.
-    receive_packet_buffer: Option<&'a mut [u8]>,
-
     /// Waker registration
     #[cfg(feature = "async")]
     waker: WakerRegistration,
@@ -185,7 +173,7 @@ pub struct Socket<'a> {
 /// The socket acquires an IP address configuration through DHCP autonomously.
 /// You must query the configuration with `.poll()` after every call to `Interface::poll()`,
 /// and apply the configuration to the `Interface`.
-impl<'a> Socket<'a> {
+impl Socket {
     /// Create a DHCPv4 socket
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
@@ -198,9 +186,6 @@ impl<'a> Socket<'a> {
             max_lease_duration: None,
             retry_config: RetryConfig::default(),
             ignore_naks: false,
-            outgoing_options: &[],
-            parameter_request_list: None,
-            receive_packet_buffer: None,
             #[cfg(feature = "async")]
             waker: WakerRegistration::new(),
             server_port: DHCP_SERVER_PORT,
@@ -216,24 +201,6 @@ impl<'a> Socket<'a> {
     /// Gets the current retry/timeouts configuration
     pub fn get_retry_config(&self) -> RetryConfig {
         self.retry_config
-    }
-
-    /// Set the outgoing options.
-    pub fn set_outgoing_options(&mut self, options: &'a [DhcpOption<'a>]) {
-        self.outgoing_options = options;
-    }
-
-    /// Set the buffer into which incoming DHCP packets are copied into.
-    pub fn set_receive_packet_buffer(&mut self, buffer: &'a mut [u8]) {
-        self.receive_packet_buffer = Some(buffer);
-    }
-
-    /// Set the parameter request list.
-    ///
-    /// This should contain at least `OPT_SUBNET_MASK` (`1`), `OPT_ROUTER`
-    /// (`3`), and `OPT_DOMAIN_NAME_SERVER` (`6`).
-    pub fn set_parameter_request_list(&mut self, parameter_request_list: &'a [u8]) {
-        self.parameter_request_list = Some(parameter_request_list);
     }
 
     /// Get the configured max lease duration.
@@ -349,13 +316,6 @@ impl<'a> Socket<'a> {
             dhcp_repr
         );
 
-        // Copy over the payload into the receive packet buffer.
-        if let Some(buffer) = self.receive_packet_buffer.as_mut()
-            && let Some(buffer) = buffer.get_mut(..payload.len())
-        {
-            buffer.copy_from_slice(payload);
-        }
-
         match (&mut self.state, dhcp_repr.message_type) {
             (ClientState::Discovering(_state), DhcpMessageType::Offer) => {
                 if !dhcp_repr.your_ip.x_is_unicast() {
@@ -428,7 +388,7 @@ impl<'a> Socket<'a> {
         dhcp_repr: &DhcpRepr,
         max_lease_duration: Option<Duration>,
         server: ServerInfo,
-    ) -> Option<(Config<'static>, Instant, Instant, Instant)> {
+    ) -> Option<(Config, Instant, Instant, Instant)> {
         let subnet_mask = match dhcp_repr.subnet_mask {
             Some(subnet_mask) => subnet_mask,
             None => {
@@ -474,7 +434,6 @@ impl<'a> Socket<'a> {
             address: Ipv4Cidr::new(dhcp_repr.your_ip, prefix_len),
             router: dhcp_repr.router,
             dns_servers,
-            packet: None,
         };
 
         // Set renew and rebind times as per RFC 2131:
@@ -562,16 +521,13 @@ impl<'a> Socket<'a> {
             requested_ip: None,
             client_identifier: Some(ethernet_addr),
             server_identifier: None,
-            parameter_request_list: Some(
-                self.parameter_request_list
-                    .unwrap_or(DEFAULT_PARAMETER_REQUEST_LIST),
-            ),
+            parameter_request_list: Some(DEFAULT_PARAMETER_REQUEST_LIST),
             max_size: Some((cx.ip_mtu() - MAX_IPV4_HEADER_LEN - UDP_HEADER_LEN) as u16),
             lease_duration: None,
             renew_duration: None,
             rebind_duration: None,
             dns_servers: None,
-            additional_options: self.outgoing_options,
+            additional_options: &[],
         };
 
         let udp_repr = UdpRepr {
@@ -727,21 +683,12 @@ impl<'a> Socket<'a> {
     ///
     /// The socket has an internal "configuration changed" flag. If
     /// set, this function returns the configuration and resets the flag.
-    pub fn poll(&mut self) -> Option<Event<'_>> {
+    pub fn poll(&mut self) -> Option<Event> {
         if !self.config_changed {
             None
         } else if let ClientState::Renewing(state) = &self.state {
             self.config_changed = false;
-            Some(Event::Configured(Config {
-                server: state.config.server,
-                address: state.config.address,
-                router: state.config.router,
-                dns_servers: state.config.dns_servers.clone(),
-                packet: self
-                    .receive_packet_buffer
-                    .as_deref()
-                    .map(DhcpPacket::new_unchecked),
-            }))
+            Some(Event::Configured(state.config.clone()))
         } else {
             self.config_changed = false;
             Some(Event::Deconfigured)

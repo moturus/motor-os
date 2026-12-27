@@ -53,15 +53,15 @@ pub(crate) enum PollAt {
 /// [SocketSet::get]: struct.SocketSet.html#method.get
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
-pub enum Socket<'a> {
+pub enum Socket {
     #[cfg(feature = "socket-icmp")]
-    Icmp(icmp::Socket<'a>),
+    Icmp(icmp::Socket),
     #[cfg(feature = "socket-udp")]
-    Udp(udp::Socket<'a>),
+    Udp(udp::Socket),
     #[cfg(feature = "socket-tcp")]
-    Tcp(tcp::Socket<'a>),
+    Tcp(tcp::Socket),
     #[cfg(feature = "socket-dhcpv4")]
-    Dhcpv4(dhcpv4::Socket<'a>),
+    Dhcpv4(dhcpv4::Socket),
 }
 
 /// The identity ingress demux finds a socket under: the exact 4-tuple of an
@@ -78,7 +78,7 @@ pub(crate) enum DemuxKey {
     UdpBind(crate::wire::IpListenEndpoint),
 }
 
-impl<'a> Socket<'a> {
+impl Socket {
     pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
         match self {
             #[cfg(feature = "socket-icmp")]
@@ -108,24 +108,24 @@ impl<'a> Socket<'a> {
 }
 
 /// A conversion trait for network sockets.
-pub trait AnySocket<'a> {
-    fn upcast(self) -> Socket<'a>;
-    fn downcast<'c>(socket: &'c Socket<'a>) -> Option<&'c Self>
+pub trait AnySocket {
+    fn upcast(self) -> Socket;
+    fn downcast(socket: &Socket) -> Option<&Self>
     where
         Self: Sized;
-    fn downcast_mut<'c>(socket: &'c mut Socket<'a>) -> Option<&'c mut Self>
+    fn downcast_mut(socket: &mut Socket) -> Option<&mut Self>
     where
         Self: Sized;
 }
 
-impl<'a> AnySocket<'a> for Socket<'a> {
+impl AnySocket for Socket {
     #[inline]
-    fn upcast(self) -> Socket<'a> {
+    fn upcast(self) -> Socket {
         self
     }
 
     #[inline]
-    fn downcast<'c>(socket: &'c Socket<'a>) -> Option<&'c Self>
+    fn downcast(socket: &Socket) -> Option<&Self>
     where
         Self: Sized,
     {
@@ -133,7 +133,7 @@ impl<'a> AnySocket<'a> for Socket<'a> {
     }
 
     #[inline]
-    fn downcast_mut<'c>(socket: &'c mut Socket<'a>) -> Option<&'c mut Self>
+    fn downcast_mut(socket: &mut Socket) -> Option<&mut Self>
     where
         Self: Sized,
     {
@@ -143,12 +143,12 @@ impl<'a> AnySocket<'a> for Socket<'a> {
 
 macro_rules! from_socket {
     ($socket:ty, $variant:ident) => {
-        impl<'a> AnySocket<'a> for $socket {
-            fn upcast(self) -> Socket<'a> {
+        impl AnySocket for $socket {
+            fn upcast(self) -> Socket {
                 Socket::$variant(self)
             }
 
-            fn downcast<'c>(socket: &'c Socket<'a>) -> Option<&'c Self> {
+            fn downcast(socket: &Socket) -> Option<&Self> {
                 #[allow(unreachable_patterns)]
                 match socket {
                     Socket::$variant(socket) => Some(socket),
@@ -156,7 +156,7 @@ macro_rules! from_socket {
                 }
             }
 
-            fn downcast_mut<'c>(socket: &'c mut Socket<'a>) -> Option<&'c mut Self> {
+            fn downcast_mut(socket: &mut Socket) -> Option<&mut Self> {
                 #[allow(unreachable_patterns)]
                 match socket {
                     Socket::$variant(socket) => Some(socket),
@@ -168,10 +168,10 @@ macro_rules! from_socket {
 }
 
 #[cfg(feature = "socket-icmp")]
-from_socket!(icmp::Socket<'a>, Icmp);
+from_socket!(icmp::Socket, Icmp);
 #[cfg(feature = "socket-udp")]
-from_socket!(udp::Socket<'a>, Udp);
+from_socket!(udp::Socket, Udp);
 #[cfg(feature = "socket-tcp")]
-from_socket!(tcp::Socket<'a>, Tcp);
+from_socket!(tcp::Socket, Tcp);
 #[cfg(feature = "socket-dhcpv4")]
-from_socket!(dhcpv4::Socket<'a>, Dhcpv4);
+from_socket!(dhcpv4::Socket, Dhcpv4);

@@ -21,7 +21,7 @@ struct Request {
 }
 
 impl Probe {
-    pub fn new(sockets: &mut SocketSet<'static>, id: u64) -> Self {
+    pub fn new(sockets: &mut SocketSet, id: u64) -> Self {
         let buffer =
             || icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 4], vec![0; 4096]);
         let mut socket = icmp::Socket::new(buffer(), buffer());
@@ -34,7 +34,7 @@ impl Probe {
 
     pub fn start(
         &mut self,
-        sockets: &mut SocketSet<'static>,
+        sockets: &mut SocketSet,
         local: IpAddress,
         remote: IpAddress,
         sequence: u16,
@@ -82,7 +82,7 @@ impl Probe {
     }
 
     /// A completed probe reports success once; expiration reports failure.
-    pub fn poll(&mut self, sockets: &mut SocketSet<'static>, now: Instant) -> Option<bool> {
+    pub fn poll(&mut self, sockets: &mut SocketSet, now: Instant) -> Option<bool> {
         let request = self.pending.as_ref()?;
         let socket = sockets.get_mut::<icmp::Socket>(self.socket);
         while let Ok((bytes, source)) = socket.recv() {

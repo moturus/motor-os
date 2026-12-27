@@ -1,4 +1,4 @@
-use managed::ManagedSlice;
+use alloc::vec::Vec;
 
 use crate::storage::{Full, RingBuffer};
 
@@ -37,23 +37,22 @@ impl<H> PacketMetadata<H> {
     }
 }
 
-/// An UDP packet ring buffer.
+/// A packet ring buffer.
 #[derive(Debug)]
-pub struct PacketBuffer<'a, H: 'a> {
-    metadata_ring: RingBuffer<'a, PacketMetadata<H>>,
-    payload_ring: RingBuffer<'a, u8>,
+pub struct PacketBuffer<H> {
+    metadata_ring: RingBuffer<PacketMetadata<H>>,
+    payload_ring: RingBuffer<u8>,
 }
 
-impl<'a, H> PacketBuffer<'a, H> {
+impl<H> PacketBuffer<H> {
     /// Create a new packet buffer with the provided metadata and payload storage.
     ///
     /// Metadata storage limits the maximum _number_ of packets in the buffer and payload
     /// storage limits the maximum _total size_ of packets.
-    pub fn new<MS, PS>(metadata_storage: MS, payload_storage: PS) -> PacketBuffer<'a, H>
-    where
-        MS: Into<ManagedSlice<'a, PacketMetadata<H>>>,
-        PS: Into<ManagedSlice<'a, u8>>,
-    {
+    pub fn new(
+        metadata_storage: Vec<PacketMetadata<H>>,
+        payload_storage: Vec<u8>,
+    ) -> PacketBuffer<H> {
         PacketBuffer {
             metadata_ring: RingBuffer::new(metadata_storage),
             payload_ring: RingBuffer::new(payload_storage),

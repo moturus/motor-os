@@ -25,7 +25,7 @@ pub struct UdpState {
 impl MotoSocket {
     pub(super) fn with_udp_netstack_socket<F, T>(socket: &Rc<RefCell<Self>>, f: F) -> T
     where
-        F: FnOnce(u64, &mut moto_netstack::socket::udp::Socket<'static>, &mut UdpState) -> T,
+        F: FnOnce(u64, &mut moto_netstack::socket::udp::Socket, &mut UdpState) -> T,
     {
         let mut socket_ref = socket.borrow_mut();
         let socket_mut = &mut *socket_ref;
@@ -37,7 +37,7 @@ impl MotoSocket {
         let device = &mut inner.devices[base.ip_backend().device_idx];
         let netstack_socket = device
             .sockets
-            .get_mut::<moto_netstack::socket::udp::Socket<'static>>(
+            .get_mut::<moto_netstack::socket::udp::Socket>(
                 base.ip_backend().handle(base.socket_id),
             );
         f(base.socket_id(), netstack_socket, udp_state)
@@ -55,7 +55,7 @@ impl MotoSocket {
         fn buffer(
             slots: usize,
             bytes: usize,
-        ) -> std::io::Result<moto_netstack::socket::udp::PacketBuffer<'static>> {
+        ) -> std::io::Result<moto_netstack::socket::udp::PacketBuffer> {
             let mut metadata = Vec::new();
             metadata
                 .try_reserve_exact(slots)

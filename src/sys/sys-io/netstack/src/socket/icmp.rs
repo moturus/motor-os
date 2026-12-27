@@ -99,7 +99,7 @@ impl Endpoint {
 pub type PacketMetadata = crate::storage::PacketMetadata<IpAddress>;
 
 /// An ICMP packet ring buffer.
-pub type PacketBuffer<'a> = crate::storage::PacketBuffer<'a, IpAddress>;
+pub type PacketBuffer = crate::storage::PacketBuffer<IpAddress>;
 
 /// A ICMP socket
 ///
@@ -111,9 +111,9 @@ pub type PacketBuffer<'a> = crate::storage::PacketBuffer<'a, IpAddress>;
 /// [IcmpEndpoint]: enum.IcmpEndpoint.html
 /// [bind]: #method.bind
 #[derive(Debug)]
-pub struct Socket<'a> {
-    rx_buffer: PacketBuffer<'a>,
-    tx_buffer: PacketBuffer<'a>,
+pub struct Socket {
+    rx_buffer: PacketBuffer,
+    tx_buffer: PacketBuffer,
     /// The endpoint this socket is communicating with
     endpoint: Endpoint,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
@@ -124,9 +124,9 @@ pub struct Socket<'a> {
     tx_waker: WakerRegistration,
 }
 
-impl<'a> Socket<'a> {
+impl Socket {
     /// Create an ICMP socket with the given buffers.
-    pub fn new(rx_buffer: PacketBuffer<'a>, tx_buffer: PacketBuffer<'a>) -> Socket<'a> {
+    pub fn new(rx_buffer: PacketBuffer, tx_buffer: PacketBuffer) -> Socket {
         Socket {
             rx_buffer,
             tx_buffer,

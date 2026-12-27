@@ -6,12 +6,12 @@ use super::device::NetDev;
 
 #[derive(Default)]
 pub(crate) struct Devices {
-    active: Vec<Option<NetDev<'static>>>,
+    active: Vec<Option<NetDev>>,
     retiring: HashMap<usize, RetiringDevice>,
 }
 
 struct RetiringDevice {
-    device: NetDev<'static>,
+    device: NetDev,
     cleanup_complete: bool,
 }
 
@@ -54,24 +54,24 @@ impl Devices {
     }
 
     pub(super) fn slot_bytes(&self) -> usize {
-        self.active.capacity() * std::mem::size_of::<Option<NetDev<'static>>>()
+        self.active.capacity() * std::mem::size_of::<Option<NetDev>>()
     }
 
-    pub(crate) fn push(&mut self, device: NetDev<'static>) -> usize {
+    pub(crate) fn push(&mut self, device: NetDev) -> usize {
         let index = self.active.len();
         self.active.push(Some(device));
         index
     }
 
-    pub(crate) fn get(&self, index: usize) -> Option<&NetDev<'static>> {
+    pub(crate) fn get(&self, index: usize) -> Option<&NetDev> {
         self.active.get(index)?.as_ref()
     }
 
-    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut NetDev<'static>> {
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut NetDev> {
         self.active.get_mut(index)?.as_mut()
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &NetDev<'static>)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &NetDev)> {
         self.active
             .iter()
             .enumerate()
@@ -117,7 +117,7 @@ impl Devices {
         self.retiring.contains_key(&index)
     }
 
-    pub(crate) fn retained_mut(&mut self, index: usize) -> Option<&mut NetDev<'static>> {
+    pub(crate) fn retained_mut(&mut self, index: usize) -> Option<&mut NetDev> {
         self.active
             .get_mut(index)
             .and_then(Option::as_mut)
@@ -132,7 +132,7 @@ impl Devices {
 // Indexing is for users that already own a socket or another device resource.
 // New socket work must use get()/get_mut()/iter(), which exclude retirees.
 impl Index<usize> for Devices {
-    type Output = NetDev<'static>;
+    type Output = NetDev;
 
     fn index(&self, index: usize) -> &Self::Output {
         self.get(index)

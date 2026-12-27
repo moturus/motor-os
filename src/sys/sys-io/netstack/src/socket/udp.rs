@@ -51,7 +51,7 @@ impl core::fmt::Display for UdpMetadata {
 pub type PacketMetadata = crate::storage::PacketMetadata<UdpMetadata>;
 
 /// A UDP packet ring buffer.
-pub type PacketBuffer<'a> = crate::storage::PacketBuffer<'a, UdpMetadata>;
+pub type PacketBuffer = crate::storage::PacketBuffer<UdpMetadata>;
 
 const RECENT_SEND_CAPACITY: usize = 8;
 const RECENT_SEND_LIFETIME: Duration = Duration::from_secs(60);
@@ -122,10 +122,10 @@ impl std::error::Error for RecvError {}
 /// A UDP socket is bound to a specific endpoint, and owns transmit and receive
 /// packet buffers.
 #[derive(Debug)]
-pub struct Socket<'a> {
+pub struct Socket {
     endpoint: IpListenEndpoint,
-    rx_buffer: PacketBuffer<'a>,
-    tx_buffer: PacketBuffer<'a>,
+    rx_buffer: PacketBuffer,
+    tx_buffer: PacketBuffer,
     recent_sends: Vec<RecentSend>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
@@ -135,9 +135,9 @@ pub struct Socket<'a> {
     tx_waker: WakerRegistration,
 }
 
-impl<'a> Socket<'a> {
+impl Socket {
     /// Create an UDP socket with the given buffers.
-    pub fn new(rx_buffer: PacketBuffer<'a>, tx_buffer: PacketBuffer<'a>) -> Socket<'a> {
+    pub fn new(rx_buffer: PacketBuffer, tx_buffer: PacketBuffer) -> Socket {
         Socket {
             endpoint: IpListenEndpoint::default(),
             rx_buffer,

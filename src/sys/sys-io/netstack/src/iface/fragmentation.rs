@@ -2,8 +2,6 @@
 
 use core::fmt;
 
-use managed::{ManagedMap, ManagedSlice};
-
 use crate::config::{FRAGMENTATION_BUFFER_SIZE, REASSEMBLY_BUFFER_COUNT, REASSEMBLY_BUFFER_SIZE};
 use crate::storage::Assembler;
 use crate::time::{Duration, Instant};

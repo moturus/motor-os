@@ -23,7 +23,7 @@ struct Service {
 
 pub struct Stack {
     interface: Interface,
-    sockets: SocketSet<'static>,
+    sockets: SocketSet,
     link: Link,
     services: Vec<Service>,
     udp: SocketHandle,

@@ -142,11 +142,7 @@ pub enum PollIngressSingleResult {
     SocketStateChanged,
 }
 
-/// A  network interface.
-///
-/// The network interface logically owns a number of other data structures; to avoid
-/// a dependency on heap allocation, it instead owns a `BorrowMut<[T]>`, which can be
-/// a `&mut [T]`, or `Vec<T>` if a heap is available.
+/// A network interface.
 pub struct Interface {
     pub(crate) inner: InterfaceInner,
     fragments: FragmentsBuffer,
@@ -981,7 +977,7 @@ impl Interface {
         &mut self,
         timestamp: Instant,
         device: &mut (impl Device + ?Sized),
-        sockets: &mut SocketSet<'_>,
+        sockets: &mut SocketSet,
     ) -> PollResult {
         self.inner.now = timestamp;
 
@@ -1028,7 +1024,7 @@ impl Interface {
     }
 
     /// Recompute the cached poll obligation of every socket marked stale.
-    fn refresh_stale_poll_at(&mut self, sockets: &mut SocketSet<'_>) {
+    fn refresh_stale_poll_at(&mut self, sockets: &mut SocketSet) {
         let (items, _demux, poll_index) = sockets.parts_mut();
         for id in poll_index.take_stale() {
             // A stale mark may outlive its socket.
@@ -1043,7 +1039,7 @@ impl Interface {
     /// too-early cache costs one empty visit, a too-late one is a socket
     /// that never transmits again. Runs at the poll edge in debug builds.
     #[cfg(debug_assertions)]
-    fn assert_poll_index_coherent(&mut self, sockets: &mut SocketSet<'_>) {
+    fn assert_poll_index_coherent(&mut self, sockets: &mut SocketSet) {
         let now = self.inner.now;
         let (items, _demux, poll_index) = sockets.parts_mut();
         assert!(poll_index.stale_is_empty());
@@ -1103,7 +1099,7 @@ impl Interface {
         &mut self,
         timestamp: Instant,
         device: &mut (impl Device + ?Sized),
-        sockets: &mut SocketSet<'_>,
+        sockets: &mut SocketSet,
     ) -> PollResult {
         self.inner.now = timestamp;
 
@@ -1151,7 +1147,7 @@ impl Interface {
         &mut self,
         timestamp: Instant,
         device: &mut (impl Device + ?Sized),
-        sockets: &mut SocketSet<'_>,
+        sockets: &mut SocketSet,
     ) -> PollIngressSingleResult {
         self.poll_maintenance(timestamp);
         self.socket_ingress(device, sockets)
@@ -1180,7 +1176,7 @@ impl Interface {
     ///
     /// [poll]: #method.poll
     /// [Instant]: struct.Instant.html
-    pub fn poll_at(&mut self, timestamp: Instant, sockets: &SocketSet<'_>) -> Option<Instant> {
+    pub fn poll_at(&mut self, timestamp: Instant, sockets: &SocketSet) -> Option<Instant> {
         self.inner.now = timestamp;
 
         #[cfg(feature = "_proto-fragmentation")]
@@ -1261,7 +1257,7 @@ impl Interface {
     ///
     /// [poll]: #method.poll
     /// [Duration]: struct.Duration.html
-    pub fn poll_delay(&mut self, timestamp: Instant, sockets: &SocketSet<'_>) -> Option<Duration> {
+    pub fn poll_delay(&mut self, timestamp: Instant, sockets: &SocketSet) -> Option<Duration> {
         match self.poll_at(timestamp, sockets) {
             Some(poll_at) if timestamp < poll_at => Some(poll_at - timestamp),
             Some(_) => Some(Duration::from_millis(0)),
@@ -1291,7 +1287,7 @@ impl Interface {
         net_debug!("Failed to send response: {:?}", error);
     }
 
-    fn reservation_needed(&mut self, sockets: &mut SocketSet<'_>) -> bool {
+    fn reservation_needed(&mut self, sockets: &mut SocketSet) -> bool {
         #[cfg(feature = "_proto-fragmentation")]
         if !self.fragmenter.is_empty() {
             return true;
@@ -1316,7 +1312,7 @@ impl Interface {
     fn socket_ingress(
         &mut self,
         device: &mut (impl Device + ?Sized),
-        sockets: &mut SocketSet<'_>,
+        sockets: &mut SocketSet,
     ) -> PollIngressSingleResult {
         if device.reply_slot_reserved() && !self.reservation_needed(sockets) {
             device.clear_egress_reservation();
@@ -1395,7 +1391,7 @@ impl Interface {
     fn socket_egress(
         &mut self,
         device: &mut (impl Device + ?Sized),
-        sockets: &mut SocketSet<'_>,
+        sockets: &mut SocketSet,
     ) -> PollResult {
         enum EgressError {
             Exhausted,
@@ -1637,7 +1633,7 @@ impl Interface {
 fn refresh_poll_at(
     inner: &mut InterfaceInner,
     poll_index: &mut crate::iface::socket_set::PollIndex,
-    item: &mut crate::iface::socket_set::Item<'_>,
+    item: &mut crate::iface::socket_set::Item,
 ) {
     let socket_poll_at = item.socket.poll_at(inner);
     let value = item

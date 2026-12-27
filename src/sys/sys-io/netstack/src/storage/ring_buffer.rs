@@ -2,8 +2,8 @@
 // these functions may have side effects, and it's implemented by [RFC 1940].
 // [RFC 1940]: https://github.com/rust-lang/rust/issues/43302
 
+use alloc::vec::Vec;
 use core::cmp;
-use managed::ManagedSlice;
 
 use crate::storage::Resettable;
 
@@ -24,22 +24,17 @@ use super::{Empty, Full};
 /// This implementation is suitable for both simple uses such as a FIFO queue
 /// of UDP packets, and advanced ones such as a TCP reassembly buffer.
 #[derive(Debug)]
-pub struct RingBuffer<'a, T: 'a> {
-    storage: ManagedSlice<'a, T>,
+pub struct RingBuffer<T> {
+    storage: Vec<T>,
     read_at: usize,
     length: usize,
 }
 
-impl<'a, T: 'a> RingBuffer<'a, T> {
+impl<T> RingBuffer<T> {
     /// Create a ring buffer with the given storage.
-    ///
-    /// During creation, every element in `storage` is reset.
-    pub fn new<S>(storage: S) -> RingBuffer<'a, T>
-    where
-        S: Into<ManagedSlice<'a, T>>,
-    {
+    pub fn new(storage: Vec<T>) -> RingBuffer<T> {
         RingBuffer {
-            storage: storage.into(),
+            storage,
             read_at: 0,
             length: 0,
         }
@@ -77,9 +72,8 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// sys-io must survive a refusal at the memory floor.
     ///
     /// # Panics
-    /// Panics if the ring is not empty, if `new_capacity` is smaller than
-    /// the current capacity (shrinking is not supported), or if the
-    /// storage is borrowed rather than owned.
+    /// Panics if the ring is not empty or if `new_capacity` is smaller than
+    /// the current capacity (shrinking is not supported).
     #[must_use]
     pub fn grow_to(&mut self, new_capacity: usize) -> bool
     where
@@ -93,16 +87,15 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         if new_capacity == self.capacity() {
             return true;
         }
-        match &mut self.storage {
-            ManagedSlice::Borrowed(_) => panic!("grow_to on borrowed ring storage"),
-            ManagedSlice::Owned(vec) => {
-                // Reserve first: `resize` aborts the process when refused.
-                if vec.try_reserve_exact(new_capacity - vec.len()).is_err() {
-                    return false;
-                }
-                vec.resize(new_capacity, T::default());
-            }
+        // Reserve first: `resize` aborts the process when refused.
+        if self
+            .storage
+            .try_reserve_exact(new_capacity - self.storage.len())
+            .is_err()
+        {
+            return false;
         }
+        self.storage.resize(new_capacity, T::default());
         self.read_at = 0;
         true
     }
@@ -111,9 +104,8 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// excess allocation. The shrink mirror of [`RingBuffer::grow_to`].
     ///
     /// # Panics
-    /// Panics if the ring is not empty, if `new_capacity` is larger than
-    /// the current capacity (growing is [`RingBuffer::grow_to`]'s job), or
-    /// if the storage is borrowed rather than owned.
+    /// Panics if the ring is not empty or if `new_capacity` is larger than
+    /// the current capacity (growing is [`RingBuffer::grow_to`]'s job).
     pub fn release_to(&mut self, new_capacity: usize)
     where
         T: Clone + Default,
@@ -126,16 +118,11 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         if new_capacity == self.capacity() {
             return;
         }
-        match &mut self.storage {
-            ManagedSlice::Borrowed(_) => panic!("release_to on borrowed ring storage"),
-            ManagedSlice::Owned(vec) => {
-                // Drop the old backing first so physical pages return without
-                // requiring `old + new` peak RAM or copying dead bytes.
-                *vec = Vec::new();
-                if new_capacity > 0 && vec.try_reserve_exact(new_capacity).is_ok() {
-                    vec.resize(new_capacity, T::default());
-                }
-            }
+        // Drop the old backing first so physical pages return without
+        // requiring `old + new` peak RAM or copying dead bytes.
+        self.storage = Vec::new();
+        if new_capacity > 0 && self.storage.try_reserve_exact(new_capacity).is_ok() {
+            self.storage.resize(new_capacity, T::default());
         }
         self.read_at = 0;
     }
@@ -186,7 +173,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
 /// This is the "discrete" ring buffer interface: it operates with single elements,
 /// and boundary conditions (empty/full) are errors.
-impl<'a, T: 'a> RingBuffer<'a, T> {
+impl<T> RingBuffer<T> {
     /// Call `f` with a single buffer element, and enqueue the element if `f`
     /// returns successfully, or return `Err(Full)` if the buffer is full.
     pub fn enqueue_one_with<'b, R, E, F>(&'b mut self, f: F) -> Result<Result<R, E>, Full>
@@ -244,7 +231,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
 /// This is the "continuous" ring buffer interface: it operates with element slices,
 /// and boundary conditions (empty/full) simply result in empty slices.
-impl<'a, T: 'a> RingBuffer<'a, T> {
+impl<T> RingBuffer<T> {
     /// Call `f` with the largest contiguous slice of unallocated buffer elements,
     /// and enqueue the amount of elements returned by `f`.
     ///
@@ -363,7 +350,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
 /// This is the "random access" ring buffer interface: it operates with element slices,
 /// and allows to access elements of the buffer that are not adjacent to its head or tail.
-impl<'a, T: 'a> RingBuffer<'a, T> {
+impl<T> RingBuffer<T> {
     /// Return the largest contiguous slice of unallocated buffer elements starting
     /// at the given offset past the last allocated element, and up to the given size.
     #[must_use]
@@ -482,8 +469,8 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     }
 }
 
-impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
-    fn from(slice: ManagedSlice<'a, T>) -> RingBuffer<'a, T> {
-        RingBuffer::new(slice)
+impl<T> From<Vec<T>> for RingBuffer<T> {
+    fn from(storage: Vec<T>) -> RingBuffer<T> {
+        RingBuffer::new(storage)
     }
 }

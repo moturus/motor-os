@@ -956,7 +956,7 @@ pub(crate) fn find_ephemeral_port(start: u16, taken: impl Fn(u16) -> bool) -> Op
         .find(|port| !taken(*port))
 }
 
-pub(crate) struct NetDev<'a> {
+pub(crate) struct NetDev {
     name: String,
     pub(crate) config: config::DeviceCfg,
     /// Authenticated external provider, retained until device retirement ends.
@@ -964,7 +964,7 @@ pub(crate) struct NetDev<'a> {
 
     device: NetstackDevice,
     pub(crate) iface: moto_netstack::iface::Interface,
-    pub(crate) sockets: moto_netstack::iface::SocketSet<'a>,
+    pub(crate) sockets: moto_netstack::iface::SocketSet,
     pub(crate) pending_tasks: usize,
     pub(crate) dhcp_socket: Option<moto_netstack::iface::SocketHandle>,
     pub(crate) dhcp_lease: Option<DhcpLease>,
@@ -1082,7 +1082,7 @@ pub(crate) fn apply_dhcp_update(
     addresses_changed
 }
 
-impl<'a> NetDev<'a> {
+impl NetDev {
     pub(crate) fn new(
         name: &str,
         dev_cfg: &config::DeviceCfg,

@@ -9,9 +9,9 @@ use crate::wire::{IpAddress, IpEndpoint};
 
 /// An item of a socket set.
 #[derive(Debug)]
-pub(crate) struct Item<'a> {
+pub(crate) struct Item {
     pub(crate) meta: Meta,
-    pub(crate) socket: Socket<'a>,
+    pub(crate) socket: Socket,
 }
 
 /// The demux maps, maintained from [`Meta::demux_key`] transitions.
@@ -43,7 +43,7 @@ pub(crate) struct DemuxIndex {
 impl DemuxIndex {
     /// Re-derive `item`'s demux key and move its map entries to match. Every
     /// identity-changing path ends here.
-    pub(crate) fn resync(&mut self, item: &mut Item<'_>) {
+    pub(crate) fn resync(&mut self, item: &mut Item) {
         let new = item.socket.demux_key();
         if new == item.meta.demux_key {
             return;
@@ -182,15 +182,8 @@ impl From<SocketHandle> for u64 {
     }
 }
 
-/// An extensible set of sockets, keyed by stable handles.
-///
-/// The lifetime `'a` is used when storing a `Socket<'a>`.  If you're using
-/// owned buffers for your sockets (passed in as `Vec`s) you can use
-/// `SocketSet<'static>`.
 /// The poll index: every socket's cached [`PollAt`], ordered for the egress
-/// and timer paths. Dark in this increment: maintained at every mutation
-/// edge and verified by the interface's debug oracle, consumed by nothing
-/// yet.
+/// and timer paths.
 #[derive(Debug, Default)]
 pub(crate) struct PollIndex {
     /// Sockets whose cached value is [`PollAt::Now`].
@@ -287,16 +280,17 @@ impl PollIndex {
     }
 }
 
+/// An extensible set of sockets, keyed by stable handles.
 #[derive(Debug, Default)]
-pub struct SocketSet<'a> {
-    sockets: BTreeMap<u64, Item<'a>>,
+pub struct SocketSet {
+    sockets: BTreeMap<u64, Item>,
     demux: DemuxIndex,
     poll_index: PollIndex,
 }
 
-impl<'a> SocketSet<'a> {
+impl SocketSet {
     /// Create an empty socket set.
-    pub fn new() -> SocketSet<'a> {
+    pub fn new() -> SocketSet {
         Self::default()
     }
 
@@ -307,7 +301,7 @@ impl<'a> SocketSet<'a> {
     /// This function panics if `id` already names a live socket in this set.
     /// See [`SocketHandle`] for the caller's wider contract: ids are never
     /// repeated, even after removal.
-    pub fn add<T: AnySocket<'a>>(&mut self, id: u64, socket: T) -> SocketHandle {
+    pub fn add<T: AnySocket>(&mut self, id: u64, socket: T) -> SocketHandle {
         let handle = SocketHandle(id);
         net_trace!("[{}]: adding", id);
 
@@ -339,11 +333,7 @@ impl<'a> SocketSet<'a> {
     /// mutate sockets while keeping the index true (see `socket_egress`).
     pub(crate) fn parts_mut(
         &mut self,
-    ) -> (
-        &mut BTreeMap<u64, Item<'a>>,
-        &mut DemuxIndex,
-        &mut PollIndex,
-    ) {
+    ) -> (&mut BTreeMap<u64, Item>, &mut DemuxIndex, &mut PollIndex) {
         (&mut self.sockets, &mut self.demux, &mut self.poll_index)
     }
 
@@ -369,12 +359,12 @@ impl<'a> SocketSet<'a> {
         self.demux.udp_socket(local, promiscuous)
     }
 
-    /// Get a socket from the set by its handle, as mutable.
+    /// Get a socket from the set by its handle.
     ///
     /// # Panics
     /// This function may panic if the handle does not belong to this socket set
     /// or the socket has the wrong type.
-    pub fn get<T: AnySocket<'a>>(&self, handle: SocketHandle) -> &T {
+    pub fn get<T: AnySocket>(&self, handle: SocketHandle) -> &T {
         match self.sockets.get(&handle.0) {
             Some(item) => {
                 T::downcast(&item.socket).expect("handle refers to a socket of a wrong type")
@@ -383,12 +373,12 @@ impl<'a> SocketSet<'a> {
         }
     }
 
-    /// Get a mutable socket from the set by its handle, as mutable.
+    /// Get a mutable socket from the set by its handle.
     ///
     /// # Panics
     /// This function may panic if the handle does not belong to this socket set
     /// or the socket has the wrong type.
-    pub fn get_mut<T: AnySocket<'a>>(&mut self, handle: SocketHandle) -> &mut T {
+    pub fn get_mut<T: AnySocket>(&mut self, handle: SocketHandle) -> &mut T {
         // A mutable borrow can change what the socket would transmit; the
         // next poll edge recomputes its cached poll obligation.
         self.poll_index.mark_stale(handle.0);
@@ -407,7 +397,7 @@ impl<'a> SocketSet<'a> {
     ///
     /// # Panics
     /// This function may panic if the handle does not belong to this socket set.
-    pub fn remove(&mut self, handle: SocketHandle) -> Socket<'a> {
+    pub fn remove(&mut self, handle: SocketHandle) -> Socket {
         net_trace!("[{}]: removing", handle.0);
         match self.sockets.remove(&handle.0) {
             Some(item) => {
@@ -420,12 +410,12 @@ impl<'a> SocketSet<'a> {
     }
 
     /// Get an iterator to the inner sockets.
-    pub fn iter(&self) -> impl Iterator<Item = (SocketHandle, &Socket<'a>)> {
+    pub fn iter(&self) -> impl Iterator<Item = (SocketHandle, &Socket)> {
         self.items().map(|i| (i.meta.handle, &i.socket))
     }
 
     /// Get a mutable iterator to the inner sockets.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (SocketHandle, &mut Socket<'a>)> {
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (SocketHandle, &mut Socket)> {
         self.items_mut().map(|i| (i.meta.handle, &mut i.socket))
     }
 
@@ -440,16 +430,16 @@ impl<'a> SocketSet<'a> {
     }
 
     /// Iterate every socket in this set, in handle (creation) order.
-    pub(crate) fn items(&self) -> impl Iterator<Item = &Item<'a>> + '_ {
+    pub(crate) fn items(&self) -> impl Iterator<Item = &Item> {
         self.sockets.values()
     }
 
     /// Iterate every socket in this set, in handle (creation) order.
     ///
     /// A mutable walk can change what any socket would transmit, so the
-    /// whole set goes stale; the walkers are cold paths (ICMP/DHCP/DNS
+    /// whole set goes stale; the walkers are cold paths (ICMP/DHCP
     /// ingress delivery).
-    pub(crate) fn items_mut(&mut self) -> impl Iterator<Item = &mut Item<'a>> + '_ {
+    pub(crate) fn items_mut(&mut self) -> impl Iterator<Item = &mut Item> {
         self.poll_index.mark_all_stale(self.sockets.keys().copied());
         self.sockets.values_mut()
     }
@@ -465,7 +455,7 @@ impl<'a> SocketSet<'a> {
 /// by the interface's own loops; between the two, `Meta::demux_key` is
 /// always current.
 #[cfg(feature = "socket-tcp")]
-impl SocketSet<'_> {
+impl SocketSet {
     /// [`tcp::Socket::listen`] through the set.
     ///
     /// # Panics
@@ -555,7 +545,7 @@ impl SocketSet<'_> {
 /// UDP delivery and binding operations. Bind and close must go through the
 /// set to keep its demux index current.
 #[cfg(feature = "socket-udp")]
-impl SocketSet<'_> {
+impl SocketSet {
     /// Deliver a locally originated datagram to an address owned by this set's
     /// interface. The caller must validate address ownership and routing policy.
     /// A missing receiver or full receive queue drops the datagram, as on ingress.

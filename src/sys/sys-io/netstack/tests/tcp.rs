@@ -16,7 +16,7 @@ use moto_netstack::wire::*;
 const LOCAL_V4: Ipv4Address = Ipv4Address::new(192, 0, 2, 1);
 const PEER_V4: Ipv4Address = Ipv4Address::new(192, 0, 2, 2);
 
-fn tcp_sock(rx: usize, tx: usize) -> tcp::Socket<'static> {
+fn tcp_sock(rx: usize, tx: usize) -> tcp::Socket {
     tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; rx]),
         tcp::SocketBuffer::new(vec![0; tx]),
@@ -28,10 +28,10 @@ fn ip_pair(
     b_addr: IpCidr,
 ) -> (
     Interface,
-    SocketSet<'static>,
+    SocketSet,
     TestDevice,
     Interface,
-    SocketSet<'static>,
+    SocketSet,
     TestDevice,
 ) {
     let mut da = TestDevice::new(Medium::Ip);
@@ -52,10 +52,10 @@ fn ip_pair(
 fn exchange_once(
     now: Instant,
     ia: &mut Interface,
-    sa: &mut SocketSet<'_>,
+    sa: &mut SocketSet,
     da: &mut TestDevice,
     ib: &mut Interface,
-    sb: &mut SocketSet<'_>,
+    sb: &mut SocketSet,
     db: &mut TestDevice,
 ) -> usize {
     ia.poll(now, da, sa);
@@ -76,10 +76,10 @@ fn exchange_once(
 fn settle(
     now: Instant,
     ia: &mut Interface,
-    sa: &mut SocketSet<'_>,
+    sa: &mut SocketSet,
     da: &mut TestDevice,
     ib: &mut Interface,
-    sb: &mut SocketSet<'_>,
+    sb: &mut SocketSet,
     db: &mut TestDevice,
 ) {
     for _ in 0..32 {
