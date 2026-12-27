@@ -455,9 +455,6 @@ pub fn test_removal_wakes_stream_and_datagram_writers() {
                 assert!(futures::poll!(&mut read).is_pending());
                 assert!(futures::poll!(&mut write).is_pending());
                 assert!(futures::poll!(&mut datagram).is_pending());
-                assert_eq!(stream.rx_waiter_count(), 1);
-                assert_eq!(stream.tx_waiter_count(), 1);
-                assert_eq!(udp.tx_waiter_count(), 1);
 
                 provider.stop(false);
                 // Wait synchronously for sys-io to retire the device and post

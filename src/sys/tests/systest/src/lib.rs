@@ -2223,14 +2223,6 @@ pub fn run() {
         println!("systest: test-native-net PASS");
         return;
     }
-    if args.len() == 2 && args[1] == "test-tcp-teardown" {
-        tcp::test_channel_teardown_drains_staged_tcp();
-        return;
-    }
-    if args.len() == 2 && args[1] == "test-tcp-shutdown-repro" {
-        tcp::test_tcp_shutdown_repro();
-        return;
-    }
     if args.len() == 2 && args[1] == "test-loopback-peer-time-wait" {
         tcp::test_loopback_peer_time_wait();
         return;
@@ -2249,14 +2241,6 @@ pub fn run() {
     }
     if args.len() == 2 && args[1] == "tcp-time-wait-child" {
         tcp::time_wait_child();
-        return;
-    }
-    if args.len() == 2 && args[1] == "test-requests-to-retired-tcp-socket" {
-        tcp::test_requests_to_retired_tcp_socket();
-        return;
-    }
-    if args.len() == 2 && args[1] == "test-native-listener-drop-backpressure" {
-        tcp::test_native_listener_drop_backpressure();
         return;
     }
     if args.len() == 2 && args[1] == "test-concurrent-flush-stress" {

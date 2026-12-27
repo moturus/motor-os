@@ -53,20 +53,6 @@ pub async fn connect() -> Result<(NetClient, NetDriver), moto_rt::Error> {
     ))
 }
 
-#[doc(hidden)]
-#[cfg(feature = "test-support")]
-pub fn from_conn_for_test(
-    conn: io_channel::ClientConnection,
-) -> Result<(NetClient, NetDriver), moto_rt::Error> {
-    let channel = NetChannel::with_conn(conn)?;
-    Ok((
-        NetClient {
-            channel: Arc::downgrade(&channel),
-        },
-        NetDriver { channel },
-    ))
-}
-
 /// `client_state` layout: reservation count below `CLIENT_EVER`.
 const CLIENT_COUNT_MASK: u32 = 0xFFFF;
 /// Set by the first reserve; a count that returns to zero with it set is
@@ -159,34 +145,6 @@ impl NetClient {
                 .fetch_or(CLIENT_CLOSED, Ordering::AcqRel);
             channel.begin_exit();
         }
-    }
-
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn fail_for_test(&self) {
-        if let Some(channel) = self.channel.upgrade() {
-            channel.fail();
-        }
-    }
-
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn udp_handles_for_test(&self) -> alloc::vec::Vec<u64> {
-        self.channel
-            .upgrade()
-            .map_or_else(alloc::vec::Vec::new, |channel| {
-                channel.udp_sockets.lock().keys().copied().collect()
-            })
-    }
-
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn invalidate_udp_for_test(&self, handle: u64) {
-        let channel = self.channel.upgrade().unwrap();
-        let mut msg = io_channel::Msg::new();
-        msg.command = api_net::NetCmd::EvtUdpSocketInvalidated.as_u16();
-        msg.handle = handle;
-        channel.dispatch_incoming(msg);
     }
 }
 
@@ -385,189 +343,6 @@ impl Drop for PendingBind {
     }
 }
 
-// Deterministic regression hook for listener destruction under channel
-// backpressure. The accept-response path temporarily owns the listener's last
-// Arc, just like ordinary incoming dispatch can. The hook fills the private
-// send queue while the rx task is running, then lets the test drop its Arc and
-// release that temporary reference. Placeholder messages are removed before
-// the tx task can run, so they never reach sys-io.
-#[cfg(feature = "test-support")]
-const LISTENER_DROP_TEST_IDLE: u8 = 0;
-#[cfg(feature = "test-support")]
-const LISTENER_DROP_TEST_ARMED: u8 = 1;
-#[cfg(feature = "test-support")]
-const LISTENER_DROP_TEST_PREPARING: u8 = 2;
-#[cfg(feature = "test-support")]
-const LISTENER_DROP_TEST_HELD: u8 = 3;
-#[cfg(feature = "test-support")]
-const LISTENER_DROP_TEST_RELEASED: u8 = 4;
-#[cfg(feature = "test-support")]
-const LISTENER_DROP_TEST_DONE: u8 = 5;
-#[cfg(feature = "test-support")]
-const LISTENER_DROP_TEST_MSG_ID: u64 = u64::MAX;
-#[cfg(feature = "test-support")]
-static LISTENER_DROP_TEST_HANDLE: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "test-support")]
-static LISTENER_DROP_TEST_STATE: AtomicU8 = AtomicU8::new(LISTENER_DROP_TEST_IDLE);
-
-// Deterministic regression hook for stream destruction with pending TX
-// under channel backpressure. Unlike the listener hook, the test fills the
-// staging queue after the runtime is held so it can first queue real TX
-// markers. Placeholder messages are removed before the tx task can run.
-#[cfg(feature = "test-support")]
-const STREAM_DROP_TEST_IDLE: u8 = 0;
-#[cfg(feature = "test-support")]
-const STREAM_DROP_TEST_ARMED: u8 = 1;
-#[cfg(feature = "test-support")]
-const STREAM_DROP_TEST_PREPARING: u8 = 2;
-#[cfg(feature = "test-support")]
-const STREAM_DROP_TEST_HELD: u8 = 3;
-#[cfg(feature = "test-support")]
-const STREAM_DROP_TEST_RELEASED: u8 = 4;
-#[cfg(feature = "test-support")]
-const STREAM_DROP_TEST_DONE: u8 = 5;
-#[cfg(feature = "test-support")]
-const STREAM_DROP_TEST_MSG_ID: u64 = u64::MAX - 1;
-#[cfg(feature = "test-support")]
-static STREAM_DROP_TEST_HANDLE: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "test-support")]
-static STREAM_DROP_TEST_STATE: AtomicU8 = AtomicU8::new(STREAM_DROP_TEST_IDLE);
-
-// Hold one ordinary RPC response between map removal and oneshot delivery,
-// allowing systest to cancel the receiver at that exact ownership boundary.
-#[cfg(feature = "test-support")]
-const RPC_CANCEL_TEST_IDLE: u8 = 0;
-#[cfg(feature = "test-support")]
-const RPC_CANCEL_TEST_ARMED: u8 = 1;
-#[cfg(feature = "test-support")]
-const RPC_CANCEL_TEST_HELD: u8 = 2;
-#[cfg(feature = "test-support")]
-const RPC_CANCEL_TEST_RELEASED: u8 = 3;
-#[cfg(feature = "test-support")]
-const RPC_CANCEL_TEST_DONE: u8 = 4;
-#[cfg(feature = "test-support")]
-static RPC_CANCEL_TEST_STATE: AtomicU8 = AtomicU8::new(RPC_CANCEL_TEST_IDLE);
-
-#[doc(hidden)]
-#[cfg(feature = "test-support")]
-pub fn arm_listener_drop_backpressure_test(handle: u64) {
-    assert_ne!(0, handle);
-    LISTENER_DROP_TEST_HANDLE.store(handle, Ordering::Relaxed);
-    LISTENER_DROP_TEST_STATE
-        .compare_exchange(
-            LISTENER_DROP_TEST_IDLE,
-            LISTENER_DROP_TEST_ARMED,
-            Ordering::Release,
-            Ordering::Relaxed,
-        )
-        .unwrap();
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-support")]
-pub fn listener_drop_backpressure_test_is_held() -> bool {
-    LISTENER_DROP_TEST_STATE.load(Ordering::Acquire) == LISTENER_DROP_TEST_HELD
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-support")]
-pub fn release_listener_drop_backpressure_test() {
-    LISTENER_DROP_TEST_STATE
-        .compare_exchange(
-            LISTENER_DROP_TEST_HELD,
-            LISTENER_DROP_TEST_RELEASED,
-            Ordering::Release,
-            Ordering::Relaxed,
-        )
-        .unwrap();
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-support")]
-pub fn listener_drop_backpressure_test_is_done() -> bool {
-    LISTENER_DROP_TEST_STATE.load(Ordering::Acquire) == LISTENER_DROP_TEST_DONE
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-support")]
-pub fn arm_stream_drop_backpressure_test(handle: u64) {
-    assert_ne!(0, handle);
-    STREAM_DROP_TEST_HANDLE.store(handle, Ordering::Relaxed);
-    STREAM_DROP_TEST_STATE
-        .compare_exchange(
-            STREAM_DROP_TEST_IDLE,
-            STREAM_DROP_TEST_ARMED,
-            Ordering::Release,
-            Ordering::Relaxed,
-        )
-        .unwrap();
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-support")]
-pub fn stream_drop_backpressure_test_is_held() -> bool {
-    STREAM_DROP_TEST_STATE.load(Ordering::Acquire) == STREAM_DROP_TEST_HELD
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-support")]
-pub fn release_stream_drop_backpressure_test() {
-    STREAM_DROP_TEST_STATE
-        .compare_exchange(
-            STREAM_DROP_TEST_HELD,
-            STREAM_DROP_TEST_RELEASED,
-            Ordering::Release,
-            Ordering::Relaxed,
-        )
-        .unwrap();
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-support")]
-pub fn stream_drop_backpressure_test_is_done() -> bool {
-    STREAM_DROP_TEST_STATE.load(Ordering::Acquire) == STREAM_DROP_TEST_DONE
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-support")]
-pub fn arm_rpc_response_cancel_test() {
-    let state = RPC_CANCEL_TEST_STATE.load(Ordering::Acquire);
-    assert!(state == RPC_CANCEL_TEST_IDLE || state == RPC_CANCEL_TEST_DONE);
-    RPC_CANCEL_TEST_STATE
-        .compare_exchange(
-            state,
-            RPC_CANCEL_TEST_ARMED,
-            Ordering::Release,
-            Ordering::Relaxed,
-        )
-        .unwrap();
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-support")]
-pub fn rpc_response_cancel_test_is_held() -> bool {
-    RPC_CANCEL_TEST_STATE.load(Ordering::Acquire) == RPC_CANCEL_TEST_HELD
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-support")]
-pub fn release_rpc_response_cancel_test() {
-    RPC_CANCEL_TEST_STATE
-        .compare_exchange(
-            RPC_CANCEL_TEST_HELD,
-            RPC_CANCEL_TEST_RELEASED,
-            Ordering::Release,
-            Ordering::Relaxed,
-        )
-        .unwrap();
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-support")]
-pub fn rpc_response_cancel_test_is_done() -> bool {
-    RPC_CANCEL_TEST_STATE.load(Ordering::Acquire) == RPC_CANCEL_TEST_DONE
-}
-
 /// An accept can need a request, orphan cleanup, initial RX ACK and close.
 /// TX pages already have queue entries and need no teardown storage.
 const DRIVER_CREDITS_PER_RESERVATION: usize = 4;
@@ -628,14 +403,6 @@ impl TxQueue {
             self.staged -= 1;
         }
         Some(entry)
-    }
-
-    #[cfg(feature = "test-support")]
-    fn remove_placeholders(&mut self, id: u64) {
-        let before = self.entries.len();
-        self.entries
-            .retain(|entry| !matches!(entry, TxEntry::Message(msg) if msg.id == id));
-        self.staged -= before - self.entries.len();
     }
 }
 
@@ -903,8 +670,6 @@ impl NetChannel {
             }
             if let Some(stream) = stream {
                 stream.process_incoming_msg(msg);
-                #[cfg(feature = "test-support")]
-                self.maybe_run_stream_drop_backpressure_test(stream);
             } else {
                 self.on_orphan_message(msg);
             }
@@ -915,24 +680,6 @@ impl NetChannel {
             let waiter = self.rpc_map.lock().remove(&msg.id);
             match waiter {
                 Some(RpcWaiter::Response(tx)) => {
-                    #[cfg(feature = "test-support")]
-                    if RPC_CANCEL_TEST_STATE
-                        .compare_exchange(
-                            RPC_CANCEL_TEST_ARMED,
-                            RPC_CANCEL_TEST_HELD,
-                            Ordering::Release,
-                            Ordering::Relaxed,
-                        )
-                        .is_ok()
-                    {
-                        while RPC_CANCEL_TEST_STATE.load(Ordering::Acquire)
-                            != RPC_CANCEL_TEST_RELEASED
-                        {
-                            core::hint::spin_loop();
-                        }
-                        RPC_CANCEL_TEST_STATE.store(RPC_CANCEL_TEST_DONE, Ordering::Release);
-                    }
-
                     // An async caller may cancel after the request was sent.
                     // The response still completes protocol ownership; only
                     // delivery to the dropped receiver is skipped.
@@ -972,8 +719,6 @@ impl NetChannel {
                 Some(RpcWaiter::Accept { listener, cleanup }) => {
                     if let Some(listener) = listener.upgrade() {
                         listener.on_accept_response(msg);
-                        #[cfg(feature = "test-support")]
-                        self.maybe_run_listener_drop_backpressure_test(listener);
                     } else if msg.status().is_ok() {
                         // The listener went away after posting this accept but
                         // before sys-io returned the accepted stream.
@@ -1017,75 +762,6 @@ impl NetChannel {
                 None => panic!("unexpected msg"),
             }
         }
-    }
-
-    #[cfg(feature = "test-support")]
-    fn maybe_run_listener_drop_backpressure_test(&self, listener: Arc<TcpListener>) {
-        if LISTENER_DROP_TEST_HANDLE.load(Ordering::Relaxed) != listener.handle()
-            || LISTENER_DROP_TEST_STATE
-                .compare_exchange(
-                    LISTENER_DROP_TEST_ARMED,
-                    LISTENER_DROP_TEST_PREPARING,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                )
-                .is_err()
-        {
-            return;
-        }
-
-        let mut placeholder = io_channel::Msg::new();
-        placeholder.id = LISTENER_DROP_TEST_MSG_ID;
-        placeholder.command = u16::MAX;
-        placeholder.handle = u64::MAX;
-        while self.stage_msg(placeholder).is_ok() {}
-        assert!(self.send_queue_is_full());
-
-        // Release the rx task's Arc before publishing HELD. The test can now
-        // perform the last listener drop from a different thread while this
-        // runtime remains unable to drain its full staging queue.
-        drop(listener);
-        LISTENER_DROP_TEST_STATE.store(LISTENER_DROP_TEST_HELD, Ordering::Release);
-        while LISTENER_DROP_TEST_STATE.load(Ordering::Acquire) != LISTENER_DROP_TEST_RELEASED {
-            core::hint::spin_loop();
-        }
-
-        self.tx_queue
-            .lock()
-            .remove_placeholders(LISTENER_DROP_TEST_MSG_ID);
-        LISTENER_DROP_TEST_STATE.store(LISTENER_DROP_TEST_DONE, Ordering::Release);
-        self.maybe_wake_io_thread();
-    }
-
-    #[cfg(feature = "test-support")]
-    fn maybe_run_stream_drop_backpressure_test(&self, stream: Arc<TcpStream>) {
-        if STREAM_DROP_TEST_HANDLE.load(Ordering::Relaxed) != stream.handle()
-            || STREAM_DROP_TEST_STATE
-                .compare_exchange(
-                    STREAM_DROP_TEST_ARMED,
-                    STREAM_DROP_TEST_PREPARING,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                )
-                .is_err()
-        {
-            return;
-        }
-
-        // Release the rx task's temporary Arc before publishing HELD. The
-        // test can then perform the final stream drop while both channel
-        // tasks remain unable to drain the staging queue.
-        drop(stream);
-        STREAM_DROP_TEST_STATE.store(STREAM_DROP_TEST_HELD, Ordering::Release);
-        while STREAM_DROP_TEST_STATE.load(Ordering::Acquire) != STREAM_DROP_TEST_RELEASED {
-            core::hint::spin_loop();
-        }
-
-        self.tx_queue
-            .lock()
-            .remove_placeholders(STREAM_DROP_TEST_MSG_ID);
-        STREAM_DROP_TEST_STATE.store(STREAM_DROP_TEST_DONE, Ordering::Release);
-        self.maybe_wake_io_thread();
     }
 
     fn on_udp_msg(&self, msg: io_channel::Msg) {
@@ -1207,16 +883,6 @@ impl NetChannel {
         // wake.
         self.wake_tx_wakers();
         self.progress_udp_tx();
-    }
-
-    #[cfg(feature = "test-support")]
-    pub(super) fn wake_waiters_for_test(&self) {
-        self.wake_waiters();
-    }
-
-    #[cfg(feature = "test-support")]
-    pub(super) fn udp_socket_count_for_test(&self) -> usize {
-        self.udp_sockets.lock().len()
     }
 
     /// Wake parked write futures, removing registrations before invoking
@@ -1408,16 +1074,6 @@ impl NetChannel {
 
     pub(super) fn remove_tx_waker(&self, id: &mut Option<WaiterId>) {
         self.tx_waiters.unregister(id);
-    }
-
-    #[cfg(feature = "test-support")]
-    pub(super) fn tx_waiter_count(&self) -> usize {
-        self.tx_waiters.len()
-    }
-
-    #[cfg(feature = "test-support")]
-    pub(super) fn rpc_waiter_count(&self) -> usize {
-        self.rpc_map.lock().len()
     }
 
     pub(super) fn send_queue_is_full(&self) -> bool {
@@ -2145,16 +1801,6 @@ impl NetChannel {
             self.discard_queued_work();
         }
         self.maybe_wake_io_thread();
-    }
-
-    #[cfg(feature = "test-support")]
-    pub(super) fn fill_stream_drop_send_queue_for_test(&self) {
-        let mut placeholder = io_channel::Msg::new();
-        placeholder.id = STREAM_DROP_TEST_MSG_ID;
-        placeholder.command = u16::MAX;
-        placeholder.handle = u64::MAX;
-        while self.stage_msg(placeholder).is_ok() {}
-        assert!(self.send_queue_is_full());
     }
 
     // Note: this is called from the IO thread, so must not sleep/block.

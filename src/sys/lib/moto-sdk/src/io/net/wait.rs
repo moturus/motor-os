@@ -84,9 +84,4 @@ impl WaitSet {
             core::mem::swap(&mut inner.waiters, &mut waiters);
         }
     }
-
-    #[cfg(feature = "test-support")]
-    pub(super) fn len(&self) -> usize {
-        self.inner.lock().waiters.len()
-    }
 }

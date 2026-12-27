@@ -12,8 +12,6 @@ edition = "2024"
 [features]
 default = ["std"]
 std = []
-# Hooks for systest only; production builds never enable it.
-test-support = []
 
 [dependencies]
 async-trait = "0.1.88"

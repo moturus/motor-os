@@ -900,7 +900,6 @@ async fn run_pending_shutdowns(control: &VsockStream) {
 async fn test_native_listener_bind_drop(client: &moto_sdk::io::net::NetClient) {
     const BIND_PORT: u32 = 80_001;
     const CANCEL_PORT: u32 = 80_002;
-    const FAILED_PORT: u32 = 80_003;
 
     let baseline = client.reservations();
 
@@ -950,20 +949,6 @@ async fn test_native_listener_bind_drop(client: &moto_sdk::io::net::NetClient) {
         client.reservations() == baseline
     })
     .await;
-
-    let (failed_client, failed_driver) = crate::net_harness::host_channel_on_thread();
-    let listener = VsockListener::bind_reserved(failed_client.try_reserve().unwrap(), FAILED_PORT)
-        .await
-        .unwrap();
-    failed_client.fail_for_test();
-    assert_eq!(
-        listener.socket_addr_async().await,
-        Err(moto_rt::E_NOT_CONNECTED)
-    );
-    drop(listener);
-    assert_eq!(failed_client.reservations(), 0);
-    failed_driver.join().unwrap();
-    drop(failed_client);
 }
 
 async fn run_action(

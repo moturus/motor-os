@@ -32,9 +32,6 @@ pub struct UdpSocket {
     // Taken by close(), which transfers it to the teardown record carrying
     // the socket's release; the channel stays alive through `channel` above.
     channel_reservation: Mutex<Option<ChannelReservation>>,
-    // The production TX queue owns its own copy of the mask.
-    #[cfg(feature = "test-support")]
-    subchannel_mask: u64,
     local_addr: SocketAddr,
     handle: u64,
     // Where state-machine edges are emitted (raise_readiness), if a host
@@ -284,8 +281,6 @@ impl UdpSocket {
             handle: resp.handle,
             event_listener,
             writable_pending: AtomicBool::new(false),
-            #[cfg(feature = "test-support")]
-            subchannel_mask,
             tx_queue: Mutex::new(UdpFragmentingQueue::new_tx(resp.handle, subchannel_mask)),
             peer_addr: Mutex::new(None),
             rx_queue: Mutex::new(UdpDefragmentingQueue::new_bounded()),
@@ -636,45 +631,6 @@ impl UdpSocket {
 
     fn wake_tx_waiters(&self) {
         self.tx_waiters.wake_all();
-    }
-
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn rx_waiter_count(&self) -> usize {
-        self.rx_waiters.len()
-    }
-
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn tx_waiter_count(&self) -> usize {
-        self.tx_waiters.len()
-    }
-
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn channel_udp_socket_count_for_test(&self) -> usize {
-        self.channel().udp_socket_count_for_test()
-    }
-
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn inject_empty_rx_for_test(&self, source: SocketAddr) {
-        self.process_incoming_msg(api_net::udp_socket_tx_rx_empty_msg(self.handle, &source));
-    }
-
-    /// Run a test with all available TX pages held and return their count.
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn with_tx_pages_exhausted_for_test(&self, f: impl FnOnce()) -> usize {
-        let mut pages = alloc::vec::Vec::new();
-        while let Ok(page) = self.channel().alloc_page(self.subchannel_mask) {
-            pages.push(page);
-        }
-        let count = pages.len();
-        f();
-        drop(pages);
-        self.channel().wake_waiters_for_test();
-        count
     }
 }
 

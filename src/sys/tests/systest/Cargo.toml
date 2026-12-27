@@ -22,7 +22,7 @@ harness = false
 virtio-task-tests = { path = "../virtio-task-tests" }
 virtio-async = { path = "../../lib/virtio-async", features = ["test-support"] }
 moto-rt      = { path = "../../lib/moto-rt", features = ["libc"] }
-moto-sdk     = { path = "../../lib/moto-sdk"    , features = ["test-support"] }
+moto-sdk     = { path = "../../lib/moto-sdk" }
 moto-sys     = { path = "../../lib/moto-sys"    }
 
 crossbeam = "0.8.4"

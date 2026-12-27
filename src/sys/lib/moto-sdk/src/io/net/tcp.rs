@@ -320,18 +320,6 @@ impl TcpListener {
         self.handle
     }
 
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn channel_tx_waiter_count_for_test(&self) -> usize {
-        self.channel().tx_waiter_count()
-    }
-
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn channel_rpc_waiter_count_for_test(&self) -> usize {
-        self.channel().rpc_waiter_count()
-    }
-
     fn channel(&self) -> &super::channel::NetChannel {
         self.channel_reservation.as_ref().unwrap().channel()
     }
@@ -922,37 +910,6 @@ impl TcpStream {
     /// arbitrary waker code.
     fn wake_rx_waiters(&self) {
         self.rx_waiters.wake_all();
-    }
-
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn rx_waiter_count(&self) -> usize {
-        self.rx_waiters.len()
-    }
-
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn tx_waiter_count(&self) -> usize {
-        self.channel().tx_waiter_count()
-    }
-
-    /// Run a test while this stream has no allocatable TX pages.
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn with_tx_pages_exhausted_for_test(&self, f: impl FnOnce()) {
-        let mut pages = alloc::vec::Vec::new();
-        while let Ok(page) = self.channel().alloc_page(self.subchannel_mask) {
-            pages.push(page);
-        }
-        f();
-        drop(pages);
-        self.channel().wake_waiters_for_test();
-    }
-
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn fill_stream_drop_send_queue_for_test(&self) {
-        self.channel().fill_stream_drop_send_queue_for_test();
     }
 
     // Note: this is called from the rx task, so must not sleep. Every

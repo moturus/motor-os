@@ -145,24 +145,6 @@ pub fn init(tag: &str) -> Result<(), StdError> {
         .map(|()| log::set_max_level(log::LevelFilter::Info))
 }
 
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub fn test_set_tag_id(tag_id: u64) {
-    let logger = MOTO_LOGGER.load(Ordering::Acquire) as *const MotoLogger;
-    assert!(!logger.is_null());
-    // The logger is leaked by init(), so the pointer remains valid forever.
-    unsafe { &*logger }.tag_id.store(tag_id, Ordering::Release);
-}
-
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub fn test_rpc_enabled() -> bool {
-    let logger = MOTO_LOGGER.load(Ordering::Acquire) as *const MotoLogger;
-    assert!(!logger.is_null());
-    // The logger is leaked by init(), so the pointer remains valid forever.
-    unsafe { &*logger }.conn.lock().unwrap().is_some()
-}
-
 // Implementation details.
 #[doc(hidden)]
 pub mod implementation {

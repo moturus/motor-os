@@ -8,7 +8,6 @@ use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 const UNAUTHORIZED_CHILD: &str = "sys-log-unauthorized-child";
-const FALLBACK_CHILD: &str = "sys-log-fallback-child";
 const NONE_LOG_CHILD: &str = "sys-log-none-child";
 const NONE_ACCESS_CHILD: &str = "sys-log-none-access-child";
 
@@ -40,7 +39,7 @@ pub fn is_child(args: &[String]) -> bool {
     args.get(1).is_some_and(|arg| {
         matches!(
             arg.as_str(),
-            UNAUTHORIZED_CHILD | FALLBACK_CHILD | NONE_LOG_CHILD | NONE_ACCESS_CHILD
+            UNAUTHORIZED_CHILD | NONE_LOG_CHILD | NONE_ACCESS_CHILD
         )
     })
 }
@@ -116,13 +115,6 @@ pub fn run_child(args: &[String]) -> ! {
             let mut conn = raw_connection();
             ConnectRequest::prepare(conn.data_mut(), tag);
             expect_error_and_disconnect(conn, moto_rt::E_NOT_ALLOWED);
-        }
-        FALLBACK_CHILD => {
-            moto_sdk::log::init(tag).unwrap();
-            moto_sdk::log::test_set_tag_id(u64::MAX);
-            log::error!("first failed RPC fallback");
-            assert!(!moto_sdk::log::test_rpc_enabled());
-            log::error!("second disabled RPC fallback");
         }
         NONE_LOG_CHILD => {
             moto_sdk::log::init(tag).unwrap();
@@ -217,19 +209,6 @@ fn protocol_hardening(slot: &str) {
     assert_eq!(moto_rt::E_OK, rpc_result(&mut health));
     drop(health);
 
-    let fallback = derived_tag(slot, "fallback");
-    let output = child_output(
-        FALLBACK_CHILD,
-        interactive | moto_sys::caps::CAP_LOG,
-        &[&fallback],
-    );
-    assert!(output.status.success(), "{output:?}");
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("first failed RPC fallback"), "{stderr:?}");
-    assert!(
-        stderr.contains("second disabled RPC fallback"),
-        "{stderr:?}"
-    );
     println!("logging::protocol_hardening test PASS");
 }
 

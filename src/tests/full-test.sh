@@ -1744,9 +1744,11 @@ if feature_graph "$ROOT_DIR/src/imager/Cargo.toml" "$HOST" imager | \
   exit 1
 fi
 
-graph=$(feature_graph "$ROOT_DIR/src/sys/Cargo.toml" "$MOTOR" systest)
-printf '%s\n' "$graph" | \
-  grep -E '^moto-sdk .*features=\[([^]]*,)?test-support(,|\])' >/dev/null
+if feature_graph "$ROOT_DIR/src/sys/Cargo.toml" "$MOTOR" systest | \
+    grep -E '^moto-sdk .*features=\[([^]]*,)?test-support(,|\])' >&2; then
+  echo "systest enables moto-sdk's test-support" >&2
+  exit 1
+fi
 echo "network async and production feature contracts PASS"
 
 )

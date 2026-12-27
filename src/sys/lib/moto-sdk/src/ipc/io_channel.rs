@@ -1322,14 +1322,6 @@ impl ServerConnection {
         self.wait_handle
     }
 
-    #[cfg(feature = "test-support")]
-    #[doc(hidden)]
-    pub fn client_waiting_to_recv_for_test(&self) -> bool {
-        self.raw_channel()
-            .unwrap()
-            .is_client_waiting(WaitType::WaitingToRecv)
-    }
-
     pub fn wake_client(&self) -> Result<()> {
         moto_sys::SysCpu::wake(self.wait_handle).map_err(|err| err.into())
     }
