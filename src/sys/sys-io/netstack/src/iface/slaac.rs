@@ -1,4 +1,6 @@
 #![deny(missing_docs)]
+use core::num::NonZeroU8;
+
 use heapless::{LinearMap, Vec};
 
 use crate::config::IFACE_MAX_PREFIX_COUNT;
@@ -12,56 +14,74 @@ use crate::wire::{Ipv6Address, Ipv6Cidr, NdiscPrefixInformation, ipv6::AddressEx
 const SLAAC_MAX_ROUTE_COUNT: usize = 8;
 
 const MAX_RTR_SOLICITATIONS: u8 = 3;
+const INITIAL_RETRY_SOLICITATIONS: NonZeroU8 =
+    NonZeroU8::new(MAX_RTR_SOLICITATIONS - 1).expect("MAX_RTR_SOLICITATIONS must exceed 1");
 const RTR_SOLICITATION_INTERVAL: Duration = Duration::from_secs(4);
+/// RFC 4861 § 4.6.2: `0xffff_ffff` seconds in a Prefix Information valid lifetime means infinity.
+const INFINITE_PREFIX_LIFETIME: Duration = Duration::from_secs(u32::MAX as u64);
 const IPV6_DEFAULT: Ipv6Cidr = Ipv6Cidr::new(Ipv6Address::UNSPECIFIED, 0);
 
-/// Router solicitation state machine
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Phase {
-    Start,
-    Discovering,
-    Maintaining,
-    None,
+/// Return the earlier of two optional deadlines, ignoring `None`.
+pub(crate) fn earlier_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
-/// A prefix of addresses received via router advertisements
+fn saturating_add(instant: Instant, duration: Duration) -> Instant {
+    let delta = i64::try_from(duration.total_micros()).unwrap_or(i64::MAX);
+    Instant::from_micros(instant.total_micros().saturating_add(delta))
+}
+
+/// Router solicitation state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SolicitationState {
+    /// No solicitation sent yet; the first RS is due immediately.
+    Initial,
+    /// At least one RS has been sent; `remaining` (> 0) solicitations remain,
+    /// with the next due at `next_at`.
+    Retrying {
+        remaining: NonZeroU8,
+        next_at: Instant,
+    },
+    /// Solicitation complete (either a default-router RA arrived or all RSes were sent).
+    Done,
+}
+
+/// A prefix of addresses received via router advertisements.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Route {
-    /// IPv6 cidr to route
+    /// IPv6 CIDR to route.
     pub cidr: Ipv6Cidr,
-    /// Router, origin of the advertisement
+    /// Router, origin of the advertisement.
     pub via_router: Ipv6Address,
-    /// Valid lifetime of the route
+    /// Valid lifetime of the route.
     pub valid_until: Instant,
 }
 
-/// Info associated with a prefix
+/// Info associated with a prefix.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub struct PrefixInfo {
-    preferred_until: Instant,
-    valid_until: Instant,
+pub(crate) struct PrefixInfo {
+    /// Expiry instant, or `None` for an RFC 4861 § 4.6.2 infinite valid lifetime.
+    valid_until: Option<Instant>,
 }
 
 impl PrefixInfo {
-    fn new(preferred_until: Instant, valid_until: Instant) -> Self {
-        Self {
-            preferred_until,
-            valid_until,
-        }
-    }
-
     /// Derive the prefix information from the neighbor discovery option.
     pub(crate) fn from_prefix(prefix: &NdiscPrefixInformation, now: Instant) -> Self {
-        let preferred_until = now + prefix.preferred_lifetime;
-        let valid_until = now + prefix.valid_lifetime;
-
-        Self::new(preferred_until, valid_until)
+        let valid_until = if prefix.valid_lifetime >= INFINITE_PREFIX_LIFETIME {
+            None
+        } else {
+            Some(saturating_add(now, prefix.valid_lifetime))
+        };
+        Self { valid_until }
     }
 
     /// Get whether the prefix is still valid.
     pub(crate) fn is_valid(&self, now: Instant) -> bool {
-        self.valid_until > now
+        self.valid_until.is_none_or(|until| until > now)
     }
 }
 
@@ -77,7 +97,7 @@ impl Route {
     }
 }
 
-/// SLAAC runtime state
+/// SLAAC runtime state.
 ///
 /// Tracks router solicitations and collects information from all received
 /// router advertisements.
@@ -89,14 +109,10 @@ pub struct Slaac {
     prefix: LinearMap<Ipv6Cidr, PrefixInfo, IFACE_MAX_PREFIX_COUNT>,
     /// Set of routes received.
     routes: Vec<Route, SLAAC_MAX_ROUTE_COUNT>,
-    /// Router discovery phase.
-    phase: Phase,
+    /// Router solicitation progress, orthogonal to learned prefix/route maintenance.
+    solicitation: SolicitationState,
     /// Signal for address and route updates.
     sync_required: bool,
-    /// Time to next router solicitation.
-    retry_rs_at: Instant,
-    /// Number of solicitations emitted.
-    num_solicitations: u8,
 }
 
 impl Slaac {
@@ -104,17 +120,15 @@ impl Slaac {
         Self {
             prefix: LinearMap::new(),
             routes: Vec::new(),
-            phase: Phase::Start,
+            solicitation: SolicitationState::Initial,
             sync_required: false,
-            retry_rs_at: Instant::from_millis(0),
-            num_solicitations: MAX_RTR_SOLICITATIONS,
         }
     }
 
     /// Get whether router advertisement information is updated.
     ///
     /// This flags whether new prefixes or routes have been received, or current prefixes and
-    /// routes have expired.
+    /// routes have been explicitly invalidated.
     pub(crate) fn has_ra_update(&self) -> bool {
         self.sync_required
     }
@@ -130,9 +144,6 @@ impl Slaac {
     }
 
     fn add_prefix(&mut self, cidr: &Ipv6Cidr, prefix: &NdiscPrefixInformation, now: Instant) {
-        if cidr.address().is_link_local() {
-            return;
-        }
         let prefix_info = PrefixInfo::from_prefix(prefix, now);
         if let Ok(old_info) = self.prefix.insert(*cidr, prefix_info)
             && old_info.is_none()
@@ -141,10 +152,9 @@ impl Slaac {
         }
     }
 
-    fn expire_prefix(&mut self, cidr: &Ipv6Cidr) {
+    fn expire_prefix(&mut self, cidr: &Ipv6Cidr, now: Instant) {
         if let Some(info) = self.prefix.get_mut(cidr) {
-            info.valid_until = Instant::from_millis(0);
-            info.preferred_until = Instant::from_millis(0);
+            info.valid_until = Some(now);
             self.sync_required = true;
         }
     }
@@ -152,36 +162,45 @@ impl Slaac {
     fn add_route(&mut self, cidr: &Ipv6Cidr, router: &Ipv6Address, valid_until: Instant) {
         if let Some(route) = self.routes.iter_mut().find(|r| r.same_route(cidr, router)) {
             route.valid_until = valid_until;
-        } else {
-            let _ = self.routes.push(Route {
+        } else if self
+            .routes
+            .push(Route {
                 cidr: *cidr,
                 via_router: *router,
                 valid_until,
-            });
+            })
+            .is_ok()
+        {
             self.sync_required = true;
         }
     }
 
-    fn expire_route(&mut self, cidr: &Ipv6Cidr, via_router: &Ipv6Address) {
+    fn expire_route(&mut self, cidr: &Ipv6Cidr, via_router: &Ipv6Address, now: Instant) {
         for route in self.routes.iter_mut() {
             if route.same_route(cidr, via_router) {
-                route.valid_until = Instant::from_millis(0);
+                route.valid_until = now;
                 self.sync_required = true;
             }
         }
     }
 
     fn process_prefix(&mut self, prefix: NdiscPrefixInformation, now: Instant) {
-        if !prefix.flags.contains(NdiscPrefixInfoFlags::ADDRCONF) {
+        // RFC 4862 § 5.5.3: EUI-64 autoconfiguration requires a /64 unicast prefix.
+        if !prefix.flags.contains(NdiscPrefixInfoFlags::ADDRCONF) || prefix.prefix_len != 64 {
             return;
         }
 
-        let cidr = Ipv6Cidr::new(prefix.prefix, prefix.prefix_len);
+        let masked = Ipv6Address::from_octets(prefix.prefix.mask(prefix.prefix_len));
+        if masked.is_link_local() || masked.is_multicast() || masked.is_unspecified() {
+            return;
+        }
+
+        let cidr = Ipv6Cidr::new(masked, prefix.prefix_len);
 
         if prefix.valid_lifetime > Duration::ZERO {
             self.add_prefix(&cidr, &prefix, now);
         } else {
-            self.expire_prefix(&cidr);
+            self.expire_prefix(&cidr, now);
         }
     }
 
@@ -196,18 +215,18 @@ impl Slaac {
         if let Some(prefix) = prefix
             && prefix.is_valid_prefix_info()
         {
-            self.process_prefix(prefix, now)
+            self.process_prefix(prefix, now);
         }
 
         if router_lifetime > Duration::ZERO {
-            self.add_route(&IPV6_DEFAULT, source, now + router_lifetime);
+            self.add_route(&IPV6_DEFAULT, source, saturating_add(now, router_lifetime));
+            // RFC 4861 § 6.3.7: stop soliciting once a valid RA with non-zero
+            // Router Lifetime arrives after at least one RS has been sent.
+            if matches!(self.solicitation, SolicitationState::Retrying { .. }) {
+                self.solicitation = SolicitationState::Done;
+            }
         } else {
-            self.expire_route(&IPV6_DEFAULT, source);
-        }
-
-        // Advertisement might be unsolicited
-        if self.phase == Phase::Discovering {
-            self.phase = Phase::Maintaining;
+            self.expire_route(&IPV6_DEFAULT, source, now);
         }
     }
 
@@ -219,7 +238,7 @@ impl Slaac {
         self.routes.iter().any(|r| !r.is_valid(now))
     }
 
-    /// Get whether a route and prefix information must be synchronized with the interface.
+    /// Get whether route and prefix information must be synchronized with the interface.
     pub(crate) fn sync_required(&self, now: Instant) -> bool {
         self.has_ra_update()
             || self.prefix_expire_sync_required(now)
@@ -248,250 +267,54 @@ impl Slaac {
 
     /// Get whether a router solicitation must be emitted.
     pub(crate) fn rs_required(&self, now: Instant) -> bool {
-        match self.phase {
-            Phase::Start | Phase::Discovering
-                if self.retry_rs_at <= now && self.num_solicitations > 0 =>
-            {
-                true
-            }
-            _ => false,
+        match self.solicitation {
+            SolicitationState::Initial => true,
+            SolicitationState::Retrying { next_at, .. } => next_at <= now,
+            SolicitationState::Done => false,
         }
     }
 
-    /// Update router solicitation tracking state
+    /// Update router solicitation tracking state.
     ///
     /// Must be called after sending a router solicitation on the interface.
     pub(crate) fn rs_sent(&mut self, now: Instant) {
-        match self.phase {
-            Phase::Start | Phase::Discovering if self.retry_rs_at <= now => {
-                if self.num_solicitations == 0 {
-                    self.phase = Phase::None;
-                } else {
-                    self.num_solicitations -= 1;
-                    self.phase = Phase::Discovering;
-                    self.retry_rs_at = now + RTR_SOLICITATION_INTERVAL;
+        self.solicitation = match self.solicitation {
+            SolicitationState::Initial => SolicitationState::Retrying {
+                remaining: INITIAL_RETRY_SOLICITATIONS,
+                next_at: saturating_add(now, RTR_SOLICITATION_INTERVAL),
+            },
+            SolicitationState::Retrying { remaining, next_at } if next_at <= now => {
+                match NonZeroU8::new(remaining.get() - 1) {
+                    Some(remaining) => SolicitationState::Retrying {
+                        remaining,
+                        next_at: saturating_add(now, RTR_SOLICITATION_INTERVAL),
+                    },
+                    None => SolicitationState::Done,
                 }
             }
-            _ => (),
-        }
+            state => state,
+        };
     }
 
     /// Get the next time the SLAAC state must be polled for updates.
     pub(crate) fn poll_at(&self, now: Instant) -> Option<Instant> {
-        match self.phase {
-            Phase::Discovering | Phase::Start => Some(self.retry_rs_at),
-            Phase::Maintaining => {
-                let prefix_at = self.prefix.values().filter_map(|prefix_info| {
-                    if prefix_info.is_valid(now) {
-                        Some(prefix_info.valid_until)
-                    } else {
-                        None
-                    }
-                });
-                let routes_at = self.routes.iter().filter_map(|r| {
-                    if r.is_valid(now) {
-                        Some(r.valid_until)
-                    } else {
-                        None
-                    }
-                });
-                prefix_at.chain(routes_at).min()
-            }
-            _ => None,
+        if self.sync_required(now) {
+            return Some(now);
         }
-    }
-}
 
-#[cfg(test)]
-mod test {
-    use super::*;
-    mod mock {
-        use super::super::*;
-        pub const SOURCE: Ipv6Address = Ipv6Address::new(0xfe80, 0xdb8, 0, 0, 0, 0, 0, 0);
-        pub const PREFIX: NdiscPrefixInformation = NdiscPrefixInformation {
-            prefix_len: 64,
-            flags: NdiscPrefixInfoFlags::ADDRCONF,
-            valid_lifetime: Duration::from_secs(700),
-            preferred_lifetime: Duration::from_secs(300),
-            prefix: Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0),
+        let rs_at = match self.solicitation {
+            SolicitationState::Initial => Some(now),
+            SolicitationState::Retrying { next_at, .. } => Some(next_at),
+            SolicitationState::Done => None,
         };
-        pub const VALID: Duration = Duration::from_secs(600);
 
-        pub const ROUTE: Route = Route {
-            cidr: Ipv6Cidr::new(Ipv6Address::UNSPECIFIED, 0),
-            via_router: SOURCE,
-            valid_until: Instant::from_millis_const(100000),
-        };
-    }
-    use mock::*;
+        let expiry_at = self
+            .prefix
+            .values()
+            .filter_map(|info| info.valid_until)
+            .chain(self.routes.iter().map(|r| r.valid_until))
+            .min();
 
-    #[test]
-    fn test_route() {
-        assert!(ROUTE.same_route(&Ipv6Cidr::new(Ipv6Address::UNSPECIFIED, 0), &SOURCE));
-        assert!(!ROUTE.same_route(&Ipv6Cidr::new(Ipv6Address::UNSPECIFIED, 64), &SOURCE));
-        assert!(!ROUTE.same_route(
-            &Ipv6Cidr::new(Ipv6Address::UNSPECIFIED, 0),
-            &Ipv6Address::UNSPECIFIED
-        ));
-        assert!(!ROUTE.same_route(&Ipv6Cidr::new(SOURCE, 0), &Ipv6Address::UNSPECIFIED));
-        assert!(!ROUTE.same_route(&Ipv6Cidr::new(SOURCE, 64), &Ipv6Address::UNSPECIFIED));
-    }
-
-    #[test]
-    fn test_route_valid() {
-        assert!(ROUTE.is_valid(Instant::ZERO));
-        assert!(!ROUTE.is_valid(Instant::from_secs(200)));
-    }
-
-    #[test]
-    fn test_solicitation() {
-        let mut slaac = Slaac::new();
-        let now = Instant::from_millis(1);
-        assert!(slaac.rs_required(now));
-
-        slaac.rs_sent(now);
-        assert_eq!(slaac.num_solicitations, 2);
-        assert!(!slaac.rs_required(now));
-
-        let next_poll = slaac.poll_at(now).unwrap();
-        assert_eq!(next_poll, now + RTR_SOLICITATION_INTERVAL);
-
-        let now = next_poll;
-        assert!(slaac.rs_required(now));
-
-        slaac.num_solicitations = 0;
-        assert!(!slaac.rs_required(now));
-        slaac.rs_sent(now);
-        assert_eq!(slaac.phase, Phase::None);
-        assert!(slaac.poll_at(now).is_none());
-    }
-
-    #[test]
-    fn test_ra_state() {
-        let mut slaac = Slaac::new();
-        assert_eq!(slaac.phase, Phase::Start);
-        let now = Instant::from_millis(1);
-        assert!(!slaac.has_ra_update());
-
-        // Unsolicited advertisement
-        slaac.process_advertisement(&SOURCE, VALID, Some(PREFIX), now);
-        assert_eq!(slaac.phase, Phase::Start);
-        assert!(slaac.has_ra_update());
-
-        let now = Instant::from_secs(300);
-        slaac.rs_sent(now);
-        assert_eq!(slaac.phase, Phase::Discovering);
-
-        // Solicited advertisement
-        slaac.process_advertisement(&SOURCE, VALID, Some(PREFIX), now);
-        slaac.process_advertisement(&SOURCE, VALID, Some(PREFIX), now);
-        assert_eq!(slaac.phase, Phase::Maintaining);
-        let poll_at = slaac.poll_at(now).unwrap();
-        assert_eq!(poll_at, now + VALID);
-
-        for (prefix, info) in slaac.prefix() {
-            assert_eq!(prefix.address(), PREFIX.prefix);
-            assert_eq!(prefix.prefix_len(), PREFIX.prefix_len);
-            assert_eq!(info.valid_until, now + PREFIX.valid_lifetime);
-            assert_eq!(info.preferred_until, now + PREFIX.preferred_lifetime);
-            assert!(info.is_valid(now));
-        }
-
-        for route in slaac.routes() {
-            assert_eq!(route.cidr, Ipv6Cidr::new(Ipv6Address::UNSPECIFIED, 0));
-            assert_eq!(route.via_router, SOURCE);
-            assert_eq!(route.valid_until, now + VALID);
-            assert!(route.is_valid(now));
-        }
-        assert_eq!(slaac.prefix().len(), 1);
-        assert_eq!(slaac.routes().len(), 1);
-        assert!(slaac.sync_required(now));
-
-        slaac.update_slaac_state(now);
-        assert!(!slaac.sync_required(now));
-
-        // Skip time until the route expires
-        let now = poll_at;
-        assert!(slaac.sync_required(now));
-        for (_prefix, info) in slaac.prefix() {
-            assert!(info.is_valid(now));
-        }
-        for route in slaac.routes() {
-            assert!(!route.is_valid(now));
-        }
-
-        slaac.update_slaac_state(now);
-        assert!(!slaac.sync_required(now));
-        assert_eq!(slaac.routes().len(), 0);
-
-        // Skip time until the prefix expires
-        let poll_at = slaac.poll_at(now).unwrap();
-        let now = poll_at;
-        assert!(slaac.sync_required(now));
-        for (_prefix, info) in slaac.prefix() {
-            assert!(!info.is_valid(now));
-        }
-        // Should already return None
-        assert!(slaac.poll_at(now).is_none());
-        slaac.update_slaac_state(now);
-        assert!(!slaac.sync_required(now));
-        assert_eq!(slaac.routes().len(), 0);
-        assert_eq!(slaac.prefix().len(), 0);
-
-        // No state remaining, nothing to wait on
-        assert!(slaac.poll_at(now).is_none());
-    }
-
-    #[test]
-    fn test_ra_expire() {
-        let mut slaac = Slaac::new();
-        let now = Instant::from_millis(1);
-        slaac.rs_sent(now);
-        slaac.process_advertisement(&SOURCE, VALID, Some(PREFIX), now);
-
-        let now = Instant::from_secs(300);
-
-        assert!(slaac.sync_required(now));
-        for (_prefix, info) in slaac.prefix() {
-            assert!(info.is_valid(now));
-        }
-        for route in slaac.routes() {
-            assert!(route.is_valid(now));
-        }
-        slaac.update_slaac_state(now);
-
-        let mut expire_prefix = PREFIX;
-        expire_prefix.preferred_lifetime = Duration::ZERO;
-        expire_prefix.valid_lifetime = Duration::ZERO;
-
-        // Invalidate the prefix, but not the route
-        slaac.process_advertisement(&SOURCE, VALID, Some(expire_prefix), now);
-
-        assert!(slaac.sync_required(now));
-        for (_prefix, info) in slaac.prefix() {
-            assert!(!info.is_valid(now));
-        }
-        for route in slaac.routes() {
-            assert!(route.is_valid(now));
-        }
-        slaac.update_slaac_state(now);
-        assert_eq!(slaac.prefix().len(), 0);
-        assert_eq!(slaac.routes().len(), 1);
-
-        assert!(!slaac.sync_required(now));
-        // Invalidate also the route
-        slaac.process_advertisement(&SOURCE, Duration::ZERO, Some(expire_prefix), now);
-        assert!(slaac.sync_required(now));
-        for route in slaac.routes() {
-            assert!(!route.is_valid(now));
-        }
-        assert!(slaac.poll_at(now).is_none());
-
-        slaac.update_slaac_state(now);
-        assert_eq!(slaac.prefix().len(), 0);
-        assert_eq!(slaac.routes().len(), 0);
-        assert!(!slaac.sync_required(now));
-        // No state remaining, nothing to wait on
-        assert!(slaac.poll_at(now).is_none());
+        earlier_instant(rs_at, expiry_at)
     }
 }

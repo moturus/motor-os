@@ -85,6 +85,19 @@ fn ipv6_device_eligible(caps: &DeviceCapabilities) -> bool {
     }
 }
 
+#[cfg(feature = "proto-ipv6-slaac")]
+fn slaac_eligible(caps: &DeviceCapabilities) -> bool {
+    ipv6_device_eligible(caps)
+        && match caps.medium {
+            #[cfg(feature = "medium-ethernet")]
+            Medium::Ethernet => true,
+            #[cfg(feature = "medium-ieee802154")]
+            Medium::Ieee802154 => true,
+            #[cfg(feature = "medium-ip")]
+            Medium::Ip => false,
+        }
+}
+
 macro_rules! check {
     ($e:expr) => {
         match $e {
@@ -573,6 +586,8 @@ impl Interface {
         if !ipv6_device_eligible(&caps) {
             routes.disable_ipv6();
         }
+        #[cfg(feature = "proto-ipv6-slaac")]
+        let slaac_enabled = config.slaac && slaac_eligible(&caps);
 
         Interface {
             fragments: FragmentsBuffer {
@@ -612,7 +627,7 @@ impl Interface {
                 #[cfg(feature = "proto-sixlowpan")]
                 sixlowpan_address_context: Vec::new(),
                 #[cfg(feature = "proto-ipv6-slaac")]
-                slaac_enabled: config.slaac,
+                slaac_enabled,
                 #[cfg(feature = "proto-ipv6-slaac")]
                 slaac: Slaac::new(),
                 #[cfg(feature = "proto-ipv6-slaac")]
@@ -1088,6 +1103,10 @@ impl Interface {
 
         self.poll_maintenance(timestamp);
 
+        if self.inner.take_neighbor_learned() {
+            sockets.mark_all_poll_stale();
+        }
+
         // The poll edge: sockets mutated since the last poll recompute
         // their cached poll obligation, and in debug builds the whole
         // index is verified against a from-scratch recomputation.
@@ -1204,9 +1223,13 @@ impl Interface {
     ) -> PollResult {
         self.inner.now = timestamp;
 
-        // A direct caller may arrive with mutations the poll edge has not
-        // seen; the due set is complete only after they are refreshed.
-        // Free inside `poll()`'s own loop, where the edge already drained.
+        // A direct caller may arrive with mutations or neighbor/route updates
+        // the poll edge has not seen; the due set is complete only after they
+        // are refreshed. Free inside `poll()`'s own loop, where the edge
+        // already drained.
+        if self.inner.take_neighbor_learned() {
+            sockets.mark_all_poll_stale();
+        }
         self.refresh_stale_poll_at(sockets);
 
         #[cfg(feature = "_proto-fragmentation")]
@@ -1275,11 +1298,7 @@ impl Interface {
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_>,
     ) -> PollIngressSingleResult {
-        self.inner.now = timestamp;
-
-        #[cfg(feature = "_proto-fragmentation")]
-        self.remove_expired_fragments(timestamp);
-
+        self.poll_maintenance(timestamp);
         self.socket_ingress(device, sockets)
     }
 
@@ -1293,7 +1312,7 @@ impl Interface {
         self.remove_expired_fragments(timestamp);
 
         #[cfg(feature = "proto-ipv6-slaac")]
-        if self.inner.slaac.sync_required(timestamp) {
+        if self.inner.slaac_enabled && self.inner.slaac.sync_required(timestamp) {
             self.sync_slaac_state(timestamp)
         }
     }
@@ -1315,7 +1334,7 @@ impl Interface {
         }
 
         #[allow(unused_mut)]
-        let mut res = if sockets.poll_stale_is_empty() {
+        let mut res = if sockets.poll_stale_is_empty() && !self.inner.has_neighbor_learned() {
             // The index answers for every socket at once; `poll()` drained
             // the stale marks, so it is current.
             match sockets.poll_index_min() {
@@ -1345,13 +1364,13 @@ impl Interface {
 
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled {
-            res = res.min(self.inner.slaac.poll_at(timestamp));
+            res = crate::iface::slaac::earlier_instant(res, self.inner.slaac.poll_at(timestamp));
         }
 
         // The retired scan lives on as the oracle: the index may never
         // promise a later wake than a from-scratch recomputation.
         #[cfg(debug_assertions)]
-        if sockets.poll_stale_is_empty() {
+        if sockets.poll_stale_is_empty() && !self.inner.has_neighbor_learned() {
             let promised = res.map(|instant| instant.max(timestamp));
             let socket_wake = sockets
                 .items()
@@ -1528,6 +1547,10 @@ impl Interface {
             PollIngressSingleResult::SocketStateChanged
         });
         self.inner.ingress_reply = IngressReply::Available;
+        #[cfg(feature = "proto-ipv6-slaac")]
+        if self.inner.slaac_enabled && self.inner.slaac.has_ra_update() {
+            self.sync_slaac_state(self.inner.now);
+        }
         result
     }
 
@@ -1802,6 +1825,22 @@ fn refresh_poll_at(
 }
 
 impl InterfaceInner {
+    fn has_neighbor_learned(&self) -> bool {
+        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        {
+            self.neighbor_learned
+        }
+        #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "proto-ipv6-slaac")]
+    pub(super) fn mark_neighbor_learned(&mut self) {
+        self.neighbor_learned = true;
+    }
+
     fn take_neighbor_learned(&mut self) -> bool {
         #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
         {

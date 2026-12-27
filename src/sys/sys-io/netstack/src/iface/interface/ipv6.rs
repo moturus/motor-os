@@ -953,52 +953,65 @@ impl Interface {
             })
             .collect();
 
-        self.update_ip_addrs(|addresses| {
-            for address in required_addresses {
-                if !addresses.contains(&IpCidr::Ipv6(address)) {
-                    let _ = addresses.push(IpCidr::Ipv6(address));
-                }
-            }
-            addresses.retain(|address| {
-                if let IpCidr::Ipv6(address) = address {
-                    !removed_addresses.contains(address)
-                } else {
-                    true
-                }
-            });
-        });
+        let addrs_changed =
+            required_addresses
+                .iter()
+                .any(|addr| !self.inner.ip_addrs.contains(&IpCidr::Ipv6(*addr)))
+                || self.inner.ip_addrs.iter().any(
+                    |addr| matches!(addr, IpCidr::Ipv6(addr) if removed_addresses.contains(addr)),
+                );
 
-        {
+        if addrs_changed {
+            self.update_ip_addrs(|addresses| {
+                for address in required_addresses {
+                    if !addresses.contains(&IpCidr::Ipv6(address)) {
+                        addresses.push(IpCidr::Ipv6(address));
+                    }
+                }
+                addresses.retain(|address| {
+                    !matches!(address, IpCidr::Ipv6(address) if removed_addresses.contains(address))
+                });
+            });
+        }
+
+        let matches_route = |entry: &Route, slaac_route: &crate::iface::slaac::Route| match (
+            &entry.cidr,
+            &entry.via_router,
+        ) {
+            (IpCidr::Ipv6(cidr), Some(IpAddress::Ipv6(via_router))) => {
+                slaac_route.same_route(cidr, via_router)
+            }
+            _ => false,
+        };
+
+        let routes_changed = {
+            let existing = self.inner.routes.entries();
+            self.inner.slaac.routes().iter().any(|r| {
+                let present = existing.iter().any(|e| matches_route(e, r));
+                r.is_valid(timestamp) != present
+            })
+        };
+
+        if routes_changed {
             let required_routes = self
                 .inner
                 .slaac
                 .routes()
-                .into_iter()
-                .filter(|required| required.is_valid(timestamp));
-
+                .iter()
+                .filter(|r| r.is_valid(timestamp));
             let removed_routes = self
                 .inner
                 .slaac
                 .routes()
-                .into_iter()
+                .iter()
                 .filter(|r| !r.is_valid(timestamp));
 
             self.inner.routes.update(|routes| {
-                routes.retain(|r| match (&r.cidr, &r.via_router) {
-                    (IpCidr::Ipv6(cidr), Some(IpAddress::Ipv6(via_router))) => !removed_routes
-                        .clone()
-                        .any(|f| f.same_route(cidr, via_router)),
-                    _ => true,
-                });
+                routes.retain(|r| !removed_routes.clone().any(|f| matches_route(r, f)));
 
                 for route in required_routes {
-                    if routes.iter().all(|r| match (&r.cidr, &r.via_router) {
-                        (IpCidr::Ipv6(cidr), Some(IpAddress::Ipv6(via_router))) => {
-                            !route.same_route(cidr, via_router)
-                        }
-                        _ => true,
-                    }) {
-                        let _ = routes.push(Route {
+                    if !routes.iter().any(|r| matches_route(r, route)) {
+                        routes.push(Route {
                             cidr: route.cidr.into(),
                             via_router: Some(route.via_router.into()),
                             preferred_until: None,
@@ -1008,7 +1021,11 @@ impl Interface {
                 }
             });
         }
-        self.inner.slaac_updated = timestamp;
+
+        if addrs_changed || routes_changed {
+            self.inner.slaac_updated = timestamp;
+            self.inner.mark_neighbor_learned();
+        }
         self.inner.slaac.update_slaac_state(timestamp);
     }
 
@@ -1024,11 +1041,14 @@ impl Interface {
         if !self.inner.slaac.rs_required(self.inner.now) {
             return;
         }
-        let rs_repr = Icmpv6Repr::Ndisc(NdiscRepr::RouterSolicit {
-            lladdr: Some(self.hardware_addr().into()),
-        });
+        let (src_addr, lladdr) = match self.inner.link_local_ipv6_address() {
+            Some(addr) => (addr, Some(self.hardware_addr().into())),
+            // RFC 4861 § 4.1: if no address is assigned, use :: and omit SLLA.
+            None => (Ipv6Address::UNSPECIFIED, None),
+        };
+        let rs_repr = Icmpv6Repr::Ndisc(NdiscRepr::RouterSolicit { lladdr });
         let ipv6_repr = Ipv6Repr {
-            src_addr: self.inner.link_local_ipv6_address().unwrap(),
+            src_addr,
             dst_addr: IPV6_LINK_LOCAL_ALL_ROUTERS,
             next_header: IpProtocol::Icmpv6,
             payload_len: rs_repr.buffer_len(),
@@ -1038,15 +1058,16 @@ impl Interface {
         let Some(tx_token) = device.transmit(self.inner.now) else {
             return;
         };
-        // NOTE(unwrap): packet destination is multicast, which is always routable and doesn't require neighbor discovery.
-        self.inner
-            .dispatch_ip(
-                tx_token,
-                PacketMeta::default(),
-                packet,
-                &mut self.fragmenter,
-            )
-            .unwrap();
-        self.inner.slaac.rs_sent(self.inner.now);
+        match self.inner.dispatch_ip(
+            tx_token,
+            PacketMeta::default(),
+            packet,
+            &mut self.fragmenter,
+        ) {
+            Ok(()) => self.inner.slaac.rs_sent(self.inner.now),
+            Err(err) => {
+                Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err)
+            }
+        }
     }
 }

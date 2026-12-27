@@ -231,6 +231,11 @@ impl Routes {
         self.mutate(f);
     }
 
+    #[cfg(feature = "proto-ipv6-slaac")]
+    pub(crate) fn entries(&self) -> &[Route] {
+        &self.storage
+    }
+
     fn mutate<R>(&mut self, f: impl FnOnce(&mut Vec<Route>) -> R) -> R {
         let result = f(&mut self.storage);
         #[cfg(feature = "proto-ipv6")]

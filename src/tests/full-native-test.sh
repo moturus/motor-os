@@ -205,6 +205,7 @@ native_crates() {
   if [ "$OS" = linux ] || [ "$BUILD" = debug ]; then
     core_crate src/sys/sys-io/netstack --no-default-features --features "$net_features"
     core_crate src/sys/sys-io/netstack --no-default-features --features "$net_features,proto-ipv6-slaac" --lib iface::
+    core_crate src/sys/sys-io/netstack --no-default-features --features "$net_features,proto-ipv6-slaac" --test slaac
   elif [ "$LIST" != 1 ]; then
     echo 'SKIP Motor netstack unit tests in release: they run in debug; see docs/plans/future-work.md'
   fi
