@@ -137,7 +137,9 @@ update_archive() {
                 -- "released-$overlay" "release/$package/images/$overlay") >&2 ||
                 [ "$?" -eq 1 ]
         done
-        echo "toolchain: Motor OS payloads changed. Repackaging requires $toolchain_root (or set MOTOR_TOOLCHAIN_SOURCE)." >&2
+        printf '\n%s\n%s\n\n' \
+            "toolchain: Motor OS payloads changed. Repackaging requires $toolchain_root (or set MOTOR_TOOLCHAIN_SOURCE)." \
+            'See https://github.com/moturus/motor-os/blob/main/docs/build.md#motor-os-payloads-changed for more details.' >&2
         return 1
     fi
     mkdir "$work/updated"

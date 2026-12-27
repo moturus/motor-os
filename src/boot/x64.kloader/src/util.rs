@@ -14,14 +14,13 @@ pub fn enable_sse() {
     use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
     use x86_64::registers::xcontrol::{XCr0, XCr0Flags};
 
-    unsafe {
-        core::arch::asm!("fninit");
-    }
-
     let mut cr0 = Cr0::read();
     cr0.remove(Cr0Flags::EMULATE_COPROCESSOR);
     cr0.remove(Cr0Flags::TASK_SWITCHED);
-    unsafe { Cr0::write(cr0) };
+    unsafe {
+        Cr0::write(cr0);
+        core::arch::asm!("fninit");
+    }
     let mut cr4 = Cr4::read();
     cr4.insert(Cr4Flags::OSFXSR); // Enable legacy fxsave/fxrstor.
     cr4.insert(Cr4Flags::OSXMMEXCPT_ENABLE);
@@ -66,29 +65,3 @@ pub fn rdtsc() -> u64 {
     }
     ((edx as u64) << 32) | (eax as u64)
 }
-
-/*
-pub fn prng(add_entropy: bool) -> u32 {
-    use core::ops::DerefMut;
-
-    // https://en.wikipedia.org/wiki/Lehmer_random_number_generator
-    static PRNG_BASE: spin::Mutex<core::num::Wrapping<u64>> =
-        spin::Mutex::new(core::num::Wrapping(13));
-
-    const MUL: core::num::Wrapping<u64> = core::num::Wrapping(48271);
-    const MOD: core::num::Wrapping<u64> = core::num::Wrapping(2_147_483_647);
-
-    let mut lock = PRNG_BASE.lock();
-    let val = lock.deref_mut();
-
-    *val *= MUL;
-
-    if add_entropy {
-        *val += core::num::Wrapping(rdtsc());
-    }
-
-    *val = *val % MOD;
-
-    return (*val).0 as u32;
-}
-*/

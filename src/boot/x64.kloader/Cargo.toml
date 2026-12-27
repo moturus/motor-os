@@ -5,11 +5,14 @@ authors = ["The Motor OS Project Developers"]
 license = "MIT OR Apache-2.0"
 edition = "2021"
 
+[[bin]]
+name = "kloader"
+path = "src/main.rs"
+test = false
+bench = false
+
 [dependencies]
-acpi      = { path = "../../third_party/acpi"      }
-bitflags  = { path = "../../third_party/bitflags"  }
-elfloader = { path = "../../third_party/elfloader" }
-rsdp      = { path = "../../third_party/rsdp"      }
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false }
 x86       = { path = "../../third_party/x86"       }
 x86_64    = { path = "../../third_party/x86_64"    }
 

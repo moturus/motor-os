@@ -5,7 +5,7 @@ fn build_bootup_bsp(out_dir: &str) {
 
     let status = Command::new("as")
         .arg("-o")
-        .arg(format!("{out_dir}/libbsp.a"))
+        .arg(format!("{out_dir}/bsp.o"))
         .arg("src/bootup_bsp.s")
         .status()
         .expect("failed to run as");
@@ -13,8 +13,7 @@ fn build_bootup_bsp(out_dir: &str) {
         panic!("as failed with exit status {status}");
     }
 
-    println!("cargo:rustc-link-search=native={out_dir}");
-    println!("cargo:rustc-link-lib=static:+verbatim=libbsp.a");
+    println!("cargo:rustc-link-arg-bin=kloader={out_dir}/bsp.o");
 }
 
 fn build_bootup_ap(out_dir: &str) {

@@ -129,7 +129,7 @@ full_prepare() {
   [ "$FULL" != 1 ] || external=(--full)
   "$ROOT_DIR/src/build-scripts/external-test-inputs.sh" "${external[@]}"
   "$ROOT_DIR/src/build-scripts/native-test-inputs.sh" "${NATIVE_ARGS[@]}"
-  for crate in src/imager src/sys/tools/wg/host-peer; do
+  for crate in src/boot/x64.kloader src/imager src/sys/tools/wg/host-peer; do
     cargo fetch --locked --manifest-path "$ROOT_DIR/$crate/Cargo.toml"
   done
 }
@@ -600,7 +600,7 @@ trap 'rm -rf "$temporary"' EXIT
 fail() { echo "test-make-driver: $*" >&2; exit 1; }
 
 failing="$temporary/failing-build"
-printf '%s\n' '#!/bin/bash' 'echo "the build says no" >&2' 'exit 3' > "$failing"
+printf '%s\n' '#!/bin/bash' 'printf "\nthe build says no\n\n" >&2' 'exit 3' > "$failing"
 chmod +x "$failing"
 export MOTOR_MAKE_LOG="$temporary/make.log"
 run_make() {
@@ -614,7 +614,8 @@ outputs=("BIN_DIR=$temporary/output" "OBJ_DIR=$temporary/objects")
 status="$(run_make strobe "DO_BUILD=$failing" "${outputs[@]}")"
 [ "$status" -ne 0 ] || fail 'a failing recipe left make successful'
 grep -q 'strobe\] Error 3' "$temporary/err" || fail 'failed recipe not named'
-grep -q 'the build says no' "$temporary/err" || fail 'recipe output not quoted'
+[[ $(<"$temporary/err") == *$'\n\n  the build says no\n\nFull log: '* ]] ||
+  fail 'failure summary lost the recipe output or its blank lines'
 grep -q "^Full log: $MOTOR_MAKE_LOG\$" "$temporary/err" || fail 'log path missing'
 grep -q 'the build says no' "$MOTOR_MAKE_LOG" || fail 'log lacks the recipe output'
 [ "$(tail -n 2 "$temporary/err" | head -n 1)" = \
@@ -701,6 +702,9 @@ fi
 objcopy -O binary --only-section=.kernel_image \
   "$BIN_DIR/kloader" "$TEST_DIR/kernel"
 cmp "$BIN_DIR/kernel" "$TEST_DIR/kernel"
+MOTO_TEST_KERNEL_ELF="$BIN_DIR/kernel" cargo test --locked --offline --lib "$@" \
+  --manifest-path "$ROOT_DIR/src/boot/x64.kloader/Cargo.toml" -- --include-ignored
+[ -z "${VERUS:-}" ] || "$ROOT_DIR/src/boot/x64.kloader/verify.sh"
 
 echo "test-kloader-image ($BUILD) PASS"
 
@@ -1396,7 +1400,12 @@ printf 'new Lorry\n' >> "$repo/build/bin/release/lorry"
 if repackage "$WORK/output" "$absent" > "$WORK/error" 2>&1; then
     fail 'updated changed payloads without the toolchain checkout'
 fi
-grep -Fq 'Repackaging requires' "$WORK/error" || fail 'missing checkout diagnostic'
+diff -u - <(tail -n 4 "$WORK/error") <<EOF || fail 'wrong missing checkout diagnostic'
+
+toolchain: Motor OS payloads changed. Repackaging requires $absent (or set MOTOR_TOOLCHAIN_SOURCE).
+See https://github.com/moturus/motor-os/blob/main/docs/build.md#motor-os-payloads-changed for more details.
+
+EOF
 cmp "$original" "$repacked" || fail 'a failed update replaced the last archive'
 repacked="$(repackage)"
 [ "$repacked" = "$repo/build/toolchain/release/$package.tar.zst" ] || fail 'repackaged archive is outside build/'

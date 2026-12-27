@@ -60,6 +60,24 @@ automatically. `src/build-motor-os.sh` uses `sudo` at the start to install
 missing host build packages and configure VM networking, then builds the release
 images in `vm_images/release/`.
 
+### Motor OS payloads changed
+
+The build also prepares a native toolchain archive in `build/toolchain/release/`.
+The files listed above this error differ from the downloaded release. This can
+happen on a clean checkout when a tool or one of its dependencies has changed.
+Completed VM images remain usable.
+
+To finish the archive, get the packaging helper and rerun the archive target
+from the Motor OS repository root.
+
+```sh
+git clone https://github.com/moturus/motor-os-toolchain.git ../motor-os-toolchain
+make toolchain-archive BUILD=release -j"$(nproc)"
+```
+
+If you already have a `motor-os-toolchain` checkout, set `MOTOR_TOOLCHAIN_SOURCE`
+to its absolute path and run just the `make` command.
+
 ## 3. Run Motor OS
 
 ```sh
