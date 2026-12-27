@@ -19,7 +19,6 @@ use crate::wire::{UdpPacket, UdpRepr};
 
 /// Error returned by [`Socket::bind`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum BindError {
     InvalidState,
     Unaddressable,
@@ -38,7 +37,6 @@ impl std::error::Error for BindError {}
 
 /// Error returned by [`Socket::send`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum SendError {
     Unaddressable,
     BufferFull,
@@ -57,7 +55,6 @@ impl std::error::Error for SendError {}
 
 /// Error returned by [`Socket::recv`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum RecvError {
     Exhausted,
     Truncated,
@@ -79,7 +76,6 @@ impl std::error::Error for RecvError {}
 ///
 /// [IcmpSocket::bind]: struct.IcmpSocket.html#method.bind
 #[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Endpoint {
     #[default]
     Unspecified,

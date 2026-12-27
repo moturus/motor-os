@@ -13,7 +13,6 @@ impl InterfaceInner {
         &mut self,
         sockets: &mut SocketSet,
         meta: PacketMeta,
-        handled_by_raw_socket: bool,
         ip_repr: IpRepr,
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
@@ -98,11 +97,9 @@ impl InterfaceInner {
         if tcp_repr.control == TcpControl::Rst
             || ip_repr.dst_addr().is_unspecified()
             || ip_repr.src_addr().is_unspecified()
-            || handled_by_raw_socket
         {
             // Never reply to a TCP RST packet with another TCP RST packet.
             // Never send a TCP RST packet with unspecified addresses.
-            // Never send a TCP RST when packet has been handled by raw socket.
             None
         } else {
             // A connection request no socket took: nothing is listening, or
@@ -142,8 +139,10 @@ impl InterfaceInner {
                     // listener can be deepened rather than left to lose the
                     // next burst too.
                     self.tcp_syn_backlog_dropped = self.tcp_syn_backlog_dropped.wrapping_add(1);
-                    if !self.tcp_backlog_endpoints.contains(&endpoint) {
-                        let _ = self.tcp_backlog_endpoints.push(endpoint);
+                    if !self.tcp_backlog_endpoints.contains(&endpoint)
+                        && self.tcp_backlog_endpoints.len() < MAX_BACKLOG_ENDPOINTS
+                    {
+                        self.tcp_backlog_endpoints.push(endpoint);
                     }
                     return None;
                 }
@@ -167,7 +166,9 @@ impl InterfaceInner {
                     }) {
                         return None;
                     }
-                    if self.tcp_cookie_restores.push(restore).is_err() {
+                    if self.tcp_cookie_restores.len() < MAX_COOKIE_RESTORES {
+                        self.tcp_cookie_restores.push(restore);
+                    } else {
                         // The peer retransmits into a drained queue later;
                         // a reset would kill its established connection.
                         self.tcp_cookie_restores_dropped =

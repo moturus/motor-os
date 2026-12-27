@@ -9,7 +9,6 @@ use crate::wire::{Ipv6Address, Ipv6Cidr};
 
 /// A prefix routed through this interface, optionally via a router.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Route {
     pub cidr: IpCidr,
     /// `None` sends directly to the destination, for example on an IP device.

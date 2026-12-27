@@ -89,26 +89,8 @@ impl fmt::Display for Address {
     }
 }
 
-#[cfg(feature = "defmt")]
-impl defmt::Format for Address {
-    fn format(&self, fmt: defmt::Formatter) {
-        let bytes = self.0;
-        defmt::write!(
-            fmt,
-            "{:02x}-{:02x}-{:02x}-{:02x}-{:02x}-{:02x}",
-            bytes[0],
-            bytes[1],
-            bytes[2],
-            bytes[3],
-            bytes[4],
-            bytes[5]
-        )
-    }
-}
-
 /// A read/write wrapper around an Ethernet II frame buffer.
 #[derive(Debug, Clone)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Frame<T: AsRef<[u8]>> {
     buffer: T,
 }
@@ -281,7 +263,6 @@ impl<T: AsRef<[u8]>> PrettyPrint for Frame<T> {
 
 /// A high-level representation of an Internet Protocol version 4 packet header.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Repr {
     pub src_addr: Address,
     pub dst_addr: Address,

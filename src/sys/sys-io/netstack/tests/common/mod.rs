@@ -56,8 +56,6 @@ impl TestDevice {
             Medium::Ethernet => 1514,
             #[cfg(feature = "medium-ip")]
             Medium::Ip => 1500,
-            #[cfg(feature = "medium-ieee802154")]
-            Medium::Ieee802154 => 127,
         };
         Self {
             caps,

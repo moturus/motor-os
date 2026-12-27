@@ -291,7 +291,7 @@ impl InterfaceInner {
     }
 
     /// Get the first link-local IPv6 address of the interface, if present.
-    #[cfg(any(feature = "multicast", feature = "proto-ipv6-slaac"))]
+    #[cfg(feature = "proto-ipv6-slaac")]
     fn link_local_ipv6_address(&self) -> Option<Ipv6Address> {
         self.ip_addrs.iter().find_map(|addr| match *addr {
             #[cfg(feature = "proto-ipv4")]
@@ -498,12 +498,7 @@ impl InterfaceInner {
             (next_header, ip_payload, meta)
         };
 
-        #[cfg(feature = "socket-raw")]
-        let handled_by_raw_socket = self.raw_socket_filter(sockets, &ipv6_repr.into(), ip_payload);
-        #[cfg(not(feature = "socket-raw"))]
-        let handled_by_raw_socket = false;
-
-        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        #[cfg(feature = "medium-ethernet")]
         if ipv6_repr.dst_addr.x_is_unicast() {
             self.neighbor_cache.reset_expiry_if_existing(
                 IpAddress::Ipv6(ipv6_repr.src_addr),
@@ -512,14 +507,7 @@ impl InterfaceInner {
             );
         }
 
-        self.process_nxt_hdr(
-            sockets,
-            meta,
-            ipv6_repr,
-            next_header,
-            handled_by_raw_socket,
-            ip_payload,
-        )
+        self.process_nxt_hdr(sockets, meta, ipv6_repr, next_header, ip_payload)
     }
 
     fn process_hopbyhop<'frame>(
@@ -550,8 +538,6 @@ impl InterfaceInner {
             match opt_repr {
                 Ipv6OptionRepr::Pad1 | Ipv6OptionRepr::PadN(_) | Ipv6OptionRepr::RouterAlert(_) => {
                 }
-                #[cfg(feature = "proto-rpl")]
-                Ipv6OptionRepr::Rpl(_) => {}
 
                 Ipv6OptionRepr::Unknown { type_, .. } => {
                     match Ipv6OptionFailureType::from(*type_) {
@@ -588,32 +574,16 @@ impl InterfaceInner {
         meta: PacketMeta,
         ipv6_repr: Ipv6Repr,
         nxt_hdr: IpProtocol,
-        handled_by_raw_socket: bool,
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
         match nxt_hdr {
             IpProtocol::Icmpv6 => self.process_icmpv6(sockets, ipv6_repr, ip_payload),
 
-            #[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
-            IpProtocol::Udp => self.process_udp(
-                sockets,
-                meta,
-                handled_by_raw_socket,
-                ipv6_repr.into(),
-                ip_payload,
-            ),
+            #[cfg(feature = "socket-udp")]
+            IpProtocol::Udp => self.process_udp(sockets, meta, ipv6_repr.into(), ip_payload),
 
             #[cfg(feature = "socket-tcp")]
-            IpProtocol::Tcp => self.process_tcp(
-                sockets,
-                meta,
-                handled_by_raw_socket,
-                ipv6_repr.into(),
-                ip_payload,
-            ),
-
-            #[cfg(feature = "socket-raw")]
-            _ if handled_by_raw_socket => None,
+            IpProtocol::Tcp => self.process_tcp(sockets, meta, ipv6_repr.into(), ip_payload),
 
             _ => {
                 // Send back as much of the original payload as we can.
@@ -688,24 +658,11 @@ impl InterfaceInner {
             }
 
             // Forward any NDISC packets to the ndisc packet handler
-            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            #[cfg(feature = "medium-ethernet")]
             Icmpv6Repr::Ndisc(repr) if ip_repr.hop_limit == 0xff => match self.caps.medium {
-                #[cfg(feature = "medium-ethernet")]
                 Medium::Ethernet => self.process_ndisc(ip_repr, repr),
-                #[cfg(feature = "medium-ieee802154")]
-                Medium::Ieee802154 => self.process_ndisc(ip_repr, repr),
                 #[cfg(feature = "medium-ip")]
                 Medium::Ip => None,
-            },
-            #[cfg(feature = "multicast")]
-            Icmpv6Repr::Mld(repr) => match repr {
-                // [RFC 3810 § 6.2], reception checks
-                MldRepr::Query { .. }
-                    if ip_repr.hop_limit == 1 && ip_repr.src_addr.is_link_local() =>
-                {
-                    self.process_mldv2(ip_repr, repr)
-                }
-                _ => None,
             },
 
             // Don't report an error if a packet with unknown type
@@ -719,7 +676,7 @@ impl InterfaceInner {
         }
     }
 
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     pub(super) fn process_ndisc<'frame>(
         &mut self,
         ip_repr: Ipv6Repr,
@@ -779,7 +736,6 @@ impl InterfaceInner {
                     let advert = Icmpv6Repr::Ndisc(NdiscRepr::NeighborAdvert {
                         flags: NdiscNeighborFlags::SOLICITED,
                         target_addr,
-                        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
                         lladdr: Some(self.hardware_addr.into()),
                     });
                     let ip_repr = Ipv6Repr {
@@ -871,62 +827,13 @@ impl InterfaceInner {
             IpPayload::Icmpv6(icmp_repr),
         ))
     }
-
-    #[cfg(feature = "multicast")]
-    pub(super) fn mldv2_report_packet<'any>(
-        &self,
-        records: &'any [MldAddressRecordRepr<'any>],
-    ) -> Option<Packet<'any>> {
-        // Per [RFC 3810 § 5.2.13], source addresses must be link-local, falling
-        // back to the unspecified address if we haven't acquired one.
-        // [RFC 3810 § 5.2.13]: https://tools.ietf.org/html/rfc3810#section-5.2.13
-        let src_addr = self
-            .link_local_ipv6_address()
-            .unwrap_or(Ipv6Address::UNSPECIFIED);
-
-        // Per [RFC 3810 § 5.2.14], all MLDv2 reports are sent to ff02::16.
-        // [RFC 3810 § 5.2.14]: https://tools.ietf.org/html/rfc3810#section-5.2.14
-        let dst_addr = IPV6_LINK_LOCAL_ALL_MLDV2_ROUTERS;
-
-        // Create a dummy IPv6 extension header so we can calculate the total length of the packet.
-        // The actual extension header will be created later by Packet::emit_payload().
-        let dummy_ext_hdr = Ipv6ExtHeaderRepr {
-            next_header: IpProtocol::Unknown(0),
-            length: 0,
-            data: &[],
-        };
-
-        let mut hbh_repr = Ipv6HopByHopRepr::mldv2_router_alert();
-        hbh_repr.push_padn_option(0);
-
-        let mld_repr = MldRepr::ReportRecordReprs(records);
-        let records_len = records
-            .iter()
-            .map(MldAddressRecordRepr::buffer_len)
-            .sum::<usize>();
-
-        // All MLDv2 messages must be sent with an IPv6 Hop limit of 1.
-        Some(Packet::new_ipv6(
-            Ipv6Repr {
-                src_addr,
-                dst_addr,
-                next_header: IpProtocol::HopByHop,
-                payload_len: dummy_ext_hdr.header_len()
-                    + hbh_repr.buffer_len()
-                    + mld_repr.buffer_len()
-                    + records_len,
-                hop_limit: 1,
-            },
-            IpPayload::HopByHopIcmpv6(hbh_repr, Icmpv6Repr::Mld(mld_repr)),
-        ))
-    }
 }
 
 impl Interface {
     /// Synchronize the slaac address and router state with the interface state.
     #[cfg(feature = "proto-ipv6-slaac")]
     pub(super) fn sync_slaac_state(&mut self, timestamp: Instant) {
-        let required_addresses: Vec<_, IFACE_MAX_PREFIX_COUNT> = self
+        let required_addresses: alloc::vec::Vec<_> = self
             .inner
             .slaac
             .prefix()
@@ -939,7 +846,7 @@ impl Interface {
                 }
             })
             .collect();
-        let removed_addresses: Vec<_, IFACE_MAX_PREFIX_COUNT> = self
+        let removed_addresses: alloc::vec::Vec<_> = self
             .inner
             .slaac
             .prefix()

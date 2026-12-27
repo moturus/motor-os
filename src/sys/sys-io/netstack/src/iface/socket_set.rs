@@ -162,7 +162,6 @@ impl DemuxIndex {
 /// its socket's life then can only dangle -- it cannot alias a newer socket
 /// the way a recycled slot index could.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct SocketHandle(u64);
 
 impl fmt::Display for SocketHandle {

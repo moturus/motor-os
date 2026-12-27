@@ -268,22 +268,6 @@ impl Repr {
     }
 
     /// Emit a high-level representation into an User Datagram Protocol packet.
-    ///
-    /// This never calculates the checksum, and is intended for internal-use only,
-    /// not for packets that are going to be actually sent over the network. For
-    /// example, when decompressing 6lowpan.
-    #[cfg(feature = "proto-sixlowpan")]
-    pub(crate) fn emit_header<T>(&self, packet: &mut Packet<&mut T>, payload_len: usize)
-    where
-        T: AsRef<[u8]> + AsMut<[u8]> + ?Sized,
-    {
-        packet.set_src_port(self.src_port);
-        packet.set_dst_port(self.dst_port);
-        packet.set_len((HEADER_LEN + payload_len) as u16);
-        packet.set_checksum(0);
-    }
-
-    /// Emit a high-level representation into an User Datagram Protocol packet.
     pub fn emit<T>(
         &self,
         packet: &mut Packet<&mut T>,
@@ -323,30 +307,9 @@ impl<T: AsRef<[u8]> + ?Sized> fmt::Display for Packet<&T> {
     }
 }
 
-#[cfg(feature = "defmt")]
-impl<'a, T: AsRef<[u8]> + ?Sized> defmt::Format for Packet<&'a T> {
-    fn format(&self, fmt: defmt::Formatter) {
-        // Cannot use Repr::parse because we don't have the IP addresses.
-        defmt::write!(
-            fmt,
-            "UDP src={} dst={} len={}",
-            self.src_port(),
-            self.dst_port(),
-            self.payload().len()
-        );
-    }
-}
-
 impl fmt::Display for Repr {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "UDP src={} dst={}", self.src_port, self.dst_port)
-    }
-}
-
-#[cfg(feature = "defmt")]
-impl defmt::Format for Repr {
-    fn format(&self, fmt: defmt::Formatter) {
-        defmt::write!(fmt, "UDP src={} dst={}", self.src_port, self.dst_port);
     }
 }
 

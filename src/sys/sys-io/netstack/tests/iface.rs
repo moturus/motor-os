@@ -390,9 +390,6 @@ fn ndisc_neighbor_resolution_and_override() {
     );
     let h = sockets.add(1, sock);
     sockets.udp_bind(h, 4000).unwrap();
-    // Drain any initial MLD report emitted when `multicast` is enabled (default features).
-    iface.poll(secs(0), &mut dev, &mut sockets);
-    dev.drain_tx();
 
     // Egress to uncached peer triggers Neighbor Solicitation.
     sockets
@@ -684,14 +681,17 @@ fn ipv6_fragmentation_and_out_of_order_reassembly() {
     );
     ssockets.udp_bind(sh, 5000).unwrap();
 
-    let payload = vec![0xcd; 2600];
+    let max_buf = moto_netstack::config::FRAGMENTATION_BUFFER_SIZE
+        .min(moto_netstack::config::REASSEMBLY_BUFFER_SIZE);
+    let payload_len = if max_buf >= 3000 { 2600 } else { 1400 };
+    let payload = vec![0xcd; payload_len];
     ssockets
         .get_mut::<udp::Socket>(sh)
         .send_slice(&payload, (peer, 6000))
         .unwrap();
     siface.poll(secs(0), &mut sdev, &mut ssockets);
     let mut frags = sdev.drain_tx();
-    assert!(frags.len() >= 3);
+    assert!(frags.len() >= if payload_len >= 2500 { 3 } else { 2 });
     assert_eq!(
         siface.take_ip_packet_stats().ipv6_fragments_tx as usize,
         frags.len()
@@ -1083,9 +1083,6 @@ fn udp_ipv6_zero_checksum_rejected_unless_vouched() {
         ),
     );
     sockets.udp_bind(h, 5000).unwrap();
-    // Drain any initial control traffic (e.g. MLD reports under default features).
-    iface.poll(secs(0), &mut dev, &mut sockets);
-    dev.drain_tx();
 
     // RFC 8200 § 8.1: zero UDP checksum over IPv6 is dropped and counted as csum failure.
     let mut pkt = build_udp_ip(peer.into(), local.into(), 4000, 5000, b"v6zero");
@@ -1148,8 +1145,7 @@ fn dhcpv4_discover_lease_renew_rebind_nak_and_expiry() {
     };
 
     let server_reply = |msg_type: DhcpMessageType, xid: u32, lease_s: u32| -> Vec<u8> {
-        let mut dns = heapless::Vec::new();
-        dns.push(Ipv4Address::new(8, 8, 8, 8)).unwrap();
+        let dns = vec![Ipv4Address::new(8, 8, 8, 8)];
         let repr = DhcpRepr {
             message_type: msg_type,
             transaction_id: xid,

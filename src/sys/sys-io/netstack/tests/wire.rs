@@ -193,6 +193,14 @@ fn ipv6_cidr_packet_fragment_and_hop_by_hop_roundtrip() {
     assert_eq!(parsed_ext_repr.next_header, IpProtocol::Icmpv6);
     let parsed_hbh = Ipv6HopByHopHeader::new_checked(parsed_ext_repr.data).unwrap();
     assert_eq!(Ipv6HopByHopRepr::parse(&parsed_hbh).unwrap(), hbh);
+
+    // Hop-by-hop option count is bounded by IPV6_HBH_MAX_OPTIONS.
+    let many_pad1 = vec![0u8; moto_netstack::config::IPV6_HBH_MAX_OPTIONS + 2];
+    let many_hbh = Ipv6HopByHopHeader::new_checked(&many_pad1).unwrap();
+    assert_eq!(
+        Ipv6HopByHopRepr::parse(&many_hbh).unwrap().options.len(),
+        moto_netstack::config::IPV6_HBH_MAX_OPTIONS
+    );
 }
 
 #[cfg(feature = "proto-ipv4")]
@@ -584,9 +592,7 @@ fn tcp_options_timestamps_sack_and_seq_wraparound() {
 #[cfg(all(feature = "medium-ethernet", feature = "proto-dhcpv4"))]
 #[test]
 fn dhcpv4_roundtrip_and_malformed_rejection() {
-    let mut dns = heapless::Vec::new();
-    dns.push(Ipv4Address::new(8, 8, 8, 8)).unwrap();
-    dns.push(Ipv4Address::new(1, 1, 1, 1)).unwrap();
+    let dns = vec![Ipv4Address::new(8, 8, 8, 8), Ipv4Address::new(1, 1, 1, 1)];
 
     let t1 = 1800u32.to_be_bytes();
     let t2 = 3150u32.to_be_bytes();
@@ -637,6 +643,47 @@ fn dhcpv4_roundtrip_and_malformed_rejection() {
     assert_eq!(parsed.lease_duration, Some(3600));
     assert_eq!(parsed.renew_duration, Some(1800));
     assert_eq!(parsed.rebind_duration, Some(3150));
+
+    // Oversized DNS server lists are bounded to DHCP_MAX_DNS_SERVER_COUNT on emit and parse.
+    let over_dns = (1..=(DHCP_MAX_DNS_SERVER_COUNT as u8 + 2))
+        .map(|i| Ipv4Address::new(192, 0, 2, i))
+        .collect::<Vec<_>>();
+    let over_repr = DhcpRepr {
+        dns_servers: Some(over_dns.clone()),
+        additional_options: &[],
+        ..repr.clone()
+    };
+    let mut over_buf = vec![0u8; over_repr.buffer_len()];
+    over_repr
+        .emit(&mut DhcpPacket::new_unchecked(&mut over_buf))
+        .unwrap();
+    let over_pkt = DhcpPacket::new_checked(&over_buf).unwrap();
+    let parsed_over = DhcpRepr::parse(&over_pkt).unwrap();
+    assert_eq!(
+        parsed_over.dns_servers.as_deref(),
+        Some(&over_dns[..DHCP_MAX_DNS_SERVER_COUNT])
+    );
+
+    let wire_dns_bytes: Vec<u8> = over_dns.iter().flat_map(|ip| ip.octets()).collect();
+    let wire_dns_opt = [DhcpOption {
+        kind: 6,
+        data: &wire_dns_bytes,
+    }];
+    let wire_over_repr = DhcpRepr {
+        dns_servers: None,
+        additional_options: &wire_dns_opt,
+        ..repr
+    };
+    let mut wire_over_buf = vec![0u8; wire_over_repr.buffer_len()];
+    wire_over_repr
+        .emit(&mut DhcpPacket::new_unchecked(&mut wire_over_buf))
+        .unwrap();
+    let wire_over_pkt = DhcpPacket::new_checked(&wire_over_buf).unwrap();
+    let parsed_wire_over = DhcpRepr::parse(&wire_over_pkt).unwrap();
+    assert_eq!(
+        parsed_wire_over.dns_servers.as_deref(),
+        Some(&over_dns[..DHCP_MAX_DNS_SERVER_COUNT])
+    );
 
     // Corrupt magic cookie must fail parse.
     let mut bad_cookie = buf.clone();

@@ -10,7 +10,6 @@ use crate::{
 /// This enum tracks whether the socket should be polled based on the neighbor
 /// it is going to send packets to.
 #[derive(Debug, Default)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 enum NeighborState {
     /// Socket can be polled immediately.
     #[default]
@@ -33,7 +32,6 @@ enum NeighborState {
 /// is interested in, but which are more conveniently stored inside the socket
 /// itself.
 #[derive(Debug, Default)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) struct Meta {
     /// Handle of this socket within its enclosing `SocketSet`.
     /// Mainly useful for debug output.

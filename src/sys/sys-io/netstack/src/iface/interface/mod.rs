@@ -4,8 +4,6 @@
 
 #[cfg(feature = "medium-ethernet")]
 mod ethernet;
-#[cfg(feature = "medium-ieee802154")]
-mod ieee802154;
 
 #[cfg(feature = "proto-ipv4")]
 mod ipv4;
@@ -13,23 +11,19 @@ mod ipv4;
 mod ipv6;
 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
 mod pmtu;
-#[cfg(feature = "proto-sixlowpan")]
-mod sixlowpan;
 
-#[cfg(feature = "multicast")]
-pub(crate) mod multicast;
 mod rate_limit;
 #[cfg(feature = "socket-tcp")]
 mod syn_cookies;
 #[cfg(feature = "socket-tcp")]
 mod tcp;
-#[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
+#[cfg(feature = "socket-udp")]
 mod udp;
 
 use super::packet::*;
 
+use alloc::vec::Vec;
 use core::result::Result;
-use heapless::Vec;
 
 #[cfg(feature = "proto-ipv4-fragmentation")]
 use super::fragmentation::Ipv4ReassemblyContext;
@@ -44,13 +38,9 @@ use super::fragmentation::{AssemblerError, AssemblerOutcome};
 use super::fragmentation::{FragKey, PacketAssemblerSet};
 use super::fragmentation::{Fragmenter, FragmentsBuffer};
 
-#[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+#[cfg(feature = "medium-ethernet")]
 use super::neighbor::{Answer as NeighborAnswer, Cache as NeighborCache};
 use super::socket_set::SocketSet;
-#[cfg(feature = "proto-ipv6-slaac")]
-use crate::config::IFACE_MAX_PREFIX_COUNT;
-#[cfg(feature = "proto-sixlowpan")]
-use crate::config::IFACE_MAX_SIXLOWPAN_ADDRESS_CONTEXT_COUNT;
 use crate::iface::Routes;
 #[cfg(feature = "proto-ipv6-slaac")]
 use crate::iface::Slaac;
@@ -70,16 +60,7 @@ const NEIGHBOR_FAILURE_HOLD_DOWN: Duration = Duration::from_millis(1_000);
 
 #[cfg(feature = "proto-ipv6")]
 fn ipv6_device_eligible(caps: &DeviceCapabilities) -> bool {
-    caps.ip_mtu() >= IPV6_MIN_MTU || {
-        #[cfg(feature = "medium-ieee802154")]
-        {
-            caps.medium == Medium::Ieee802154
-        }
-        #[cfg(not(feature = "medium-ieee802154"))]
-        {
-            false
-        }
-    }
+    caps.ip_mtu() >= IPV6_MIN_MTU
 }
 
 #[cfg(feature = "proto-ipv6-slaac")]
@@ -88,8 +69,6 @@ fn slaac_eligible(caps: &DeviceCapabilities) -> bool {
         && match caps.medium {
             #[cfg(feature = "medium-ethernet")]
             Medium::Ethernet => true,
-            #[cfg(feature = "medium-ieee802154")]
-            Medium::Ieee802154 => true,
             #[cfg(feature = "medium-ip")]
             Medium::Ip => false,
         }
@@ -100,11 +79,7 @@ macro_rules! check {
         match $e {
             Ok(x) => x,
             Err(_) => {
-                // concat!/stringify! doesn't work with defmt macros
-                #[cfg(not(feature = "defmt"))]
                 net_trace!(concat!("iface: malformed ", stringify!($e)));
-                #[cfg(feature = "defmt")]
-                net_trace!("iface: malformed");
                 return Default::default();
             }
         }
@@ -116,7 +91,6 @@ use check;
 ///
 /// This contains information on whether socket states might have changed.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum PollResult {
     /// Socket state is guaranteed to not have changed.
     None,
@@ -148,7 +122,6 @@ pub struct IpPacketStats {
 /// This contains information on whether a packet was processed or not,
 /// and whether it might've affected socket states.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum PollIngressSingleResult {
     /// No packet was processed. You don't need to call [`Interface::poll_ingress_single`]
     /// again, until more packets arrive.
@@ -198,27 +171,18 @@ pub struct InterfaceInner {
     now: Instant,
     rand: Rand,
 
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     neighbor_cache: NeighborCache,
     /// A neighbor was learned this poll; sockets silenced waiting on one
     /// must have their poll caches recomputed.
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     neighbor_learned: bool,
     hardware_addr: HardwareAddress,
-    #[cfg(feature = "medium-ieee802154")]
-    sequence_no: u8,
-    #[cfg(feature = "medium-ieee802154")]
-    pan_id: Option<Ieee802154Pan>,
     #[cfg(feature = "proto-ipv4-fragmentation")]
     ipv4_fragment_ids: ipv4::Ipv4FragmentIds,
-    #[cfg(feature = "proto-sixlowpan")]
-    sixlowpan_address_context:
-        Vec<SixlowpanAddressContext, IFACE_MAX_SIXLOWPAN_ADDRESS_CONTEXT_COUNT>,
-    #[cfg(feature = "proto-sixlowpan-fragmentation")]
-    tag: u16,
     /// Grows to hold whatever the owner configures; the owner's own config
     /// bounds it, not this crate. SLAAC's inflow is bounded on its side.
-    ip_addrs: alloc::vec::Vec<IpCidr>,
+    ip_addrs: Vec<IpCidr>,
     any_ip: bool,
     #[cfg(feature = "proto-ipv6-slaac")]
     slaac_enabled: bool,
@@ -227,17 +191,15 @@ pub struct InterfaceInner {
     #[cfg(feature = "proto-ipv6-slaac")]
     slaac_updated: Instant,
     routes: Routes,
-    #[cfg(feature = "multicast")]
-    multicast: multicast::State,
 
     auto_icmp_echo_reply: bool,
     discovery_silent_time: Duration,
 
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     neighbor_solicit_limiter: rate_limit::TokenBucket,
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     neighbor_solicit_reserve: u32,
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     neighbor_solicit_suppressed: u64,
 
     /// Received TCP and UDP segments dropped because their checksum did not
@@ -259,7 +221,7 @@ pub struct InterfaceInner {
     /// Neighbor mappings an unsolicited packet offered while the cache was
     /// full, since the last [`Interface::take_neighbor_admission_refused`].
     /// Such a packet may not displace an entry, so the mapping is not learned.
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     neighbor_admission_refused: u64,
 
     /// UDP datagrams discarded after neighbor resolution exhausted or because
@@ -307,11 +269,11 @@ pub struct InterfaceInner {
     /// Which local endpoints those dropped requests were for, deduplicated.
     /// This is the only unambiguous evidence that an accept backlog ran out: a
     /// socket leaving `Listen` is ordinary, but a request nobody could take is
-    /// not. Bounded because the addresses come from the network -- a machine
-    /// with more listeners than this loses the surplus for one poll rather than
-    /// turning it into an unbounded list.
+    /// not. Bounded by [`MAX_BACKLOG_ENDPOINTS`] because the addresses come
+    /// from the network -- a machine with more listeners than this loses the
+    /// surplus for one poll rather than turning it into an unbounded list.
     #[cfg(feature = "socket-tcp")]
-    tcp_backlog_endpoints: Vec<IpEndpoint, MAX_BACKLOG_ENDPOINTS>,
+    tcp_backlog_endpoints: Vec<IpEndpoint>,
 
     /// Keys [`InterfaceInner::tcp_isn`], from [`Config::tcp_isn_key`].
     #[cfg(feature = "socket-tcp")]
@@ -328,19 +290,19 @@ pub struct InterfaceInner {
     #[cfg(feature = "socket-tcp")]
     tsval_generator: Option<TcpTimestampGenerator>,
 
-    /// Listening endpoints whose admission is at its half-open cap: a
-    /// connection request one of these owns but nothing can take is answered
-    /// with a cookie SYN|ACK instead of being dropped, and an unmatched ACK
-    /// arriving for one is checked as a possible cookie echo.
+    /// Listening endpoints whose admission is at its half-open cap, bounded by
+    /// [`MAX_SYN_COOKIE_LISTENERS`]: a connection request one of these owns
+    /// but nothing can take is answered with a cookie SYN|ACK instead of being
+    /// dropped, and an unmatched ACK arriving for one is checked as a possible
+    /// cookie echo.
     #[cfg(feature = "socket-tcp")]
-    syn_cookie_listeners:
-        Vec<(IpEndpoint, syn_cookies::SynCookieListener), MAX_SYN_COOKIE_LISTENERS>,
+    syn_cookie_listeners: Vec<(IpEndpoint, syn_cookies::SynCookieListener)>,
 
     /// Connections verified cookie ACKs proved, waiting for the owner to
-    /// build sockets for them; drained by
+    /// build sockets for them (bounded by [`MAX_COOKIE_RESTORES`]); drained by
     /// [`Interface::take_tcp_cookie_restores`] after every poll.
     #[cfg(feature = "socket-tcp")]
-    tcp_cookie_restores: Vec<crate::socket::tcp::TcpCookieRestore, MAX_COOKIE_RESTORES>,
+    tcp_cookie_restores: Vec<crate::socket::tcp::TcpCookieRestore>,
 
     /// Cookie SYN|ACKs sent, since the last
     /// [`Interface::take_tcp_syn_cookies_sent`].
@@ -465,12 +427,6 @@ pub struct Config {
     /// Creating the interface panics if the address is not unicast.
     pub hardware_addr: HardwareAddress,
 
-    /// Set the IEEE802.15.4 PAN ID the interface will use.
-    ///
-    /// **NOTE**: we use the same PAN ID for destination and source.
-    #[cfg(feature = "medium-ieee802154")]
-    pub pan_id: Option<Ieee802154Pan>,
-
     /// Enable stateless address autoconfiguration on the interface.
     #[cfg(feature = "proto-ipv6")]
     pub slaac: bool,
@@ -496,12 +452,12 @@ pub struct Config {
 
     /// Aggregate neighbor solicitations permitted per second. The bucket can
     /// burst up to one second's allowance; zero leaves discovery unlimited.
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     pub neighbor_solicit_rate_limit: u32,
 
     /// Tokens inside the aggregate allowance reserved for locally initiated
     /// and established socket traffic. Values above the rate are clamped.
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     pub neighbor_solicit_reserve: u32,
 }
 
@@ -523,17 +479,15 @@ impl Config {
             #[cfg(feature = "socket-tcp")]
             tcp_cookie_rate_limit: 0,
             hardware_addr,
-            #[cfg(feature = "medium-ieee802154")]
-            pan_id: None,
             #[cfg(feature = "proto-ipv6")]
             slaac: false,
             #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
             loopback: false,
             auto_icmp_echo_reply: false,
             discovery_silent_time: Self::DEFAULT_DISCOVERY_SILENT_TIME,
-            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            #[cfg(feature = "medium-ethernet")]
             neighbor_solicit_rate_limit: 0,
-            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            #[cfg(feature = "medium-ethernet")]
             neighbor_solicit_reserve: 0,
         }
     }
@@ -553,29 +507,7 @@ impl Interface {
             "The hardware address does not match the medium of the interface."
         );
 
-        #[allow(unused_mut)]
-        let mut rand = Rand::new(config.random_seed);
-
-        #[cfg(feature = "medium-ieee802154")]
-        let mut sequence_no;
-        #[cfg(feature = "medium-ieee802154")]
-        loop {
-            sequence_no = (rand.rand_u32() & 0xff) as u8;
-            if sequence_no != 0 {
-                break;
-            }
-        }
-
-        #[cfg(feature = "proto-sixlowpan")]
-        let mut tag;
-
-        #[cfg(feature = "proto-sixlowpan")]
-        loop {
-            tag = rand.rand_u16();
-            if tag != 0 {
-                break;
-            }
-        }
+        let rand = Rand::new(config.random_seed);
 
         #[allow(unused_mut)]
         let mut routes = Routes::new();
@@ -588,9 +520,6 @@ impl Interface {
 
         Interface {
             fragments: FragmentsBuffer {
-                #[cfg(feature = "proto-sixlowpan")]
-                decompress_buf: [0u8; sixlowpan::MAX_DECOMPRESSED_LEN],
-
                 #[cfg(feature = "_proto-fragmentation")]
                 assembler: PacketAssemblerSet::new(),
                 #[cfg(feature = "_proto-fragmentation")]
@@ -599,30 +528,20 @@ impl Interface {
             fragmenter: Fragmenter::new(),
             egress_cursor: 0,
             socket_refused: false,
-            egress_order: alloc::vec::Vec::new(),
+            egress_order: Vec::new(),
             inner: InterfaceInner {
                 now,
                 caps,
                 hardware_addr: config.hardware_addr,
-                ip_addrs: alloc::vec::Vec::new(),
+                ip_addrs: Vec::new(),
                 any_ip: false,
                 routes,
-                #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+                #[cfg(feature = "medium-ethernet")]
                 neighbor_cache: NeighborCache::new(),
-                #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+                #[cfg(feature = "medium-ethernet")]
                 neighbor_learned: false,
-                #[cfg(feature = "multicast")]
-                multicast: multicast::State::new(),
-                #[cfg(feature = "medium-ieee802154")]
-                sequence_no,
-                #[cfg(feature = "medium-ieee802154")]
-                pan_id: config.pan_id,
-                #[cfg(feature = "proto-sixlowpan-fragmentation")]
-                tag,
                 #[cfg(feature = "proto-ipv4-fragmentation")]
                 ipv4_fragment_ids: ipv4::Ipv4FragmentIds::new(config.ipv4_fragment_id_key),
-                #[cfg(feature = "proto-sixlowpan")]
-                sixlowpan_address_context: Vec::new(),
                 #[cfg(feature = "proto-ipv6-slaac")]
                 slaac_enabled,
                 #[cfg(feature = "proto-ipv6-slaac")]
@@ -632,20 +551,20 @@ impl Interface {
                 rand,
                 auto_icmp_echo_reply: config.auto_icmp_echo_reply,
                 discovery_silent_time: config.discovery_silent_time,
-                #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+                #[cfg(feature = "medium-ethernet")]
                 neighbor_solicit_limiter: rate_limit::TokenBucket::new(
                     config.neighbor_solicit_rate_limit,
                     now,
                 ),
-                #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+                #[cfg(feature = "medium-ethernet")]
                 neighbor_solicit_reserve: config.neighbor_solicit_reserve,
-                #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+                #[cfg(feature = "medium-ethernet")]
                 neighbor_solicit_suppressed: 0,
                 rx_csum_failed: 0,
                 ip_packet_stats: IpPacketStats::default(),
                 icmp_error_limiter: rate_limit::TokenBucket::new(config.icmp_error_rate_limit, now),
                 icmp_error_suppressed: 0,
-                #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+                #[cfg(feature = "medium-ethernet")]
                 neighbor_admission_refused: 0,
                 #[cfg(feature = "socket-udp")]
                 udp_tx_unreachable_drops: 0,
@@ -718,14 +637,14 @@ impl Interface {
     /// Neighbor mappings refused because an unsolicited packet -- an ARP
     /// request or a neighbor solicitation -- offered one while the cache was
     /// full. Reading the count clears it, so the caller accumulates.
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     pub fn take_neighbor_admission_refused(&mut self) -> u64 {
         core::mem::take(&mut self.inner.neighbor_admission_refused)
     }
 
     /// Neighbor solicitations suppressed by the aggregate interface limit.
     /// Reading clears the count, so the caller accumulates.
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     pub fn take_neighbor_solicit_suppressed(&mut self) -> u64 {
         core::mem::take(&mut self.inner.neighbor_solicit_suppressed)
     }
@@ -777,7 +696,7 @@ impl Interface {
     /// [`MAX_BACKLOG_ENDPOINTS`] of them. Each one is a listener that had no
     /// socket left to take a connection. Reading them clears the list.
     #[cfg(feature = "socket-tcp")]
-    pub fn take_tcp_backlog_endpoints(&mut self) -> Vec<IpEndpoint, MAX_BACKLOG_ENDPOINTS> {
+    pub fn take_tcp_backlog_endpoints(&mut self) -> Vec<IpEndpoint> {
         core::mem::take(&mut self.inner.tcp_backlog_endpoints)
     }
 
@@ -808,22 +727,24 @@ impl Interface {
         }
         // A drained entry no longer verifies anything; reclaim its slot
         // rather than refuse a live listener.
-        if listeners.is_full()
+        if listeners.len() >= MAX_SYN_COOKIE_LISTENERS
             && let Some(i) = listeners
                 .iter()
                 .position(|(_, entry)| entry.draining_until.is_some_and(|until| until < now))
         {
             listeners.swap_remove(i);
         }
-        listeners
-            .push((
-                endpoint,
-                syn_cookies::SynCookieListener {
-                    config,
-                    draining_until: None,
-                },
-            ))
-            .is_ok()
+        if listeners.len() >= MAX_SYN_COOKIE_LISTENERS {
+            return false;
+        }
+        listeners.push((
+            endpoint,
+            syn_cookies::SynCookieListener {
+                config,
+                draining_until: None,
+            },
+        ));
+        true
     }
 
     /// Take `endpoint` out of SYN-cookie mode: no more cookies are minted
@@ -860,9 +781,7 @@ impl Interface {
         core::mem::take(&mut self.inner.tcp_syn_cookies_rejected)
     }
 
-    /// Whether [`Interface::take_tcp_cookie_restores`] has anything to
-    /// take: cheap enough for a hot poll loop, unlike the take itself, whose
-    /// inline storage is copied out whole.
+    /// Whether [`Interface::take_tcp_cookie_restores`] has anything to take.
     #[cfg(feature = "socket-tcp")]
     pub fn tcp_cookie_restores_pending(&self) -> bool {
         !self.inner.tcp_cookie_restores.is_empty()
@@ -872,9 +791,7 @@ impl Interface {
     /// most [`MAX_COOKIE_RESTORES`]. The owner builds a socket for each and
     /// restores it with [`crate::socket::tcp::Socket::restore_from_cookie`].
     #[cfg(feature = "socket-tcp")]
-    pub fn take_tcp_cookie_restores(
-        &mut self,
-    ) -> Vec<crate::socket::tcp::TcpCookieRestore, MAX_COOKIE_RESTORES> {
+    pub fn take_tcp_cookie_restores(&mut self) -> Vec<crate::socket::tcp::TcpCookieRestore> {
         core::mem::take(&mut self.inner.tcp_cookie_restores)
     }
 
@@ -895,41 +812,20 @@ impl Interface {
     /// Get the HardwareAddress address of the interface.
     ///
     /// # Panics
-    /// This function panics if the medium is not Ethernet or Ieee802154.
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    /// This function panics if the medium is not Ethernet.
+    #[cfg(feature = "medium-ethernet")]
     pub fn hardware_addr(&self) -> HardwareAddress {
-        #[cfg(all(feature = "medium-ethernet", not(feature = "medium-ieee802154")))]
         assert!(self.inner.caps.medium == Medium::Ethernet);
-        #[cfg(all(feature = "medium-ieee802154", not(feature = "medium-ethernet")))]
-        assert!(self.inner.caps.medium == Medium::Ieee802154);
-
-        #[cfg(all(feature = "medium-ieee802154", feature = "medium-ethernet"))]
-        assert!(
-            self.inner.caps.medium == Medium::Ethernet
-                || self.inner.caps.medium == Medium::Ieee802154
-        );
-
         self.inner.hardware_addr
     }
 
     /// Set the HardwareAddress address of the interface.
     ///
     /// # Panics
-    /// This function panics if the address is not unicast, and if the medium is not Ethernet or
-    /// Ieee802154.
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    /// This function panics if the address is not unicast, and if the medium is not Ethernet.
+    #[cfg(feature = "medium-ethernet")]
     pub fn set_hardware_addr(&mut self, addr: HardwareAddress) {
-        #[cfg(all(feature = "medium-ethernet", not(feature = "medium-ieee802154")))]
         assert!(self.inner.caps.medium == Medium::Ethernet);
-        #[cfg(all(feature = "medium-ieee802154", not(feature = "medium-ethernet")))]
-        assert!(self.inner.caps.medium == Medium::Ieee802154);
-
-        #[cfg(all(feature = "medium-ieee802154", feature = "medium-ethernet"))]
-        assert!(
-            self.inner.caps.medium == Medium::Ethernet
-                || self.inner.caps.medium == Medium::Ieee802154
-        );
-
         InterfaceInner::check_hardware_addr(&addr);
         self.inner.hardware_addr = addr;
     }
@@ -1011,15 +907,6 @@ impl Interface {
             && !self.inner.has_ip_addr(self.fragmenter.ipv6.repr.src_addr)
         {
             self.fragmenter.reset();
-        }
-
-        #[cfg(all(
-            feature = "proto-ipv6",
-            feature = "multicast",
-            feature = "medium-ethernet"
-        ))]
-        if self.inner.caps.medium == Medium::Ethernet {
-            self.update_solicited_node_groups();
         }
     }
 
@@ -1229,37 +1116,11 @@ impl Interface {
         }
         self.refresh_stale_poll_at(sockets);
 
-        #[cfg(feature = "_proto-fragmentation")]
-        let fragment_emitted = match self.inner.caps.medium {
-            #[cfg(feature = "medium-ieee802154")]
-            Medium::Ieee802154 => {
-                #[cfg(feature = "proto-sixlowpan-fragmentation")]
-                {
-                    self.sixlowpan_egress(device)
-                }
-                #[cfg(not(feature = "proto-sixlowpan-fragmentation"))]
-                {
-                    false
-                }
-            }
-            #[cfg(any(feature = "medium-ethernet", feature = "medium-ip"))]
-            _ => {
-                #[cfg(any(
-                    feature = "proto-ipv4-fragmentation",
-                    feature = "proto-ipv6-fragmentation"
-                ))]
-                {
-                    self.ip_fragment_egress(device)
-                }
-                #[cfg(not(any(
-                    feature = "proto-ipv4-fragmentation",
-                    feature = "proto-ipv6-fragmentation"
-                )))]
-                {
-                    false
-                }
-            }
-        };
+        #[cfg(any(
+            feature = "proto-ipv4-fragmentation",
+            feature = "proto-ipv6-fragmentation"
+        ))]
+        let fragment_emitted = self.ip_fragment_egress(device);
 
         #[cfg(feature = "_proto-fragmentation")]
         if !self.fragmenter.is_empty() {
@@ -1275,9 +1136,6 @@ impl Interface {
         if self.inner.slaac_enabled {
             self.ndisc_rs_egress(device);
         }
-
-        #[cfg(feature = "multicast")]
-        self.multicast_egress(device);
 
         self.socket_egress(device, sockets)
     }
@@ -1442,10 +1300,6 @@ impl Interface {
         if self.inner.slaac_enabled && self.inner.slaac.rs_required(self.inner.now) {
             return true;
         }
-        #[cfg(feature = "multicast")]
-        if self.inner.has_pending_multicast() {
-            return true;
-        }
 
         // Only the refused socket can claim this slot. An ACK or RST may have
         // cancelled its send. Unrelated timers may only need maintenance.
@@ -1497,19 +1351,6 @@ impl Interface {
                 Medium::Ip => self
                     .inner
                     .process_ip(sockets, rx_meta, frame, &mut self.fragments)
-                    .zip(tx_token)
-                    .map(|(packet, tx)| {
-                        self.inner.dispatch_ip(
-                            tx,
-                            PacketMeta::default(),
-                            packet,
-                            &mut self.fragmenter,
-                        )
-                    }),
-                #[cfg(feature = "medium-ieee802154")]
-                Medium::Ieee802154 => self
-                    .inner
-                    .process_ieee802154(sockets, rx_meta, frame, &mut self.fragments)
                     .zip(tx_token)
                     .map(|(packet, tx)| {
                         self.inner.dispatch_ip(
@@ -1660,14 +1501,6 @@ impl Interface {
             };
 
             let dispatch_result = match &mut item.socket {
-                #[cfg(feature = "socket-raw")]
-                Socket::Raw(socket) => socket.dispatch(&mut self.inner, |inner, (ip, raw)| {
-                    respond(
-                        inner,
-                        PacketMeta::default(),
-                        Packet::new(ip, IpPayload::Raw(raw)),
-                    )
-                }),
                 #[cfg(feature = "socket-icmp")]
                 Socket::Icmp(socket) => {
                     socket.dispatch(&mut self.inner, |inner, response| match response {
@@ -1709,14 +1542,6 @@ impl Interface {
                         )
                     })
                 }
-                #[cfg(feature = "socket-dns")]
-                Socket::Dns(socket) => socket.dispatch(&mut self.inner, |inner, (ip, udp, dns)| {
-                    respond(
-                        inner,
-                        PacketMeta::default(),
-                        Packet::new(ip, IpPayload::Udp(udp, dns)),
-                    )
-                }),
             };
 
             // `dispatch` runs the timers: TimeWait expiry, the timeout abort,
@@ -1823,11 +1648,11 @@ fn refresh_poll_at(
 
 impl InterfaceInner {
     fn has_neighbor_learned(&self) -> bool {
-        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        #[cfg(feature = "medium-ethernet")]
         {
             self.neighbor_learned
         }
-        #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
+        #[cfg(not(feature = "medium-ethernet"))]
         {
             false
         }
@@ -1839,11 +1664,11 @@ impl InterfaceInner {
     }
 
     fn take_neighbor_learned(&mut self) -> bool {
-        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        #[cfg(feature = "medium-ethernet")]
         {
             core::mem::take(&mut self.neighbor_learned)
         }
-        #[cfg(not(any(feature = "medium-ethernet", feature = "medium-ieee802154")))]
+        #[cfg(not(feature = "medium-ethernet"))]
         {
             false
         }
@@ -1854,7 +1679,7 @@ impl InterfaceInner {
         self.now
     }
 
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     #[allow(unused)] // unused depending on which sockets are enabled
     pub(crate) fn hardware_addr(&self) -> HardwareAddress {
         self.hardware_addr
@@ -1907,7 +1732,7 @@ impl InterfaceInner {
         }
     }
 
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     fn check_hardware_addr(addr: &HardwareAddress) {
         if !addr.is_unicast() {
             panic!("Hardware address {addr} is not unicast")
@@ -1939,22 +1764,13 @@ impl InterfaceInner {
     fn has_multicast_group<T: Into<IpAddress>>(&self, addr: T) -> bool {
         let addr = addr.into();
 
-        #[cfg(feature = "multicast")]
-        if self.multicast.has_multicast_group(addr) {
-            return true;
-        }
-
         match addr {
             #[cfg(feature = "proto-ipv4")]
             IpAddress::Ipv4(key) => key == IPV4_MULTICAST_ALL_SYSTEMS,
-            #[cfg(feature = "proto-rpl")]
-            IpAddress::Ipv6(IPV6_LINK_LOCAL_ALL_RPL_NODES) => true,
             #[cfg(feature = "proto-ipv6")]
             IpAddress::Ipv6(key) => {
                 key == IPV6_LINK_LOCAL_ALL_NODES || self.has_solicited_node(key)
             }
-            #[allow(unreachable_patterns)]
-            _ => false,
         }
     }
 
@@ -1980,28 +1796,6 @@ impl InterfaceInner {
             // Drop all other traffic.
             _ => None,
         }
-    }
-
-    #[cfg(feature = "socket-raw")]
-    fn raw_socket_filter(
-        &mut self,
-        sockets: &mut SocketSet,
-        ip_repr: &IpRepr,
-        ip_payload: &[u8],
-    ) -> bool {
-        let mut handled_by_raw_socket = false;
-
-        // Pass every IP packet to all raw sockets we have registered.
-        for raw_socket in sockets
-            .items_mut()
-            .filter_map(|i| raw::Socket::downcast_mut(&mut i.socket))
-        {
-            if raw_socket.accepts(ip_repr) {
-                raw_socket.process(self, ip_repr, ip_payload);
-                handled_by_raw_socket = true;
-            }
-        }
-        handled_by_raw_socket
     }
 
     /// Checks if an address is broadcast, taking into account ipv4 subnet-local
@@ -2075,8 +1869,6 @@ impl InterfaceInner {
             Some(_routed_addr) => match self.caps.medium {
                 #[cfg(feature = "medium-ethernet")]
                 Medium::Ethernet => self.neighbor_cache.lookup(&_routed_addr, self.now).found(),
-                #[cfg(feature = "medium-ieee802154")]
-                Medium::Ieee802154 => self.neighbor_cache.lookup(&_routed_addr, self.now).found(),
                 #[cfg(feature = "medium-ip")]
                 Medium::Ip => true,
             },
@@ -2084,7 +1876,7 @@ impl InterfaceInner {
         }
     }
 
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     fn lookup_hardware_addr_with_neighbor_reserve<Tx>(
         &mut self,
         tx_token: Tx,
@@ -2097,10 +1889,7 @@ impl InterfaceInner {
     {
         if self.is_broadcast(dst_addr) {
             let hardware_addr = match self.caps.medium {
-                #[cfg(feature = "medium-ethernet")]
                 Medium::Ethernet => HardwareAddress::Ethernet(EthernetAddress::BROADCAST),
-                #[cfg(feature = "medium-ieee802154")]
-                Medium::Ieee802154 => HardwareAddress::Ieee802154(Ieee802154Address::BROADCAST),
                 #[cfg(feature = "medium-ip")]
                 Medium::Ip => unreachable!(),
             };
@@ -2112,7 +1901,6 @@ impl InterfaceInner {
             let hardware_addr = match *dst_addr {
                 #[cfg(feature = "proto-ipv4")]
                 IpAddress::Ipv4(addr) => match self.caps.medium {
-                    #[cfg(feature = "medium-ethernet")]
                     Medium::Ethernet => {
                         let b = addr.octets();
                         HardwareAddress::Ethernet(EthernetAddress::from_bytes(&[
@@ -2124,24 +1912,16 @@ impl InterfaceInner {
                             b[3],
                         ]))
                     }
-                    #[cfg(feature = "medium-ieee802154")]
-                    Medium::Ieee802154 => unreachable!(),
                     #[cfg(feature = "medium-ip")]
                     Medium::Ip => unreachable!(),
                 },
                 #[cfg(feature = "proto-ipv6")]
                 IpAddress::Ipv6(addr) => match self.caps.medium {
-                    #[cfg(feature = "medium-ethernet")]
                     Medium::Ethernet => {
                         let b = addr.octets();
                         HardwareAddress::Ethernet(EthernetAddress::from_bytes(&[
                             0x33, 0x33, b[12], b[13], b[14], b[15],
                         ]))
-                    }
-                    #[cfg(feature = "medium-ieee802154")]
-                    Medium::Ieee802154 => {
-                        // Not sure if this is correct
-                        HardwareAddress::Ieee802154(Ieee802154Address::BROADCAST)
                     }
                     #[cfg(feature = "medium-ip")]
                     Medium::Ip => unreachable!(),
@@ -2251,14 +2031,14 @@ impl InterfaceInner {
     }
 
     fn flush_neighbor_cache(&mut self) {
-        #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+        #[cfg(feature = "medium-ethernet")]
         self.neighbor_cache.flush()
     }
 
     /// Cache a neighbor learned from an unsolicited packet -- an ARP request or
     /// a neighbor solicitation -- counting the mapping when a full cache
     /// refuses it. See [`NeighborCache::fill_unsolicited`].
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     fn fill_neighbor_unsolicited(
         &mut self,
         protocol_addr: IpAddress,
@@ -2278,7 +2058,7 @@ impl InterfaceInner {
     /// Cache a neighbor learned from a reply to a request of our own -- an ARP
     /// reply or a neighbor advertisement -- which may evict, but never a router
     /// we route through. See [`NeighborCache::fill_solicited`].
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     fn fill_neighbor_solicited(
         &mut self,
         protocol_addr: IpAddress,
@@ -2367,22 +2147,6 @@ impl InterfaceInner {
         assert!(!ip_repr.dst_addr().is_unspecified());
         let path_mtu = self.ip_mtu_for(ip_repr.dst_addr());
 
-        // Dispatch IEEE802.15.4:
-
-        #[cfg(feature = "medium-ieee802154")]
-        if matches!(self.caps.medium, Medium::Ieee802154) {
-            let (addr, tx_token) = self.lookup_hardware_addr_with_neighbor_reserve(
-                tx_token,
-                &ip_repr.dst_addr(),
-                frag,
-                _can_use_neighbor_reserve,
-            )?;
-            let addr = addr.ieee802154_or_panic();
-
-            self.dispatch_ieee802154(addr, tx_token, meta, packet, frag);
-            return Ok(());
-        }
-
         // Dispatch IP/Ethernet:
 
         let caps = self.caps.clone();
@@ -2408,7 +2172,7 @@ impl InterfaceInner {
                 )?;
                 (hardware_addr.ethernet_or_panic(), tx_token)
             }
-            #[cfg(any(feature = "medium-ip", feature = "medium-ieee802154"))]
+            #[cfg(feature = "medium-ip")]
             _ => (EthernetAddress([0; 6]), tx_token),
         };
 
@@ -2612,7 +2376,6 @@ impl InterfaceInner {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 enum NeighborPending {
     /// This dispatch emitted the request for the shared response window.
     Solicited,
@@ -2623,7 +2386,6 @@ enum NeighborPending {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 enum DispatchError {
     #[cfg(feature = "_proto-fragmentation")]
     /// Another fragmented datagram owns the single bounded staging slot.

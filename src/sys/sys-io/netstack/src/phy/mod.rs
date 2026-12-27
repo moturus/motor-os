@@ -1,15 +1,8 @@
 /*! Access to networking hardware.
 
 The `phy` module deals with the *network devices*. It provides a trait
-for transmitting and receiving frames, [Device](trait.Device.html)
-and implementations of it:
-
-  * the [_loopback_](struct.Loopback.html), for zero dependency testing;
-  * _middleware_ [Tracer](struct.Tracer.html) and
-    [FaultInjector](struct.FaultInjector.html), to facilitate debugging;
-  * _adapters_ [RawSocket](struct.RawSocket.html) and
-    [TunTapInterface](struct.TunTapInterface.html), to transmit and receive frames
-    on the host OS.
+for transmitting and receiving frames, [Device](trait.Device.html),
+and the [_loopback_](struct.Loopback.html) implementation.
 */
 #![cfg_attr(
     feature = "medium-ethernet",
@@ -93,41 +86,9 @@ impl<'a> phy::TxToken for StmPhyTxToken<'a> {
 
 use crate::time::Instant;
 
-#[cfg(all(
-    any(feature = "phy-raw_socket", feature = "phy-tuntap_interface"),
-    unix
-))]
-mod sys;
-
-mod fault_injector;
 mod loopback;
-mod pcap_writer;
-#[cfg(all(feature = "phy-raw_socket", unix))]
-mod raw_socket;
-mod tracer;
-#[cfg(all(
-    feature = "phy-tuntap_interface",
-    any(target_os = "linux", target_os = "android")
-))]
-mod tuntap_interface;
 
-#[cfg(all(
-    any(feature = "phy-raw_socket", feature = "phy-tuntap_interface"),
-    unix
-))]
-pub use self::sys::wait;
-
-pub use self::fault_injector::FaultInjector;
 pub use self::loopback::Loopback;
-pub use self::pcap_writer::{PcapLinkType, PcapMode, PcapSink, PcapWriter};
-#[cfg(all(feature = "phy-raw_socket", unix))]
-pub use self::raw_socket::RawSocket;
-pub use self::tracer::{Tracer, TracerDirection, TracerPacket};
-#[cfg(all(
-    feature = "phy-tuntap_interface",
-    any(target_os = "linux", target_os = "android")
-))]
-pub use self::tuntap_interface::TunTapInterface;
 
 /// The IPV4 payload fragment size must be an increment of this value.
 #[cfg(feature = "proto-ipv4-fragmentation")]
@@ -159,7 +120,6 @@ pub const IPV4_FRAGMENT_PAYLOAD_ALIGNMENT: usize = 8;
 ///     meta.id = 15;
 /// }
 /// ```
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct PacketMeta {
@@ -207,7 +167,6 @@ impl PacketMeta {
 
 /// A description of checksum behavior for a particular protocol.
 #[derive(Debug, Clone, Copy, Default)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Checksum {
     /// Verify checksum when receiving and compute checksum when sending.
     #[default]
@@ -248,7 +207,6 @@ impl Checksum {
 
 /// A description of checksum behavior for every supported protocol.
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub struct ChecksumCapabilities {
     pub ipv4: Checksum,
@@ -297,7 +255,6 @@ impl ChecksumCapabilities {
 /// Higher-level protocols may achieve higher throughput or lower latency if they consider
 /// the bandwidth or packet size limitations.
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub struct DeviceCapabilities {
     /// Medium of the device.
@@ -361,8 +318,6 @@ impl DeviceCapabilities {
             }
             #[cfg(feature = "medium-ip")]
             Medium::Ip => self.max_transmission_unit,
-            #[cfg(feature = "medium-ieee802154")]
-            Medium::Ieee802154 => self.max_transmission_unit, // TODO(thvdveld): what is the MTU for Medium::IEEE802
         }
     }
 
@@ -376,7 +331,6 @@ impl DeviceCapabilities {
 
 /// Type of medium of a device.
 #[derive(Debug, Eq, PartialEq, Copy, Clone)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Medium {
     /// Ethernet medium. Devices of this type send and receive Ethernet frames,
     /// and interfaces using it must do neighbor discovery via ARP or NDISC.
@@ -391,9 +345,6 @@ pub enum Medium {
     /// Examples of devices of this type are the Linux `tun`, PPP interfaces, VPNs in tun (layer 3) mode.
     #[cfg(feature = "medium-ip")]
     Ip,
-
-    #[cfg(feature = "medium-ieee802154")]
-    Ieee802154,
 }
 
 impl Default for Medium {
@@ -402,17 +353,7 @@ impl Default for Medium {
         return Medium::Ethernet;
         #[cfg(all(feature = "medium-ip", not(feature = "medium-ethernet")))]
         return Medium::Ip;
-        #[cfg(all(
-            feature = "medium-ieee802154",
-            not(feature = "medium-ip"),
-            not(feature = "medium-ethernet")
-        ))]
-        return Medium::Ieee802154;
-        #[cfg(all(
-            not(feature = "medium-ip"),
-            not(feature = "medium-ethernet"),
-            not(feature = "medium-ieee802154")
-        ))]
+        #[cfg(all(not(feature = "medium-ip"), not(feature = "medium-ethernet")))]
         return panic!("No medium enabled");
     }
 }

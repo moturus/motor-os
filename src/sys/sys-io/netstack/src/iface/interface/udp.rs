@@ -1,9 +1,5 @@
 use super::*;
 
-#[cfg(feature = "socket-dns")]
-use crate::socket::dns::Socket as DnsSocket;
-
-#[cfg(feature = "socket-udp")]
 use crate::socket::udp::Socket as UdpSocket;
 
 impl InterfaceInner {
@@ -11,7 +7,6 @@ impl InterfaceInner {
         &mut self,
         sockets: &mut SocketSet,
         meta: PacketMeta,
-        handled_by_raw_socket: bool,
         ip_repr: IpRepr,
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
@@ -33,9 +28,7 @@ impl InterfaceInner {
 
         // Demux by the bound endpoint: exact-address binding first, then the
         // wildcard; a broadcast or multicast destination may land on any
-        // binding of its port. Authoritative -- a miss means no UDP socket,
-        // and the DNS walk below is what remains.
-        #[cfg(feature = "socket-udp")]
+        // binding of its port. Authoritative -- a miss means no UDP socket.
         {
             let local = IpEndpoint::new(dst_addr, udp_repr.dst_port);
             let promiscuous = self.is_broadcast(&dst_addr) || dst_addr.is_multicast();
@@ -73,23 +66,8 @@ impl InterfaceInner {
             }
         }
 
-        #[cfg(feature = "socket-dns")]
-        for dns_socket in sockets
-            .items_mut()
-            .filter_map(|i| DnsSocket::downcast_mut(&mut i.socket))
-        {
-            if dns_socket.accepts(&ip_repr, &udp_repr) {
-                dns_socket.process(self, &ip_repr, &udp_repr, udp_packet.payload());
-                return None;
-            }
-        }
-
         // The packet wasn't handled by a socket, send an ICMP port unreachable packet.
         match ip_repr {
-            #[cfg(feature = "proto-ipv4")]
-            IpRepr::Ipv4(_) if handled_by_raw_socket => None,
-            #[cfg(feature = "proto-ipv6")]
-            IpRepr::Ipv6(_) if handled_by_raw_socket => None,
             #[cfg(feature = "proto-ipv4")]
             IpRepr::Ipv4(ipv4_repr) => {
                 let payload_len =

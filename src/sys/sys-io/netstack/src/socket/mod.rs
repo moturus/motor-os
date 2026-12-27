@@ -16,12 +16,8 @@ use crate::time::Instant;
 
 #[cfg(feature = "socket-dhcpv4")]
 pub mod dhcpv4;
-#[cfg(feature = "socket-dns")]
-pub mod dns;
 #[cfg(feature = "socket-icmp")]
 pub mod icmp;
-#[cfg(feature = "socket-raw")]
-pub mod raw;
 #[cfg(feature = "socket-tcp")]
 pub mod tcp;
 #[cfg(feature = "socket-udp")]
@@ -35,7 +31,6 @@ pub(crate) use self::waker::WakerRegistration;
 
 /// Gives an indication on the next time the socket should be polled.
 #[derive(Debug, Default, PartialOrd, Ord, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) enum PollAt {
     /// The socket needs to be polled immediately.
     Now,
@@ -59,8 +54,6 @@ pub(crate) enum PollAt {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum Socket<'a> {
-    #[cfg(feature = "socket-raw")]
-    Raw(raw::Socket<'a>),
     #[cfg(feature = "socket-icmp")]
     Icmp(icmp::Socket<'a>),
     #[cfg(feature = "socket-udp")]
@@ -69,8 +62,6 @@ pub enum Socket<'a> {
     Tcp(tcp::Socket<'a>),
     #[cfg(feature = "socket-dhcpv4")]
     Dhcpv4(dhcpv4::Socket<'a>),
-    #[cfg(feature = "socket-dns")]
-    Dns(dns::Socket<'a>),
 }
 
 /// The identity ingress demux finds a socket under: the exact 4-tuple of an
@@ -78,7 +69,6 @@ pub enum Socket<'a> {
 /// `Meta` by the `SocketSet` operations and the interface loops -- the one
 /// record the demux maps are maintained from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) enum DemuxKey {
     TcpTuple {
         local: crate::wire::IpEndpoint,
@@ -91,8 +81,6 @@ pub(crate) enum DemuxKey {
 impl<'a> Socket<'a> {
     pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
         match self {
-            #[cfg(feature = "socket-raw")]
-            Socket::Raw(s) => s.poll_at(cx),
             #[cfg(feature = "socket-icmp")]
             Socket::Icmp(s) => s.poll_at(cx),
             #[cfg(feature = "socket-udp")]
@@ -101,14 +89,12 @@ impl<'a> Socket<'a> {
             Socket::Tcp(s) => s.poll_at(cx),
             #[cfg(feature = "socket-dhcpv4")]
             Socket::Dhcpv4(s) => s.poll_at(cx),
-            #[cfg(feature = "socket-dns")]
-            Socket::Dns(s) => s.poll_at(cx),
         }
     }
 
     /// The socket's current demux identity, or `None` if no ingress packet
-    /// should reach it. ICMP, raw, and DNS sockets keep their linear walks:
-    /// none of them is a data path.
+    /// should reach it. ICMP sockets keep their linear walk: ICMP is not a
+    /// data path.
     pub(crate) fn demux_key(&self) -> Option<DemuxKey> {
         match self {
             #[cfg(feature = "socket-tcp")]
@@ -181,8 +167,6 @@ macro_rules! from_socket {
     };
 }
 
-#[cfg(feature = "socket-raw")]
-from_socket!(raw::Socket<'a>, Raw);
 #[cfg(feature = "socket-icmp")]
 from_socket!(icmp::Socket<'a>, Icmp);
 #[cfg(feature = "socket-udp")]
@@ -191,5 +175,3 @@ from_socket!(udp::Socket<'a>, Udp);
 from_socket!(tcp::Socket<'a>, Tcp);
 #[cfg(feature = "socket-dhcpv4")]
 from_socket!(dhcpv4::Socket<'a>, Dhcpv4);
-#[cfg(feature = "socket-dns")]
-from_socket!(dns::Socket<'a>, Dns);

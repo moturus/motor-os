@@ -1,7 +1,7 @@
 #![deny(missing_docs)]
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::num::NonZeroU8;
-
-use heapless::{LinearMap, Vec};
 
 use crate::config::IFACE_MAX_PREFIX_COUNT;
 use crate::time::{Duration, Instant};
@@ -62,7 +62,6 @@ pub(crate) struct Route {
 
 /// Info associated with a prefix.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) struct PrefixInfo {
     /// Expiry instant, or `None` for an RFC 4861 § 4.6.2 infinite valid lifetime.
     valid_until: Option<Instant>,
@@ -105,10 +104,10 @@ impl Route {
 /// State must be synchronized with the IP addresses and routes in the `Interface`.
 #[derive(Debug)]
 pub struct Slaac {
-    /// Set of prefixes received.
-    prefix: LinearMap<Ipv6Cidr, PrefixInfo, IFACE_MAX_PREFIX_COUNT>,
-    /// Set of routes received.
-    routes: Vec<Route, SLAAC_MAX_ROUTE_COUNT>,
+    /// Set of prefixes received, bounded by `IFACE_MAX_PREFIX_COUNT`.
+    prefix: BTreeMap<Ipv6Cidr, PrefixInfo>,
+    /// Set of routes received, bounded by `SLAAC_MAX_ROUTE_COUNT`.
+    routes: Vec<Route>,
     /// Router solicitation progress, orthogonal to learned prefix/route maintenance.
     solicitation: SolicitationState,
     /// Signal for address and route updates.
@@ -118,7 +117,7 @@ pub struct Slaac {
 impl Slaac {
     pub(super) fn new() -> Self {
         Self {
-            prefix: LinearMap::new(),
+            prefix: BTreeMap::new(),
             routes: Vec::new(),
             solicitation: SolicitationState::Initial,
             sync_required: false,
@@ -134,20 +133,21 @@ impl Slaac {
     }
 
     /// Get a reference to the map of prefixes stored.
-    pub(crate) fn prefix(&self) -> &LinearMap<Ipv6Cidr, PrefixInfo, IFACE_MAX_PREFIX_COUNT> {
+    pub(crate) fn prefix(&self) -> &BTreeMap<Ipv6Cidr, PrefixInfo> {
         &self.prefix
     }
 
     /// Get a reference to the set of routes stored.
-    pub(crate) fn routes(&self) -> &Vec<Route, SLAAC_MAX_ROUTE_COUNT> {
+    pub(crate) fn routes(&self) -> &[Route] {
         &self.routes
     }
 
     fn add_prefix(&mut self, cidr: &Ipv6Cidr, prefix: &NdiscPrefixInformation, now: Instant) {
         let prefix_info = PrefixInfo::from_prefix(prefix, now);
-        if let Ok(old_info) = self.prefix.insert(*cidr, prefix_info)
-            && old_info.is_none()
-        {
+        if let Some(slot) = self.prefix.get_mut(cidr) {
+            *slot = prefix_info;
+        } else if self.prefix.len() < IFACE_MAX_PREFIX_COUNT {
+            self.prefix.insert(*cidr, prefix_info);
             self.sync_required = true;
         }
     }
@@ -162,15 +162,12 @@ impl Slaac {
     fn add_route(&mut self, cidr: &Ipv6Cidr, router: &Ipv6Address, valid_until: Instant) {
         if let Some(route) = self.routes.iter_mut().find(|r| r.same_route(cidr, router)) {
             route.valid_until = valid_until;
-        } else if self
-            .routes
-            .push(Route {
+        } else if self.routes.len() < SLAAC_MAX_ROUTE_COUNT {
+            self.routes.push(Route {
                 cidr: *cidr,
                 via_router: *router,
                 valid_until,
-            })
-            .is_ok()
-        {
+            });
             self.sync_required = true;
         }
     }
@@ -247,20 +244,7 @@ impl Slaac {
 
     /// Remove expired routes and prefixes.
     pub(crate) fn update_slaac_state(&mut self, now: Instant) {
-        let removals: Vec<Ipv6Cidr, IFACE_MAX_PREFIX_COUNT> = self
-            .prefix
-            .iter()
-            .filter_map(|(cidr, info)| {
-                if info.is_valid(now) {
-                    None
-                } else {
-                    Some(*cidr)
-                }
-            })
-            .collect();
-        for cidr in removals.iter() {
-            self.prefix.remove(cidr);
-        }
+        self.prefix.retain(|_, info| info.is_valid(now));
         self.routes.retain(|r| r.is_valid(now));
         self.sync_required = false;
     }

@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 #[cfg(feature = "async")]
 use core::task::Waker;
 
@@ -10,7 +11,6 @@ use crate::wire::{
     UDP_HEADER_LEN, UdpRepr,
 };
 use crate::wire::{DhcpOption, HardwareAddress};
-use heapless::Vec;
 
 #[cfg(feature = "async")]
 use super::WakerRegistration;
@@ -27,7 +27,6 @@ const DEFAULT_PARAMETER_REQUEST_LIST: &[u8] = &[
 
 /// IPv4 configuration data provided by the DHCP server.
 #[derive(Debug, Eq, PartialEq, Clone)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Config<'a> {
     /// Information on how to reach the DHCP server that responded with DHCP
     /// configuration.
@@ -37,15 +36,14 @@ pub struct Config<'a> {
     /// Router address, also known as default gateway. Does not necessarily
     /// match the DHCP server's address.
     pub router: Option<Ipv4Address>,
-    /// DNS servers
-    pub dns_servers: Vec<Ipv4Address, DHCP_MAX_DNS_SERVER_COUNT>,
+    /// DNS servers (at most [`DHCP_MAX_DNS_SERVER_COUNT`]).
+    pub dns_servers: Vec<Ipv4Address>,
     /// Received DHCP packet
     pub packet: Option<DhcpPacket<&'a [u8]>>,
 }
 
 /// Information on how to reach a DHCP server.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct ServerInfo {
     /// IP address to use as destination in outgoing packets
     pub address: Ipv4Address,
@@ -55,14 +53,12 @@ pub struct ServerInfo {
 }
 
 #[derive(Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 struct DiscoverState {
     /// When to send next request
     retry_at: Instant,
 }
 
 #[derive(Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 struct RequestState {
     /// When to send next request
     retry_at: Instant,
@@ -75,7 +71,6 @@ struct RequestState {
 }
 
 #[derive(Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 struct RenewState {
     /// Active network config
     config: Config<'static>,
@@ -102,7 +97,6 @@ struct RenewState {
 }
 
 #[derive(Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 enum ClientState {
     /// Discovering the DHCP server
     Discovering(DiscoverState),
@@ -114,7 +108,6 @@ enum ClientState {
 
 /// Timeout and retry configuration.
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub struct RetryConfig {
     pub discover_timeout: Duration,
@@ -142,7 +135,6 @@ impl Default for RetryConfig {
 
 /// Return value for the `Dhcpv4Socket::poll` function
 #[derive(Debug, PartialEq, Eq, Clone)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Event<'a> {
     /// Configuration has been lost (for example, the lease has expired)
     Deconfigured,
@@ -468,18 +460,14 @@ impl<'a> Socket<'a> {
 
         // Cleanup the DNS servers list, keeping only unicasts/
         // TP-Link TD-W8970 sends 0.0.0.0 as second DNS server if there's only one configured :(
-        let mut dns_servers = Vec::new();
-
-        dhcp_repr
+        let dns_servers: Vec<Ipv4Address> = dhcp_repr
             .dns_servers
             .iter()
             .flatten()
             .filter(|s| s.x_is_unicast())
-            .for_each(|a| {
-                // This will never produce an error, as both the arrays and `dns_servers`
-                // have length DHCP_MAX_DNS_SERVER_COUNT
-                dns_servers.push(*a).ok();
-            });
+            .take(DHCP_MAX_DNS_SERVER_COUNT)
+            .copied()
+            .collect();
 
         let config = Config {
             server,

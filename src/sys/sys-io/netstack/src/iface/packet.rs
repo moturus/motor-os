@@ -3,7 +3,6 @@ use crate::wire::*;
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[cfg(feature = "medium-ethernet")]
 pub(crate) enum EthernetPacket<'a> {
     #[cfg(feature = "proto-ipv4")]
@@ -12,7 +11,6 @@ pub(crate) enum EthernetPacket<'a> {
 }
 
 #[derive(Debug, PartialEq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) enum Packet<'p> {
     #[cfg(feature = "proto-ipv4")]
     Ipv4(PacketV4<'p>),
@@ -42,12 +40,8 @@ impl<'p> Packet<'p> {
     pub(crate) fn new_ipv6(ip_repr: Ipv6Repr, payload: IpPayload<'p>) -> Self {
         Self::Ipv6(PacketV6 {
             header: ip_repr,
-            #[cfg(feature = "proto-ipv6-hbh")]
-            hop_by_hop: None,
             #[cfg(feature = "proto-ipv6-fragmentation")]
             fragment: None,
-            #[cfg(feature = "proto-ipv6-routing")]
-            routing: None,
             payload,
         })
     }
@@ -81,8 +75,6 @@ impl<'p> Packet<'p> {
             IpPayload::Icmpv4(icmpv4_repr) => {
                 icmpv4_repr.emit(&mut Icmpv4Packet::new_unchecked(payload), &caps.checksum)
             }
-            #[cfg(all(feature = "proto-ipv4", feature = "multicast"))]
-            IpPayload::Igmp(igmp_repr) => igmp_repr.emit(&mut IgmpPacket::new_unchecked(payload)),
             #[cfg(feature = "proto-ipv6")]
             IpPayload::Icmpv6(icmpv6_repr) => {
                 let ipv6_repr = match _ip_repr {
@@ -98,44 +90,7 @@ impl<'p> Packet<'p> {
                     &caps.checksum,
                 )
             }
-            #[cfg(feature = "proto-ipv6")]
-            #[cfg(feature = "multicast")]
-            IpPayload::HopByHopIcmpv6(hbh_repr, icmpv6_repr) => {
-                let ipv6_repr = match _ip_repr {
-                    #[cfg(feature = "proto-ipv4")]
-                    IpRepr::Ipv4(_) => unreachable!(),
-                    IpRepr::Ipv6(repr) => repr,
-                };
-
-                let ipv6_ext_hdr = Ipv6ExtHeaderRepr {
-                    next_header: IpProtocol::Icmpv6,
-                    length: 0,
-                    data: &[],
-                };
-                ipv6_ext_hdr.emit(&mut Ipv6ExtHeader::new_unchecked(
-                    &mut payload[..ipv6_ext_hdr.header_len()],
-                ));
-
-                let hbh_start = ipv6_ext_hdr.header_len();
-                let hbh_end = hbh_start + hbh_repr.buffer_len();
-                hbh_repr.emit(&mut Ipv6HopByHopHeader::new_unchecked(
-                    &mut payload[hbh_start..hbh_end],
-                ));
-
-                icmpv6_repr.emit(
-                    &ipv6_repr.src_addr,
-                    &ipv6_repr.dst_addr,
-                    &mut Icmpv6Packet::new_unchecked(&mut payload[hbh_end..]),
-                    &caps.checksum,
-                );
-            }
-
-            #[cfg(feature = "socket-raw")]
-            IpPayload::Raw(raw_packet) => {
-                let len = raw_packet.len();
-                payload[..len].copy_from_slice(raw_packet)
-            }
-            #[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
+            #[cfg(feature = "socket-udp")]
             IpPayload::Udp(udp_repr, inner_payload) => udp_repr.emit(
                 &mut UdpPacket::new_unchecked(payload),
                 &_ip_repr.src_addr(),
@@ -185,7 +140,6 @@ impl<'p> Packet<'p> {
 }
 
 #[derive(Debug, PartialEq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[cfg(feature = "proto-ipv4")]
 pub(crate) struct PacketV4<'p> {
     header: Ipv4Repr,
@@ -193,64 +147,26 @@ pub(crate) struct PacketV4<'p> {
 }
 
 #[derive(Debug, PartialEq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[cfg(feature = "proto-ipv6")]
 pub(crate) struct PacketV6<'p> {
     pub(crate) header: Ipv6Repr,
-    #[cfg(feature = "proto-ipv6-hbh")]
-    pub(crate) hop_by_hop: Option<Ipv6HopByHopRepr<'p>>,
     #[cfg(feature = "proto-ipv6-fragmentation")]
     pub(crate) fragment: Option<Ipv6FragmentRepr>,
-    #[cfg(feature = "proto-ipv6-routing")]
-    pub(crate) routing: Option<Ipv6RoutingRepr<'p>>,
     pub(crate) payload: IpPayload<'p>,
 }
 
 #[derive(Debug, PartialEq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) enum IpPayload<'p> {
     #[cfg(feature = "proto-ipv4")]
     Icmpv4(Icmpv4Repr<'p>),
-    #[cfg(all(feature = "proto-ipv4", feature = "multicast"))]
-    Igmp(IgmpRepr),
     #[cfg(feature = "proto-ipv6")]
     Icmpv6(Icmpv6Repr<'p>),
-    #[cfg(feature = "proto-ipv6")]
-    #[cfg(feature = "multicast")]
-    HopByHopIcmpv6(Ipv6HopByHopRepr<'p>, Icmpv6Repr<'p>),
-    #[cfg(feature = "socket-raw")]
-    Raw(&'p [u8]),
-    #[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
+    #[cfg(feature = "socket-udp")]
     Udp(UdpRepr, &'p [u8]),
     #[cfg(feature = "socket-tcp")]
     Tcp(TcpRepr<'p>),
     #[cfg(feature = "socket-dhcpv4")]
     Dhcpv4(UdpRepr, DhcpRepr<'p>),
-}
-
-impl<'p> IpPayload<'p> {
-    #[cfg(feature = "proto-sixlowpan")]
-    pub(crate) fn as_sixlowpan_next_header(&self) -> SixlowpanNextHeader {
-        match self {
-            #[cfg(feature = "proto-ipv4")]
-            Self::Icmpv4(_) => unreachable!(),
-            #[cfg(feature = "socket-dhcpv4")]
-            Self::Dhcpv4(..) => unreachable!(),
-            #[cfg(feature = "proto-ipv6")]
-            Self::Icmpv6(_) => SixlowpanNextHeader::Uncompressed(IpProtocol::Icmpv6),
-            #[cfg(feature = "proto-ipv6")]
-            #[cfg(feature = "multicast")]
-            Self::HopByHopIcmpv6(_, _) => unreachable!(),
-            #[cfg(all(feature = "proto-ipv4", feature = "multicast"))]
-            Self::Igmp(_) => unreachable!(),
-            #[cfg(feature = "socket-tcp")]
-            Self::Tcp(_) => SixlowpanNextHeader::Uncompressed(IpProtocol::Tcp),
-            #[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
-            Self::Udp(..) => SixlowpanNextHeader::Compressed,
-            #[cfg(feature = "socket-raw")]
-            Self::Raw(_) => todo!(),
-        }
-    }
 }
 
 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]

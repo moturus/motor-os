@@ -1,9 +1,9 @@
 // See https://tools.ietf.org/html/rfc2131 for the DHCP specification.
 
+use alloc::vec::Vec;
 use bitflags::bitflags;
 use byteorder::{ByteOrder, NetworkEndian};
 use core::iter;
-use heapless::Vec;
 
 use super::{Error, Result};
 use crate::wire::arp::Hardware;
@@ -59,7 +59,6 @@ impl MessageType {
 
 /// A buffer for DHCP options.
 #[derive(Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct DhcpOptionWriter<'a> {
     /// The underlying buffer, directly from the DHCP packet representation.
     buffer: &'a mut [u8],
@@ -104,7 +103,6 @@ impl<'a> DhcpOptionWriter<'a> {
 
 /// A representation of a single DHCP option.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct DhcpOption<'a> {
     pub kind: u8,
     pub data: &'a [u8],
@@ -112,7 +110,6 @@ pub struct DhcpOption<'a> {
 
 /// A read/write wrapper around a Dynamic Host Configuration Protocol packet buffer.
 #[derive(Debug, PartialEq, Eq, Copy, Clone)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Packet<T: AsRef<[u8]>> {
     buffer: T,
 }
@@ -584,7 +581,6 @@ impl<T: AsRef<[u8]> + AsMut<[u8]> + ?Sized> Packet<&mut T> {
 ///
 /// The `options` field has a variable length.
 #[derive(Debug, PartialEq, Eq, Clone)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Repr<'a> {
     /// This field is also known as `op` in the RFC. It indicates the type of DHCP message this
     /// packet represents.
@@ -645,8 +641,8 @@ pub struct Repr<'a> {
     /// The parameter request list informs the server about which configuration parameters
     /// the client is interested in.
     pub parameter_request_list: Option<&'a [u8]>,
-    /// DNS servers
-    pub dns_servers: Option<Vec<Ipv4Address, MAX_DNS_SERVER_COUNT>>,
+    /// DNS servers (at most [`MAX_DNS_SERVER_COUNT`]).
+    pub dns_servers: Option<Vec<Ipv4Address>>,
     /// The maximum size dhcp packet the interface can receive
     pub max_size: Option<u16>,
     /// The DHCP IP lease duration, specified in seconds.
@@ -690,7 +686,7 @@ impl<'a> Repr<'a> {
         }
         if let Some(dns_servers) = &self.dns_servers {
             len += 2;
-            len += dns_servers.iter().count() * core::mem::size_of::<u32>();
+            len += dns_servers.len().min(MAX_DNS_SERVER_COUNT) * core::mem::size_of::<u32>();
         }
         if let Some(list) = self.parameter_request_list {
             len += list.len() + 2;
@@ -790,11 +786,8 @@ impl<'a> Repr<'a> {
                     let mut servers = Vec::new();
                     const IP_ADDR_BYTE_LEN: usize = 4;
                     let (addrs, remainder) = data.as_chunks::<IP_ADDR_BYTE_LEN>();
-                    for chunk in addrs {
-                        // We ignore push failures because that will only happen
-                        // if we attempt to push more than 4 addresses, and the only
-                        // solution to that is to support more addresses.
-                        servers.push(Ipv4Address::from_octets(*chunk)).ok();
+                    for chunk in addrs.iter().take(MAX_DNS_SERVER_COUNT) {
+                        servers.push(Ipv4Address::from_octets(*chunk));
                     }
                     dns_servers = Some(servers);
 
@@ -928,6 +921,7 @@ impl<'a> Repr<'a> {
 
                 let data_len = dns_servers
                     .iter()
+                    .take(MAX_DNS_SERVER_COUNT)
                     .enumerate()
                     .inspect(|(i, ip)| {
                         servers[(i * IP_SIZE)..((i + 1) * IP_SIZE)].copy_from_slice(&ip.octets());

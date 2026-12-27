@@ -129,13 +129,6 @@ impl fmt::Display for Instant {
     }
 }
 
-#[cfg(feature = "defmt")]
-impl defmt::Format for Instant {
-    fn format(&self, f: defmt::Formatter) {
-        defmt::write!(f, "{}.{:03}s", self.secs(), self.millis());
-    }
-}
-
 impl ops::Add<Duration> for Instant {
     type Output = Instant;
 
@@ -230,13 +223,6 @@ impl Duration {
 impl fmt::Display for Duration {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}.{:03}s", self.secs(), self.millis())
-    }
-}
-
-#[cfg(feature = "defmt")]
-impl defmt::Format for Duration {
-    fn format(&self, f: defmt::Formatter) {
-        defmt::write!(f, "{}.{:03}s", self.secs(), self.millis());
     }
 }
 

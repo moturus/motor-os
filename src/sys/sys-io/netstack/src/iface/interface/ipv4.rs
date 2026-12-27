@@ -324,12 +324,6 @@ impl InterfaceInner {
 
         let ip_repr = IpRepr::Ipv4(ipv4_repr);
 
-        #[cfg(feature = "socket-raw")]
-        let handled_by_raw_socket =
-            !src_unspecified && self.raw_socket_filter(sockets, &ip_repr, ip_payload);
-        #[cfg(not(feature = "socket-raw"))]
-        let handled_by_raw_socket = false;
-
         #[cfg(feature = "socket-dhcpv4")]
         {
             use crate::socket::dhcpv4::Socket as Dhcpv4Socket;
@@ -405,20 +399,11 @@ impl InterfaceInner {
         match ipv4_repr.next_header {
             IpProtocol::Icmp => self.process_icmpv4(sockets, ipv4_repr, ip_payload),
 
-            #[cfg(feature = "multicast")]
-            IpProtocol::Igmp => self.process_igmp(ipv4_repr, ip_payload),
-
-            #[cfg(any(feature = "socket-udp", feature = "socket-dns"))]
-            IpProtocol::Udp => {
-                self.process_udp(sockets, meta, handled_by_raw_socket, ip_repr, ip_payload)
-            }
+            #[cfg(feature = "socket-udp")]
+            IpProtocol::Udp => self.process_udp(sockets, meta, ip_repr, ip_payload),
 
             #[cfg(feature = "socket-tcp")]
-            IpProtocol::Tcp => {
-                self.process_tcp(sockets, meta, handled_by_raw_socket, ip_repr, ip_payload)
-            }
-
-            _ if handled_by_raw_socket => None,
+            IpProtocol::Tcp => self.process_tcp(sockets, meta, ip_repr, ip_payload),
 
             _ => {
                 // Send back as much of the original payload as we can.

@@ -10,7 +10,6 @@ use crate::wire::{Ipv6Address, Ipv6AddressExt, Ipv6Cidr, Ipv6Packet, Ipv6Repr};
 
 /// Internet protocol version.
 #[derive(Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Version {
     #[cfg(feature = "proto-ipv4")]
     Ipv4,
@@ -50,13 +49,9 @@ enum_with_unknown! {
     pub enum Protocol(u8) {
         HopByHop  = 0x00,
         Icmp      = 0x01,
-        Igmp      = 0x02,
         Tcp       = 0x06,
         Udp       = 0x11,
-        Ipv6Route = 0x2b,
         Ipv6Frag  = 0x2c,
-        IpSecEsp  = 0x32,
-        IpSecAh   = 0x33,
         Icmpv6    = 0x3a,
         Ipv6NoNxt = 0x3b,
         Ipv6Opts  = 0x3c
@@ -68,13 +63,9 @@ impl fmt::Display for Protocol {
         match *self {
             Protocol::HopByHop => write!(f, "Hop-by-Hop"),
             Protocol::Icmp => write!(f, "ICMP"),
-            Protocol::Igmp => write!(f, "IGMP"),
             Protocol::Tcp => write!(f, "TCP"),
             Protocol::Udp => write!(f, "UDP"),
-            Protocol::Ipv6Route => write!(f, "IPv6-Route"),
             Protocol::Ipv6Frag => write!(f, "IPv6-Frag"),
-            Protocol::IpSecEsp => write!(f, "IPsec-ESP"),
-            Protocol::IpSecAh => write!(f, "IPsec-AH"),
             Protocol::Icmpv6 => write!(f, "ICMPv6"),
             Protocol::Ipv6NoNxt => write!(f, "IPv6-NoNxt"),
             Protocol::Ipv6Opts => write!(f, "IPv6-Opts"),
@@ -225,18 +216,6 @@ impl fmt::Display for Address {
     }
 }
 
-#[cfg(feature = "defmt")]
-impl defmt::Format for Address {
-    fn format(&self, f: defmt::Formatter) {
-        match self {
-            #[cfg(feature = "proto-ipv4")]
-            &Address::Ipv4(addr) => defmt::write!(f, "{:?}", addr),
-            #[cfg(feature = "proto-ipv6")]
-            &Address::Ipv6(addr) => defmt::write!(f, "{:?}", addr),
-        }
-    }
-}
-
 /// A specification of a CIDR block, containing an address and a variable-length
 /// subnet masking prefix length.
 #[derive(Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
@@ -333,18 +312,6 @@ impl fmt::Display for Cidr {
     }
 }
 
-#[cfg(feature = "defmt")]
-impl defmt::Format for Cidr {
-    fn format(&self, f: defmt::Formatter) {
-        match self {
-            #[cfg(feature = "proto-ipv4")]
-            &Cidr::Ipv4(cidr) => defmt::write!(f, "{:?}", cidr),
-            #[cfg(feature = "proto-ipv6")]
-            &Cidr::Ipv6(cidr) => defmt::write!(f, "{:?}", cidr),
-        }
-    }
-}
-
 /// An internet endpoint address.
 ///
 /// `Endpoint` always fully specifies both the address and the port.
@@ -403,13 +370,6 @@ impl From<Endpoint> for ::core::net::SocketAddr {
 impl fmt::Display for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}:{}", self.addr, self.port)
-    }
-}
-
-#[cfg(feature = "defmt")]
-impl defmt::Format for Endpoint {
-    fn format(&self, f: defmt::Formatter) {
-        defmt::write!(f, "{:?}:{=u16}", self.addr, self.port);
     }
 }
 
@@ -481,13 +441,6 @@ impl fmt::Display for ListenEndpoint {
     }
 }
 
-#[cfg(feature = "defmt")]
-impl defmt::Format for ListenEndpoint {
-    fn format(&self, f: defmt::Formatter) {
-        defmt::write!(f, "{:?}:{=u16}", self.addr, self.port);
-    }
-}
-
 impl From<u16> for ListenEndpoint {
     fn from(port: u16) -> ListenEndpoint {
         ListenEndpoint { addr: None, port }
@@ -517,7 +470,6 @@ impl<T: Into<Address>> From<(T, u16)> for ListenEndpoint {
 /// This enum abstracts the various versions of IP packets. It either contains an IPv4
 /// or IPv6 concrete high-level representation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Repr {
     #[cfg(feature = "proto-ipv4")]
     Ipv4(Ipv4Repr),
@@ -541,7 +493,6 @@ impl From<Ipv6Repr> for Repr {
 
 /// A read/write wrapper around a generic Internet Protocol packet buffer.
 #[derive(Debug, PartialEq, Eq, Clone)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Packet<T: AsRef<[u8]>> {
     buffer: T,
 }

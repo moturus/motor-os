@@ -41,13 +41,6 @@ impl fmt::Display for SeqNumber {
     }
 }
 
-#[cfg(feature = "defmt")]
-impl defmt::Format for SeqNumber {
-    fn format(&self, fmt: defmt::Formatter) {
-        defmt::write!(fmt, "{}", self.0 as u32);
-    }
-}
-
 impl ops::Add<usize> for SeqNumber {
     type Output = SeqNumber;
 
@@ -96,7 +89,6 @@ impl cmp::PartialOrd for SeqNumber {
 
 /// A read/write wrapper around a Transmission Control Protocol packet buffer.
 #[derive(Debug, PartialEq, Eq, Clone)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Packet<T: AsRef<[u8]>> {
     buffer: T,
 }
@@ -640,7 +632,6 @@ impl<T: AsRef<[u8]>> AsRef<[u8]> for Packet<T> {
 
 /// A representation of a single TCP option.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum TcpOption<'a> {
     EndOfList,
     NoOperation,
@@ -801,7 +792,6 @@ impl<'a> TcpOption<'a> {
 
 /// The possible control flags of a Transmission Control Protocol packet.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Control {
     None,
     Psh,
@@ -1167,29 +1157,6 @@ impl<'a> fmt::Display for Repr<'a> {
             write!(f, " mss={max_seg_size}")?;
         }
         Ok(())
-    }
-}
-
-#[cfg(feature = "defmt")]
-impl<'a> defmt::Format for Repr<'a> {
-    fn format(&self, fmt: defmt::Formatter) {
-        defmt::write!(fmt, "TCP src={} dst={}", self.src_port, self.dst_port);
-        match self.control {
-            Control::Syn => defmt::write!(fmt, " syn"),
-            Control::Fin => defmt::write!(fmt, " fin"),
-            Control::Rst => defmt::write!(fmt, " rst"),
-            Control::Psh => defmt::write!(fmt, " psh"),
-            Control::None => (),
-        }
-        defmt::write!(fmt, " seq={}", self.seq_number);
-        if let Some(ack_number) = self.ack_number {
-            defmt::write!(fmt, " ack={}", ack_number);
-        }
-        defmt::write!(fmt, " win={}", self.window_len);
-        defmt::write!(fmt, " len={}", self.payload.len());
-        if let Some(max_seg_size) = self.max_seg_size {
-            defmt::write!(fmt, " mss={}", max_seg_size);
-        }
     }
 }
 

@@ -6,7 +6,6 @@ const BETA_CUBIC: f64 = 0.7;
 const C: f64 = 0.4;
 
 #[derive(Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(in crate::socket::tcp) struct Cubic {
     cwnd: usize,     // Congestion window
     min_cwnd: usize, // The minimum size of congestion window

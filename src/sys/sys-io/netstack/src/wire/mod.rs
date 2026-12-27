@@ -81,8 +81,6 @@ pub mod pretty_print;
 mod arp;
 #[cfg(feature = "proto-dhcpv4")]
 pub(crate) mod dhcpv4;
-#[cfg(feature = "proto-dns")]
-pub(crate) mod dns;
 #[cfg(feature = "medium-ethernet")]
 mod ethernet;
 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
@@ -91,10 +89,6 @@ mod icmp;
 mod icmpv4;
 #[cfg(feature = "proto-ipv6")]
 mod icmpv6;
-#[cfg(feature = "medium-ieee802154")]
-pub mod ieee802154;
-#[cfg(feature = "proto-ipv4")]
-mod igmp;
 pub(crate) mod ip;
 #[cfg(feature = "proto-ipv4")]
 pub(crate) mod ipv4;
@@ -108,32 +102,12 @@ mod ipv6fragment;
 mod ipv6hbh;
 #[cfg(feature = "proto-ipv6")]
 mod ipv6option;
-#[cfg(feature = "proto-ipv6")]
-mod ipv6routing;
-#[cfg(feature = "proto-ipv6")]
-mod mld;
-#[cfg(all(
-    feature = "proto-ipv6",
-    any(feature = "medium-ethernet", feature = "medium-ieee802154")
-))]
+#[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
 mod ndisc;
-#[cfg(all(
-    feature = "proto-ipv6",
-    any(feature = "medium-ethernet", feature = "medium-ieee802154")
-))]
+#[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
 mod ndiscoption;
-#[cfg(feature = "proto-rpl")]
-mod rpl;
-#[cfg(all(feature = "proto-sixlowpan", feature = "medium-ieee802154"))]
-mod sixlowpan;
 mod tcp;
 mod udp;
-
-#[cfg(feature = "proto-ipsec-ah")]
-mod ipsec_ah;
-
-#[cfg(feature = "proto-ipsec-esp")]
-mod ipsec_esp;
 
 use core::fmt;
 
@@ -150,32 +124,6 @@ pub use self::ethernet::{
 #[cfg(all(feature = "proto-ipv4", feature = "medium-ethernet"))]
 pub use self::arp::{
     Hardware as ArpHardware, Operation as ArpOperation, Packet as ArpPacket, Repr as ArpRepr,
-};
-
-#[cfg(feature = "proto-rpl")]
-pub use self::rpl::{
-    InstanceId as RplInstanceId, Repr as RplRepr, data::HopByHopOption as RplHopByHopRepr,
-    data::Packet as RplHopByHopPacket, options::Packet as RplOptionPacket,
-    options::Repr as RplOptionRepr,
-};
-
-#[cfg(all(feature = "proto-sixlowpan", feature = "medium-ieee802154"))]
-pub use self::sixlowpan::{
-    AddressContext as SixlowpanAddressContext, NextHeader as SixlowpanNextHeader, SixlowpanPacket,
-    frag::{Key as SixlowpanFragKey, Packet as SixlowpanFragPacket, Repr as SixlowpanFragRepr},
-    iphc::{Packet as SixlowpanIphcPacket, Repr as SixlowpanIphcRepr},
-    nhc::{
-        ExtHeaderId as SixlowpanExtHeaderId, ExtHeaderPacket as SixlowpanExtHeaderPacket,
-        ExtHeaderRepr as SixlowpanExtHeaderRepr, NhcPacket as SixlowpanNhcPacket,
-        UdpNhcPacket as SixlowpanUdpNhcPacket, UdpNhcRepr as SixlowpanUdpNhcRepr,
-    },
-};
-
-#[cfg(feature = "medium-ieee802154")]
-pub use self::ieee802154::{
-    Address as Ieee802154Address, AddressingMode as Ieee802154AddressingMode,
-    Frame as Ieee802154Frame, FrameType as Ieee802154FrameType,
-    FrameVersion as Ieee802154FrameVersion, Pan as Ieee802154Pan, Repr as Ieee802154Repr,
 };
 
 pub use self::ip::{
@@ -197,10 +145,8 @@ pub(crate) use self::ipv4::AddressExt as Ipv4AddressExt;
 #[cfg(feature = "proto-ipv6")]
 pub use self::ipv6::{
     Address as Ipv6Address, Cidr as Ipv6Cidr, HEADER_LEN as IPV6_HEADER_LEN,
-    LINK_LOCAL_ALL_MLDV2_ROUTERS as IPV6_LINK_LOCAL_ALL_MLDV2_ROUTERS,
     LINK_LOCAL_ALL_NODES as IPV6_LINK_LOCAL_ALL_NODES,
-    LINK_LOCAL_ALL_ROUTERS as IPV6_LINK_LOCAL_ALL_ROUTERS,
-    LINK_LOCAL_ALL_RPL_NODES as IPV6_LINK_LOCAL_ALL_RPL_NODES, MIN_MTU as IPV6_MIN_MTU,
+    LINK_LOCAL_ALL_ROUTERS as IPV6_LINK_LOCAL_ALL_ROUTERS, MIN_MTU as IPV6_MIN_MTU,
     Packet as Ipv6Packet, Repr as Ipv6Repr,
 };
 #[cfg(feature = "proto-ipv6")]
@@ -221,20 +167,12 @@ pub use self::ipv6fragment::{Header as Ipv6FragmentHeader, Repr as Ipv6FragmentR
 #[cfg(feature = "proto-ipv6")]
 pub use self::ipv6hbh::{Header as Ipv6HopByHopHeader, Repr as Ipv6HopByHopRepr};
 
-#[cfg(feature = "proto-ipv6")]
-pub use self::ipv6routing::{
-    Header as Ipv6RoutingHeader, Repr as Ipv6RoutingRepr, Type as Ipv6RoutingType,
-};
-
 #[cfg(feature = "proto-ipv4")]
 pub use self::icmpv4::{
     DstUnreachable as Icmpv4DstUnreachable, Message as Icmpv4Message, Packet as Icmpv4Packet,
     ParamProblem as Icmpv4ParamProblem, Redirect as Icmpv4Redirect, Repr as Icmpv4Repr,
     TimeExceeded as Icmpv4TimeExceeded,
 };
-
-#[cfg(feature = "proto-ipv4")]
-pub use self::igmp::{IgmpVersion, Packet as IgmpPacket, Repr as IgmpRepr};
 
 #[cfg(feature = "proto-ipv6")]
 pub use self::icmpv6::{
@@ -245,28 +183,16 @@ pub use self::icmpv6::{
 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
 pub use self::icmp::Repr as IcmpRepr;
 
-#[cfg(all(
-    feature = "proto-ipv6",
-    any(feature = "medium-ethernet", feature = "medium-ieee802154")
-))]
+#[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
 pub use self::ndisc::{
     NeighborFlags as NdiscNeighborFlags, Repr as NdiscRepr, RouterFlags as NdiscRouterFlags,
 };
 
-#[cfg(all(
-    feature = "proto-ipv6",
-    any(feature = "medium-ethernet", feature = "medium-ieee802154")
-))]
+#[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
 pub use self::ndiscoption::{
     NdiscOption, PrefixInfoFlags as NdiscPrefixInfoFlags,
     PrefixInformation as NdiscPrefixInformation, RedirectedHeader as NdiscRedirectedHeader,
     Repr as NdiscOptionRepr, Type as NdiscOptionType,
-};
-
-#[cfg(feature = "proto-ipv6")]
-pub use self::mld::{
-    AddressRecord as MldAddressRecord, AddressRecordRepr as MldAddressRecordRepr,
-    RecordType as MldRecordType, Repr as MldRepr,
 };
 
 pub use self::udp::{HEADER_LEN as UDP_HEADER_LEN, Packet as UdpPacket, Repr as UdpRepr};
@@ -283,24 +209,10 @@ pub use self::dhcpv4::{
     OpCode as DhcpOpCode, Packet as DhcpPacket, Repr as DhcpRepr, SERVER_PORT as DHCP_SERVER_PORT,
 };
 
-#[cfg(feature = "proto-dns")]
-pub use self::dns::{
-    Flags as DnsFlags, Opcode as DnsOpcode, Packet as DnsPacket, Question as DnsQuestion,
-    Rcode as DnsRcode, Record as DnsRecord, RecordData as DnsRecordData, Repr as DnsRepr,
-    Type as DnsQueryType,
-};
-
-#[cfg(feature = "proto-ipsec-ah")]
-pub use self::ipsec_ah::{Packet as IpSecAuthHeaderPacket, Repr as IpSecAuthHeaderRepr};
-
-#[cfg(feature = "proto-ipsec-esp")]
-pub use self::ipsec_esp::{Packet as IpSecEspPacket, Repr as IpSecEspRepr};
-
 /// Parsing a packet failed.
 ///
 /// Either it is malformed, or it is not supported by moto-netstack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Error;
 
 impl std::error::Error for Error {}
@@ -313,28 +225,17 @@ impl fmt::Display for Error {
 
 pub type Result<T> = core::result::Result<T, Error>;
 
-/// Representation of an hardware address, such as an Ethernet address or an IEEE802.15.4 address.
-#[cfg(any(
-    feature = "medium-ip",
-    feature = "medium-ethernet",
-    feature = "medium-ieee802154"
-))]
+/// Representation of a hardware address, such as an Ethernet address.
+#[cfg(any(feature = "medium-ip", feature = "medium-ethernet"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum HardwareAddress {
     #[cfg(feature = "medium-ip")]
     Ip,
     #[cfg(feature = "medium-ethernet")]
     Ethernet(EthernetAddress),
-    #[cfg(feature = "medium-ieee802154")]
-    Ieee802154(Ieee802154Address),
 }
 
-#[cfg(any(
-    feature = "medium-ip",
-    feature = "medium-ethernet",
-    feature = "medium-ieee802154"
-))]
+#[cfg(any(feature = "medium-ip", feature = "medium-ethernet"))]
 impl HardwareAddress {
     pub const fn as_bytes(&self) -> &[u8] {
         match self {
@@ -342,8 +243,6 @@ impl HardwareAddress {
             HardwareAddress::Ip => unreachable!(),
             #[cfg(feature = "medium-ethernet")]
             HardwareAddress::Ethernet(addr) => addr.as_bytes(),
-            #[cfg(feature = "medium-ieee802154")]
-            HardwareAddress::Ieee802154(addr) => addr.as_bytes(),
         }
     }
 
@@ -354,8 +253,6 @@ impl HardwareAddress {
             HardwareAddress::Ip => unreachable!(),
             #[cfg(feature = "medium-ethernet")]
             HardwareAddress::Ethernet(addr) => addr.is_unicast(),
-            #[cfg(feature = "medium-ieee802154")]
-            HardwareAddress::Ieee802154(addr) => addr.is_unicast(),
         }
     }
 
@@ -366,8 +263,6 @@ impl HardwareAddress {
             HardwareAddress::Ip => unreachable!(),
             #[cfg(feature = "medium-ethernet")]
             HardwareAddress::Ethernet(addr) => addr.is_broadcast(),
-            #[cfg(feature = "medium-ieee802154")]
-            HardwareAddress::Ieee802154(addr) => addr.is_broadcast(),
         }
     }
 
@@ -380,15 +275,6 @@ impl HardwareAddress {
         }
     }
 
-    #[cfg(feature = "medium-ieee802154")]
-    pub(crate) fn ieee802154_or_panic(&self) -> Ieee802154Address {
-        match self {
-            HardwareAddress::Ieee802154(addr) => *addr,
-            #[allow(unreachable_patterns)]
-            _ => panic!("HardwareAddress is not Ethernet."),
-        }
-    }
-
     #[inline]
     pub(crate) fn medium(&self) -> Medium {
         match self {
@@ -396,8 +282,6 @@ impl HardwareAddress {
             HardwareAddress::Ip => Medium::Ip,
             #[cfg(feature = "medium-ethernet")]
             HardwareAddress::Ethernet(_) => Medium::Ethernet,
-            #[cfg(feature = "medium-ieee802154")]
-            HardwareAddress::Ieee802154(_) => Medium::Ieee802154,
         }
     }
 
@@ -407,17 +291,11 @@ impl HardwareAddress {
             HardwareAddress::Ip => None,
             #[cfg(feature = "medium-ethernet")]
             HardwareAddress::Ethernet(ethernet) => ethernet.as_eui_64(),
-            #[cfg(feature = "medium-ieee802154")]
-            HardwareAddress::Ieee802154(ieee802154) => ieee802154.as_eui_64(),
         }
     }
 }
 
-#[cfg(any(
-    feature = "medium-ip",
-    feature = "medium-ethernet",
-    feature = "medium-ieee802154"
-))]
+#[cfg(any(feature = "medium-ip", feature = "medium-ethernet"))]
 impl core::fmt::Display for HardwareAddress {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         match self {
@@ -425,8 +303,6 @@ impl core::fmt::Display for HardwareAddress {
             HardwareAddress::Ip => write!(f, "no hardware addr"),
             #[cfg(feature = "medium-ethernet")]
             HardwareAddress::Ethernet(addr) => write!(f, "{addr}"),
-            #[cfg(feature = "medium-ieee802154")]
-            HardwareAddress::Ieee802154(addr) => write!(f, "{addr}"),
         }
     }
 }
@@ -438,30 +314,19 @@ impl From<EthernetAddress> for HardwareAddress {
     }
 }
 
-#[cfg(feature = "medium-ieee802154")]
-impl From<Ieee802154Address> for HardwareAddress {
-    fn from(addr: Ieee802154Address) -> Self {
-        HardwareAddress::Ieee802154(addr)
-    }
-}
-
-#[cfg(not(feature = "medium-ieee802154"))]
 pub const MAX_HARDWARE_ADDRESS_LEN: usize = 6;
-#[cfg(feature = "medium-ieee802154")]
-pub const MAX_HARDWARE_ADDRESS_LEN: usize = 8;
 
 /// Unparsed hardware address.
 ///
 /// Used to make NDISC parsing agnostic of the hardware medium in use.
-#[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+#[cfg(feature = "medium-ethernet")]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct RawHardwareAddress {
     len: u8,
     data: [u8; MAX_HARDWARE_ADDRESS_LEN],
 }
 
-#[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+#[cfg(feature = "medium-ethernet")]
 impl RawHardwareAddress {
     /// Create a new `RawHardwareAddress` from a byte slice.
     ///
@@ -500,22 +365,13 @@ impl RawHardwareAddress {
                     self.as_bytes(),
                 )))
             }
-            #[cfg(feature = "medium-ieee802154")]
-            Medium::Ieee802154 => {
-                if self.len() != 8 {
-                    return Err(Error);
-                }
-                Ok(HardwareAddress::Ieee802154(Ieee802154Address::from_bytes(
-                    self.as_bytes(),
-                )))
-            }
             #[cfg(feature = "medium-ip")]
             Medium::Ip => unreachable!(),
         }
     }
 }
 
-#[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+#[cfg(feature = "medium-ethernet")]
 impl core::fmt::Display for RawHardwareAddress {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         for (i, &b) in self.as_bytes().iter().enumerate() {
@@ -535,14 +391,7 @@ impl From<EthernetAddress> for RawHardwareAddress {
     }
 }
 
-#[cfg(feature = "medium-ieee802154")]
-impl From<Ieee802154Address> for RawHardwareAddress {
-    fn from(addr: Ieee802154Address) -> Self {
-        Self::from_bytes(addr.as_bytes())
-    }
-}
-
-#[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+#[cfg(feature = "medium-ethernet")]
 impl From<HardwareAddress> for RawHardwareAddress {
     fn from(addr: HardwareAddress) -> Self {
         Self::from_bytes(addr.as_bytes())

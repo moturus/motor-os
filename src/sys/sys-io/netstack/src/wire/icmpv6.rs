@@ -3,11 +3,8 @@ use core::{cmp, fmt};
 
 use super::{Error, Result};
 use crate::phy::ChecksumCapabilities;
-use crate::wire::MldRepr;
-#[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+#[cfg(feature = "medium-ethernet")]
 use crate::wire::NdiscRepr;
-#[cfg(feature = "proto-rpl")]
-use crate::wire::RplRepr;
 use crate::wire::ip::checksum;
 use crate::wire::{IPV6_HEADER_LEN, IPV6_MIN_MTU};
 use crate::wire::{IpProtocol, Ipv6Address, Ipv6Packet, Ipv6Repr};
@@ -30,8 +27,6 @@ enum_with_unknown! {
         EchoRequest     = 0x80,
         /// Echo Reply
         EchoReply       = 0x81,
-        /// Multicast Listener Query
-        MldQuery        = 0x82,
         /// Router Solicitation
         RouterSolicit   = 0x85,
         /// Router Advertisement
@@ -42,10 +37,6 @@ enum_with_unknown! {
         NeighborAdvert  = 0x88,
         /// Redirect
         Redirect        = 0x89,
-        /// Multicast Listener Report
-        MldReport       = 0x8f,
-        /// RPL Control Message
-        RplControl      = 0x9b,
     }
 }
 
@@ -73,17 +64,6 @@ impl Message {
             _ => false,
         }
     }
-
-    /// Return a boolean value indicating if the given message type
-    /// is an [MLD] message type.
-    ///
-    /// [MLD]: https://tools.ietf.org/html/rfc3810
-    pub const fn is_mld(&self) -> bool {
-        match *self {
-            Message::MldQuery | Message::MldReport => true,
-            _ => false,
-        }
-    }
 }
 
 impl fmt::Display for Message {
@@ -100,9 +80,6 @@ impl fmt::Display for Message {
             Message::NeighborSolicit => write!(f, "neighbor solicitation"),
             Message::NeighborAdvert => write!(f, "neighbor advert"),
             Message::Redirect => write!(f, "redirect"),
-            Message::MldQuery => write!(f, "multicast listener query"),
-            Message::MldReport => write!(f, "multicast listener report"),
-            Message::RplControl => write!(f, "RPL control message"),
             Message::Unknown(id) => write!(f, "{id}"),
         }
     }
@@ -193,7 +170,6 @@ impl fmt::Display for TimeExceeded {
 
 /// A read/write wrapper around an Internet Control Message Protocol version 6 packet buffer.
 #[derive(Debug, PartialEq, Eq, Clone)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Packet<T: AsRef<[u8]>> {
     pub(super) buffer: T,
 }
@@ -231,27 +207,6 @@ pub(super) mod field {
 
     // Redirected Header message offsets
     pub const DEST_ADDR: Field = 24..40;
-
-    // MLD:
-    //   - https://tools.ietf.org/html/rfc3810
-    //   - https://tools.ietf.org/html/rfc3810
-    // Multicast Listener Query message
-    pub const MAX_RESP_CODE: Field = 4..6;
-    pub const QUERY_RESV: Field = 6..8;
-    pub const QUERY_MCAST_ADDR: Field = 8..24;
-    pub const SQRV: usize = 24;
-    pub const QQIC: usize = 25;
-    pub const QUERY_NUM_SRCS: Field = 26..28;
-
-    // Multicast Listener Report Message
-    pub const RECORD_RESV: Field = 4..6;
-    pub const NR_MCAST_RCRDS: Field = 6..8;
-
-    // Multicast Address Record Offsets
-    pub const RECORD_TYPE: usize = 0;
-    pub const AUX_DATA_LEN: usize = 1;
-    pub const RECORD_NUM_SRCS: Field = 2..4;
-    pub const RECORD_MCAST_ADDR: Field = 4..20;
 }
 
 impl<T: AsRef<[u8]>> Packet<T> {
@@ -286,52 +241,15 @@ impl<T: AsRef<[u8]>> Packet<T> {
             | Message::ParamProblem
             | Message::EchoRequest
             | Message::EchoReply
-            | Message::MldQuery
             | Message::RouterSolicit
             | Message::RouterAdvert
             | Message::NeighborSolicit
             | Message::NeighborAdvert
-            | Message::Redirect
-            | Message::MldReport => {
+            | Message::Redirect => {
                 if len < field::HEADER_END || len < self.header_len() {
                     return Err(Error);
                 }
             }
-            #[cfg(feature = "proto-rpl")]
-            Message::RplControl => match super::rpl::RplControlMessage::from(self.msg_code()) {
-                super::rpl::RplControlMessage::DodagInformationSolicitation => {
-                    // TODO(thvdveld): replace magic number
-                    if len < 6 {
-                        return Err(Error);
-                    }
-                }
-                super::rpl::RplControlMessage::DodagInformationObject => {
-                    // TODO(thvdveld): replace magic number
-                    if len < 28 {
-                        return Err(Error);
-                    }
-                }
-                super::rpl::RplControlMessage::DestinationAdvertisementObject => {
-                    // TODO(thvdveld): replace magic number
-                    if len < 8 || (self.dao_dodag_id_present() && len < 24) {
-                        return Err(Error);
-                    }
-                }
-                super::rpl::RplControlMessage::DestinationAdvertisementObjectAck => {
-                    // TODO(thvdveld): replace magic number
-                    if len < 8 || (self.dao_dodag_id_present() && len < 24) {
-                        return Err(Error);
-                    }
-                }
-                super::rpl::RplControlMessage::SecureDodagInformationSolicitation
-                | super::rpl::RplControlMessage::SecureDodagInformationObject
-                | super::rpl::RplControlMessage::SecureDestinationAdvertisementObject
-                | super::rpl::RplControlMessage::SecureDestinationAdvertisementObjectAck
-                | super::rpl::RplControlMessage::ConsistencyCheck => return Err(Error),
-                super::rpl::RplControlMessage::Unknown(_) => return Err(Error),
-            },
-            #[cfg(not(feature = "proto-rpl"))]
-            Message::RplControl => return Err(Error),
             Message::Unknown(_) => return Err(Error),
         }
 
@@ -407,8 +325,6 @@ impl<T: AsRef<[u8]>> Packet<T> {
             Message::NeighborSolicit => field::TARGET_ADDR.end,
             Message::NeighborAdvert => field::TARGET_ADDR.end,
             Message::Redirect => field::DEST_ADDR.end,
-            Message::MldQuery => field::QUERY_NUM_SRCS.end,
-            Message::MldReport => field::NR_MCAST_RCRDS.end,
             // For packets that are not included in RFC 4443, do not
             // include the last 32 bits of the ICMPv6 header in
             // `header_bytes`. This must be done so that these bytes
@@ -474,15 +390,6 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
             | Message::Redirect => {
                 let data = self.buffer.as_mut();
                 NetworkEndian::write_u32(&mut data[field::UNUSED], 0);
-            }
-            Message::MldQuery => {
-                let data = self.buffer.as_mut();
-                NetworkEndian::write_u16(&mut data[field::QUERY_RESV], 0);
-                data[field::SQRV] &= 0xf;
-            }
-            Message::MldReport => {
-                let data = self.buffer.as_mut();
-                NetworkEndian::write_u16(&mut data[field::RECORD_RESV], 0);
             }
             ty => panic!("Message type `{ty}` does not have any reserved fields."),
         }
@@ -569,7 +476,6 @@ impl<T: AsRef<[u8]>> AsRef<[u8]> for Packet<T> {
 
 /// A high-level representation of an Internet Control Message Protocol version 6 packet header.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum Repr<'a> {
     DstUnreachable {
@@ -603,11 +509,8 @@ pub enum Repr<'a> {
         seq_no: u16,
         data: &'a [u8],
     },
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+    #[cfg(feature = "medium-ethernet")]
     Ndisc(NdiscRepr<'a>),
-    Mld(MldRepr<'a>),
-    #[cfg(feature = "proto-rpl")]
-    Rpl(RplRepr<'a>),
 }
 
 impl<'a> Repr<'a> {
@@ -701,11 +604,8 @@ impl<'a> Repr<'a> {
                 seq_no: packet.echo_seq_no(),
                 data: packet.payload(),
             }),
-            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            #[cfg(feature = "medium-ethernet")]
             (msg_type, 0) if msg_type.is_ndisc() => NdiscRepr::parse(packet).map(Repr::Ndisc),
-            (msg_type, 0) if msg_type.is_mld() => MldRepr::parse(packet).map(Repr::Mld),
-            #[cfg(feature = "proto-rpl")]
-            (Message::RplControl, _) => RplRepr::parse(packet).map(Repr::Rpl),
             _ => Err(Error),
         }
     }
@@ -723,11 +623,8 @@ impl<'a> Repr<'a> {
             &Repr::EchoRequest { data, .. } | &Repr::EchoReply { data, .. } => {
                 field::ECHO_SEQNO.end + data.len()
             }
-            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            #[cfg(feature = "medium-ethernet")]
             &Repr::Ndisc(ndisc) => ndisc.buffer_len(),
-            &Repr::Mld(mld) => mld.buffer_len(),
-            #[cfg(feature = "proto-rpl")]
-            Repr::Rpl(rpl) => rpl.buffer_len(),
         }
     }
 
@@ -829,13 +726,8 @@ impl<'a> Repr<'a> {
                 packet.payload_mut()[..data_len].copy_from_slice(&data[..data_len])
             }
 
-            #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+            #[cfg(feature = "medium-ethernet")]
             Repr::Ndisc(ndisc) => ndisc.emit(packet),
-
-            Repr::Mld(mld) => mld.emit(packet),
-
-            #[cfg(feature = "proto-rpl")]
-            Repr::Rpl(ref rpl) => rpl.emit(packet),
         }
 
         if checksum_caps.icmpv6.tx() {

@@ -29,16 +29,6 @@ pub const LINK_LOCAL_ALL_NODES: Address = Address::new(0xff02, 0, 0, 0, 0, 0, 0,
 /// [all routers multicast address]: https://tools.ietf.org/html/rfc4291#section-2.7.1
 pub const LINK_LOCAL_ALL_ROUTERS: Address = Address::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
 
-/// The link-local [all MLVDv2-capable routers multicast address].
-///
-/// [all MLVDv2-capable routers multicast address]: https://tools.ietf.org/html/rfc3810#section-11
-pub const LINK_LOCAL_ALL_MLDV2_ROUTERS: Address = Address::new(0xff02, 0, 0, 0, 0, 0, 0, 0x16);
-
-/// The link-local [all RPL nodes multicast address].
-///
-/// [all RPL nodes multicast address]: https://www.rfc-editor.org/rfc/rfc6550.html#section-20.19
-pub const LINK_LOCAL_ALL_RPL_NODES: Address = Address::new(0xff02, 0, 0, 0, 0, 0, 0, 0x1a);
-
 /// The [scope] of an address.
 ///
 /// [scope]: https://www.rfc-editor.org/rfc/rfc4291#section-2.7
@@ -119,12 +109,6 @@ pub(crate) trait AddressExt {
     /// `x_` prefix is to avoid a collision with the still-unstable method in `core::ip`.
     fn x_multicast_scope(&self) -> MulticastScope;
 
-    /// Query whether the IPv6 address is a [solicited-node multicast address].
-    ///
-    /// [Solicited-node multicast address]: https://datatracker.ietf.org/doc/html/rfc4291#section-2.7.1
-    #[cfg(feature = "multicast")]
-    fn is_solicited_node_multicast(&self) -> bool;
-
     /// If `self` is a CIDR-compatible subnet mask, return `Some(prefix_len)`,
     /// where `prefix_len` is the number of leading zeroes. Return `None` otherwise.
     fn prefix_len(&self) -> Option<u8>;
@@ -198,14 +182,6 @@ impl AddressExt for Address {
         } else {
             MulticastScope::Unknown
         }
-    }
-
-    #[cfg(feature = "multicast")]
-    fn is_solicited_node_multicast(&self) -> bool {
-        self.octets()[0..13]
-            == [
-                0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xFF,
-            ]
     }
 
     fn prefix_len(&self) -> Option<u8> {
@@ -312,16 +288,8 @@ impl fmt::Display for Cidr {
     }
 }
 
-#[cfg(feature = "defmt")]
-impl defmt::Format for Cidr {
-    fn format(&self, f: defmt::Formatter) {
-        defmt::write!(f, "{}/{=u8}", self.address, self.prefix_len);
-    }
-}
-
 /// A read/write wrapper around an Internet Protocol version 6 packet buffer.
 #[derive(Debug, PartialEq, Eq, Clone)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Packet<T: AsRef<[u8]>> {
     buffer: T,
 }
@@ -666,20 +634,6 @@ impl fmt::Display for Repr {
             f,
             "IPv6 src={} dst={} nxt_hdr={} hop_limit={}",
             self.src_addr, self.dst_addr, self.next_header, self.hop_limit
-        )
-    }
-}
-
-#[cfg(feature = "defmt")]
-impl defmt::Format for Repr {
-    fn format(&self, fmt: defmt::Formatter) {
-        defmt::write!(
-            fmt,
-            "IPv6 src={} dst={} nxt_hdr={} hop_limit={}",
-            self.src_addr,
-            self.dst_addr,
-            self.next_header,
-            self.hop_limit
         )
     }
 }

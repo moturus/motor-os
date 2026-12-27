@@ -15,7 +15,6 @@ type Buffer = alloc::vec::Vec<u8>;
 
 /// Result of adding information to a packet assembly.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) enum AssemblerOutcome {
     Incomplete,
     Complete,
@@ -24,7 +23,6 @@ pub(crate) enum AssemblerOutcome {
 
 /// Reason a packet assembly was rejected.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) enum AssemblerError {
     Invalid,
     SizeLimit,
@@ -45,7 +43,6 @@ impl std::error::Error for AssemblerError {}
 
 /// Packet assembler is full.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct AssemblerFullError;
 
 impl fmt::Display for AssemblerFullError {
@@ -277,50 +274,6 @@ impl<K> PacketAssembler<K> {
         self.expires_at
     }
 
-    /// Produce and add a fragment without exposing the assembly buffer.
-    pub(crate) fn add_with(
-        &mut self,
-        offset: usize,
-        f: impl Fn(&mut [u8]) -> Result<usize, AssemblerError>,
-    ) -> Result<AssemblerOutcome, AssemblerError> {
-        if self.poisoned {
-            return Err(AssemblerError::Poisoned);
-        }
-        let Some(available) = self.buffer.len().checked_sub(offset) else {
-            return Err(self.reject(AssemblerError::SizeLimit));
-        };
-
-        if self.assembler.is_empty() {
-            let len = match f(&mut self.buffer[offset..]) {
-                Ok(len) if len <= available => len,
-                Ok(_) => return Err(self.reject(AssemblerError::SizeLimit)),
-                Err(error) => return Err(self.reject(error)),
-            };
-            let end = offset + len;
-            if self.total_size.is_some_and(|size| end > size) {
-                return Err(self.reject(AssemblerError::FinalSize));
-            }
-            if self.assembler.add(offset, len).is_err() {
-                return Err(self.reject(AssemblerError::RangeLimit));
-            }
-            return Ok(self.outcome());
-        }
-
-        // Isolate the producer from bytes accepted earlier so duplicates keep
-        // the first arrival. This compatibility path is used by 6LoWPAN only.
-        let mut scratch = Buffer::new();
-        if scratch.try_reserve_exact(available).is_err() {
-            return Err(self.reject(AssemblerError::Allocation));
-        }
-        scratch.resize(available, 0);
-        let len = match f(&mut scratch) {
-            Ok(len) if len <= available => len,
-            Ok(_) => return Err(self.reject(AssemblerError::SizeLimit)),
-            Err(error) => return Err(self.reject(error)),
-        };
-        self.add(&scratch[..len], offset)
-    }
-
     /// Add a fragment while preserving bytes from the first arrival.
     pub(crate) fn add(
         &mut self,
@@ -465,26 +418,16 @@ impl<K: Eq + Copy> PacketAssemblerSet<K> {
     }
 }
 
-// Max len of non-fragmented packets after decompression (including ipv6 header and payload)
-// TODO: lower. Should be (6lowpan mtu) - (min 6lowpan header size) + (max ipv6 header size)
-pub(crate) const MAX_DECOMPRESSED_LEN: usize = 1500;
-
 #[cfg(feature = "_proto-fragmentation")]
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) enum FragKey {
     #[cfg(feature = "proto-ipv4-fragmentation")]
     Ipv4(Ipv4FragKey),
     #[cfg(feature = "proto-ipv6-fragmentation")]
     Ipv6(Ipv6FragKey),
-    #[cfg(feature = "proto-sixlowpan-fragmentation")]
-    Sixlowpan(SixlowpanFragKey),
 }
 
 pub(crate) struct FragmentsBuffer {
-    #[cfg(feature = "proto-sixlowpan")]
-    pub decompress_buf: [u8; MAX_DECOMPRESSED_LEN],
-
     #[cfg(feature = "_proto-fragmentation")]
     pub assembler: PacketAssemblerSet<FragKey>,
 
@@ -504,10 +447,9 @@ impl Fragmenter {
 
 #[cfg(feature = "_proto-fragmentation")]
 pub(crate) struct Fragmenter {
-    /// The bounded staging buffer. IP fragmentation stores payload only;
-    /// 6LoWPAN retains its compressed packet representation.
+    /// The bounded staging buffer storing the fragmentable IP payload.
     pub buffer: alloc::boxed::Box<[u8; FRAGMENTATION_BUFFER_SIZE]>,
-    /// The size of the packet without the IEEE802.15.4 header and the fragmentation headers.
+    /// The size of the fragmentable payload in `buffer`.
     pub packet_len: usize,
     /// The amount of bytes that already have been transmitted.
     pub sent_bytes: usize,
@@ -521,8 +463,6 @@ pub(crate) struct Fragmenter {
     pub ipv4: Ipv4Fragmenter,
     #[cfg(feature = "proto-ipv6-fragmentation")]
     pub ipv6: Ipv6Fragmenter,
-    #[cfg(feature = "proto-sixlowpan-fragmentation")]
-    pub sixlowpan: SixlowpanFragmenter,
 }
 
 #[cfg(feature = "proto-ipv4-fragmentation")]
@@ -548,23 +488,6 @@ pub(crate) struct Ipv6Fragmenter {
     pub ident: u32,
     /// The path MTU used for every fragment of this staged datagram.
     pub path_mtu: usize,
-}
-
-#[cfg(feature = "proto-sixlowpan-fragmentation")]
-pub(crate) struct SixlowpanFragmenter {
-    /// The datagram size that is used for the fragmentation headers.
-    pub datagram_size: u16,
-    /// The datagram tag that is used for the fragmentation headers.
-    pub datagram_tag: u16,
-    pub datagram_offset: usize,
-
-    /// The size of the FRAG_N packets.
-    pub fragn_size: usize,
-
-    /// The link layer IEEE802.15.4 source address.
-    pub ll_dst_addr: Ieee802154Address,
-    /// The link layer IEEE802.15.4 source address.
-    pub ll_src_addr: Ieee802154Address,
 }
 
 #[cfg(feature = "_proto-fragmentation")]
@@ -614,16 +537,6 @@ impl Fragmenter {
                 ident: 0,
                 path_mtu: 0,
             },
-
-            #[cfg(feature = "proto-sixlowpan-fragmentation")]
-            sixlowpan: SixlowpanFragmenter {
-                datagram_size: 0,
-                datagram_tag: 0,
-                datagram_offset: 0,
-                fragn_size: 0,
-                ll_dst_addr: Ieee802154Address::Absent,
-                ll_src_addr: Ieee802154Address::Absent,
-            },
         }
     }
 
@@ -664,15 +577,6 @@ impl Fragmenter {
             {
                 self.ipv4.dst_hardware_addr = EthernetAddress::default();
             }
-        }
-
-        #[cfg(feature = "proto-sixlowpan-fragmentation")]
-        {
-            self.sixlowpan.datagram_size = 0;
-            self.sixlowpan.datagram_tag = 0;
-            self.sixlowpan.fragn_size = 0;
-            self.sixlowpan.ll_dst_addr = Ieee802154Address::Absent;
-            self.sixlowpan.ll_src_addr = Ieee802154Address::Absent;
         }
     }
 }

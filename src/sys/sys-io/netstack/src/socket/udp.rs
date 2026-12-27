@@ -1,8 +1,7 @@
+use alloc::vec::Vec;
 use core::cmp::min;
 #[cfg(feature = "async")]
 use core::task::Waker;
-
-use heapless::Vec as HVec;
 
 use crate::iface::Context;
 use crate::phy::PacketMeta;
@@ -14,7 +13,6 @@ use crate::time::{Duration, Instant};
 use crate::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, UdpRepr};
 
 /// Metadata for a sent or received UDP packet.
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct UdpMetadata {
     /// The IP endpoint from which an incoming datagram was received, or to which an outgoing
@@ -67,7 +65,6 @@ struct RecentSend {
 
 /// Error returned by [`Socket::bind`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum BindError {
     InvalidState,
     Unaddressable,
@@ -86,7 +83,6 @@ impl std::error::Error for BindError {}
 
 /// Error returned by [`Socket::send`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum SendError {
     Unaddressable,
     BufferFull,
@@ -105,7 +101,6 @@ impl std::error::Error for SendError {}
 
 /// Error returned by [`Socket::recv`]
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum RecvError {
     Exhausted,
     Truncated,
@@ -131,7 +126,7 @@ pub struct Socket<'a> {
     endpoint: IpListenEndpoint,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
-    recent_sends: HVec<RecentSend, RECENT_SEND_CAPACITY>,
+    recent_sends: Vec<RecentSend>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
     #[cfg(feature = "async")]
@@ -147,7 +142,7 @@ impl<'a> Socket<'a> {
             endpoint: IpListenEndpoint::default(),
             rx_buffer,
             tx_buffer,
-            recent_sends: HVec::new(),
+            recent_sends: Vec::new(),
             hop_limit: None,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
@@ -655,16 +650,14 @@ impl<'a> Socket<'a> {
             .position(|send| send.local == local && send.remote == remote)
         {
             self.recent_sends.remove(index);
-        } else if self.recent_sends.is_full() {
+        } else if self.recent_sends.len() >= RECENT_SEND_CAPACITY {
             self.recent_sends.remove(0);
         }
-        self.recent_sends
-            .push(RecentSend {
-                local,
-                remote,
-                expires_at: timestamp + RECENT_SEND_LIFETIME,
-            })
-            .unwrap();
+        self.recent_sends.push(RecentSend {
+            local,
+            remote,
+            expires_at: timestamp + RECENT_SEND_LIFETIME,
+        });
     }
 
     pub(crate) fn has_recent_send(

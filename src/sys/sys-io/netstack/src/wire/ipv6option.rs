@@ -1,6 +1,4 @@
 use super::{Error, Result};
-#[cfg(feature = "proto-rpl")]
-use super::{RplHopByHopPacket, RplHopByHopRepr};
 
 use byteorder::{ByteOrder, NetworkEndian};
 use core::fmt;
@@ -14,8 +12,6 @@ enum_with_unknown! {
         PadN = 1,
         /// Router Alert
         RouterAlert = 5,
-        /// RPL Option
-        Rpl  = 0x63,
     }
 }
 
@@ -24,7 +20,6 @@ impl fmt::Display for Type {
         match *self {
             Type::Pad1 => write!(f, "Pad1"),
             Type::PadN => write!(f, "PadN"),
-            Type::Rpl => write!(f, "RPL"),
             Type::RouterAlert => write!(f, "RouterAlert"),
             Type::Unknown(id) => write!(f, "{id}"),
         }
@@ -54,7 +49,6 @@ impl RouterAlert {
 /// Action required when parsing the given IPv6 Extension
 /// Header Option Type fails
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Hash)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum FailureType {
     /// Skip this option and continue processing the packet
     Skip = 0b00000000,
@@ -110,7 +104,6 @@ impl From<Type> for FailureType {
 
 /// A read/write wrapper around an IPv6 Extension Header Option.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Ipv6Option<T: AsRef<[u8]>> {
     buffer: T,
 }
@@ -267,14 +260,11 @@ impl<T: AsRef<[u8]> + ?Sized> fmt::Display for Ipv6Option<&T> {
 
 /// A high-level representation of an IPv6 Extension Header Option.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum Repr<'a> {
     Pad1,
     PadN(u8),
     RouterAlert(RouterAlert),
-    #[cfg(feature = "proto-rpl")]
-    Rpl(RplHopByHopRepr),
     Unknown {
         type_: Type,
         length: u8,
@@ -300,17 +290,6 @@ impl<'a> Repr<'a> {
                     Err(Error)
                 }
             }
-            #[cfg(feature = "proto-rpl")]
-            Type::Rpl => Ok(Repr::Rpl(RplHopByHopRepr::parse(
-                &RplHopByHopPacket::new_checked(opt.data())?,
-            ))),
-            #[cfg(not(feature = "proto-rpl"))]
-            Type::Rpl => Ok(Repr::Unknown {
-                type_: Type::Rpl,
-                length: opt.data_len(),
-                data: opt.data(),
-            }),
-
             unknown_type @ Type::Unknown(_) => Ok(Repr::Unknown {
                 type_: unknown_type,
                 length: opt.data_len(),
@@ -325,8 +304,6 @@ impl<'a> Repr<'a> {
             Repr::Pad1 => 1,
             Repr::PadN(length) => field::DATA(length).end,
             Repr::RouterAlert(_) => field::DATA(RouterAlert::DATA_LEN).end,
-            #[cfg(feature = "proto-rpl")]
-            Repr::Rpl(opt) => field::DATA(opt.buffer_len() as u8).end,
             Repr::Unknown { length, .. } => field::DATA(length).end,
         }
     }
@@ -348,14 +325,6 @@ impl<'a> Repr<'a> {
                 opt.set_data_len(RouterAlert::DATA_LEN);
                 NetworkEndian::write_u16(opt.data_mut(), router_alert.into());
             }
-            #[cfg(feature = "proto-rpl")]
-            Repr::Rpl(rpl) => {
-                opt.set_option_type(Type::Rpl);
-                opt.set_data_len(4);
-                rpl.emit(&mut crate::wire::RplHopByHopPacket::new_unchecked(
-                    opt.data_mut(),
-                ));
-            }
             Repr::Unknown {
                 type_,
                 length,
@@ -371,7 +340,6 @@ impl<'a> Repr<'a> {
 
 /// A iterator for IPv6 options.
 #[derive(Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Ipv6OptionsIterator<'a> {
     pos: usize,
     length: usize,
@@ -432,8 +400,6 @@ impl<'a> fmt::Display for Repr<'a> {
             Repr::Pad1 => write!(f, "{} ", Type::Pad1),
             Repr::PadN(len) => write!(f, "{} length={} ", Type::PadN, len),
             Repr::RouterAlert(alert) => write!(f, "{} value={:?}", Type::RouterAlert, alert),
-            #[cfg(feature = "proto-rpl")]
-            Repr::Rpl(rpl) => write!(f, "{} {rpl}", Type::Rpl),
             Repr::Unknown { type_, length, .. } => write!(f, "{type_} length={length} "),
         }
     }

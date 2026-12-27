@@ -11,7 +11,7 @@
 //!
 //! # The socket layer
 //! The socket layer APIs are provided in the module [socket](socket/index.html); currently,
-//! raw, ICMP, TCP, and UDP sockets are provided. The socket API provides the usual primitives,
+//! ICMP, TCP, UDP, and DHCPv4 sockets are provided. The socket API provides the usual primitives,
 //! but necessarily differs in many from the [Berkeley socket API][berk], as the latter was
 //! not designed to be used without heap allocation.
 //!
@@ -27,11 +27,8 @@
 //! It routes packets to and from sockets.
 //!
 //! # The physical layer
-//! The physical layer APIs are provided in the module [phy](phy/index.html); currently,
-//! raw socket and TAP interface are provided. In addition, two _middleware_ interfaces
-//! are provided: the _tracer device_, which prints a human-readable representation of packets,
-//! and the _fault injector device_, which randomly introduces errors into the transmitted
-//! and received packet sequences.
+//! The physical layer APIs are provided in the module [phy](phy/index.html); a
+//! loopback device is provided alongside the [`Device`](phy::Device) trait.
 //!
 //! The physical layer handles interaction with a platform-specific network device.
 //!
@@ -67,18 +64,10 @@
 //! This crate is guaranteed to compile on stable Rust 1.91 and up with any valid set of features.
 //! It *might* compile on older versions but that may change in any new patch release.
 //!
-//! The exception is when using the `defmt` feature, in which case `defmt`'s MSRV applies, which
-//! is higher.
-//!
 //! [wire]: wire/index.html
 //! [osi]: https://en.wikipedia.org/wiki/OSI_model
 //! [berk]: https://en.wikipedia.org/wiki/Berkeley_sockets
 
-/* XXX compiler bug
-#![cfg(not(any(feature = "socket-raw",
-               feature = "socket-udp",
-               feature = "socket-tcp")))]
-compile_error!("at least one socket needs to be enabled"); */
 // Inherited upstream idioms; do not use or extend these allowances in new Motor code.
 #![allow(
     clippy::identity_op,
@@ -94,52 +83,32 @@ compile_error!("at least one socket needs to be enabled"); */
 // feature, which still gates the optional alloc-backed storage elsewhere.
 extern crate alloc;
 
-#[cfg(not(any(
-    feature = "proto-ipv4",
-    feature = "proto-ipv6",
-    feature = "proto-sixlowpan"
-)))]
-compile_error!(
-    "You must enable at least one of the following features: proto-ipv4, proto-ipv6, proto-sixlowpan"
-);
+#[cfg(not(any(feature = "proto-ipv4", feature = "proto-ipv6")))]
+compile_error!("You must enable at least one of the following features: proto-ipv4, proto-ipv6");
 
 #[cfg(all(
     feature = "socket",
     not(any(
-        feature = "socket-raw",
         feature = "socket-udp",
         feature = "socket-tcp",
         feature = "socket-icmp",
         feature = "socket-dhcpv4",
-        feature = "socket-dns",
     ))
 ))]
 compile_error!(
-    "If you enable the socket feature, you must enable at least one of the following features: socket-raw, socket-udp, socket-tcp, socket-icmp, socket-dhcpv4, socket-dns"
+    "If you enable the socket feature, you must enable at least one of the following features: socket-udp, socket-tcp, socket-icmp, socket-dhcpv4"
 );
 
 #[cfg(all(
     feature = "socket",
-    not(any(
-        feature = "medium-ethernet",
-        feature = "medium-ip",
-        feature = "medium-ieee802154",
-    ))
+    not(any(feature = "medium-ethernet", feature = "medium-ip"))
 ))]
 compile_error!(
-    "If you enable the socket feature, you must enable at least one of the following features: medium-ip, medium-ethernet, medium-ieee802154"
+    "If you enable the socket feature, you must enable at least one of the following features: medium-ip, medium-ethernet"
 );
 
-#[cfg(all(
-    feature = "proto-ipv6-slaac",
-    not(any(feature = "medium-ethernet", feature = "medium-ieee802154",))
-))]
-compile_error!(
-    "If you enable the `proto-ipv6-slaac` feature, you must enable at least one of the following features: medium-ethernet, medium-ieee802154"
-);
-
-#[cfg(all(feature = "defmt", feature = "log"))]
-compile_error!("You must enable at most one of the following features: defmt, log");
+#[cfg(all(feature = "proto-ipv6-slaac", not(feature = "medium-ethernet")))]
+compile_error!("If you enable the `proto-ipv6-slaac` feature, you must enable `medium-ethernet`");
 
 #[macro_use]
 mod macros;
@@ -153,11 +122,7 @@ pub mod config {
     include!(concat!(env!("OUT_DIR"), "/config.rs"));
 }
 
-#[cfg(any(
-    feature = "medium-ethernet",
-    feature = "medium-ip",
-    feature = "medium-ieee802154"
-))]
+#[cfg(any(feature = "medium-ethernet", feature = "medium-ip"))]
 pub mod iface;
 
 pub mod phy;
