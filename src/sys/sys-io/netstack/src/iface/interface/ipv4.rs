@@ -46,65 +46,6 @@ impl Ipv4FragmentIds {
     }
 }
 
-#[cfg(all(test, feature = "proto-ipv4-fragmentation"))]
-mod fragment_id_tests {
-    use super::*;
-
-    const KEY: [u8; 16] = [
-        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
-        0xff,
-    ];
-
-    fn bucket(
-        ids: &Ipv4FragmentIds,
-        src_addr: Ipv4Address,
-        dst_addr: Ipv4Address,
-        protocol: IpProtocol,
-    ) -> usize {
-        let mut tuple = [0_u8; 10];
-        tuple[1..5].copy_from_slice(&src_addr.octets());
-        tuple[5..9].copy_from_slice(&dst_addr.octets());
-        tuple[9] = protocol.into();
-        ids.key.hash(&tuple) as u8 as usize
-    }
-
-    #[test]
-    fn fragment_ids_follow_the_keyed_lazy_bucket_contract() {
-        let src_addr = Ipv4Address::new(192, 0, 2, 1);
-        let dst_addr = Ipv4Address::new(198, 51, 100, 9);
-        let mut ids = Ipv4FragmentIds::new(KEY);
-
-        let bucket_index = ids.key.hash(&[0, 192, 0, 2, 1, 198, 51, 100, 9, 17]) as u8 as usize;
-        let raw_initial = ids.key.hash(&[1, bucket_index as u8]) as u16;
-        let initial = if raw_initial == 0 { 1 } else { raw_initial };
-        assert_eq!(ids.next(src_addr, dst_addr, IpProtocol::Udp), initial);
-        assert_eq!(
-            ids.next(src_addr, dst_addr, IpProtocol::Udp),
-            initial.wrapping_add(1)
-        );
-        assert_eq!(
-            ids.initialized
-                .iter()
-                .map(|word| word.count_ones())
-                .sum::<u32>(),
-            1
-        );
-
-        let collision = (0..=u16::MAX)
-            .map(|tail| Ipv4Address::new(203, 0, (tail >> 8) as u8, tail as u8))
-            .find(|candidate| bucket(&ids, src_addr, *candidate, IpProtocol::Udp) == bucket_index)
-            .expect("the exhaustive candidate set has no bucket collision");
-        assert_eq!(
-            ids.next(src_addr, collision, IpProtocol::Udp),
-            initial.wrapping_add(2)
-        );
-
-        ids.counters[bucket_index] = u16::MAX;
-        assert_eq!(ids.next(src_addr, dst_addr, IpProtocol::Udp), u16::MAX);
-        assert_eq!(ids.next(src_addr, dst_addr, IpProtocol::Udp), 0);
-    }
-}
-
 #[cfg(feature = "proto-ipv4-fragmentation")]
 fn validate_ipv4_fragment(packet: &Ipv4Packet<&[u8]>) -> Result<(), AssemblerError> {
     let payload = packet.payload();

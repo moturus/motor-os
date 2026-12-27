@@ -1,0 +1,1055 @@
+#![cfg(all(feature = "medium-ip", feature = "socket-tcp", feature = "proto-ipv4"))]
+
+mod common;
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use common::{TestDevice, build_tcp_ip, make_iface, millis, parse_tcp_ip, secs};
+use moto_netstack::iface::{Interface, SocketHandle, SocketSet, TcpSynCookieConfig};
+use moto_netstack::phy::{Medium, PacketMeta};
+use moto_netstack::socket::tcp;
+use moto_netstack::time::{Duration, Instant};
+use moto_netstack::wire::*;
+
+const LOCAL_V4: Ipv4Address = Ipv4Address::new(192, 0, 2, 1);
+const PEER_V4: Ipv4Address = Ipv4Address::new(192, 0, 2, 2);
+
+fn tcp_sock(rx: usize, tx: usize) -> tcp::Socket<'static> {
+    tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; rx]),
+        tcp::SocketBuffer::new(vec![0; tx]),
+    )
+}
+
+fn ip_pair(
+    a_addr: IpCidr,
+    b_addr: IpCidr,
+) -> (
+    Interface,
+    SocketSet<'static>,
+    TestDevice,
+    Interface,
+    SocketSet<'static>,
+    TestDevice,
+) {
+    let mut da = TestDevice::new(Medium::Ip);
+    let mut db = TestDevice::new(Medium::Ip);
+    let ia = make_iface(&mut da, HardwareAddress::Ip, &[a_addr], secs(0), |cfg| {
+        cfg.random_seed = 1;
+        cfg.tcp_isn_key = [1; 16];
+        cfg.tcp_cookie_key = [2; 16];
+    });
+    let ib = make_iface(&mut db, HardwareAddress::Ip, &[b_addr], secs(0), |cfg| {
+        cfg.random_seed = 2;
+        cfg.tcp_isn_key = [3; 16];
+        cfg.tcp_cookie_key = [4; 16];
+    });
+    (ia, SocketSet::new(), da, ib, SocketSet::new(), db)
+}
+
+fn exchange_once(
+    now: Instant,
+    ia: &mut Interface,
+    sa: &mut SocketSet<'_>,
+    da: &mut TestDevice,
+    ib: &mut Interface,
+    sb: &mut SocketSet<'_>,
+    db: &mut TestDevice,
+) -> usize {
+    ia.poll(now, da, sa);
+    let a_to_b = da.drain_tx();
+    let mut moved = a_to_b.len();
+    for f in a_to_b {
+        db.push_rx(f);
+    }
+    ib.poll(now, db, sb);
+    let b_to_a = db.drain_tx();
+    moved += b_to_a.len();
+    for f in b_to_a {
+        da.push_rx(f);
+    }
+    moved
+}
+
+fn settle(
+    now: Instant,
+    ia: &mut Interface,
+    sa: &mut SocketSet<'_>,
+    da: &mut TestDevice,
+    ib: &mut Interface,
+    sb: &mut SocketSet<'_>,
+    db: &mut TestDevice,
+) {
+    for _ in 0..32 {
+        if exchange_once(now, ia, sa, da, ib, sb, db) == 0 {
+            break;
+        }
+    }
+}
+
+#[test]
+fn three_way_handshake_data_transfer_and_graceful_close_v4_and_v6() {
+    let mut pairs: Vec<(IpCidr, IpCidr)> = vec![(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    )];
+    #[cfg(feature = "proto-ipv6")]
+    pairs.push((
+        IpCidr::new(IpAddress::v6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 64),
+        IpCidr::new(IpAddress::v6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2), 64),
+    ));
+
+    for (a_cidr, b_cidr) in pairs {
+        let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(a_cidr, b_cidr);
+        let client = sa.add(1, tcp_sock(4096, 4096));
+        let server = sb.add(1, tcp_sock(4096, 4096));
+
+        sb.tcp_listen(server, 8080).unwrap();
+        sa.tcp_connect(client, ia.context(), (b_cidr.address(), 8080), 40000)
+            .unwrap();
+        settle(
+            secs(0),
+            &mut ia,
+            &mut sa,
+            &mut da,
+            &mut ib,
+            &mut sb,
+            &mut db,
+        );
+        assert_eq!(
+            sa.get::<tcp::Socket>(client).state(),
+            tcp::State::Established
+        );
+        assert_eq!(
+            sb.get::<tcp::Socket>(server).state(),
+            tcp::State::Established
+        );
+
+        // Bidirectional payload transfer.
+        sa.get_mut::<tcp::Socket>(client)
+            .send_slice(b"hello server")
+            .unwrap();
+        sb.get_mut::<tcp::Socket>(server)
+            .send_slice(b"hello client")
+            .unwrap();
+        settle(
+            millis(10),
+            &mut ia,
+            &mut sa,
+            &mut da,
+            &mut ib,
+            &mut sb,
+            &mut db,
+        );
+
+        let mut buf = [0u8; 32];
+        let n = sb
+            .get_mut::<tcp::Socket>(server)
+            .recv_slice(&mut buf)
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello server");
+        let n = sa
+            .get_mut::<tcp::Socket>(client)
+            .recv_slice(&mut buf)
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello client");
+
+        // Active close -> FinWait2 / CloseWait -> passive close -> TimeWait / Closed.
+        sa.tcp_close(client);
+        settle(
+            millis(20),
+            &mut ia,
+            &mut sa,
+            &mut da,
+            &mut ib,
+            &mut sb,
+            &mut db,
+        );
+        assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::FinWait2);
+        assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::CloseWait);
+
+        sb.tcp_close(server);
+        settle(
+            millis(30),
+            &mut ia,
+            &mut sa,
+            &mut da,
+            &mut ib,
+            &mut sb,
+            &mut db,
+        );
+        assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::TimeWait);
+        assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::Closed);
+
+        // TIME-WAIT expires on its poll_at deadline.
+        let tw_done = ia.poll_at(millis(30), &sa).unwrap();
+        assert!(tw_done > millis(30));
+        ia.poll(tw_done, &mut da, &mut sa);
+        assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::Closed);
+    }
+}
+
+#[test]
+fn unmatched_syn_reset_rate_limit_and_broadcast_rejection() {
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |cfg| cfg.tcp_rst_rate_limit = 1,
+    );
+    let mut sockets = SocketSet::new();
+    let listener = sockets.add(1, tcp_sock(1024, 1024));
+    sockets.tcp_listen(listener, 80).unwrap();
+
+    let syn = |dst: Ipv4Address, dst_port: u16, src_port: u16| {
+        build_tcp_ip(
+            PEER_V4.into(),
+            dst.into(),
+            TcpRepr {
+                src_port,
+                dst_port,
+                control: TcpControl::Syn,
+                seq_number: TcpSeqNumber(100),
+                ack_number: None,
+                window_len: 4096,
+                window_scale: None,
+                max_seg_size: Some(1460),
+                sack_permitted: false,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload: &[],
+            },
+        )
+    };
+
+    // Broadcast SYN must never be accepted by a wildcard listener.
+    dev.push_rx(syn(Ipv4Address::new(192, 0, 2, 255), 80, 40000));
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    assert_eq!(
+        sockets.get::<tcp::Socket>(listener).state(),
+        tcp::State::Listen
+    );
+    assert!(dev.drain_tx().is_empty());
+
+    // Two unmatched SYNs to closed port: first gets RST, second is rate-limited.
+    dev.push_rx(syn(LOCAL_V4, 9999, 40001));
+    dev.push_rx(syn(LOCAL_V4, 9999, 40002));
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    let tx = dev.drain_tx();
+    assert_eq!(tx.len(), 1);
+    let (_, rst) = parse_tcp_ip(&tx[0]);
+    assert_eq!(rst.control, TcpControl::Rst);
+    assert_eq!(rst.ack_number, Some(TcpSeqNumber(101)));
+    assert_eq!(iface.take_tcp_syn_rst_unmatched(), 2);
+    assert_eq!(iface.take_tcp_rst_suppressed(), 1);
+}
+
+#[test]
+fn syn_cookies_mint_restore_rate_limit_and_reject_forged() {
+    static CLOCK: AtomicU32 = AtomicU32::new(1000);
+    CLOCK.store(1000, Ordering::Relaxed);
+
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |cfg| {
+            cfg.tcp_cookie_key = [0x5a; 16];
+            cfg.tcp_cookie_rate_limit = 2;
+        },
+    );
+    iface.set_tsval_generator(Some(|| CLOCK.load(Ordering::Relaxed)));
+    let mut sockets = SocketSet::new();
+    let endpoint = IpEndpoint::new(LOCAL_V4.into(), 8080);
+    assert!(iface.engage_tcp_syn_cookies(
+        endpoint,
+        TcpSynCookieConfig {
+            window_len: 16384,
+            wscale: 4,
+        },
+    ));
+
+    let make_syn = |src_port: u16| {
+        build_tcp_ip(
+            PEER_V4.into(),
+            LOCAL_V4.into(),
+            TcpRepr {
+                src_port,
+                dst_port: 8080,
+                control: TcpControl::Syn,
+                seq_number: TcpSeqNumber(500),
+                ack_number: None,
+                window_len: 8192,
+                window_scale: Some(3),
+                max_seg_size: Some(1460),
+                sack_permitted: true,
+                sack_ranges: [None, None, None],
+                timestamp: Some(TcpTimestampRepr::new(7777, 0)),
+                payload: &[],
+            },
+        )
+    };
+
+    // 3 SYNs with cookie rate limit 2/s -> 2 cookie SYN|ACKs emitted, 1 suppressed.
+    for port in [40001, 40002, 40003] {
+        dev.push_rx(make_syn(port));
+    }
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    let tx = dev.drain_tx();
+    assert_eq!(tx.len(), 2);
+    assert_eq!(iface.take_tcp_syn_cookies_sent(), 2);
+    assert_eq!(iface.take_tcp_syn_cookies_suppressed(), 1);
+
+    let (_, synack) = parse_tcp_ip(&tx[0]);
+    assert_eq!(synack.control, TcpControl::Syn);
+    let cookie_isn = synack.seq_number;
+    let cookie_tsval = synack.timestamp.unwrap().tsval;
+
+    // Forged ACK (flipped cookie bit) is rejected and reset.
+    dev.push_rx(build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 40001,
+            dst_port: 8080,
+            control: TcpControl::None,
+            seq_number: TcpSeqNumber(501),
+            ack_number: Some(TcpSeqNumber((cookie_isn + 1).0 ^ 0x10)),
+            window_len: 8192,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: Some(TcpTimestampRepr::new(7780, cookie_tsval)),
+            payload: &[],
+        },
+    ));
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert_eq!(iface.take_tcp_syn_cookies_rejected(), 1);
+    assert!(!iface.tcp_cookie_restores_pending());
+    let tx = dev.drain_tx();
+    let (_, rst) = parse_tcp_ip(&tx[0]);
+    assert_eq!(rst.control, TcpControl::Rst);
+
+    // Disengage cookies, then send valid completing ACK during drain window: must still restore!
+    iface.disengage_tcp_syn_cookies(endpoint);
+    dev.push_rx(build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 40001,
+            dst_port: 8080,
+            control: TcpControl::None,
+            seq_number: TcpSeqNumber(501),
+            ack_number: Some(cookie_isn + 1),
+            window_len: 8192,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: Some(TcpTimestampRepr::new(7785, cookie_tsval)),
+            payload: &[],
+        },
+    ));
+    iface.poll(secs(2), &mut dev, &mut sockets);
+    assert!(iface.tcp_cookie_restores_pending());
+    let restores = iface.take_tcp_cookie_restores();
+    assert_eq!(restores.len(), 1);
+    let r = &restores[0];
+    assert_eq!(r.local, endpoint);
+    assert_eq!(r.remote, IpEndpoint::new(PEER_V4.into(), 40001));
+    assert_eq!(r.peer_wscale, Some(3));
+    assert!(r.peer_sack);
+    assert_eq!(r.peer_tsval, Some(7785));
+
+    let restored = sockets.add(10, tcp_sock(4096, 4096));
+    sockets
+        .tcp_restore_from_cookie(restored, iface.context(), r)
+        .unwrap();
+    assert_eq!(
+        sockets.get::<tcp::Socket>(restored).state(),
+        tcp::State::Established
+    );
+    // Data on the restored connection is delivered.
+    dev.push_rx(build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 40001,
+            dst_port: 8080,
+            control: TcpControl::Psh,
+            seq_number: TcpSeqNumber(501),
+            ack_number: Some(cookie_isn + 1),
+            window_len: 8192,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: Some(TcpTimestampRepr::new(7790, cookie_tsval)),
+            payload: b"after-cookie",
+        },
+    ));
+    iface.poll(secs(3), &mut dev, &mut sockets);
+    let mut buf = [0u8; 32];
+    let n = sockets
+        .get_mut::<tcp::Socket>(restored)
+        .recv_slice(&mut buf)
+        .unwrap();
+    assert_eq!(&buf[..n], b"after-cookie");
+}
+
+#[test]
+fn timestamps_with_tsval_zero_window_scaling_and_zero_window_probe() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    // Large buffers negotiate window scaling; TSval == 0 must be honored as a valid timestamp.
+    let mut c_sock = tcp::Socket::new_with_win_shift(
+        tcp::SocketBuffer::new(vec![0; 256]),
+        tcp::SocketBuffer::new(vec![0; 1024]),
+        2,
+    );
+    c_sock.set_tsval_generator(Some(|| 0));
+    let mut s_sock = tcp::Socket::new_with_win_shift(
+        tcp::SocketBuffer::new(vec![0; 256]),
+        tcp::SocketBuffer::new(vec![0; 1024]),
+        2,
+    );
+    s_sock.set_tsval_generator(Some(|| 0));
+    let client = sa.add(1, c_sock);
+    let server = sb.add(1, s_sock);
+
+    sb.tcp_listen(server, 8080).unwrap();
+    sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), 40000)
+        .unwrap();
+    settle(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert!(sa.get::<tcp::Socket>(client).timestamp_enabled());
+    assert!(sb.get::<tcp::Socket>(server).timestamp_enabled());
+
+    // Fill server's 256-byte RX buffer + queue 256 more bytes -> server advertises zero window.
+    let total: Vec<u8> = (0..512).map(|i| (i & 0xff) as u8).collect();
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(client)
+            .send_slice(&total)
+            .unwrap(),
+        512
+    );
+    settle(
+        millis(10),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    // Advance past server's 10ms delayed ACK so the zero-window ACK reaches client.
+    settle(
+        millis(30),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sb.get::<tcp::Socket>(server).recv_queue(), 256);
+    assert_eq!(sa.get::<tcp::Socket>(client).send_queue(), 256);
+
+    // Client must schedule a zero-window probe timer via poll_at.
+    let zwp_at = ia.poll_at(millis(30), &sa).unwrap();
+    assert!(zwp_at > millis(30));
+    exchange_once(zwp_at, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+
+    // Drain server RX buffer -> window reopens and the remaining 256 bytes arrive.
+    let mut received = vec![0u8; 256];
+    assert_eq!(
+        sb.get_mut::<tcp::Socket>(server)
+            .recv_slice(&mut received)
+            .unwrap(),
+        256
+    );
+    settle(
+        zwp_at + Duration::from_millis(50),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    let mut tail = vec![0u8; 256];
+    let n = sb
+        .get_mut::<tcp::Socket>(server)
+        .recv_slice(&mut tail)
+        .unwrap();
+    received.extend_from_slice(&tail[..n]);
+    assert_eq!(received, total);
+}
+
+struct LinkParams {
+    delay: Duration,
+    jitter_ms: u64,
+    loss_per_mille: u64,
+}
+
+/// Deterministic black-box two-Interface TCP transfer over a delayed/lossy/reordering link.
+fn run_black_box_transfer(
+    seed: u64,
+    params: LinkParams,
+    total_bytes: usize,
+    deadline: Duration,
+) -> usize {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    let mut sender_sock = tcp_sock(65536, 65536);
+    sender_sock.set_nagle_enabled(false);
+    let mut recv_sock = tcp_sock(65536, 65536);
+    recv_sock.set_nagle_enabled(false);
+    let sender = sa.add(1, sender_sock);
+    let receiver = sb.add(1, recv_sock);
+
+    sb.tcp_listen(receiver, 9000).unwrap();
+    sa.tcp_connect(sender, ia.context(), (PEER_V4, 9000), 40000)
+        .unwrap();
+
+    // Deterministic splitmix64 PRNG (no external crate randomness needed).
+    let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut next_u64 = || {
+        rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+
+    // BinaryHeap ordered by earliest delivery time, then monotonic seq id.
+    type InFlight = (Instant, u64, bool, Vec<u8>);
+    let mut wire: BinaryHeap<Reverse<InFlight>> = BinaryHeap::new();
+    let mut wire_seq = 0u64;
+    let mut wire_payload = 0usize;
+    let mut sent = 0usize;
+    let mut recv_offset = 0usize;
+    let mut now = Instant::ZERO;
+    let mut handshake_done = false;
+    let mut scratch = [0u8; 4096];
+
+    let pattern = |i: usize| -> u8 { ((i.wrapping_mul(31)) ^ (i >> 8)) as u8 };
+
+    while recv_offset < total_bytes {
+        assert!(
+            now <= Instant::ZERO + deadline,
+            "seed {seed}: transfer stalled at {recv_offset}/{total_bytes} bytes by {now}"
+        );
+
+        // Deliver all frames due at `now`.
+        while let Some(Reverse((at, _, _, _))) = wire.peek() {
+            if *at > now {
+                break;
+            }
+            let Reverse((_, _, to_b, frame)) = wire.pop().unwrap();
+            if to_b {
+                db.push_rx(frame);
+            } else {
+                da.push_rx(frame);
+            }
+        }
+
+        // Feed sender & drain receiver.
+        if sa.get::<tcp::Socket>(sender).state() == tcp::State::Established
+            && sb.get::<tcp::Socket>(receiver).state() == tcp::State::Established
+        {
+            handshake_done = true;
+            while sent < total_bytes && sa.get::<tcp::Socket>(sender).can_send() {
+                let chunk_len = (total_bytes - sent).min(scratch.len());
+                for (i, b) in scratch[..chunk_len].iter_mut().enumerate() {
+                    *b = pattern(sent + i);
+                }
+                let n = sa
+                    .get_mut::<tcp::Socket>(sender)
+                    .send_slice(&scratch[..chunk_len])
+                    .unwrap();
+                if n == 0 {
+                    break;
+                }
+                sent += n;
+            }
+        }
+
+        ia.poll(now, &mut da, &mut sa);
+        ib.poll(now, &mut db, &mut sb);
+
+        while sb.get::<tcp::Socket>(receiver).can_recv() {
+            let n = sb
+                .get_mut::<tcp::Socket>(receiver)
+                .recv_slice(&mut scratch)
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            for (i, &b) in scratch[..n].iter().enumerate() {
+                assert_eq!(
+                    b,
+                    pattern(recv_offset + i),
+                    "byte mismatch at {}",
+                    recv_offset + i
+                );
+            }
+            recv_offset += n;
+        }
+
+        // Enqueue newly transmitted packets onto the simulated link.
+        for (to_b, frames) in [(true, da.drain_tx()), (false, db.drain_tx())] {
+            for frame in frames {
+                let (_, tcp_repr) = parse_tcp_ip(&frame);
+                if to_b {
+                    wire_payload += tcp_repr.payload.len();
+                }
+                // Apply loss/jitter only to post-handshake segments so the test measures recovery.
+                if handshake_done
+                    && params.loss_per_mille > 0
+                    && next_u64() % 1000 < params.loss_per_mille
+                {
+                    continue;
+                }
+                let jitter = if handshake_done && params.jitter_ms > 0 {
+                    Duration::from_millis(next_u64() % (params.jitter_ms + 1))
+                } else {
+                    Duration::ZERO
+                };
+                wire_seq += 1;
+                wire.push(Reverse((
+                    now + params.delay + jitter,
+                    wire_seq,
+                    to_b,
+                    frame,
+                )));
+            }
+        }
+
+        if recv_offset >= total_bytes {
+            break;
+        }
+
+        let next_wire = wire.peek().map(|Reverse((at, _, _, _))| *at);
+        let next_a = ia.poll_at(now, &sa);
+        let next_b = ib.poll_at(now, &sb);
+        let next = [next_wire, next_a, next_b]
+            .into_iter()
+            .flatten()
+            .min()
+            .expect("transfer deadlocked with no pending wire frames or timers");
+        now = next.max(now + Duration::from_micros(1));
+    }
+    wire_payload
+}
+
+#[test]
+fn loss_reordering_and_rack_tlp_recovery_over_black_box_link() {
+    // Clean link: zero retransmissions.
+    let wire = run_black_box_transfer(
+        7,
+        LinkParams {
+            delay: Duration::from_millis(20),
+            jitter_ms: 0,
+            loss_per_mille: 0,
+        },
+        64 * 1024,
+        Duration::from_secs(60),
+    );
+    assert_eq!(wire, 64 * 1024);
+
+    // 2% loss across seeds completes with bounded overhead.
+    for seed in [1, 2, 3] {
+        let wire = run_black_box_transfer(
+            seed,
+            LinkParams {
+                delay: Duration::from_millis(20),
+                jitter_ms: 0,
+                loss_per_mille: 20,
+            },
+            64 * 1024,
+            Duration::from_secs(120),
+        );
+        assert!(wire < 64 * 1024 * 2, "seed {seed}: wire {wire}");
+    }
+
+    // Heavy loss + reordering completes quickly without RTO inflation.
+    for (seed, loss) in [(40, 50), (20, 100)] {
+        let wire = run_black_box_transfer(
+            seed,
+            LinkParams {
+                delay: Duration::from_millis(20),
+                jitter_ms: 15,
+                loss_per_mille: loss,
+            },
+            64 * 1024,
+            Duration::from_secs(15),
+        );
+        assert!(wire < 64 * 1024 * 3, "seed {seed}: wire {wire}");
+    }
+
+    // Pure reordering stays quiet.
+    let wire = run_black_box_transfer(
+        6,
+        LinkParams {
+            delay: Duration::from_millis(20),
+            jitter_ms: 8,
+            loss_per_mille: 0,
+        },
+        64 * 1024,
+        Duration::from_secs(60),
+    );
+    assert!(wire <= 64 * 1024 + 16 * 1460, "reordering overhead: {wire}");
+}
+
+#[test]
+fn out_of_order_sack_dsack_and_l4_csum_vouched() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    let mut c = tcp_sock(4096, 4096);
+    c.set_nagle_enabled(false);
+    let client = sa.add(1, c);
+    let server = sb.add(1, tcp_sock(4096, 4096));
+
+    sb.tcp_listen(server, 8080).unwrap();
+    sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), 40000)
+        .unwrap();
+    settle(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    // Emit two separate segments from client.
+    let mut segs = Vec::new();
+    for chunk in [&b"aaaaaaaaaa"[..], &b"bbbbbbbbbb"[..]] {
+        sa.get_mut::<tcp::Socket>(client).send_slice(chunk).unwrap();
+        ia.poll(millis(10), &mut da, &mut sa);
+        segs.extend(da.drain_tx());
+    }
+    assert_eq!(segs.len(), 2);
+
+    // Deliver segment #2 out-of-order -> server emits SACK for [seg2].
+    db.push_rx(segs[1].clone());
+    ib.poll(millis(20), &mut db, &mut sb);
+    let tx = db.drain_tx();
+    assert_eq!(tx.len(), 1);
+    let (_, ack1) = parse_tcp_ip(&tx[0]);
+    assert!(ack1.sack_ranges[0].is_some());
+
+    // Deliver segment #1 -> gap filled, both chunks readable.
+    db.push_rx(segs[0].clone());
+    ib.poll(millis(21), &mut db, &mut sb);
+    db.drain_tx();
+    let mut buf = [0u8; 32];
+    let n = sb
+        .get_mut::<tcp::Socket>(server)
+        .recv_slice(&mut buf)
+        .unwrap();
+    assert_eq!(&buf[..n], b"aaaaaaaaaabbbbbbbbbb");
+
+    // Duplicate segment #1 -> server emits D-SACK block covering seg #1.
+    db.push_rx(segs[0].clone());
+    ib.poll(millis(22), &mut db, &mut sb);
+    let tx = db.drain_tx();
+    assert_eq!(tx.len(), 1);
+    let (_, dsack) = parse_tcp_ip(&tx[0]);
+    let (_, orig) = parse_tcp_ip(&segs[0]);
+    assert_eq!(
+        dsack.sack_ranges[0],
+        Some((orig.seq_number.0 as u32, (orig.seq_number + 10).0 as u32))
+    );
+
+    // Corrupt TCP checksum on new segment rejected unless device vouched for it.
+    sa.get_mut::<tcp::Socket>(client)
+        .send_slice(b"csum")
+        .unwrap();
+    ia.poll(millis(30), &mut da, &mut sa);
+    let mut seg3 = da.drain_tx().pop().unwrap();
+    seg3[36] ^= 0xff; // corrupt TCP checksum
+    db.push_rx(seg3.clone());
+    ib.poll(millis(31), &mut db, &mut sb);
+    assert_eq!(ib.take_rx_csum_failed(), 1);
+    assert_eq!(sb.get::<tcp::Socket>(server).recv_queue(), 0);
+
+    db.push_rx_meta(seg3, PacketMeta::default().with_l4_csum_vouched(true));
+    ib.poll(millis(32), &mut db, &mut sb);
+    assert_eq!(ib.take_rx_csum_failed(), 0);
+    let n = sb
+        .get_mut::<tcp::Socket>(server)
+        .recv_slice(&mut buf)
+        .unwrap();
+    assert_eq!(&buf[..n], b"csum");
+}
+
+#[test]
+fn tx_backpressure_reply_holdback_and_crossed_fins() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    let client = sa.add(1, tcp_sock(4096, 4096));
+    let server = sb.add(1, tcp_sock(4096, 4096));
+    sb.tcp_listen(server, 8080).unwrap();
+    sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), 40000)
+        .unwrap();
+    settle(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    // 1. RX progresses even when TX capacity is 0; refused egress arms reply holdback.
+    da.tx_capacity = Some(0);
+    sb.get_mut::<tcp::Socket>(server)
+        .send_slice(b"world")
+        .unwrap();
+    ib.poll(millis(10), &mut db, &mut sb);
+    for f in db.drain_tx() {
+        da.push_rx(f);
+    }
+    sa.get_mut::<tcp::Socket>(client)
+        .send_slice(b"hello")
+        .unwrap();
+    ia.poll(millis(10), &mut da, &mut sa);
+    assert!(da.tx_queue.is_empty());
+    assert_eq!(sa.get::<tcp::Socket>(client).recv_queue(), 5);
+
+    // Reopening 1 slot lets the refused sender transmit before a fresh incoming SYN cookie.
+    da.tx_capacity = Some(1);
+    assert!(ia.engage_tcp_syn_cookies(
+        IpEndpoint::new(LOCAL_V4.into(), 9090),
+        TcpSynCookieConfig {
+            window_len: 4096,
+            wscale: 0,
+        },
+    ));
+    da.push_rx(build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 55555,
+            dst_port: 9090,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(1),
+            ack_number: None,
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: Some(1460),
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        },
+    ));
+    ia.poll(millis(20), &mut da, &mut sa);
+    // The 1 slot went to the refused socket (not the fresh cookie SYN).
+    assert_eq!(ia.take_tcp_syn_cookies_sent(), 0);
+    let tx = da.drain_tx();
+    assert_eq!(tx.len(), 1);
+    let (_, sent) = parse_tcp_ip(&tx[0]);
+    assert_eq!(sent.dst_port, 8080);
+
+    // 2. Crossed FINs with dropped initial ACKs recover and both sides close cleanly.
+    da.tx_capacity = None;
+    let mut buf = [0u8; 16];
+    let _ = sa.get_mut::<tcp::Socket>(client).recv_slice(&mut buf);
+    settle(
+        millis(30),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    sa.tcp_close(client);
+    sb.tcp_close(server);
+    ia.poll(millis(40), &mut da, &mut sa);
+    ib.poll(millis(40), &mut db, &mut sb);
+    let fin_a = da.drain_tx();
+    let fin_b = db.drain_tx();
+    for f in fin_a {
+        db.push_rx(f);
+    }
+    for f in fin_b {
+        da.push_rx(f);
+    }
+    ia.poll(millis(41), &mut da, &mut sa);
+    ib.poll(millis(41), &mut db, &mut sb);
+    // Drop both ACKs on the floor and advance via poll_at until both leave Closing.
+    da.drain_tx();
+    db.drain_tx();
+    let mut t = millis(41);
+    for _ in 0..32 {
+        let next = [ia.poll_at(t, &sa), ib.poll_at(t, &sb)]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(at) = next else { break };
+        t = at.max(t + Duration::from_millis(1));
+        settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+        if sa.get::<tcp::Socket>(client).state() == tcp::State::Closed
+            && sb.get::<tcp::Socket>(server).state() == tcp::State::Closed
+        {
+            break;
+        }
+    }
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::Closed);
+    assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::Closed);
+}
+
+#[test]
+fn abort_rst_orphan_shutdown_keepalive_timeout_and_socket_set_reuse() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    let client = sa.add(1, tcp_sock(1024, 1024));
+    let server = sb.add(1, tcp_sock(1024, 1024));
+    sb.tcp_listen(server, 8080).unwrap();
+    sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), 40000)
+        .unwrap();
+    settle(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    // Dynamic capacity growth works on an active socket.
+    sa.get_mut::<tcp::Socket>(client).grow_rx_capacity(4096);
+    sa.get_mut::<tcp::Socket>(client).grow_tx_capacity(4096);
+    assert_eq!(
+        sa.get::<tcp::Socket>(client).effective_recv_capacity(),
+        4096
+    );
+    assert_eq!(
+        sa.get::<tcp::Socket>(client).effective_send_capacity(),
+        4096
+    );
+
+    // tcp_abort marks emitted RST with PacketMeta::tcp_reset == true and sets peer reset_received.
+    sa.tcp_abort(client);
+    ia.poll(millis(10), &mut da, &mut sa);
+    let captured = da.drain_tx_captured();
+    assert_eq!(captured.len(), 1);
+    assert!(captured[0].meta.tcp_reset);
+    let (_, rst) = parse_tcp_ip(&captured[0].bytes);
+    assert_eq!(rst.control, TcpControl::Rst);
+
+    db.push_rx(captured[0].bytes.clone());
+    ib.poll(millis(11), &mut db, &mut sb);
+    assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::Closed);
+    assert!(sb.get::<tcp::Socket>(server).reset_received());
+
+    // Orphaned socket resets when new peer data arrives; keep_alive + timeout aborts dead peer.
+    let c2 = sa.add(2, tcp_sock(1024, 1024));
+    let s2 = sb.add(2, tcp_sock(1024, 1024));
+    sb.tcp_listen(s2, 8081).unwrap();
+    sa.tcp_connect(c2, ia.context(), (PEER_V4, 8081), 40001)
+        .unwrap();
+    settle(
+        secs(1),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    sb.get_mut::<tcp::Socket>(s2).set_orphaned();
+    sa.get_mut::<tcp::Socket>(c2).send_slice(b"boom").unwrap();
+    settle(
+        secs(2),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sb.get::<tcp::Socket>(s2).state(), tcp::State::Closed);
+    assert!(sa.get::<tcp::Socket>(c2).reset_received());
+
+    // Keep-alive + timeout fires via poll_at when peer goes silent.
+    let c3 = sa.add(3, tcp_sock(1024, 1024));
+    let s3 = sb.add(3, tcp_sock(1024, 1024));
+    sb.tcp_listen(s3, 8082).unwrap();
+    sa.tcp_connect(c3, ia.context(), (PEER_V4, 8082), 40002)
+        .unwrap();
+    settle(
+        secs(3),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    sa.get_mut::<tcp::Socket>(c3)
+        .set_keep_alive(Some(Duration::from_secs(5)));
+    sa.get_mut::<tcp::Socket>(c3)
+        .set_timeout(Some(Duration::from_secs(10)));
+    settle(
+        millis(3050),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    let ka_at = ia.poll_at(millis(3050), &sa).unwrap();
+    assert!(ka_at >= secs(8), "expected keep-alive near 8s, got {ka_at}");
+    // Drop peer replies so keepalive probes go unanswered until timeout fires.
+    let mut t = ka_at;
+    for _ in 0..8 {
+        ia.poll(t, &mut da, &mut sa);
+        da.drain_tx();
+        if sa.get::<tcp::Socket>(c3).state() == tcp::State::Closed {
+            break;
+        }
+        t = ia.poll_at(t, &sa).unwrap();
+    }
+    assert_eq!(sa.get::<tcp::Socket>(c3).state(), tcp::State::Closed);
+
+    // SocketSet removal preserves surviving handles and allows fresh additions.
+    let _: SocketHandle = c3;
+    let _ = sa.remove(client);
+    assert_eq!(sa.get::<tcp::Socket>(c3).state(), tcp::State::Closed);
+}

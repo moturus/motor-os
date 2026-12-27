@@ -1,22 +1,19 @@
 #![cfg(all(feature = "proto-ipv6-slaac", feature = "medium-ethernet"))]
 
-use std::collections::VecDeque;
+mod common;
 
-use moto_netstack::iface::{Config, Interface, SocketSet};
-use moto_netstack::phy::{
-    ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken,
+use common::{
+    LOCAL_MAC, PEER_MAC, ROUTER_MAC, TestDevice, build_icmpv6, eth_wrap, make_iface, secs,
 };
+use moto_netstack::iface::{Config, Interface, SocketSet};
+use moto_netstack::phy::{ChecksumCapabilities, Medium};
 use moto_netstack::time::{Duration, Instant};
 use moto_netstack::wire::{
-    EthernetAddress, EthernetFrame, EthernetProtocol, EthernetRepr, HardwareAddress,
-    IPV6_LINK_LOCAL_ALL_NODES, IPV6_LINK_LOCAL_ALL_ROUTERS, Icmpv6Packet, Icmpv6Repr, IpAddress,
-    IpCidr, IpProtocol, Ipv6Address, Ipv6Cidr, Ipv6Packet, Ipv6Repr, NdiscPrefixInfoFlags,
-    NdiscPrefixInformation, NdiscRepr, NdiscRouterFlags,
+    EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress, IPV6_LINK_LOCAL_ALL_NODES,
+    IPV6_LINK_LOCAL_ALL_ROUTERS, Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, IpProtocol,
+    Ipv6Address, Ipv6Cidr, Ipv6Packet, Ipv6Repr, NdiscPrefixInfoFlags, NdiscPrefixInformation,
+    NdiscRepr, NdiscRouterFlags,
 };
-
-const LOCAL_MAC: EthernetAddress = EthernetAddress([0x02, 0x02, 0x02, 0x02, 0x02, 0x02]);
-const ROUTER_MAC: EthernetAddress = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x00, 0x01]);
-const PEER_MAC: EthernetAddress = EthernetAddress([0x52, 0x54, 0x00, 0x00, 0x00, 0x02]);
 
 const ROUTER_LL: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 const LOCAL_LL: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0x0002, 0x02ff, 0xfe02, 0x0202);
@@ -27,132 +24,22 @@ const PREFIX_B: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 0x4, 0, 0, 0, 0, 0
 const LOCAL_B: Ipv6Address =
     Ipv6Address::new(0x2001, 0xdb8, 0x4, 0, 0x0002, 0x02ff, 0xfe02, 0x0202);
 
-fn secs(s: i64) -> Instant {
-    Instant::from_secs(s)
-}
-
-struct TestDevice {
-    medium: Medium,
-    rx_queue: VecDeque<Vec<u8>>,
-    tx_queue: VecDeque<Vec<u8>>,
-    tx_capacity: Option<usize>,
-}
-
-impl TestDevice {
-    fn new(medium: Medium) -> Self {
-        Self {
-            medium,
-            rx_queue: VecDeque::new(),
-            tx_queue: VecDeque::new(),
-            tx_capacity: None,
-        }
-    }
-
-    fn push_rx(&mut self, frame: Vec<u8>) {
-        self.rx_queue.push_back(frame);
-    }
-
-    fn drain_tx(&mut self) -> Vec<Vec<u8>> {
-        self.tx_queue.drain(..).collect()
-    }
-
-    fn has_tx_capacity(&self) -> bool {
-        self.tx_capacity.is_none_or(|cap| self.tx_queue.len() < cap)
-    }
-}
-
-struct TestRxToken(Vec<u8>);
-impl RxToken for TestRxToken {
-    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
-    }
-}
-
-struct TestTxToken<'a>(&'a mut VecDeque<Vec<u8>>);
-impl TxToken for TestTxToken<'_> {
-    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut buf = vec![0u8; len];
-        let res = f(&mut buf);
-        self.0.push_back(buf);
-        res
-    }
-}
-
-impl Device for TestDevice {
-    type RxToken<'a> = TestRxToken;
-    type TxToken<'a> = TestTxToken<'a>;
-
-    fn receive(&mut self, _: Instant) -> Option<(Self::RxToken<'_>, Option<Self::TxToken<'_>>)> {
-        let frame = self.rx_queue.pop_front()?;
-        let tx = self
-            .has_tx_capacity()
-            .then_some(TestTxToken(&mut self.tx_queue));
-        Some((TestRxToken(frame), tx))
-    }
-
-    fn transmit(&mut self, _: Instant) -> Option<Self::TxToken<'_>> {
-        self.has_tx_capacity()
-            .then_some(TestTxToken(&mut self.tx_queue))
-    }
-
-    fn capabilities(&self) -> DeviceCapabilities {
-        let mut caps = DeviceCapabilities::default();
-        caps.medium = self.medium;
-        caps.max_transmission_unit = match self.medium {
-            Medium::Ethernet => 1514,
-            #[cfg(feature = "medium-ip")]
-            Medium::Ip => 1500,
-            #[cfg(feature = "medium-ieee802154")]
-            Medium::Ieee802154 => 127,
-        };
-        caps
-    }
-}
-
 fn slaac_iface(dev: &mut TestDevice, with_ll: bool, auto_echo: bool) -> Interface {
-    let mut cfg = Config::new(HardwareAddress::Ethernet(LOCAL_MAC));
-    cfg.slaac = true;
-    cfg.auto_icmp_echo_reply = auto_echo;
-    let mut iface = Interface::new(cfg, dev, Instant::ZERO);
-    if with_ll {
-        iface.update_ip_addrs(|a| a.push(IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_LL, 64))));
-    }
-    iface
-}
-
-fn icmpv6_frame(
-    src_mac: EthernetAddress,
-    dst_mac: EthernetAddress,
-    src_ip: Ipv6Address,
-    dst_ip: Ipv6Address,
-    hop_limit: u8,
-    icmp: Icmpv6Repr<'_>,
-) -> Vec<u8> {
-    let ip = Ipv6Repr {
-        src_addr: src_ip,
-        dst_addr: dst_ip,
-        next_header: IpProtocol::Icmpv6,
-        payload_len: icmp.buffer_len(),
-        hop_limit,
+    let addrs = if with_ll {
+        vec![IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_LL, 64))]
+    } else {
+        Vec::new()
     };
-    let eth = EthernetRepr {
-        src_addr: src_mac,
-        dst_addr: dst_mac,
-        ethertype: EthernetProtocol::Ipv6,
-    };
-    let mut buf = vec![0u8; eth.buffer_len() + ip.buffer_len() + icmp.buffer_len()];
-    eth.emit(&mut EthernetFrame::new_unchecked(&mut buf));
-    let ip_end = eth.buffer_len() + ip.buffer_len();
-    ip.emit(&mut Ipv6Packet::new_unchecked(
-        &mut buf[eth.buffer_len()..ip_end],
-    ));
-    icmp.emit(
-        &src_ip,
-        &dst_ip,
-        &mut Icmpv6Packet::new_unchecked(&mut buf[ip_end..]),
-        &ChecksumCapabilities::default(),
-    );
-    buf
+    make_iface(
+        dev,
+        HardwareAddress::Ethernet(LOCAL_MAC),
+        &addrs,
+        Instant::ZERO,
+        |cfg| {
+            cfg.slaac = true;
+            cfg.auto_icmp_echo_reply = auto_echo;
+        },
+    )
 }
 
 fn ra_raw(
@@ -177,7 +64,12 @@ fn ra_raw(
         mtu: None,
         prefix_info,
     });
-    icmpv6_frame(ROUTER_MAC, dst_mac, src_ip, dst_ip, hop_limit, ra)
+    eth_wrap(
+        ROUTER_MAC,
+        dst_mac,
+        EthernetProtocol::Ipv6,
+        &build_icmpv6(src_ip, dst_ip, hop_limit, ra),
+    )
 }
 
 fn ra(router_lt_s: u64, prefix_info: Option<NdiscPrefixInformation>) -> Vec<u8> {
@@ -241,7 +133,6 @@ fn unanswered_rs_finishes_discovery_without_busy_loop() {
 
     assert_eq!(iface.poll_delay(secs(0), &sockets), Some(Duration::ZERO));
 
-    // RS #1 at t=0 -> next RS scheduled at t=4s.
     iface.poll(secs(0), &mut dev, &mut sockets);
     let tx = dev.drain_tx();
     let rs = parse_rs(&tx);
@@ -257,12 +148,10 @@ fn unanswered_rs_finishes_discovery_without_busy_loop() {
     );
     assert_eq!(iface.poll_at(secs(0), &sockets), Some(secs(4)));
 
-    // Before t=4s: nothing emitted, deadline unchanged.
     iface.poll(secs(3), &mut dev, &mut sockets);
     assert_eq!(drain_rs_count(&mut dev), 0);
     assert_eq!(iface.poll_at(secs(3), &sockets), Some(secs(4)));
 
-    // RS #2 at t=4s -> next at t=8s; RS #3 (final) at t=8s -> Done (None).
     iface.poll(secs(4), &mut dev, &mut sockets);
     assert_eq!(drain_rs_count(&mut dev), 1);
     assert_eq!(iface.poll_at(secs(4), &sockets), Some(secs(8)));
@@ -285,11 +174,16 @@ fn poll_at_merges_socket_and_slaac_deadlines_without_masking() {
     use moto_netstack::socket::tcp;
 
     let mut dev = TestDevice::new(Medium::Ethernet);
-    let mut cfg = Config::new(HardwareAddress::Ethernet(LOCAL_MAC));
-    cfg.slaac = true;
-    cfg.discovery_silent_time = Duration::from_secs(10);
-    let mut iface = Interface::new(cfg, &mut dev, Instant::ZERO);
-    iface.update_ip_addrs(|a| a.push(IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_LL, 64))));
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ethernet(LOCAL_MAC),
+        &[IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_LL, 64))],
+        Instant::ZERO,
+        |cfg| {
+            cfg.slaac = true;
+            cfg.discovery_silent_time = Duration::from_secs(10);
+        },
+    );
     let mut sockets = SocketSet::new();
 
     // 1. Socket None + SLAAC Some(4s) -> Some(4s).
@@ -335,7 +229,6 @@ fn solicited_ra_applies_immediately_in_poll_and_expires_on_schedule() {
     iface.poll(secs(0), &mut dev, &mut sockets);
     assert_eq!(drain_rs_count(&mut dev), 1);
 
-    // Unicast solicited RA (route 600s, prefix 700s) applies in a single poll().
     dev.push_rx(ra_raw(
         ROUTER_LL,
         LOCAL_LL,
@@ -356,12 +249,10 @@ fn solicited_ra_applies_immediately_in_poll_and_expires_on_schedule() {
     assert_eq!(iface.slaac_updated_at(), secs(1));
     assert_eq!(iface.poll_at(secs(1), &sockets), Some(secs(601)));
 
-    // Past old RS retry instant: no more RSes.
     iface.poll(secs(5), &mut dev, &mut sockets);
     assert_eq!(drain_rs_count(&mut dev), 0);
     assert_eq!(iface.poll_at(secs(5), &sockets), Some(secs(601)));
 
-    // Exact route expiry (before polling): poll_delay must be 0.
     assert_eq!(iface.poll_delay(secs(601), &sockets), Some(Duration::ZERO));
     iface.poll(secs(601), &mut dev, &mut sockets);
     assert!(iface.routes().get_default_ipv6_route().is_none());
@@ -369,7 +260,6 @@ fn solicited_ra_applies_immediately_in_poll_and_expires_on_schedule() {
     assert_eq!(iface.slaac_updated_at(), secs(601));
     assert_eq!(iface.poll_at(secs(601), &sockets), Some(secs(701)));
 
-    // Overshot prefix expiry (before polling): poll_delay must still be 0.
     assert_eq!(iface.poll_delay(secs(702), &sockets), Some(Duration::ZERO));
     iface.poll(secs(702), &mut dev, &mut sockets);
     assert!(!iface.has_ip_addr(LOCAL_A));
@@ -387,20 +277,22 @@ fn same_batch_packet_and_poll_ingress_single_replacement() {
     iface.poll(secs(0), &mut dev, &mut sockets);
     dev.drain_tx();
 
-    // RA + Echo Request to the newly advertised address in the same poll().
     let peer = Ipv6Address::new(0x2001, 0xdb8, 0x3, 0, 0, 0, 0, 9);
     dev.push_rx(ra(600, Some(pio(PREFIX_A, 64, 10))));
-    dev.push_rx(icmpv6_frame(
+    dev.push_rx(eth_wrap(
         PEER_MAC,
         LOCAL_MAC,
-        peer,
-        LOCAL_A,
-        64,
-        Icmpv6Repr::EchoRequest {
-            ident: 7,
-            seq_no: 1,
-            data: b"ping",
-        },
+        EthernetProtocol::Ipv6,
+        &build_icmpv6(
+            peer,
+            LOCAL_A,
+            64,
+            Icmpv6Repr::EchoRequest {
+                ident: 7,
+                seq_no: 1,
+                data: b"ping",
+            },
+        ),
     ));
     iface.poll(secs(1), &mut dev, &mut sockets);
     assert!(iface.has_ip_addr(LOCAL_A));
@@ -417,15 +309,13 @@ fn same_batch_packet_and_poll_ingress_single_replacement() {
         "expected reply or NS sourced from {LOCAL_A}"
     );
 
-    // At t=11s PREFIX_A is expired; poll_ingress_single must reap it first so
-    // PREFIX_B fits into the single prefix slot immediately.
+    // At t=11s PREFIX_A is expired; poll_ingress_single reaps it before inserting PREFIX_B.
     dev.push_rx(ra(600, Some(pio(PREFIX_B, 64, 500))));
     iface.poll_ingress_single(secs(11), &mut dev, &mut sockets);
     assert!(!iface.has_ip_addr(LOCAL_A));
     assert!(iface.has_ip_addr(LOCAL_B));
     assert_eq!(iface.poll_at(secs(11), &sockets), Some(secs(511)));
 
-    // Explicit invalidation removes both prefix and default route immediately.
     dev.push_rx(ra(0, Some(pio(PREFIX_B, 64, 0))));
     iface.poll(secs(20), &mut dev, &mut sockets);
     assert!(!iface.has_ip_addr(LOCAL_B));
@@ -447,7 +337,6 @@ fn unsolicited_ra_in_initial_and_done_phases_is_maintained_and_expired() {
     assert_eq!(drain_rs_count(&mut dev), 1);
     assert_eq!(iface.poll_at(secs(0), &sockets), Some(secs(2)));
 
-    // Route expires at t=2s while solicitation retries at t=4s and t=8s.
     iface.poll(secs(2), &mut dev, &mut sockets);
     assert!(iface.routes().get_default_ipv6_route().is_none());
     assert_eq!(drain_rs_count(&mut dev), 0);
@@ -485,7 +374,6 @@ fn tx_backpressure_and_zero_router_lifetime_preserve_solicitation() {
     let mut iface = slaac_iface(&mut dev, true, false);
     let mut sockets = SocketSet::new();
 
-    // TX exhaustion defers RS without burning attempts.
     dev.tx_capacity = Some(0);
     for s in [0, 2] {
         iface.poll(secs(s), &mut dev, &mut sockets);
@@ -493,7 +381,6 @@ fn tx_backpressure_and_zero_router_lifetime_preserve_solicitation() {
         assert_eq!(iface.poll_delay(secs(s), &sockets), Some(Duration::ZERO));
     }
 
-    // TX frees at t=3s -> RS #1 sent; router_lifetime=0 RA installs prefix but keeps soliciting.
     dev.tx_capacity = None;
     iface.poll(secs(3), &mut dev, &mut sockets);
     assert_eq!(drain_rs_count(&mut dev), 1);
@@ -505,7 +392,6 @@ fn tx_backpressure_and_zero_router_lifetime_preserve_solicitation() {
     assert!(iface.routes().get_default_ipv6_route().is_none());
     assert_eq!(iface.poll_at(secs(4), &sockets), Some(secs(7)));
 
-    // RS #2 at t=7s and RS #3 at t=11s complete all 3 attempts; prefix stays until t=64s.
     iface.poll(secs(7), &mut dev, &mut sockets);
     assert_eq!(drain_rs_count(&mut dev), 1);
     assert_eq!(iface.poll_at(secs(7), &sockets), Some(secs(11)));
@@ -530,19 +416,16 @@ fn infinite_prefix_lifetime_and_large_instant_do_not_wrap_or_schedule_spurious_w
     assert!(iface.has_ip_addr(LOCAL_A));
     assert_eq!(iface.poll_at(secs(1), &sockets), Some(secs(61)));
 
-    // Once the finite default route expires, poll_at becomes None while LOCAL_A persists.
     iface.poll(secs(61), &mut dev, &mut sockets);
     assert!(iface.routes().get_default_ipv6_route().is_none());
     assert!(iface.has_ip_addr(LOCAL_A));
     assert_eq!(iface.poll_at(secs(61), &sockets), None);
 
-    // Explicit invalidation (valid_lifetime = 0) still removes an infinite prefix.
     dev.push_rx(ra(0, Some(pio(PREFIX_A, 64, 0))));
     iface.poll(secs(10_000_000), &mut dev, &mut sockets);
     assert!(!iface.has_ip_addr(LOCAL_A));
     assert_eq!(iface.poll_at(secs(10_000_000), &sockets), None);
 
-    // Large Instant near i64::MAX micros must saturate rather than panic or wrap negative.
     let near_max = Instant::from_micros(i64::MAX - 1_000_000);
     dev.push_rx(ra(600, Some(pio(PREFIX_B, 64, 700))));
     iface.poll(near_max, &mut dev, &mut sockets);
@@ -560,7 +443,6 @@ fn missing_link_local_malformed_ras_and_ip_medium_do_not_panic() {
     let mut iface = slaac_iface(&mut dev, false, false);
     let mut sockets = SocketSet::new();
 
-    // Without a link-local address, RS uses :: and omits SLLA (RFC 4861 § 4.1).
     iface.poll(secs(0), &mut dev, &mut sockets);
     let tx = dev.drain_tx();
     let rs = parse_rs(&tx);

@@ -335,26 +335,6 @@ pub enum HardwareAddress {
     feature = "medium-ethernet",
     feature = "medium-ieee802154"
 ))]
-#[cfg(test)]
-impl Default for HardwareAddress {
-    fn default() -> Self {
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "medium-ethernet")] {
-                Self::Ethernet(EthernetAddress::default())
-            } else if #[cfg(feature = "medium-ip")] {
-                Self::Ip
-            } else {
-                Self::Ieee802154(Ieee802154Address::default())
-            }
-        }
-    }
-}
-
-#[cfg(any(
-    feature = "medium-ip",
-    feature = "medium-ethernet",
-    feature = "medium-ieee802154"
-))]
 impl HardwareAddress {
     pub const fn as_bytes(&self) -> &[u8] {
         match self {
@@ -566,59 +546,5 @@ impl From<Ieee802154Address> for RawHardwareAddress {
 impl From<HardwareAddress> for RawHardwareAddress {
     fn from(addr: HardwareAddress) -> Self {
         Self::from_bytes(addr.as_bytes())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rstest::rstest;
-
-    #[rstest]
-    #[cfg_attr(
-        feature = "medium-ethernet",
-        case(
-            (Medium::Ethernet, &[0u8; 6][..]),
-            Ok(HardwareAddress::Ethernet(EthernetAddress([0; 6])))
-        )
-    )]
-    #[cfg_attr(
-        feature = "medium-ethernet",
-        case((Medium::Ethernet, &[1u8; 5][..]), Err(Error))
-    )]
-    #[cfg_attr(
-        feature = "medium-ethernet",
-        case((Medium::Ethernet, &[1u8; 7][..]), Err(Error))
-    )]
-    #[cfg_attr(
-        feature = "medium-ieee802154",
-        case(
-            (Medium::Ieee802154, &[0u8; 8][..]),
-            Ok(HardwareAddress::Ieee802154(Ieee802154Address::Extended(
-                [0; 8]
-            )))
-        )
-    )]
-    #[cfg_attr(
-        feature = "medium-ieee802154",
-        case((Medium::Ieee802154, &[1u8; 2][..]), Err(Error))
-    )]
-    #[cfg_attr(
-        feature = "medium-ieee802154",
-        case((Medium::Ieee802154, &[1u8; 1][..]), Err(Error))
-    )]
-    fn parse_hardware_address(
-        #[case] input: (Medium, &[u8]),
-        #[case] expected: Result<HardwareAddress>,
-    ) {
-        let (medium, input) = input;
-
-        // NOTE: we check the length since `RawHardwareAddress::parse()` panics if the length is
-        // invalid. MAX_HARDWARE_ADDRESS_LEN is based on the medium, and depending on the feature
-        // flags, it can be different.
-        if input.len() < MAX_HARDWARE_ADDRESS_LEN {
-            let raw = RawHardwareAddress::from_bytes(input);
-            assert_eq!(raw.parse(medium), expected);
-        }
     }
 }

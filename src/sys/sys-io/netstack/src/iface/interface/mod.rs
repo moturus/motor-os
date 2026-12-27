@@ -2,9 +2,6 @@
 // of RFC 1122 that discuss Ethernet, ARP and IP for any IPv4 work
 // and RFCs 8200 and 4861 for any IPv6 and NDISC work.
 
-#[cfg(test)]
-mod tests;
-
 #[cfg(feature = "medium-ethernet")]
 mod ethernet;
 #[cfg(feature = "medium-ieee802154")]
@@ -1910,18 +1907,6 @@ impl InterfaceInner {
         }
     }
 
-    #[cfg(test)]
-    #[allow(unused)] // unused depending on which sockets are enabled
-    pub(crate) fn set_now(&mut self, now: Instant) {
-        self.now = now
-    }
-
-    #[cfg(test)]
-    #[allow(unused)] // unused depending on which sockets are enabled
-    pub(crate) fn set_ip_addrs(&mut self, addrs: alloc::vec::Vec<IpCidr>) {
-        self.ip_addrs = addrs;
-    }
-
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
     fn check_hardware_addr(addr: &HardwareAddress) {
         if !addr.is_unicast() {
@@ -2097,20 +2082,6 @@ impl InterfaceInner {
             },
             None => false,
         }
-    }
-
-    #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
-    #[cfg(test)]
-    fn lookup_hardware_addr<Tx>(
-        &mut self,
-        tx_token: Tx,
-        dst_addr: &IpAddress,
-        fragmenter: &mut Fragmenter,
-    ) -> Result<(HardwareAddress, Tx), DispatchError>
-    where
-        Tx: TxToken,
-    {
-        self.lookup_hardware_addr_with_neighbor_reserve(tx_token, dst_addr, fragmenter, false)
     }
 
     #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]

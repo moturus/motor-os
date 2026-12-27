@@ -148,50 +148,6 @@ mod rand;
 #[cfg(any(feature = "socket-tcp", feature = "proto-ipv4-fragmentation"))]
 mod siphash;
 
-#[cfg(test)]
-pub mod config {
-    #![allow(unused)]
-    // NOTE: this module is what the crate's own tests compile against. It is
-    // hardcoded, so `build.rs`, the `MOTO_NETSTACK_*` env vars and the
-    // `*-count-N` cargo features reach the *deployed* build and never reach a
-    // test. Anything here that differs from what sys-io deploys is a capacity
-    // the test suite does not cover.
-    //
-    // The production values relevant to these tests are pinned by `const`
-    // assertions in sys-io, which is the only crate that can see the deployed
-    // feature result. The assembler and fragmentation settings stay equal here.
-    // (The interface's address and route tables grow on demand and no longer
-    // appear in this module at all.)
-    //
-    // `IFACE_NEIGHBOR_CACHE_COUNT` is the exception, and deliberately: eviction
-    // is only reachable in a test that can *fill* the cache, so `test_evict`,
-    // `test_protected_entry_is_not_evicted` and `test_all_protected_still_fills`
-    // each fill exactly three entries and would stop testing anything at 64.
-    // What they cover is the policy -- evict closest to expiry, protect a
-    // route's gateway, never evict for an unsolicited packet -- which does not
-    // depend on the number. The interface-level ARP and NDISC tests in
-    // `iface/interface/tests/` range over the constant and so follow whatever it
-    // is set to.
-    //
-    // The rest of this module has not been audited against the deployed values
-    // and several are known to differ.
-    pub const ASSEMBLER_MAX_SEGMENT_COUNT: usize = 32;
-    pub const DNS_MAX_NAME_SIZE: usize = 255;
-    pub const DNS_MAX_RESULT_COUNT: usize = 1;
-    pub const DNS_MAX_SERVER_COUNT: usize = 1;
-    pub const FRAGMENTATION_BUFFER_SIZE: usize = 65536;
-    pub const IFACE_MAX_MULTICAST_GROUP_COUNT: usize = 4;
-    pub const IFACE_MAX_PREFIX_COUNT: usize = 1;
-    pub const IFACE_MAX_SIXLOWPAN_ADDRESS_CONTEXT_COUNT: usize = 4;
-    pub const IFACE_NEIGHBOR_CACHE_COUNT: usize = 3;
-    pub const REASSEMBLY_BUFFER_COUNT: usize = 4;
-    pub const REASSEMBLY_BUFFER_SIZE: usize = 65536;
-    pub const RPL_RELATIONS_BUFFER_COUNT: usize = 16;
-    pub const RPL_PARENTS_BUFFER_COUNT: usize = 8;
-    pub const IPV6_HBH_MAX_OPTIONS: usize = 4;
-}
-
-#[cfg(not(test))]
 pub mod config {
     #![allow(unused)]
     include!(concat!(env!("OUT_DIR"), "/config.rs"));
@@ -210,13 +166,3 @@ pub mod socket;
 pub mod storage;
 pub mod time;
 pub mod wire;
-
-#[cfg(all(
-    test,
-    any(
-        feature = "medium-ethernet",
-        feature = "medium-ip",
-        feature = "medium-ieee802154"
-    )
-))]
-mod tests;
