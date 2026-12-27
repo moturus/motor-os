@@ -398,6 +398,8 @@ fn tx_backpressure_and_zero_router_lifetime_preserve_solicitation() {
         iface.poll(secs(s), &mut dev, &mut sockets);
         assert!(dev.drain_tx().is_empty());
         assert_eq!(iface.poll_delay(secs(s), &sockets), Some(Duration::ZERO));
+        // TX-blocked RS solicitation must not arm a maintenance wake.
+        assert_eq!(iface.poll_maintenance_at(secs(s), &sockets), None);
     }
 
     dev.tx_capacity = None;
@@ -410,14 +412,24 @@ fn tx_backpressure_and_zero_router_lifetime_preserve_solicitation() {
     assert!(iface.has_ip_addr(LOCAL_A));
     assert!(iface.routes().get_default_ipv6_route().is_none());
     assert_eq!(iface.poll_at(secs(4), &sockets), Some(secs(7)));
+    // Maintenance deadline tracks prefix expiry (64s), ignoring TX RS retry (7s).
+    assert_eq!(iface.poll_maintenance_at(secs(4), &sockets), Some(secs(64)));
 
-    iface.poll(secs(7), &mut dev, &mut sockets);
-    assert_eq!(drain_rs_count(&mut dev), 1);
-    assert_eq!(iface.poll_at(secs(7), &sockets), Some(secs(11)));
+    // Under indefinite TX exhaustion, prefix still expires on its maintenance deadline.
+    dev.tx_capacity = Some(0);
+    iface.poll(secs(64), &mut dev, &mut sockets);
+    assert!(!iface.has_ip_addr(LOCAL_A));
+    assert_eq!(iface.poll_maintenance_at(secs(64), &sockets), None);
 
-    iface.poll(secs(11), &mut dev, &mut sockets);
+    // Reopen TX and verify remaining solicitations still proceed.
+    dev.tx_capacity = None;
+    iface.poll(secs(65), &mut dev, &mut sockets);
     assert_eq!(drain_rs_count(&mut dev), 1);
-    assert_eq!(iface.poll_at(secs(11), &sockets), Some(secs(64)));
+    assert_eq!(iface.poll_at(secs(65), &sockets), Some(secs(69)));
+
+    iface.poll(secs(69), &mut dev, &mut sockets);
+    assert_eq!(drain_rs_count(&mut dev), 1);
+    assert_eq!(iface.poll_at(secs(69), &sockets), None);
 }
 
 #[test]

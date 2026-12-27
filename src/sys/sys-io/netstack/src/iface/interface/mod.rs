@@ -52,7 +52,7 @@ use crate::rand::Rand;
 #[cfg(any(feature = "socket-tcp", feature = "proto-ipv4-fragmentation"))]
 use crate::siphash::SipHasher24;
 use crate::socket::*;
-use crate::time::{Duration, Instant};
+use crate::time::{Duration, Instant, earlier_instant};
 
 use crate::wire::*;
 
@@ -153,6 +153,8 @@ pub struct Interface {
     egress_cursor: u64,
     /// A refused socket owns the next shared TX slot and is first at `egress_cursor`.
     socket_refused: bool,
+    /// `poll_egress` stopped early because the device had no TX token available.
+    egress_exhausted: bool,
     /// The pass's iteration order, kept to reuse its allocation.
     egress_order: alloc::vec::Vec<u64>,
 }
@@ -533,6 +535,7 @@ impl Interface {
             rst_outbox: tcp::RstOutbox::new(),
             egress_cursor: 0,
             socket_refused: false,
+            egress_exhausted: false,
             egress_order: Vec::new(),
             inner: InterfaceInner {
                 now,
@@ -1069,6 +1072,7 @@ impl Interface {
         self.refresh_stale_poll_at(sockets);
 
         // Process egress.
+        self.egress_exhausted = false;
         loop {
             match self.poll_egress(timestamp, device, sockets) {
                 PollResult::None => break,
@@ -1076,7 +1080,27 @@ impl Interface {
             }
         }
 
+        // If egress stopped on TX exhaustion before visiting due timers, still
+        // advance non-TX socket expiries (TIME-WAIT, SYN-SENT timeout, DHCPv4
+        // lease expiry) so backpressure never strands them.
+        if self.egress_exhausted && self.poll_socket_maintenance(timestamp, sockets) {
+            res = PollResult::SocketStateChanged;
+        }
+
         res
+    }
+
+    fn poll_socket_maintenance(&mut self, timestamp: Instant, sockets: &mut SocketSet) -> bool {
+        let mut changed = false;
+        let (items, demux, poll_index) = sockets.parts_mut();
+        for item in items.values_mut() {
+            if item.socket.maintain(&self.inner, timestamp) {
+                demux.resync(item);
+                refresh_poll_at(&mut self.inner, poll_index, item);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Recompute the cached poll obligation of every socket marked stale.
@@ -1177,6 +1201,9 @@ impl Interface {
         #[cfg(feature = "_proto-fragmentation")]
         if !self.fragmenter.is_empty() {
             self.socket_refused = false;
+            if !fragment_emitted {
+                self.egress_exhausted = true;
+            }
             return if fragment_emitted {
                 PollResult::SocketStateChanged
             } else {
@@ -1188,6 +1215,9 @@ impl Interface {
         let rst_emitted = self.rst_outbox_egress(device);
         #[cfg(feature = "socket-tcp")]
         if !self.rst_outbox.is_empty() {
+            if !rst_emitted {
+                self.egress_exhausted = true;
+            }
             return if rst_emitted {
                 PollResult::SocketStateChanged
             } else {
@@ -1290,9 +1320,14 @@ impl Interface {
                 .min()
         };
 
+        #[cfg(feature = "_proto-fragmentation")]
+        {
+            res = earlier_instant(res, self.fragments.assembler.next_expiry());
+        }
+
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled {
-            res = crate::iface::slaac::earlier_instant(res, self.inner.slaac.poll_at(timestamp));
+            res = earlier_instant(res, self.inner.slaac.poll_at(timestamp));
         }
 
         // The retired scan lives on as the oracle: the index may never
@@ -1339,6 +1374,44 @@ impl Interface {
             Some(poll_at) if timestamp < poll_at => Some(poll_at - timestamp),
             Some(_) => Some(Duration::from_millis(0)),
             _ => None,
+        }
+    }
+
+    /// Return the earliest deadline for non-TX maintenance and expiry work
+    /// (fragment reassembly expiry, SLAAC prefix/route expiry, TCP
+    /// `TIME-WAIT` / `SYN-SENT` timeout expiry, and DHCPv4 lease expiry) that
+    /// [`Interface::poll`] can advance without a TX token.
+    pub fn poll_maintenance_at(&self, _timestamp: Instant, sockets: &SocketSet) -> Option<Instant> {
+        #[allow(unused_mut)]
+        let mut res = None;
+
+        #[cfg(feature = "_proto-fragmentation")]
+        {
+            res = earlier_instant(res, self.fragments.assembler.next_expiry());
+        }
+
+        #[cfg(feature = "proto-ipv6-slaac")]
+        if self.inner.slaac_enabled {
+            res = earlier_instant(res, self.inner.slaac.maintenance_poll_at(_timestamp));
+        }
+
+        let socket_expiry = sockets
+            .items()
+            .filter_map(|item| item.socket.maintenance_poll_at())
+            .min();
+        earlier_instant(res, socket_expiry)
+    }
+
+    /// Advisory wait time until the next non-TX maintenance or expiry event.
+    pub fn poll_maintenance_delay(
+        &self,
+        timestamp: Instant,
+        sockets: &SocketSet,
+    ) -> Option<Duration> {
+        match self.poll_maintenance_at(timestamp, sockets) {
+            Some(poll_at) if timestamp < poll_at => Some(poll_at - timestamp),
+            Some(_) => Some(Duration::from_millis(0)),
+            None => None,
         }
     }
 
@@ -1703,6 +1776,7 @@ impl Interface {
                 Err(EgressError::Exhausted) => {
                     self.egress_cursor = id;
                     self.socket_refused = true;
+                    self.egress_exhausted = true;
                     break;
                 }
                 Err(EgressError::Dispatch(DispatchError::NeighborPending(

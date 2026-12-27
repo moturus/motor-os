@@ -23,10 +23,6 @@ fn instant_and_duration_arithmetic_display_and_conversions() {
         Duration::from_millis(7)
     );
 
-    let epoch: std::time::SystemTime = Instant::ZERO.into();
-    assert_eq!(epoch, std::time::UNIX_EPOCH);
-    assert_eq!(Instant::from(std::time::UNIX_EPOCH), Instant::ZERO);
-
     let mut d = Duration::from_millis(4934);
     assert_eq!(d.secs(), 4);
     assert_eq!(d.millis(), 934);

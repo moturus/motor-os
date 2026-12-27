@@ -4448,6 +4448,76 @@ impl Socket {
         Ok(())
     }
 
+    /// Earliest non-TX expiry deadline (`TIME-WAIT` close or `SYN-SENT` timeout).
+    pub(crate) fn maintenance_poll_at(&self) -> Option<Instant> {
+        let timeout_at = match (self.remote_last_ts, self.timeout) {
+            (Some(ts), Some(timeout)) => Some(ts + timeout),
+            _ => None,
+        };
+        match self.state {
+            State::TimeWait => {
+                let close_at = match self.timer {
+                    Timer::Close { expires_at } => Some(expires_at),
+                    _ => None,
+                };
+                crate::time::earlier_instant(close_at, timeout_at)
+            }
+            State::SynSent => {
+                let syn_at = match self.timer {
+                    Timer::Retransmit { expires_at }
+                        if self.syn_retransmits >= MAX_SYN_RETRANSMISSIONS =>
+                    {
+                        Some(expires_at)
+                    }
+                    _ => None,
+                };
+                crate::time::earlier_instant(syn_at, timeout_at)
+            }
+            _ => None,
+        }
+    }
+
+    /// Advance non-TX expiry transitions when egress is blocked on TX capacity.
+    pub(crate) fn maintain(&mut self, cx: &Context, now: Instant) -> bool {
+        if let Some(tuple) = self.tuple
+            && !cx.has_ip_addr(tuple.local.addr)
+        {
+            net_debug!("source IP address no longer available, closing socket");
+            self.reset();
+            return true;
+        }
+        match self.state {
+            State::TimeWait => {
+                if self.timer.should_close(now) || self.timed_out(now) {
+                    tcp_trace!("TIME-WAIT timer expired");
+                    self.reset();
+                    return true;
+                }
+                false
+            }
+            State::SynSent => {
+                // If TX was already exhausted before this socket's first
+                // dispatch(), anchor its connect timeout at the first poll.
+                if self.tuple.is_some() && self.remote_last_ts.is_none() {
+                    self.remote_last_ts = Some(now);
+                }
+                let syn_retries_exhausted = self.syn_retransmits >= MAX_SYN_RETRANSMISSIONS
+                    && matches!(
+                        self.timer,
+                        Timer::Retransmit { expires_at } if now >= expires_at
+                    );
+                if self.timed_out(now) || syn_retries_exhausted {
+                    net_debug!("timeout exceeded");
+                    self.reset();
+                    self.connect_timed_out = true;
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     #[allow(clippy::if_same_then_else)]
     pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
         // The logic here mirrors the beginning of dispatch() closely.

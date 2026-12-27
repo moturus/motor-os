@@ -61,16 +61,6 @@ impl Instant {
         }
     }
 
-    /// Create a new `Instant` from the current [std::time::SystemTime].
-    ///
-    /// See [std::time::SystemTime::now]
-    ///
-    /// [std::time::SystemTime]: https://doc.rust-lang.org/std/time/struct.SystemTime.html
-    /// [std::time::SystemTime::now]: https://doc.rust-lang.org/std/time/struct.SystemTime.html#method.now
-    pub fn now() -> Instant {
-        Self::from(::std::time::SystemTime::now())
-    }
-
     /// The fractional number of milliseconds that have passed
     /// since the beginning of time.
     pub const fn millis(&self) -> i64 {
@@ -101,25 +91,11 @@ impl Instant {
     }
 }
 
-impl From<::std::time::Instant> for Instant {
-    fn from(other: ::std::time::Instant) -> Instant {
-        let elapsed = other.elapsed();
-        Instant::from_micros((elapsed.as_secs() * 1_000000) as i64 + elapsed.subsec_micros() as i64)
-    }
-}
-
-impl From<::std::time::SystemTime> for Instant {
-    fn from(other: ::std::time::SystemTime) -> Instant {
-        let n = other
-            .duration_since(::std::time::UNIX_EPOCH)
-            .expect("start time must not be before the unix epoch");
-        Self::from_micros(n.as_secs() as i64 * 1000000 + n.subsec_micros() as i64)
-    }
-}
-
-impl From<Instant> for ::std::time::SystemTime {
-    fn from(val: Instant) -> Self {
-        ::std::time::UNIX_EPOCH + ::std::time::Duration::from_micros(val.micros as u64)
+/// Return the earlier of two optional deadlines, ignoring `None`.
+pub(crate) fn earlier_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 

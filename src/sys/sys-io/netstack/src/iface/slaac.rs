@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroU8;
 
 use crate::config::IFACE_MAX_PREFIX_COUNT;
-use crate::time::{Duration, Instant};
+use crate::time::{Duration, Instant, earlier_instant};
 use crate::wire::NdiscPrefixInfoFlags;
 use crate::wire::{Ipv6Address, Ipv6Cidr, NdiscPrefixInformation, ipv6::AddressExt};
 
@@ -20,14 +20,6 @@ const RTR_SOLICITATION_INTERVAL: Duration = Duration::from_secs(4);
 /// RFC 4861 § 4.6.2: `0xffff_ffff` seconds in a Prefix Information valid lifetime means infinity.
 const INFINITE_PREFIX_LIFETIME: Duration = Duration::from_secs(u32::MAX as u64);
 const IPV6_DEFAULT: Ipv6Cidr = Ipv6Cidr::new(Ipv6Address::UNSPECIFIED, 0);
-
-/// Return the earlier of two optional deadlines, ignoring `None`.
-pub(crate) fn earlier_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
-}
 
 fn saturating_add(instant: Instant, duration: Duration) -> Instant {
     let delta = i64::try_from(duration.total_micros()).unwrap_or(i64::MAX);
@@ -280,25 +272,27 @@ impl Slaac {
         };
     }
 
-    /// Get the next time the SLAAC state must be polled for updates.
-    pub(crate) fn poll_at(&self, now: Instant) -> Option<Instant> {
+    /// Get the next non-TX SLAAC maintenance deadline (sync or prefix/route expiry).
+    pub(crate) fn maintenance_poll_at(&self, now: Instant) -> Option<Instant> {
         if self.sync_required(now) {
             return Some(now);
         }
 
+        self.prefix
+            .values()
+            .filter_map(|info| info.valid_until)
+            .chain(self.routes.iter().map(|r| r.valid_until))
+            .min()
+    }
+
+    /// Get the next time the SLAAC state must be polled for updates.
+    pub(crate) fn poll_at(&self, now: Instant) -> Option<Instant> {
         let rs_at = match self.solicitation {
             SolicitationState::Initial => Some(now),
             SolicitationState::Retrying { next_at, .. } => Some(next_at),
             SolicitationState::Done => None,
         };
 
-        let expiry_at = self
-            .prefix
-            .values()
-            .filter_map(|info| info.valid_until)
-            .chain(self.routes.iter().map(|r| r.valid_until))
-            .min();
-
-        earlier_instant(rs_at, expiry_at)
+        earlier_instant(rs_at, self.maintenance_poll_at(now))
     }
 }

@@ -1586,3 +1586,157 @@ fn rst_outbox_capacity_overflow_tx_backpressure_and_reservation() {
         assert_eq!(tx_hits.0.load(Ordering::Relaxed), 2);
     }
 }
+
+#[test]
+fn maintenance_deadlines_advance_time_wait_syn_sent_and_fragments_under_tx_exhaustion() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+
+    // c1 stays Established with pending TX data (PollAt::Now).
+    let c1 = sa.add(1, tcp_sock(1024, 1024));
+    let s1 = sb.add(1, tcp_sock(1024, 1024));
+    sb.tcp_listen(s1, 8080).unwrap();
+    sa.tcp_connect(c1, ia.context(), (PEER_V4, 8080), 40001)
+        .unwrap();
+
+    // c2 enters TIME-WAIT at t = 20ms (expires at t = 10_020ms).
+    let c2 = sa.add(2, tcp_sock(1024, 1024));
+    let s2 = sb.add(2, tcp_sock(1024, 1024));
+    sb.tcp_listen(s2, 8081).unwrap();
+    sa.tcp_connect(c2, ia.context(), (PEER_V4, 8081), 40002)
+        .unwrap();
+    settle(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sa.tcp_close(c2);
+    settle(
+        millis(10),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sb.tcp_close(s2);
+    settle(
+        millis(20),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::TimeWait);
+
+    // Queue an incomplete IPv4 fragment at t = 20ms (expires at t = 60_020ms).
+    #[cfg(feature = "proto-ipv4-fragmentation")]
+    {
+        let mut frag = vec![0u8; IPV4_HEADER_LEN + 16];
+        let mut pkt = Ipv4Packet::new_unchecked(&mut frag);
+        pkt.set_version(4);
+        pkt.set_header_len(IPV4_HEADER_LEN as u8);
+        pkt.set_total_len((IPV4_HEADER_LEN + 16) as u16);
+        pkt.set_ident(0x1234);
+        pkt.set_more_frags(true);
+        pkt.set_frag_offset(0);
+        pkt.set_hop_limit(64);
+        pkt.set_next_header(IpProtocol::Udp);
+        pkt.set_src_addr(PEER_V4);
+        pkt.set_dst_addr(LOCAL_V4);
+        pkt.fill_checksum();
+        da.push_rx(frag);
+    }
+
+    // Queue an RstOutbox entry and TX data on c1, then exhaust TX capacity
+    // *before* initiating c3's active open (so c3 never reaches dispatch()).
+    let c_rst = sa.add(4, tcp_sock(512, 512));
+    sa.tcp_restore_from_cookie(
+        c_rst,
+        ia.context(),
+        &tcp::TcpCookieRestore {
+            local: IpEndpoint::new(LOCAL_V4.into(), 40004),
+            remote: IpEndpoint::new(PEER_V4.into(), 8084),
+            snd_nxt: TcpSeqNumber(10),
+            rcv_nxt: TcpSeqNumber(20),
+            remote_mss: 1460,
+            remote_window: 4096,
+            peer_wscale: None,
+            peer_sack: false,
+            peer_tsval: None,
+        },
+    )
+    .unwrap();
+    assert!(ia.tcp_abort_and_remove(&mut sa, c_rst));
+    sa.get_mut::<tcp::Socket>(c1)
+        .send_slice(b"blocked")
+        .unwrap();
+    da.tx_capacity = Some(0);
+
+    // c3 connects while TX is already exhausted, with explicit 500ms timeout
+    // (anchored at t = 20ms -> expires at t = 520ms).
+    let c3 = sa.add(3, tcp_sock(1024, 1024));
+    sa.tcp_connect(c3, ia.context(), (PEER_V4, 9999), 40003)
+        .unwrap();
+    sa.get_mut::<tcp::Socket>(c3)
+        .set_timeout(Some(Duration::from_millis(500)));
+
+    ia.poll(millis(20), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+
+    // poll_at is Now (0) due to TX-blocked RstOutbox and c1, while
+    // poll_maintenance_at skips TX-blocked work and returns c3's 520ms timeout.
+    assert_eq!(ia.poll_at(millis(20), &sa), Some(Instant::from_millis(0)));
+    assert_eq!(ia.poll_maintenance_at(millis(20), &sa), Some(millis(520)));
+    assert_eq!(
+        ia.poll_maintenance_delay(millis(20), &sa),
+        Some(Duration::from_millis(500))
+    );
+
+    // At 520ms under tx_capacity == 0, SYN-SENT times out and maintenance moves to TIME-WAIT.
+    assert_eq!(
+        ia.poll(millis(520), &mut da, &mut sa),
+        PollResult::SocketStateChanged
+    );
+    assert_eq!(sa.get::<tcp::Socket>(c3).state(), tcp::State::Closed);
+    assert!(sa.get::<tcp::Socket>(c3).connect_timed_out());
+    assert_eq!(
+        ia.poll_maintenance_at(millis(520), &sa),
+        Some(millis(10_020))
+    );
+
+    // At 10_020ms under tx_capacity == 0, TIME-WAIT expires.
+    assert_eq!(
+        ia.poll(millis(10_020), &mut da, &mut sa),
+        PollResult::SocketStateChanged
+    );
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::Closed);
+
+    #[cfg(feature = "proto-ipv4-fragmentation")]
+    {
+        assert_eq!(
+            ia.poll_maintenance_at(millis(10_020), &sa),
+            Some(millis(60_020))
+        );
+        ia.poll(millis(60_020), &mut da, &mut sa);
+        assert_eq!(ia.take_ip_packet_stats().reassembly_expiry_drops, 1);
+    }
+
+    // With all expiry timers satisfied, poll_maintenance_at is None even while
+    // RstOutbox and c1 remain TX-blocked at PollAt::Now.
+    assert_eq!(ia.poll_maintenance_at(millis(60_020), &sa), None);
+    assert_eq!(ia.poll_maintenance_delay(millis(60_020), &sa), None);
+    assert_eq!(
+        ia.poll_at(millis(60_020), &sa),
+        Some(Instant::from_millis(0))
+    );
+}

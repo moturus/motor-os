@@ -685,7 +685,7 @@ fn bounded_queues_own_storage_and_restore_capacity() -> Result<(), String> {
     let stats = Rc::new(NetStats::default());
     let mut device = PacketDevice::new(1420, stats.clone()).map_err(|e| e.to_string())?;
     st_assert!(stats.packet_buffer_bytes.get() >= (1420 * 128) as u64);
-    let now = moto_netstack::time::Instant::now();
+    let now = moto_netstack::time::Instant::ZERO;
     let mut ipv4 = [0; 20];
     ipv4[0] = 0x45;
     ipv4[2..4].copy_from_slice(&20_u16.to_be_bytes());

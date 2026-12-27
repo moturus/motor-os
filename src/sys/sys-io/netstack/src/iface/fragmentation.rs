@@ -399,11 +399,20 @@ impl<K: Eq + Copy> PacketAssemblerSet<K> {
             .map_or(error, |slot| slot.reject_existing(error))
     }
 
+    /// Earliest expiry timestamp among active reassembly slots, if any.
+    pub fn next_expiry(&self) -> Option<Instant> {
+        self.assemblers
+            .iter()
+            .filter(|frag| !frag.is_free())
+            .map(|frag| frag.expires_at)
+            .min()
+    }
+
     /// Remove expired assemblers and classify the reclaimed state.
     pub fn remove_expired(&mut self, timestamp: Instant) -> ExpirationOutcome {
         let mut outcome = ExpirationOutcome::default();
         for frag in &mut self.assemblers {
-            if !frag.is_free() && frag.expires_at < timestamp {
+            if !frag.is_free() && frag.expires_at <= timestamp {
                 if frag.poisoned {
                     outcome.poisoned += 1;
                 } else {

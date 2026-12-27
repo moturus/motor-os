@@ -450,17 +450,19 @@ impl NetRuntime {
                 match outcome.activity {
                     moto_netstack::iface::PollResult::None => {
                         // A full software TX queue leaves ready sockets at
-                        // PollAt::Now, but repolling cannot make progress. Wait
-                        // for the TX worker to reopen admission (or for RX)
-                        // instead of starving that worker in an immediate loop.
-                        if outcome.tx_exhausted {
-                            notify.notified().await;
-                            continue;
-                        }
-                        let delay = this.inner.borrow_mut().devices[device_idx].poll_delay();
-                        // Note: we cannot move the op from the previous line into the if
-                        // condition below, because Rust will keep this.inner borrowed for
-                        // the duration of the 'if'.
+                        // PollAt::Now, where repolling egress cannot make
+                        // progress. Still arm any non-TX maintenance/expiry
+                        // deadline so fragment, SLAAC, DHCP, and TIME-WAIT
+                        // timers are never stranded under TX backpressure.
+                        let delay = {
+                            let mut inner = this.inner.borrow_mut();
+                            let device = &mut inner.devices[device_idx];
+                            if outcome.tx_exhausted {
+                                device.poll_maintenance_delay()
+                            } else {
+                                device.poll_delay()
+                            }
+                        };
                         if let Some(delay) = delay {
                             use futures::FutureExt;
 

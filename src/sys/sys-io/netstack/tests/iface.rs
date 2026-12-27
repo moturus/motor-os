@@ -1244,7 +1244,7 @@ fn dhcpv4_discover_lease_renew_rebind_nak_and_expiry() {
         Some(dhcpv4::Event::Deconfigured)
     );
 
-    // 3. Re-acquire short lease (20s) and let it expire past T1/T2 without replies.
+    // 3. Re-acquire short lease (20s) and let it expire under TX exhaustion.
     let (ty, xid2) = extract_dhcp(&mut dev);
     assert_eq!(ty, DhcpMessageType::Discover);
     dev.push_rx(server_reply(DhcpMessageType::Offer, xid2, 20));
@@ -1256,11 +1256,25 @@ fn dhcpv4_discover_lease_renew_rebind_nak_and_expiry() {
         sockets.get_mut::<dhcpv4::Socket>(h).poll(),
         Some(dhcpv4::Event::Configured(_))
     ));
+    // Maintenance deadline tracks lease expiry (85s), ignoring T1 renewal (75s).
+    assert_eq!(
+        iface.poll_maintenance_at(secs(65), &sockets),
+        Some(secs(85))
+    );
 
-    // Past lease expiry (t = 65 + 20 = 85s): client deconfigures.
-    iface.poll(secs(86), &mut dev, &mut sockets);
+    // Even with TX exhausted at T1 and through expiry, the lease still expires at 85s.
+    dev.tx_capacity = Some(0);
+    iface.poll(secs(75), &mut dev, &mut sockets);
+    assert_eq!(sockets.get_mut::<dhcpv4::Socket>(h).poll(), None);
+    assert_eq!(
+        iface.poll_maintenance_at(secs(75), &sockets),
+        Some(secs(85))
+    );
+
+    iface.poll(secs(85), &mut dev, &mut sockets);
     assert_eq!(
         sockets.get_mut::<dhcpv4::Socket>(h).poll(),
         Some(dhcpv4::Event::Deconfigured)
     );
+    assert_eq!(iface.poll_maintenance_at(secs(85), &sockets), None);
 }

@@ -1081,6 +1081,20 @@ pub(crate) fn apply_dhcp_update(
     addresses_changed
 }
 
+/// Monotonic clock for `moto-netstack`, immune to wall-clock jumps.
+pub(super) fn netstack_now() -> moto_netstack::time::Instant {
+    let since_boot =
+        moto_rt::time::Instant::now().duration_since(moto_rt::time::Instant::from_u64(0));
+    let micros = since_boot.as_micros().min(i64::MAX as u128) as i64;
+    moto_netstack::time::Instant::from_micros(micros)
+}
+
+fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64)
+}
+
 impl NetDev {
     pub(crate) fn new(
         name: &str,
@@ -1113,13 +1127,10 @@ impl NetDev {
         let config = iface_config(hardware_addr, &policy, external);
         log::debug!("Initializing net device {name} with\nmac {hardware_addr:?}");
 
+        let now = netstack_now();
         let (mut iface, notify) = match &mut device {
             NetstackDevice::VirtIo(dev) => (
-                moto_netstack::iface::Interface::new(
-                    config,
-                    dev,
-                    moto_netstack::time::Instant::now(),
-                ),
+                moto_netstack::iface::Interface::new(config, dev, now),
                 // Netstack interfaces have a single poll() that does both RX and TX.
                 // RX is driven by VirtioNET device; TX is driven by user sockets.
                 //
@@ -1127,20 +1138,12 @@ impl NetDev {
                 dev.rx_notify.clone(),
             ),
             NetstackDevice::Loopback(dev) => (
-                moto_netstack::iface::Interface::new(
-                    config,
-                    dev,
-                    moto_netstack::time::Instant::now(),
-                ),
+                moto_netstack::iface::Interface::new(config, dev, now),
                 // The loopback device has a self-contained runtime notify.
                 Rc::new(moto_sdk::async_runtime::LocalNotify::default()),
             ),
             NetstackDevice::Packet(dev) => (
-                moto_netstack::iface::Interface::new(
-                    config,
-                    dev,
-                    moto_netstack::time::Instant::now(),
-                ),
+                moto_netstack::iface::Interface::new(config, dev, now),
                 dev.poll_ready.clone(),
             ),
         };
@@ -1334,20 +1337,17 @@ impl NetDev {
         // advanced once here rather than per segment.
         tsval::tick();
 
+        let now = netstack_now();
         let packet_device = matches!(device, NetstackDevice::Packet(_));
         let (result, tx_exhausted) = match device {
-            NetstackDevice::Loopback(loopback) => (
-                iface.poll(moto_netstack::time::Instant::now(), loopback, sockets),
-                false,
-            ),
+            NetstackDevice::Loopback(loopback) => (iface.poll(now, loopback, sockets), false),
             NetstackDevice::VirtIo(virtio_device) => {
-                let result =
-                    iface.poll(moto_netstack::time::Instant::now(), virtio_device, sockets);
+                let result = iface.poll(now, virtio_device, sockets);
                 let tx_exhausted = virtio_device.tx_queue.borrow_mut().take_exhausted();
                 (result, tx_exhausted)
             }
             NetstackDevice::Packet(packet) => {
-                let result = iface.poll(moto_netstack::time::Instant::now(), packet, sockets);
+                let result = iface.poll(now, packet, sockets);
                 (result, packet.take_exhausted())
             }
         };
@@ -1362,16 +1362,22 @@ impl NetDev {
                 }
                 moto_netstack::socket::dhcpv4::Event::Configured(lease) => {
                     let (renew, rebind, expires) = times.unwrap();
+                    let acquired_at_unix_ms = unix_now_ms();
+                    let to_unix_ms = |deadline: moto_netstack::time::Instant| {
+                        let delta_ms =
+                            deadline.total_micros().saturating_sub(now.total_micros()) / 1000;
+                        acquired_at_unix_ms.saturating_add(delta_ms)
+                    };
                     *dhcp_details = Some(super::dhcp::Lease {
                         address: lease.address.to_string(),
                         router: lease.router.map(Into::into),
                         dns_servers: lease.dns_servers.iter().copied().map(Into::into).collect(),
                         server_address: lease.server.address.into(),
                         server_identifier: lease.server.identifier.into(),
-                        acquired_at_unix_ms: moto_netstack::time::Instant::now().total_millis(),
-                        renew_at_unix_ms: renew.total_millis(),
-                        rebind_at_unix_ms: rebind.total_millis(),
-                        expires_at_unix_ms: expires.total_millis(),
+                        acquired_at_unix_ms,
+                        renew_at_unix_ms: to_unix_ms(renew),
+                        rebind_at_unix_ms: to_unix_ms(rebind),
+                        expires_at_unix_ms: to_unix_ms(expires),
                     });
                     DhcpUpdate::Configured {
                         address: IpNetwork::new(
@@ -1530,31 +1536,15 @@ impl NetDev {
     }
 
     pub(super) fn poll_delay(&mut self) -> Option<std::time::Duration> {
-        let NetDev {
-            name,
-            config,
-            device,
-            iface,
-            sockets,
-            udp_ports_in_use,
-            udp_addresses_in_use,
-            tcp_ports_in_use,
-            icmp_identifiers_in_use,
-            device_runtime_notify: notify,
-            external: _,
-            ..
-        } = self;
-        match device {
-            NetstackDevice::Loopback(loopback) => iface
-                .poll_delay(moto_netstack::time::Instant::now(), sockets)
-                .map(|d| d.into()),
-            NetstackDevice::VirtIo(virtio_device) => iface
-                .poll_delay(moto_netstack::time::Instant::now(), sockets)
-                .map(|d| d.into()),
-            NetstackDevice::Packet(_) => iface
-                .poll_delay(moto_netstack::time::Instant::now(), sockets)
-                .map(|d| d.into()),
-        }
+        self.iface
+            .poll_delay(netstack_now(), &self.sockets)
+            .map(Into::into)
+    }
+
+    pub(super) fn poll_maintenance_delay(&self) -> Option<std::time::Duration> {
+        self.iface
+            .poll_maintenance_delay(netstack_now(), &self.sockets)
+            .map(Into::into)
     }
 
     pub(crate) fn ip_addesses(&self) -> Vec<IpAddr> {

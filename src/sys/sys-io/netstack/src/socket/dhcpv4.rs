@@ -668,6 +668,26 @@ impl Socket {
         });
     }
 
+    /// Non-TX lease expiry deadline (renew/rebind retries require TX).
+    pub(crate) fn maintenance_poll_at(&self) -> Option<Instant> {
+        match &self.state {
+            ClientState::Renewing(state) => Some(state.expires_at),
+            _ => None,
+        }
+    }
+
+    /// Expire an active lease without requiring TX capacity.
+    pub(crate) fn maintain(&mut self, now: Instant) -> bool {
+        if let ClientState::Renewing(state) = &self.state
+            && state.expires_at <= now
+        {
+            net_debug!("DHCP lease expired");
+            self.reset();
+            return true;
+        }
+        false
+    }
+
     /// Current renewal, rebinding, and expiry deadlines. Read alongside a
     /// Configured event to publish the lease's newly acknowledged lifetime.
     pub fn lease_times(&self) -> Option<(Instant, Instant, Instant)> {
