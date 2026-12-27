@@ -1,28 +1,49 @@
-//! Native coverage of the production adapter using the SDK's test notification.
+//! Native coverage of the production adapter using real sys-io invalidation.
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Wake;
 use std::time::Duration;
 
 #[derive(Default)]
-struct Wakes(AtomicUsize);
+struct Wakes {
+    count: AtomicUsize,
+    waiter: Mutex<Option<Waker>>,
+}
 
 impl Wake for Wakes {
     fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Release);
+        if let Some(waker) = self.waiter.lock().unwrap().take() {
+            waker.wake();
+        }
     }
 }
 
 pub fn transport_invalidation(address: &str) {
     let address: std::net::IpAddr = address.parse().unwrap();
+    let (transport_addr, transport_prefix) = match address {
+        std::net::IpAddr::V4(_) => ("10.249.1.1".parse().unwrap(), 32),
+        std::net::IpAddr::V6(_) => ("fd49:1::1".parse().unwrap(), 128),
+    };
     LocalRuntime::new().block_on(async {
         let (client, driver) = moto_sdk::io::net::connect().await.unwrap();
         let anchor = client.try_reserve().unwrap();
         let driver = LocalRuntime::spawn(driver.run());
         let ready = Arc::new(Ready::default());
-        let socket = UdpSocket::bind_physical_reserved(
+        let transport = IpDevice::register(&Registration {
+            name: "wg_transport_test".into(),
+            mtu: MTU as u16,
+            addresses: vec![Cidr {
+                address: transport_addr,
+                prefix_len: transport_prefix,
+            }],
+            routes: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let socket = UdpSocket::bind_reserved(
             client.try_reserve().unwrap(),
-            &SocketAddr::new(address, 0),
+            &SocketAddr::new(transport_addr, 0),
             Some(ready.clone()),
         )
         .await
@@ -30,7 +51,7 @@ pub fn transport_invalidation(address: &str) {
         let config = Config {
             name: "wg_invalidation_test".into(),
             private_key: [7; 32],
-            transport_addresses: vec![address],
+            transport_addresses: vec![transport_addr],
             listen_port: socket.local_addr().port(),
             cidrs: vec!["10.249.0.2/32".parse().unwrap()],
             peers: vec![crate::config::Peer {
@@ -60,22 +81,38 @@ pub fn transport_invalidation(address: &str) {
         let mut cx = Context::from_waker(&waker);
         let mut stats = stats::Stats::start(&config, "/user/cfg/wireguard/invalidation.toml");
         {
+            // Keep the periodic scheduler tick past the test window so only
+            // real socket invalidation can wake the idle forwarding future.
             let mut forwarding = std::pin::pin!(forward(
                 device,
-                Scheduler::new(&config, Instant::now()).unwrap(),
+                Scheduler::new(&config, Instant::now() + Duration::from_secs(60)).unwrap(),
                 vec![socket.clone()],
                 queue::Queue::new().unwrap(),
                 ready,
                 &mut stats,
             ));
             assert!(forwarding.as_mut().poll(&mut cx).is_pending());
-            let before = wakes.0.load(Ordering::Relaxed);
-            let handles = client.udp_handles_for_test();
-            assert_eq!(handles.len(), 1);
-            // Dispatch the same terminal event emitted on physical address loss.
-            // The adapter must wake while idle, report failure and close its device.
-            client.invalidate_udp_for_test(handles[0]);
-            assert!(wakes.0.load(Ordering::Relaxed) > before);
+            let before = wakes.count.load(Ordering::Acquire);
+            // Unregistering the backing transport IpDevice causes sys-io to
+            // emit a real EvtUdpSocketInvalidated over IPC.
+            transport.unregister().await.unwrap();
+            let mut deadline = std::pin::pin!(async_runtime::sleep(Duration::from_secs(2)));
+            std::future::poll_fn(|wait_cx| {
+                if wakes.count.load(Ordering::Acquire) > before {
+                    return Poll::Ready(());
+                }
+                *wakes.waiter.lock().unwrap() = Some(wait_cx.waker().clone());
+                if wakes.count.load(Ordering::Acquire) > before {
+                    return Poll::Ready(());
+                }
+                assert!(
+                    deadline.as_mut().poll(wait_cx).is_pending(),
+                    "UDP invalidation did not wake idle forwarding"
+                );
+                Poll::Pending
+            })
+            .await;
+            assert!(wakes.count.load(Ordering::Acquire) > before);
             assert_eq!(
                 forwarding.as_mut().poll(&mut cx),
                 Poll::Ready(Err("physical UDP binding failed")),

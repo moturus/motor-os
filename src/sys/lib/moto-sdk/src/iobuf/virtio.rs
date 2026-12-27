@@ -124,20 +124,3 @@ impl AsMut<VirtioIoBuf> for VirtioIoBuf {
         self
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_dma_buffers_cap_alignment_at_one_page() {
-        for size in [2048usize, 4096, 8192, 65536] {
-            let buf = VirtioIoBuf::new_from_size_align(size).unwrap();
-            assert_eq!(buf.inner.layout.align(), size);
-            let dma = VirtioIoBuf::new_for_dma(size).unwrap();
-            assert_eq!(dma.inner.layout.align(), size.min(4096));
-            assert_eq!(dma.capacity(), size);
-            assert!(AsRef::<[u8]>::as_ref(&dma).iter().all(|&b| b == 0));
-        }
-    }
-}

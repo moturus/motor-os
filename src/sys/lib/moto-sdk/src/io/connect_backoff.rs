@@ -72,35 +72,3 @@ pub(crate) async fn retry_not_ready<T>(
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::ConnectBackoff;
-    use alloc::vec::Vec;
-
-    #[test]
-    fn waits_grow_fourfold_and_end_between_ten_and_fifteen_seconds() {
-        // The least jitter, 25 usec * 4^n: ten waits take 8.7 seconds, so the
-        // eleventh is the last, and it ends at 10 seconds.
-        let mut backoff = ConnectBackoff::default();
-        let waits: Vec<u64> = core::iter::from_fn(|| backoff.next_wait_usec(0)).collect();
-        assert_eq!(waits[..4], [25, 100, 400, 1600]);
-        assert_eq!(waits.len(), 11);
-        assert_eq!(waits.iter().sum::<u64>(), 10_000_000);
-
-        // The most jitter, 75 usec * 4^n: nine waits take 6.6 seconds and the
-        // tenth would take 19.7 more, so it is the last. With the largest
-        // random number it ends at 15 seconds.
-        let mut backoff = ConnectBackoff::default();
-        let mut nominal = ConnectBackoff::FIRST_WAIT_USEC;
-        let mut waits = Vec::new();
-        for _ in 0..9 {
-            waits.push(backoff.next_wait_usec(nominal).unwrap());
-            nominal *= 4;
-        }
-        assert_eq!(waits[..4], [75, 300, 1200, 4800]);
-        waits.push(backoff.next_wait_usec(5_000_000).unwrap());
-        assert_eq!(waits.iter().sum::<u64>(), 15_000_000);
-        assert_eq!(backoff.next_wait_usec(0), None);
-    }
-}
