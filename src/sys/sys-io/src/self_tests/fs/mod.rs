@@ -1,17 +1,67 @@
-//! Native request-level mount regressions on isolated, bounded filesystems.
-use super::*;
-use moto_sdk::ipc::io_channel;
-use moto_sdk::sys_io::api_fs::{MountInfo, MountKind};
+//! Native filesystem self-tests on isolated, bounded filesystems.
 
-pub(super) const TESTS: &[crate::self_test::SelfTest] = &[
-    ("fs::mount_requests", run),
-    ("fs::mount_records", records),
-    ("fs::replace_without_traverse", replace_without_traverse),
-    ("fs::quarantined_unlock", quarantined_unlock),
-    ("fs::flush_after_error", flush_after_error),
-    ("fs::dhcp_snapshot", dhcp_snapshot),
-    ("fs::remote_page_pool_isolation", remote_page_pool_isolation),
+mod components;
+mod live;
+
+use super::{SelfTest, st_assert, st_assert_eq};
+use crate::runtime::channel_budget;
+use crate::runtime::fs::{
+    FS, FsRuntime, copy_file_range, entry_ids, mounts, move_entry, on_cmd_delete_entry,
+    on_cmd_read, on_cmd_resize, on_msg, request_task, spawn,
+};
+use crate::util::map_native_error;
+use moto_sdk::async_fs::{AccessPermissions, EntryKind, FileSystem, Role, RolePermissions};
+use moto_sdk::ipc::io_channel;
+use moto_sdk::sys_io::api_fs::{self, MountInfo, MountKind};
+use std::cell::RefCell;
+use std::io::{ErrorKind, Result};
+use std::rc::Rc;
+
+pub(crate) use live::test_live_filesystems;
+
+pub(super) const TESTS: &[&[SelfTest]] = &[
+    components::TESTS,
+    &[
+        ("fs::mount_requests", run),
+        ("fs::mount_records", records),
+        ("fs::replace_without_traverse", replace_without_traverse),
+        ("fs::quarantined_unlock", quarantined_unlock),
+        ("fs::flush_after_error", flush_after_error),
+        ("fs::dhcp_snapshot", dhcp_snapshot),
+        ("fs::remote_page_pool_isolation", remote_page_pool_isolation),
+    ],
 ];
+
+pub(super) fn memfs(cap: u64) -> Result<FS> {
+    Ok(FS::MemFs(memfs::MemFs::new(memfs::MemFsConfig {
+        max_size: cap,
+        free_cache_cap: 16384,
+        root_mode: RolePermissions::all(AccessPermissions::Rwx),
+    })?))
+}
+
+pub(super) fn runtime() -> Result<FsRuntime> {
+    let exec_locks: Rc<RefCell<spawn::ExecLocks>> = Default::default();
+    Ok(FsRuntime {
+        mounts: Rc::new(RefCell::new(mounts::MountTable::new(memfs(1 << 20)?))),
+        free_caches: Default::default(),
+        entry_ids: Rc::new(entry_ids::EntryIds::new()),
+        fs_stats: Default::default(),
+        locks: Default::default(),
+        channel_budget: Default::default(),
+        exec_locks: exec_locks.clone(),
+        spawn_stats: Default::default(),
+        pager: Rc::new(spawn::pager::Pager::new_isolated(exec_locks)),
+    })
+}
+
+fn ensure(condition: bool, what: &str) -> Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(what.to_owned()))
+    }
+}
 
 fn dhcp_snapshot() -> std::result::Result<(), String> {
     moto_sdk::async_runtime::LocalRuntime::new()
@@ -150,37 +200,6 @@ fn flush_after_error() -> std::result::Result<(), String> {
             Ok(())
         })
         .map_err(|error: std::io::Error| error.to_string())
-}
-
-pub(super) fn memfs(cap: u64) -> Result<FS> {
-    Ok(FS::MemFs(memfs::MemFs::new(memfs::MemFsConfig {
-        max_size: cap,
-        free_cache_cap: 16384,
-        root_mode: RolePermissions::all(AccessPermissions::Rwx),
-    })?))
-}
-
-pub(in crate::runtime) fn runtime() -> Result<FsRuntime> {
-    let exec_locks: Rc<RefCell<spawn::ExecLocks>> = Default::default();
-    Ok(FsRuntime {
-        mounts: Rc::new(RefCell::new(mounts::MountTable::new(memfs(1 << 20)?))),
-        free_caches: Default::default(),
-        entry_ids: Rc::new(entry_ids::EntryIds::new()),
-        fs_stats: Default::default(),
-        locks: Default::default(),
-        channel_budget: Default::default(),
-        exec_locks: exec_locks.clone(),
-        spawn_stats: Default::default(),
-        pager: Rc::new(spawn::pager::Pager::new_isolated(exec_locks)),
-    })
-}
-
-fn ensure(condition: bool, what: &str) -> Result<()> {
-    if condition {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(what.to_owned()))
-    }
 }
 
 fn run() -> std::result::Result<(), String> {
@@ -704,7 +723,7 @@ async fn replacements() -> Result<()> {
     let not_allowed = |result: Result<()>| {
         result.err().and_then(|err| err.raw_os_error()) == Some(moto_rt::E_NOT_ALLOWED as i32)
     };
-    let held = spawn::self_test::hold_executable(&runtime, targets[1]);
+    let held = live::hold_executable(&runtime, targets[1]);
     let replaced = move_entry(&runtime, Role::None, sources[2], dir, "running", true).await;
     drop(held);
     ensure(not_allowed(replaced), "running executable replaced")?;
@@ -785,7 +804,6 @@ async fn unlock_after_quarantine() -> Result<()> {
 }
 
 fn records() -> std::result::Result<(), String> {
-    use crate::self_test::{st_assert, st_assert_eq};
     let mut bytes = [0; io_channel::PAGE_SIZE];
     for path in [
         "/".to_owned(),
@@ -863,7 +881,6 @@ fn records() -> std::result::Result<(), String> {
 }
 
 fn remote_page_pool_isolation() -> std::result::Result<(), String> {
-    use crate::self_test::{st_assert, st_assert_eq};
     use moto_sdk::ipc::io_channel::{IoPage, Msg};
 
     moto_sdk::async_runtime::LocalRuntime::new().block_on(async {

@@ -1,0 +1,519 @@
+//! Network config, completed backlog, DHCP snapshot, and stats self-tests.
+
+use crate::runtime::net::{
+    backlog::{DEFAULT_MAX_BACKLOG_GLOBAL, DEFAULT_MAX_BACKLOG_PER_LISTENER},
+    completed::{CompletedBacklog, DEFAULT_MAX_GLOBAL, DEFAULT_MAX_PER_LISTENER},
+    config::{DeviceCfg, IpRoute, NetConfig, find_route, ram_scaled},
+    device::{
+        DEFAULT_MAX_ICMP_ERROR_RATE, DEFAULT_MAX_RST_RATE, DEFAULT_MAX_SYN_COOKIE_RATE, NetDev,
+        NetstackDevice,
+    },
+    devices::Devices,
+    dhcp,
+    stats::{NetStats, RX_SIZE_BUCKETS, descriptors, rx_size_bucket},
+};
+use crate::self_tests::{SelfTest, st_assert, st_assert_eq};
+use ipnetwork::IpNetwork;
+use std::net::IpAddr;
+use std::rc::Rc;
+
+pub(super) const TESTS: &[SelfTest] = &[
+    ("net::completed::caps_globally", completed_caps_globally),
+    (
+        "net::completed::caps_each_listener",
+        completed_caps_each_listener,
+    ),
+    (
+        "net::completed::release_restores_capacity",
+        completed_release_restores_capacity,
+    ),
+    (
+        "net::config::parses_echo_reply_policy",
+        parses_echo_reply_policy,
+    ),
+    (
+        "net::config::distinguishes_valid_zero_devices_from_invalid_config",
+        distinguishes_valid_zero_devices_from_invalid_config,
+    ),
+    (
+        "net::config::device_mac_is_optional",
+        device_mac_is_optional,
+    ),
+    (
+        "net::config::dhcp_owns_ipv4_configuration",
+        dhcp_owns_ipv4_configuration,
+    ),
+    (
+        "net::config::route_selection_handles_connected_and_default_routes",
+        route_selection_handles_connected_and_default_routes,
+    ),
+    (
+        "net::config::route_selection_prefers_the_longest_prefix",
+        route_selection_prefers_the_longest_prefix,
+    ),
+    (
+        "net::config::route_selection_rejects_wrong_family_and_off_link_gateway",
+        route_selection_rejects_wrong_family_and_off_link_gateway,
+    ),
+    (
+        "net::config::route_selection_includes_loopback_cidr",
+        route_selection_includes_loopback_cidr,
+    ),
+    (
+        "net::config::interface_route_priorities_and_sources",
+        interface_route_priorities_and_sources,
+    ),
+    (
+        "net::config::boot_routes_still_require_gateways",
+        boot_routes_still_require_gateways,
+    ),
+    (
+        "net::config::defaults_the_backlog_caps",
+        defaults_the_backlog_caps,
+    ),
+    (
+        "net::config::parses_the_backlog_caps",
+        parses_the_backlog_caps,
+    ),
+    (
+        "net::config::defaults_the_egress_rate_limits",
+        defaults_the_egress_rate_limits,
+    ),
+    (
+        "net::config::parses_the_egress_rate_limits",
+        parses_the_egress_rate_limits,
+    ),
+    ("net::dhcp::snapshot", dhcp_snapshot),
+    ("net::stats::rx_size_buckets_are_exact", buckets_are_exact),
+    (
+        "net::stats::every_metric_is_described",
+        every_metric_is_described,
+    ),
+    (
+        "net::stats::ip_packet_counters_accumulate_and_wrap",
+        ip_packet_counters_accumulate_and_wrap,
+    ),
+];
+
+const MAX_GLOBAL: usize = DEFAULT_MAX_GLOBAL.get();
+const MAX_PER_LISTENER: usize = DEFAULT_MAX_PER_LISTENER.get();
+const MINIMAL: &str = "auto_icmp_echo_reply = true\nloopback = true\n";
+
+fn completed_budget() -> (Rc<NetStats>, CompletedBacklog) {
+    let stats = Rc::new(NetStats::default());
+    let budget = CompletedBacklog::new(stats.clone(), DEFAULT_MAX_GLOBAL, DEFAULT_MAX_PER_LISTENER);
+    (stats, budget)
+}
+
+fn completed_caps_globally() -> Result<(), String> {
+    let (stats, budget) = completed_budget();
+    for listener_id in 0..(MAX_GLOBAL / MAX_PER_LISTENER) as u64 {
+        for _ in 0..MAX_PER_LISTENER {
+            st_assert!(budget.try_admit(listener_id));
+        }
+    }
+    st_assert!(!budget.try_admit(99));
+    st_assert_eq!(stats.tcp_accept_backlog.get(), MAX_GLOBAL as u64);
+    st_assert_eq!(stats.tcp_accept_overflow.get(), 1);
+    Ok(())
+}
+
+fn completed_caps_each_listener() -> Result<(), String> {
+    let (stats, budget) = completed_budget();
+    for _ in 0..MAX_PER_LISTENER {
+        st_assert!(budget.try_admit(1));
+    }
+    st_assert!(!budget.try_admit(1));
+    st_assert!(budget.try_admit(2));
+    st_assert_eq!(
+        stats.tcp_accept_backlog.get(),
+        (MAX_PER_LISTENER + 1) as u64
+    );
+    Ok(())
+}
+
+fn completed_release_restores_capacity() -> Result<(), String> {
+    let (stats, budget) = completed_budget();
+    for _ in 0..MAX_PER_LISTENER {
+        st_assert!(budget.try_admit(1));
+    }
+    budget.release(1);
+    st_assert!(budget.try_admit(1));
+    st_assert_eq!(stats.tcp_accept_backlog.get(), MAX_PER_LISTENER as u64);
+    Ok(())
+}
+
+fn device_cfg(cidr: &str, routes: &[(&str, &str)]) -> DeviceCfg {
+    let mut device = DeviceCfg::new("02:00:00:00:00:01");
+    device.cidrs.push(cidr.parse().unwrap());
+    for (network, gateway) in routes {
+        device.routes.push(IpRoute {
+            ip_network: network.parse().unwrap(),
+            gateway: Some(gateway.parse().unwrap()),
+        });
+    }
+    device
+}
+
+fn parse_cfg(config: &str) -> Result<NetConfig, String> {
+    toml::from_str(&format!("{config}[devices]\n"))
+        .map_err(|err| err.to_string())
+        .and_then(NetConfig::validate)
+}
+
+fn parses_echo_reply_policy() -> Result<(), String> {
+    let config: NetConfig =
+        toml::from_str("auto_icmp_echo_reply = true\nloopback = true\n[devices]\n").unwrap();
+    st_assert!(config.auto_icmp_echo_reply);
+    st_assert!(config.loopback);
+    st_assert!(config.devices.is_empty());
+    Ok(())
+}
+
+fn distinguishes_valid_zero_devices_from_invalid_config() -> Result<(), String> {
+    let config = parse_cfg("auto_icmp_echo_reply = true\nloopback = false\n")?;
+    st_assert!(!config.loopback);
+    st_assert!(config.devices.is_empty());
+
+    st_assert!(parse_cfg("auto_icmp_echo_reply = true\nloopback = invalid\n").is_err());
+    Ok(())
+}
+
+fn device_mac_is_optional() -> Result<(), String> {
+    let without: NetConfig =
+        toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices.net0]\n")
+            .map_err(|err| err.to_string())?;
+    st_assert!(without.devices["net0"].mac.is_none());
+    st_assert!(!without.devices["net0"].dhcp);
+    st_assert!(without.devices["net0"].cidrs.is_empty());
+    st_assert!(without.devices["net0"].routes.is_empty());
+    st_assert!(without.devices["net0"].dns_servers.is_empty());
+
+    let with: NetConfig = toml::from_str(
+        "auto_icmp_echo_reply = false\nloopback = true\n[devices.net0]\n\
+         mac = \"02:00:00:00:00:01\"\n",
+    )
+    .map_err(|err| err.to_string())?;
+    st_assert_eq!(
+        with.devices["net0"].mac.as_ref().unwrap().raw(),
+        [2, 0, 0, 0, 0, 1]
+    );
+    Ok(())
+}
+
+fn dhcp_owns_ipv4_configuration() -> Result<(), String> {
+    let config: NetConfig = toml::from_str(
+        "auto_icmp_echo_reply = false\nloopback = true\n[devices.net0]\n\
+         dhcp = true\ncidrs = [\"2001:db8::2/64\"]\n",
+    )
+    .map_err(|err| err.to_string())?;
+    st_assert!(config.validate()?.devices["net0"].dhcp);
+
+    for static_config in [
+        "cidrs = [\"192.0.2.2/24\"]\n",
+        "routes = [{ ip_network = \"0.0.0.0/0\", gateway = \"192.0.2.1\" }]\n",
+        "dns_servers = [\"192.0.2.53\"]\n",
+    ] {
+        let parsed: NetConfig = toml::from_str(&format!(
+            "auto_icmp_echo_reply = false\nloopback = true\n[devices.net0]\n\
+             dhcp = true\n{static_config}"
+        ))
+        .map_err(|err| err.to_string())?;
+        st_assert!(parsed.validate().is_err());
+    }
+    Ok(())
+}
+
+fn route_selection_handles_connected_and_default_routes() -> Result<(), String> {
+    let net0 = device_cfg("192.168.4.2/24", &[("0.0.0.0/0", "192.168.4.1")]);
+    let devices = [(0, &net0)];
+
+    st_assert_eq!(
+        find_route(devices.into_iter(), "192.168.4.99".parse().unwrap()),
+        Some((0, "192.168.4.2".parse().unwrap()))
+    );
+    st_assert_eq!(
+        find_route(devices.into_iter(), "1.1.1.1".parse().unwrap()),
+        Some((0, "192.168.4.2".parse().unwrap()))
+    );
+    Ok(())
+}
+
+fn route_selection_prefers_the_longest_prefix() -> Result<(), String> {
+    let net0 = device_cfg("192.168.4.2/24", &[("0.0.0.0/0", "192.168.4.1")]);
+    let net1 = device_cfg("192.168.6.2/24", &[("203.0.113.0/24", "192.168.6.1")]);
+    let devices = [(0, &net0), (1, &net1)];
+
+    st_assert_eq!(
+        find_route(devices.into_iter(), "203.0.113.7".parse().unwrap()),
+        Some((1, "192.168.6.2".parse().unwrap()))
+    );
+    Ok(())
+}
+
+fn route_selection_rejects_wrong_family_and_off_link_gateway() -> Result<(), String> {
+    let wrong_family = device_cfg("192.168.4.2/24", &[("::/0", "2001:db8::1")]);
+    let off_link = device_cfg("192.168.4.2/24", &[("0.0.0.0/0", "10.0.0.1")]);
+
+    st_assert_eq!(
+        find_route(
+            [(0, &wrong_family)].into_iter(),
+            "2001:db8::7".parse().unwrap()
+        ),
+        None
+    );
+    st_assert_eq!(
+        find_route([(0, &off_link)].into_iter(), "1.1.1.1".parse().unwrap()),
+        None
+    );
+    Ok(())
+}
+
+fn route_selection_includes_loopback_cidr() -> Result<(), String> {
+    let loopback = device_cfg("127.0.0.1/8", &[]);
+    st_assert_eq!(
+        find_route([(3, &loopback)].into_iter(), "127.0.0.2".parse().unwrap()),
+        Some((3, "127.0.0.1".parse().unwrap()))
+    );
+    Ok(())
+}
+
+fn interface_route_priorities_and_sources() -> Result<(), String> {
+    for (physical_cidr, gateway, tunnel_cidr, connected_cidr, remote, default) in [
+        (
+            "192.0.2.2/24",
+            "192.0.2.1",
+            "10.30.0.1/32",
+            "10.20.0.1/24",
+            "10.20.0.7",
+            "0.0.0.0/0",
+        ),
+        (
+            "2001:db8::2/64",
+            "2001:db8::1",
+            "fd00:30::1/128",
+            "fd00:20::1/64",
+            "fd00:20::7",
+            "::/0",
+        ),
+    ] {
+        let remote: IpAddr = remote.parse().unwrap();
+        let mut physical = device_cfg(physical_cidr, &[(default, gateway)]);
+        let mut tunnel = device_cfg(tunnel_cidr, &[]);
+        tunnel.cidrs.push(if remote.is_ipv4() {
+            "10.40.0.1/32".parse().unwrap()
+        } else {
+            "fd00:40::1/128".parse().unwrap()
+        });
+        tunnel.routes.push(IpRoute {
+            ip_network: default.parse().unwrap(),
+            gateway: None,
+        });
+        let tunnel_source = tunnel.cidrs[0].ip();
+        for devices in [
+            [(0, &physical), (1, &tunnel)],
+            [(1, &tunnel), (0, &physical)],
+        ] {
+            st_assert_eq!(
+                find_route(devices.into_iter(), remote),
+                Some((1, tunnel_source))
+            );
+            st_assert_eq!(
+                find_route(devices.into_iter(), gateway.parse().unwrap()),
+                Some((0, physical.cidrs[0].ip()))
+            );
+        }
+
+        let connected = device_cfg(connected_cidr, &[]);
+        let prefix = connected.cidrs[0].network();
+        let prefix = IpNetwork::new(prefix, connected.cidrs[0].prefix()).unwrap();
+        physical.routes[0].ip_network = prefix;
+        st_assert_eq!(
+            find_route([(1, &tunnel), (0, &physical)].into_iter(), remote),
+            Some((0, physical.cidrs[0].ip()))
+        );
+        tunnel.routes[0].ip_network = prefix;
+        for devices in [
+            [(0, &physical), (1, &tunnel)],
+            [(1, &tunnel), (0, &physical)],
+        ] {
+            st_assert_eq!(
+                find_route(devices.into_iter(), remote),
+                Some((1, tunnel_source))
+            );
+            st_assert_eq!(
+                find_route(devices.into_iter().chain([(2, &connected)]), remote),
+                Some((2, connected.cidrs[0].ip()))
+            );
+        }
+
+        let host_prefix = if remote.is_ipv4() { 32 } else { 128 };
+        tunnel.routes[0].ip_network = IpNetwork::new(remote, host_prefix).unwrap();
+        tunnel.cidrs.push(IpNetwork::new(tunnel_source, 0).unwrap());
+        tunnel.cidrs.push(connected.cidrs[0]);
+        st_assert_eq!(
+            find_route([(1, &tunnel)].into_iter(), remote),
+            Some((1, connected.cidrs[0].ip()))
+        );
+        tunnel.cidrs.clear();
+        tunnel.cidrs.push(if remote.is_ipv4() {
+            "2001:db8::2/64".parse().unwrap()
+        } else {
+            "192.0.2.2/24".parse().unwrap()
+        });
+        st_assert_eq!(find_route([(1, &tunnel)].into_iter(), remote), None);
+    }
+    Ok(())
+}
+
+fn boot_routes_still_require_gateways() -> Result<(), String> {
+    st_assert!(toml::from_str::<IpRoute>("ip_network = '0.0.0.0/0'").is_err());
+    let route: IpRoute = toml::from_str("ip_network = '0.0.0.0/0'\ngateway = '192.0.2.1'")
+        .map_err(|err| err.to_string())?;
+    st_assert_eq!(route.gateway, Some("192.0.2.1".parse().unwrap()));
+    Ok(())
+}
+
+fn defaults_the_backlog_caps() -> Result<(), String> {
+    let config = parse_cfg(MINIMAL)?;
+    st_assert_eq!(
+        config.max_backlog_global,
+        ram_scaled(DEFAULT_MAX_BACKLOG_GLOBAL)
+    );
+    st_assert_eq!(
+        config.max_backlog_per_listener,
+        ram_scaled(DEFAULT_MAX_BACKLOG_PER_LISTENER)
+    );
+    Ok(())
+}
+
+fn parses_the_backlog_caps() -> Result<(), String> {
+    let config = parse_cfg(&format!(
+        "{MINIMAL}max_backlog_global = 16\nmax_backlog_per_listener = 8\n"
+    ))?;
+    st_assert_eq!(config.max_backlog_global.get(), 16);
+    st_assert_eq!(config.max_backlog_per_listener.get(), 8);
+
+    st_assert!(parse_cfg(&format!("{MINIMAL}max_backlog_global = 0\n")).is_err());
+    st_assert!(parse_cfg(&format!("{MINIMAL}max_backlog_per_listener = 0\n")).is_err());
+    Ok(())
+}
+
+fn defaults_the_egress_rate_limits() -> Result<(), String> {
+    let config = parse_cfg(MINIMAL)?;
+    st_assert_eq!(config.max_icmp_error_rate, DEFAULT_MAX_ICMP_ERROR_RATE);
+    st_assert_eq!(config.max_rst_rate, DEFAULT_MAX_RST_RATE);
+    st_assert_eq!(config.max_syn_cookie_rate, DEFAULT_MAX_SYN_COOKIE_RATE);
+    Ok(())
+}
+
+fn parses_the_egress_rate_limits() -> Result<(), String> {
+    let config = parse_cfg(&format!(
+        "{MINIMAL}max_icmp_error_rate = 75\nmax_rst_rate = 50\nmax_syn_cookie_rate = 4000\n"
+    ))?;
+    st_assert_eq!(config.max_icmp_error_rate.get(), 75);
+    st_assert_eq!(config.max_rst_rate.get(), 50);
+    st_assert_eq!(config.max_syn_cookie_rate.get(), 4000);
+
+    st_assert!(parse_cfg(&format!("{MINIMAL}max_icmp_error_rate = 0\n")).is_err());
+    st_assert!(parse_cfg(&format!("{MINIMAL}max_rst_rate = 0\n")).is_err());
+    st_assert!(parse_cfg(&format!("{MINIMAL}max_syn_cookie_rate = 0\n")).is_err());
+    Ok(())
+}
+
+fn dhcp_snapshot() -> Result<(), String> {
+    let net_cfg: NetConfig =
+        toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices]\n").unwrap();
+    let mut cfg = DeviceCfg::new("02:00:00:00:00:01");
+    cfg.dhcp = true;
+    // TOML encoding must preserve arbitrary configuration names without
+    // interpreting dots or quotes as extra tables or fields.
+    let name = "net.\"0";
+    let mut devices = Devices::default();
+    let idx = devices.push(NetDev::new(
+        name,
+        &cfg,
+        &net_cfg,
+        NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
+            moto_netstack::phy::Medium::Ip,
+        )),
+    ));
+    let mut lease = dhcp::Lease {
+        address: "192.0.2.10/24".into(),
+        router: Some("192.0.2.1".parse().unwrap()),
+        dns_servers: vec!["192.0.2.53".parse().unwrap()],
+        server_address: "192.0.2.2".parse().unwrap(),
+        server_identifier: "192.0.2.3".parse().unwrap(),
+        acquired_at_unix_ms: 100,
+        renew_at_unix_ms: 500,
+        rebind_at_unix_ms: 875,
+        expires_at_unix_ms: 1000,
+    };
+    for generation in 0..3 {
+        if generation == 1 {
+            lease.expires_at_unix_ms = 2000;
+        }
+        devices[idx].dhcp_details = (generation != 2).then(|| lease.clone());
+        let text = dhcp::snapshot(&devices).map_err(|error| error.to_string())?;
+        let value: toml::Value = toml::from_str(&text).map_err(|error| error.to_string())?;
+        st_assert_eq!(value["active_devices"][0].as_str(), Some(name));
+        let device = &value["devices"][name];
+        if generation == 2 {
+            st_assert!(device.get("lease").is_none());
+        } else {
+            let state = &device["lease"];
+            st_assert_eq!(state["address"].as_str(), Some("192.0.2.10/24"));
+            st_assert_eq!(state["server_identifier"].as_str(), Some("192.0.2.3"));
+            st_assert_eq!(state["dns_servers"][0].as_str(), Some("192.0.2.53"));
+            st_assert_eq!(
+                state["expires_at_unix_ms"].as_integer(),
+                Some(lease.expires_at_unix_ms)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn buckets_are_exact() -> Result<(), String> {
+    for (idx, bound) in RX_SIZE_BUCKETS.iter().enumerate() {
+        st_assert_eq!(rx_size_bucket(*bound), idx);
+        st_assert_eq!(rx_size_bucket(bound + 1), idx + 1);
+    }
+    st_assert_eq!(rx_size_bucket(0), 0);
+    st_assert_eq!(rx_size_bucket(usize::MAX), RX_SIZE_BUCKETS.len());
+    st_assert!(RX_SIZE_BUCKETS.is_sorted());
+    Ok(())
+}
+
+fn ip_packet_counters_accumulate_and_wrap() -> Result<(), String> {
+    let stats = NetStats::default();
+    stats.ipv4_fragments_rx.set(u64::MAX);
+    stats.add_ip_packet_stats(moto_netstack::iface::IpPacketStats {
+        ipv4_fragments_rx: 2,
+        reassembly_range_limit_drops: 3,
+        pmtu_updates_accepted: 5,
+        ..Default::default()
+    });
+
+    st_assert_eq!(stats.ipv4_fragments_rx.get(), 1);
+    st_assert_eq!(stats.reassembly_range_limit_drops.get(), 3);
+    st_assert_eq!(stats.pmtu_updates_accepted.get(), 5);
+    st_assert_eq!(stats.ipv6_fragments_rx.get(), 0);
+    Ok(())
+}
+
+fn every_metric_is_described() -> Result<(), String> {
+    let described: Vec<u32> = descriptors().iter().map(|desc| desc.metric).collect();
+    let reported: Vec<u32> = NetStats::default()
+        .entries(0)
+        .iter()
+        .map(|entry| entry.metric)
+        .collect();
+
+    let mut seen = described.clone();
+    seen.sort_unstable();
+    seen.dedup();
+    st_assert_eq!(seen.len(), described.len());
+    st_assert_eq!(described, reported);
+    Ok(())
+}

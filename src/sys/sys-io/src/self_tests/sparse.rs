@@ -1,8 +1,7 @@
 //! Guarded heaps by their translations: a guard page never has one, and a
 //! lazy interior page gets one with its first touch.
 
-use super::ok;
-use crate::self_test::{SelfTest, st_assert, st_assert_eq};
+use super::{SelfTest, ok, st_assert, st_assert_eq};
 use moto_sys::sys_mem::PAGE_SIZE_SMALL;
 use moto_sys::{SysHandle, SysMem, SysObj};
 

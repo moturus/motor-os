@@ -126,10 +126,10 @@ mod ids {
 /// bucket cannot fill until the driver acks guest segmentation offload and the
 /// device starts delivering coalesced super-segments -- the receive-coalescing
 /// decision in `docs/plans/networking-remaining-steps.md`.
-pub(super) const RX_SIZE_BUCKETS: [usize; 4] = [64, 512, 1024, 1514];
+pub(crate) const RX_SIZE_BUCKETS: [usize; 4] = [64, 512, 1024, 1514];
 
 /// Which [`NetStats::rx_size`] bucket a frame of `len` bytes belongs in.
-pub(super) fn rx_size_bucket(len: usize) -> usize {
+pub(crate) fn rx_size_bucket(len: usize) -> usize {
     RX_SIZE_BUCKETS
         .iter()
         .position(|bound| len <= *bound)
@@ -153,7 +153,7 @@ fn rx_size_metric_name(idx: usize) -> String {
 /// Created once in [`super::init`] and shared via `Rc` (`NetRuntime::stats`);
 /// mirrors `runtime::fs::stats::FsStats`.
 #[derive(Default)]
-pub(super) struct NetStats {
+pub(crate) struct NetStats {
     pub num_devices: Cell<u64>,
     // Device tables are sampled when answering metrics. Queue bytes stay
     // charged until their last token/adapter reference has been released.
@@ -338,7 +338,7 @@ pub(super) struct NetStats {
 }
 
 impl NetStats {
-    pub(super) fn add_ip_packet_stats(&self, sample: moto_netstack::iface::IpPacketStats) {
+    pub(crate) fn add_ip_packet_stats(&self, sample: moto_netstack::iface::IpPacketStats) {
         macro_rules! accumulate {
             ($field:ident) => {
                 if sample.$field != 0 {
@@ -366,7 +366,7 @@ impl NetStats {
 
     /// Build a snapshot of the metrics in moto-stats wire form. Mirrors
     /// [`descriptors`].
-    fn entries(&self, channels: u64) -> Vec<MetricEntry> {
+    pub(crate) fn entries(&self, channels: u64) -> Vec<MetricEntry> {
         let mut entries = vec![
             MetricEntry::global(ids::NET_NUM_DEVICES, self.num_devices.get()),
             MetricEntry::global(ids::NET_ACTIVE_CLIENTS, self.active_clients.get()),
@@ -954,82 +954,4 @@ fn process_socket_stats(server: &mut LocalServer, waker: SysHandle) {
     }
 
     let _ = conn.finish_rpc();
-}
-
-/// Debug-only tests of the code above, run inside a live sys-io. See
-/// [`crate::self_test`].
-#[cfg(debug_assertions)]
-pub(crate) mod self_test {
-    use super::*;
-    use crate::self_test::{SelfTest, st_assert, st_assert_eq};
-
-    pub(crate) const TESTS: &[SelfTest] = &[
-        ("net::stats::rx_size_buckets_are_exact", buckets_are_exact),
-        (
-            "net::stats::every_metric_is_described",
-            every_metric_is_described,
-        ),
-        (
-            "net::stats::ip_packet_counters_accumulate_and_wrap",
-            ip_packet_counters_accumulate_and_wrap,
-        ),
-    ];
-
-    /// Each bound is the last length its own bucket takes.
-    ///
-    /// An off-by-one here would not fail anything, it would quietly file every
-    /// full Ethernet frame as oversized -- which is the one reading the
-    /// coalescing decision turns on.
-    fn buckets_are_exact() -> Result<(), String> {
-        for (idx, bound) in RX_SIZE_BUCKETS.iter().enumerate() {
-            st_assert_eq!(rx_size_bucket(*bound), idx);
-            st_assert_eq!(rx_size_bucket(bound + 1), idx + 1);
-        }
-
-        // A zero-length frame is impossible, but nothing here rejects one, so
-        // say where it goes rather than leave it to the reader.
-        st_assert_eq!(rx_size_bucket(0), 0);
-        st_assert_eq!(rx_size_bucket(usize::MAX), RX_SIZE_BUCKETS.len());
-        st_assert!(RX_SIZE_BUCKETS.is_sorted());
-        Ok(())
-    }
-
-    fn ip_packet_counters_accumulate_and_wrap() -> Result<(), String> {
-        let stats = NetStats::default();
-        stats.ipv4_fragments_rx.set(u64::MAX);
-        stats.add_ip_packet_stats(moto_netstack::iface::IpPacketStats {
-            ipv4_fragments_rx: 2,
-            reassembly_range_limit_drops: 3,
-            pmtu_updates_accepted: 5,
-            ..Default::default()
-        });
-
-        st_assert_eq!(stats.ipv4_fragments_rx.get(), 1);
-        st_assert_eq!(stats.reassembly_range_limit_drops.get(), 3);
-        st_assert_eq!(stats.pmtu_updates_accepted.get(), 5);
-        st_assert_eq!(stats.ipv6_fragments_rx.get(), 0);
-        Ok(())
-    }
-
-    /// Every metric reported carries a name, exactly once.
-    ///
-    /// [`NetStats::entries`] and [`descriptors`] are two hand-kept lists of the
-    /// same ids, and a metric missing from the second reads as `?` in every
-    /// collector rather than failing anywhere.
-    fn every_metric_is_described() -> Result<(), String> {
-        let described: Vec<u32> = descriptors().iter().map(|desc| desc.metric).collect();
-        let reported: Vec<u32> = NetStats::default()
-            .entries(0)
-            .iter()
-            .map(|entry| entry.metric)
-            .collect();
-
-        let mut seen = described.clone();
-        seen.sort_unstable();
-        seen.dedup();
-        st_assert_eq!(seen.len(), described.len());
-
-        st_assert_eq!(described, reported);
-        Ok(())
-    }
 }

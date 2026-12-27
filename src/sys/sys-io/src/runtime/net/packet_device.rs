@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-pub(super) const QUEUE_SIZE: usize = 64;
+pub(crate) const QUEUE_SIZE: usize = 64;
 
 struct Pool {
     free: Vec<Vec<u8>>,
@@ -71,7 +71,7 @@ impl Drop for Pool {
 
 /// Owning a token reserves a queue slot, even before it is filled. The same
 /// guard holds an outbound packet while its IPC transfer waits for capacity.
-pub(super) struct Token {
+pub(crate) struct Token {
     buffer: Option<Vec<u8>>,
     length: usize,
     pool: Rc<RefCell<Pool>>,
@@ -113,7 +113,7 @@ impl Token {
         pool.ready.notify_one();
     }
 
-    pub(super) fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         &self.buffer.as_ref().unwrap()[..self.length]
     }
 }
@@ -146,17 +146,17 @@ impl phy::TxToken for Token {
 }
 
 #[derive(Clone)]
-pub(super) struct PacketDevice {
+pub(crate) struct PacketDevice {
     mtu: usize,
     rx: Rc<RefCell<Pool>>,
     tx: Rc<RefCell<Pool>>,
     stats: Rc<NetStats>,
-    pub(super) poll_ready: Rc<LocalNotify>,
-    pub(super) tx_ready: Rc<LocalNotify>,
+    pub(crate) poll_ready: Rc<LocalNotify>,
+    pub(crate) tx_ready: Rc<LocalNotify>,
 }
 
 impl PacketDevice {
-    pub(super) fn new(mtu: usize, stats: Rc<NetStats>) -> std::io::Result<Self> {
+    pub(crate) fn new(mtu: usize, stats: Rc<NetStats>) -> std::io::Result<Self> {
         if !(576..=moto_sdk::ipc::io_channel::PAGE_SIZE).contains(&mtu) {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
@@ -182,7 +182,7 @@ impl PacketDevice {
         })
     }
 
-    pub(super) fn submit(&self, bytes: &[u8]) {
+    pub(crate) fn submit(&self, bytes: &[u8]) {
         if bytes.len() > self.mtu {
             self.stats
                 .packet_malformed
@@ -206,11 +206,11 @@ impl PacketDevice {
         token.publish(bytes.len());
     }
 
-    pub(super) fn take_outbound(&self) -> Option<Token> {
+    pub(crate) fn take_outbound(&self) -> Option<Token> {
         Token::pop(&self.tx)
     }
 
-    pub(super) fn take_exhausted(&self) -> bool {
+    pub(crate) fn take_exhausted(&self) -> bool {
         std::mem::take(&mut self.tx.borrow_mut().exhausted)
     }
 }
@@ -267,111 +267,5 @@ fn valid_frame(bytes: &[u8]) -> bool {
             usize::from(u16::from_be_bytes([bytes[4], bytes[5]])) + 40 == bytes.len()
         }
         _ => false,
-    }
-}
-
-#[cfg(debug_assertions)]
-pub(crate) mod self_test {
-    use super::*;
-    use crate::self_test::{SelfTest, st_assert, st_assert_eq};
-    use futures::FutureExt;
-    use moto_netstack::phy::{RxToken, TxToken};
-
-    pub(crate) const TESTS: &[SelfTest] = &[(
-        "net::packet_device::bounded_queues_own_storage_and_restore_capacity",
-        bounded_queues_own_storage_and_restore_capacity,
-    )];
-
-    fn bounded_queues_own_storage_and_restore_capacity() -> Result<(), String> {
-        let stats = Rc::new(NetStats::default());
-        let mut device = PacketDevice::new(1420, stats.clone()).map_err(|e| e.to_string())?;
-        st_assert!(stats.packet_buffer_bytes.get() >= (1420 * 128) as u64);
-        let now = moto_netstack::time::Instant::now();
-        let mut ipv4 = [0; 20];
-        ipv4[0] = 0x45;
-        ipv4[2..4].copy_from_slice(&20_u16.to_be_bytes());
-        let mut reservations = Vec::new();
-        for _ in 0..QUEUE_SIZE {
-            reservations.push(device.transmit(now).unwrap());
-        }
-        st_assert!(device.transmit(now).is_none());
-        st_assert!(!device.reply_slot_reserved());
-        st_assert!(device.take_exhausted());
-        st_assert!(!device.take_exhausted());
-        device.submit(&ipv4);
-        let (rx, tx) = device.receive(now).unwrap();
-        st_assert!(tx.is_none()); // RX progresses without a reply token when TX is full.
-        st_assert!(!device.take_exhausted());
-        st_assert_eq!(RxToken::consume(rx, |bytes| bytes.to_vec()), ipv4);
-        let _ = device.poll_ready.notified().now_or_never();
-        let mut wake = Box::pin(device.poll_ready.notified());
-        st_assert!(wake.as_mut().now_or_never().is_none());
-        drop(reservations.pop()); // 0 -> 1 free slot wakes poll_ready.
-        st_assert!(device.reply_slot_reserved());
-        st_assert!(wake.now_or_never().is_some());
-        device.submit(&ipv4);
-        let (rx, tx) = device.receive(now).unwrap();
-        st_assert!(tx.is_none()); // First reopened slot is protected for blocked egress.
-        st_assert_eq!(RxToken::consume(rx, |bytes| bytes.to_vec()), ipv4);
-        let _ = device.poll_ready.notified().now_or_never();
-        let mut wake = Box::pin(device.poll_ready.notified());
-        st_assert!(wake.as_mut().now_or_never().is_none());
-        drop(reservations.pop()); // 1 -> 2 free slots must not spuriously wake poll_ready.
-        st_assert!(!device.reply_slot_reserved());
-        st_assert!(wake.now_or_never().is_none());
-        device.submit(&ipv4);
-        let (rx, tx) = device.receive(now).unwrap();
-        let surplus = tx.unwrap(); // Surplus slots serve immediate replies.
-        st_assert_eq!(RxToken::consume(rx, |bytes| bytes.to_vec()), ipv4);
-        drop(surplus);
-        reservations.push(device.transmit(now).unwrap());
-        device.submit(&ipv4);
-        let (rx, tx) = device.receive(now).unwrap();
-        let tx = tx.unwrap();
-        st_assert_eq!(RxToken::consume(rx, |bytes| bytes.to_vec()), ipv4);
-        TxToken::consume(tx, ipv4.len(), |bytes| bytes.copy_from_slice(&ipv4));
-        st_assert!(device.tx_ready.notified().now_or_never().is_some());
-        let queued = device.take_outbound().unwrap();
-        st_assert_eq!(queued.bytes(), ipv4.as_slice());
-        st_assert!(device.transmit(now).is_none()); // Adapter owns the slot while sending.
-        drop(queued);
-        st_assert!(device.transmit(now).is_some());
-        drop(reservations);
-        for _ in 0..QUEUE_SIZE {
-            device.submit(&ipv4);
-        }
-        device.submit(&ipv4);
-        st_assert_eq!(stats.packet_rx_dropped.get(), 1);
-        ipv4[0] = 0; // Mutating the source cannot change a queued packet.
-        for _ in 0..QUEUE_SIZE {
-            let (rx, tx) = device.receive(now).unwrap();
-            st_assert_eq!(RxToken::consume(rx, |bytes| bytes[0]), 0x45);
-            drop(tx);
-        }
-        st_assert!(device.receive(now).is_none());
-        for packet in [&ipv4[..], &[0; 19][..], &[0; 1421][..]] {
-            device.submit(packet);
-        }
-        st_assert_eq!(stats.packet_malformed.get(), 3);
-        let mut ipv6 = [0; 40];
-        ipv6[0] = 0x60;
-        device.submit(&ipv6);
-        let (rx, tx) = device.receive(now).unwrap();
-        st_assert_eq!(RxToken::consume(rx, |bytes| bytes.len()), 40);
-        drop(tx);
-        ipv6[5] = 1; // Truncated payload.
-        device.submit(&ipv6);
-        st_assert_eq!(stats.packet_malformed.get(), 4);
-        st_assert_eq!(device.rx.borrow().free.len(), QUEUE_SIZE);
-        st_assert_eq!(device.tx.borrow().free.len(), QUEUE_SIZE);
-        st_assert_eq!(device.rx.borrow().high_water, QUEUE_SIZE);
-        st_assert_eq!(device.tx.borrow().high_water, QUEUE_SIZE);
-        st_assert!(device.capabilities().checksum.ipv4.rx());
-        st_assert!(device.capabilities().checksum.tcp.tx());
-        st_assert_eq!(stats.packet_rx_high_water.get(), QUEUE_SIZE as u64);
-        st_assert_eq!(stats.packet_tx_high_water.get(), QUEUE_SIZE as u64);
-        drop(device);
-        st_assert_eq!(stats.packet_buffer_bytes.get(), 0);
-        Ok(())
     }
 }

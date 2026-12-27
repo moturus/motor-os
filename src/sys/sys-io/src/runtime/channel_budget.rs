@@ -3,11 +3,11 @@
 use core::ops::Deref;
 use std::{cell::Cell, rc::Rc};
 
-const KERNEL_MAX_WAIT_HANDLES: usize = 1024;
+pub(crate) const KERNEL_MAX_WAIT_HANDLES: usize = 1024;
 // Leaves room for IPC listeners, channels being refused, and VirtIO IRQs.
-const MAX_CHANNELS: usize = KERNEL_MAX_WAIT_HANDLES - 64;
+pub(crate) const MAX_CHANNELS: usize = KERNEL_MAX_WAIT_HANDLES - 64;
 // Keep 64 slots available to the other subsystem.
-const MAX_CHANNELS_PER_KIND: usize = MAX_CHANNELS - 64;
+pub(crate) const MAX_CHANNELS_PER_KIND: usize = MAX_CHANNELS - 64;
 
 /// Runtime-owned channel counts. The two values are also exported as metrics.
 #[derive(Default)]
@@ -55,7 +55,7 @@ impl ChannelBudget {
     }
 }
 
-fn can_admit(own: usize, peer: usize) -> bool {
+pub(crate) fn can_admit(own: usize, peer: usize) -> bool {
     own < MAX_CHANNELS_PER_KIND && own + peer < MAX_CHANNELS
 }
 
@@ -79,44 +79,5 @@ impl Deref for ClientSender {
 
     fn deref(&self) -> &Self::Target {
         &self.sender
-    }
-}
-
-#[cfg(debug_assertions)]
-pub(crate) const SELF_TESTS: &[&[crate::self_test::SelfTest]] = &[self_test::TESTS];
-
-#[cfg(debug_assertions)]
-mod self_test {
-    use super::*;
-    use crate::self_test::{SelfTest, st_assert};
-
-    pub(crate) const TESTS: &[SelfTest] = &[
-        ("channel_budget::per_kind_cap", per_kind_cap),
-        ("channel_budget::total_cap", total_cap),
-        (
-            "channel_budget::reserved_peer_capacity",
-            reserved_peer_capacity,
-        ),
-    ];
-
-    fn per_kind_cap() -> Result<(), String> {
-        st_assert!(can_admit(MAX_CHANNELS_PER_KIND - 1, 0));
-        st_assert!(!can_admit(MAX_CHANNELS_PER_KIND, 0));
-        Ok(())
-    }
-
-    fn total_cap() -> Result<(), String> {
-        let peer = MAX_CHANNELS - MAX_CHANNELS_PER_KIND;
-        st_assert!(can_admit(MAX_CHANNELS_PER_KIND - 1, peer));
-        st_assert!(!can_admit(MAX_CHANNELS_PER_KIND - 1, peer + 1));
-        st_assert!(MAX_CHANNELS <= KERNEL_MAX_WAIT_HANDLES);
-        Ok(())
-    }
-
-    fn reserved_peer_capacity() -> Result<(), String> {
-        let reserved = MAX_CHANNELS - MAX_CHANNELS_PER_KIND;
-        st_assert!(can_admit(reserved - 1, MAX_CHANNELS_PER_KIND));
-        st_assert!(!can_admit(reserved, MAX_CHANNELS_PER_KIND));
-        Ok(())
     }
 }

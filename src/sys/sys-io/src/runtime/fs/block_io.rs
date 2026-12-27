@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 use virtio_async::{BlockDevice, RawCompletion};
 
-pub(super) enum Message {
+pub(crate) enum Message {
     Read {
         first_sector: u64,
         pages: Vec<u64>,
@@ -29,7 +29,7 @@ pub(super) enum Message {
 /// Owns the caller's buffers from inbox admission through the final reply.
 /// Dropping before polling the reply to completion is forbidden, even if
 /// the task has already sent the result.
-pub(super) struct Reply<T> {
+pub(crate) struct Reply<T> {
     data: Option<T>,
     receiver: oneshot::Receiver<Result<()>>,
     armed: bool,

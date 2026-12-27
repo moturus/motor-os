@@ -58,7 +58,7 @@ enum PendingControl {
     Refusal(RawHeader),
 }
 
-pub(super) struct VsockRuntime {
+pub(crate) struct VsockRuntime {
     device: DeviceState,
     pub(super) tuples: TupleIndex,
     controls: VecDeque<PendingControl>,
@@ -70,7 +70,7 @@ pub(super) struct VsockRuntime {
 }
 
 impl VsockRuntime {
-    pub(super) fn new(device: Option<virtio_async::VirtioDevice>) -> Self {
+    pub(crate) fn new(device: Option<virtio_async::VirtioDevice>) -> Self {
         Self {
             device: DeviceState::Dormant(device),
             tuples: TupleIndex::new(),
@@ -447,7 +447,7 @@ impl NetRuntime {
         Ok(driver)
     }
 
-    pub(super) async fn on_vsock_msg(&self, msg: io_channel::Msg, sender: &ClientSender) {
+    pub(crate) async fn on_vsock_msg(&self, msg: io_channel::Msg, sender: &ClientSender) {
         let command = NetCmd::try_from(msg.command).unwrap();
         let result = match self.check_vsock_capability(sender.remote_handle()) {
             Ok(()) => match command {

@@ -1,0 +1,861 @@
+//! Native network runtime self-tests on isolated runtimes.
+
+mod config;
+mod device;
+mod protocols;
+
+use super::{SelfTest, st_assert, st_assert_eq};
+use crate::runtime::channel_budget;
+use crate::runtime::net::{
+    ClientConnection, HalfOpenBudget, INLINE_DATA_YIELD_BUDGET, MAX_IN_FLIGHT, NetRuntime,
+    NetRuntimeInner, backlog, completed, config as net_config, device as net_device, icmp, linger,
+    socket::MotoSocket, stats, tcp_listener, vsock,
+};
+use futures::FutureExt;
+use moto_sdk::ipc::io_channel::{self, Msg};
+use moto_sdk::sys_io::api_net::{self, NetCmd};
+use moto_sys::SysHandle;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+use std::rc::Rc;
+
+pub(super) const TESTS: &[&[SelfTest]] = &[
+    config::TESTS,
+    device::TESTS,
+    protocols::TESTS,
+    &[
+        (
+            "net::removal_waits_for_unpolled_tasks",
+            removal_waits_for_unpolled_tasks,
+        ),
+        (
+            "net::removal_with_pending_replies",
+            removal_with_pending_replies,
+        ),
+        (
+            "net::remote_page_pool_isolation",
+            remote_page_pool_isolation,
+        ),
+        (
+            "net::udp_tx_dispatches_inline_and_yields_to_io",
+            udp_tx_dispatches_inline_and_yields_to_io,
+        ),
+        ("net::udp_tx_full_reply_ring", udp_tx_full_reply_ring),
+        (
+            "net::udp_close_precedes_stale_tx",
+            udp_close_precedes_stale_tx,
+        ),
+        (
+            "net::udp_tx_ack_queue_saturation",
+            udp_tx_ack_queue_saturation,
+        ),
+    ],
+];
+
+pub(super) fn runtime() -> Result<NetRuntime, String> {
+    let fs = crate::self_tests::fs::runtime().map_err(|error| error.to_string())?;
+    let stats = Rc::new(stats::NetStats::default());
+    let cfg: net_config::NetConfig =
+        toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices]\n").unwrap();
+    Ok(NetRuntime {
+        interface_policy: (&cfg).into(),
+        inner: Rc::new(RefCell::new(NetRuntimeInner {
+            next_socket_id: 1,
+            sockets: HashMap::new(),
+            tcp_listeners: HashMap::new(),
+            devices: Default::default(),
+            ip_addresses: HashMap::new(),
+            vsock: vsock::VsockRuntime::new(None),
+            clients: HashMap::new(),
+        })),
+        half_open: Rc::new(HalfOpenBudget::new(
+            16.try_into().unwrap(),
+            8.try_into().unwrap(),
+        )),
+        backlog: Rc::new(backlog::BacklogBudget::new(
+            stats.clone(),
+            32.try_into().unwrap(),
+            16.try_into().unwrap(),
+        )),
+        completed: Rc::new(completed::CompletedBacklog::new(
+            stats.clone(),
+            16.try_into().unwrap(),
+            8.try_into().unwrap(),
+        )),
+        linger: Rc::new(linger::LingerBudget::new(
+            linger::DEFAULT_MAX_FIN_WAIT,
+            linger::DEFAULT_MAX_TIME_WAIT,
+        )),
+        stats,
+        free_caches: fs.free_caches.clone(),
+        orphan_lingers: Rc::new(Cell::new(0)),
+        fs: fs.root_fs(),
+        dhcp_write_lock: Rc::new(moto_sdk::async_runtime::LocalMutex::new(())),
+        channel_budget: Default::default(),
+    })
+}
+
+pub(super) fn add_device(runtime: &NetRuntime, name: &str, address: &str) -> usize {
+    let cfg: net_config::NetConfig =
+        toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices]\n").unwrap();
+    let mut dev_cfg = net_config::DeviceCfg::new("02:00:00:00:00:01");
+    dev_cfg.cidrs.push(address.parse().unwrap());
+    let dev = net_device::NetDev::new(
+        name,
+        &dev_cfg,
+        &cfg,
+        net_device::NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
+            moto_netstack::phy::Medium::Ip,
+        )),
+    );
+    let index = runtime.inner.borrow_mut().devices.push(dev);
+    runtime
+        .stats
+        .num_devices
+        .set(runtime.stats.num_devices.get() + 1);
+    runtime.rebuild_ip_addresses();
+    runtime.spawn_device_runtime(index);
+    index
+}
+
+pub(super) async fn channel(
+    runtime: &NetRuntime,
+) -> (
+    channel_budget::ClientSender,
+    io_channel::Sender,
+    io_channel::Receiver,
+    io_channel::Receiver,
+) {
+    let listener = io_channel::listen("sys_io_net_udp_test");
+    let (client, receiver) = io_channel::connect("sys_io_net_udp_test").unwrap();
+    let (sender, server_receiver) = listener.await.unwrap();
+    let sender = runtime.channel_budget.admit_net(sender).ok().unwrap();
+    runtime.inner.borrow_mut().clients.insert(
+        sender.remote_handle(),
+        ClientConnection::new(sender.clone(), u64::MAX),
+    );
+    runtime
+        .stats
+        .active_clients
+        .set(runtime.stats.active_clients.get() + 1);
+    (sender, client, receiver, server_receiver)
+}
+
+fn serve(
+    runtime: &NetRuntime,
+    sender: channel_budget::ClientSender,
+    first: Msg,
+    receiver: io_channel::Receiver,
+) -> moto_sdk::async_runtime::JoinHandle<()> {
+    let runtime = runtime.clone();
+    moto_sdk::async_runtime::LocalRuntime::spawn(async move {
+        runtime.serve_net_client(first, &sender, receiver).await;
+        runtime.on_connection_done(sender.remote_handle()).await;
+    })
+}
+
+async fn bind_udp(
+    runtime: &NetRuntime,
+    sender: &channel_budget::ClientSender,
+    replies: &mut io_channel::Receiver,
+    address: &SocketAddr,
+    subchannel: u8,
+) -> Result<u64, String> {
+    MotoSocket::udp_bind(
+        runtime,
+        api_net::bind_udp_socket_request(address, subchannel),
+        sender,
+    )
+    .await
+    .unwrap();
+    let bound = replies.recv().await.unwrap();
+    st_assert_eq!(bound.status, moto_rt::E_OK);
+    Ok(bound.handle)
+}
+
+fn send_udp_page(client: &io_channel::Sender, tx: Msg) -> Result<(), String> {
+    let sent = client
+        .send_with_owned_page(tx, tx.payload.shared_pages()[11])
+        .now_or_never();
+    st_assert_eq!(sent, Some(Ok(())));
+    Ok(())
+}
+
+fn removal_waits_for_unpolled_tasks() -> Result<(), String> {
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let index = add_device(&runtime, "wg0", "10.21.0.1/24");
+        let life = Rc::downgrade(&runtime.inner.borrow().devices[index].device_runtime_notify);
+        let notify = life.upgrade().unwrap();
+        let started = Rc::new(Cell::new(false));
+        let started_task = started.clone();
+        let (resume, resumed) = moto_sdk::async_runtime::oneshot();
+        let (done, completed) = moto_sdk::async_runtime::oneshot();
+        runtime.spawn_device_task(index, async move {
+            started_task.set(true);
+            resumed.await.unwrap();
+            done.send(()).unwrap();
+        });
+        st_assert!(!started.get());
+        st_assert_eq!(runtime.inner.borrow().devices[index].pending_tasks, 2);
+        st_assert!(runtime.inner.borrow_mut().devices.retire(index));
+        runtime.inner.borrow_mut().devices.finish_removal(index);
+        st_assert!(life.upgrade().is_some());
+
+        let rejected = Rc::new(());
+        let captured = rejected.clone();
+        runtime.spawn_device_task(index, async move { drop(captured) });
+        st_assert_eq!(Rc::strong_count(&rejected), 1);
+        resume.send(()).unwrap();
+        completed.await.unwrap();
+        st_assert!(started.get());
+        loop {
+            let changed = notify.notified();
+            if runtime
+                .inner
+                .borrow_mut()
+                .devices
+                .retained_mut(index)
+                .is_none()
+            {
+                break;
+            }
+            changed.await;
+        }
+        drop(notify);
+        st_assert!(life.upgrade().is_none());
+        Ok(())
+    })
+}
+
+fn removal_with_pending_replies() -> Result<(), String> {
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let first = add_device(&runtime, "wg0", "10.21.0.1/24");
+        let listener = io_channel::listen("sys_io_net_removal_self_test");
+        let client = io_channel::ClientConnection::connect("sys_io_net_removal_self_test").unwrap();
+        let (sender, _receiver) = listener.await.unwrap();
+        let sender = runtime.channel_budget.admit_net(sender).ok().unwrap();
+        runtime.inner.borrow_mut().clients.insert(
+            sender.remote_handle(),
+            ClientConnection::new(sender.clone(), u64::MAX),
+        );
+        runtime.stats.active_clients.set(1);
+
+        for address in ["0.0.0.0:1234", "10.21.0.1:1235"] {
+            tcp_listener::TcpListener::bind(
+                &runtime,
+                api_net::bind_tcp_listener_request(&address.parse().unwrap(), Some(1)),
+                &sender,
+            )
+            .await
+            .unwrap();
+        }
+        let wildcard = client.recv().unwrap().handle;
+        let explicit = client.recv().unwrap().handle;
+        let other = add_device(&runtime, "wg1", "10.22.0.1/24");
+        st_assert!(
+            runtime.inner.borrow().tcp_listeners[&wildcard]
+                .borrow()
+                .has_device(other)
+        );
+        let mut accept = api_net::accept_tcp_listener_request(explicit, 0xffff);
+        accept.id = 91;
+        tcp_listener::TcpListener::accept(&runtime, accept, &sender)
+            .await
+            .unwrap();
+
+        let mut connect =
+            api_net::tcp_stream_connect_request(&"10.21.0.2:1234".parse().unwrap(), 0);
+        connect.id = 93;
+        MotoSocket::tcp_connect(&runtime, connect, &sender)
+            .await
+            .unwrap();
+
+        for _ in 0..io_channel::QUEUE_SIZE {
+            st_assert_eq!(sender.send(Msg::new()).now_or_never(), Some(Ok(())));
+        }
+        st_assert!(sender.send(Msg::new()).now_or_never().is_none());
+        let mut request = Msg::new();
+        request.command = NetCmd::UdpSocketBind as u16;
+        request.id = 92;
+        api_net::put_socket_addr(&mut request.payload, &"10.21.0.1:0".parse().unwrap());
+        let bind = MotoSocket::udp_bind(&runtime, request, &sender);
+        futures::pin_mut!(bind);
+        st_assert!(futures::poll!(&mut bind).is_pending());
+
+        let mut ping = api_net::icmp_echo_request(
+            "10.21.0.2".parse().unwrap(),
+            1,
+            16,
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        ping.id = 94;
+        let probe = icmp::echo(&runtime, ping, &sender);
+        futures::pin_mut!(probe);
+        st_assert_eq!(
+            futures::poll!(&mut probe).map(|result| result.map_err(|err| err.kind())),
+            std::task::Poll::Pending
+        );
+
+        let life = Rc::downgrade(&runtime.inner.borrow().devices[first].device_runtime_notify);
+        let removal = runtime.remove_device(first);
+        futures::pin_mut!(removal);
+        st_assert!(futures::poll!(&mut removal).is_pending());
+        st_assert!(runtime.find_route(&"10.21.0.2".parse().unwrap()).is_none());
+        st_assert!(runtime.inner.borrow().devices.get(first).is_none());
+        st_assert!(life.upgrade().is_some());
+        st_assert!(!runtime.inner.borrow().tcp_listeners.contains_key(&explicit));
+        for _ in 0..io_channel::QUEUE_SIZE {
+            client.recv().unwrap();
+        }
+        bind.await.unwrap();
+        st_assert!(futures::poll!(&mut removal).is_pending());
+        let bound = client.recv().unwrap();
+        st_assert_eq!(bound.id, 92);
+        let mut seen = [false; 3];
+        for _ in 0..3 {
+            let message = client.recv().unwrap();
+            if message.id == 91 {
+                st_assert!(!seen[0]);
+                seen[0] = true;
+                st_assert_eq!(message.status, moto_rt::E_NOT_CONNECTED);
+            } else if message.id == 93 {
+                st_assert!(!seen[1]);
+                seen[1] = true;
+                st_assert_eq!(message.status, moto_rt::E_NOT_CONNECTED);
+            } else {
+                st_assert!(!seen[2]);
+                seen[2] = true;
+                st_assert_eq!(message.command, NetCmd::EvtUdpSocketInvalidated as u16);
+                st_assert_eq!(message.handle, bound.handle);
+            }
+        }
+        st_assert!(seen.into_iter().all(|seen| seen));
+        st_assert_eq!(runtime.stats.udp_sockets.get(), 0);
+        st_assert!(life.upgrade().is_some());
+        st_assert_eq!(probe.await.unwrap_err().kind(), ErrorKind::NotConnected);
+        removal.await;
+        st_assert!(life.upgrade().is_none());
+        st_assert_eq!(
+            runtime.find_route(&"10.22.0.2".parse().unwrap()),
+            Some((other, "10.22.0.1".parse().unwrap()))
+        );
+        let replacement = add_device(&runtime, "wg0", "10.21.0.1/24");
+        st_assert!(replacement > other);
+        runtime.remove_device(replacement).await;
+        runtime.remove_device(other).await;
+        runtime.on_connection_done(sender.remote_handle()).await;
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn remote_page_pool_isolation() -> Result<(), String> {
+    use moto_sdk::ipc::io_channel::IoPage;
+    use moto_sdk::sys_io::api_vsock;
+
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let listener = io_channel::listen("sys_io_net_pool_isolation_self_test");
+        let (client, mut client_rx) =
+            io_channel::connect("sys_io_net_pool_isolation_self_test").unwrap();
+        let (sender, _server_rx) = listener.await.unwrap();
+        let sender = runtime.channel_budget.admit_net(sender).ok().unwrap();
+        let handle = sender.remote_handle();
+        runtime.inner.borrow_mut().clients.insert(
+            handle,
+            ClientConnection::new(
+                sender.clone(),
+                moto_sys::caps::CAP_NET | moto_sys::caps::CAP_VSOCK,
+            ),
+        );
+        runtime.stats.active_clients.set(1);
+
+        // Hold server slot 0 (`0x8000`) live across forged TCP, UDP, and vsock TX requests.
+        let held_server = sender.alloc_page(1).await.unwrap();
+        held_server.bytes_mut().fill(0xc3);
+        st_assert!(!sender.may_alloc_page(1));
+        let forged_server_idx = 1_u16 << 15;
+
+        // 1. Single- and multi-page TcpStreamTx.
+        let mut tcp_single = Msg::new();
+        tcp_single.command = NetCmd::TcpStreamTx as u16;
+        tcp_single.handle = 0xdead;
+        tcp_single.payload.shared_pages_mut()[0] = forged_server_idx;
+        tcp_single.payload.args_64_mut()[1] = 16;
+        st_assert_eq!(
+            MotoSocket::tcp_tx(&runtime, tcp_single, &sender)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        st_assert!(!sender.may_alloc_page(1));
+
+        let donated = client.alloc_page(1).await.unwrap();
+        let tcp_multi = api_net::tcp_stream_tx_multi_msg(
+            0xdead,
+            &[IoPage::into_u16(donated), forged_server_idx],
+            (io_channel::PAGE_SIZE + 8) as u32,
+            0,
+        );
+        st_assert_eq!(
+            MotoSocket::tcp_tx(&runtime, tcp_multi, &sender)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        st_assert!(client.may_alloc_page(1));
+        st_assert!(!sender.may_alloc_page(1));
+
+        // 2. Undeliverable UdpSocketTxRx.
+        let mut udp_msg =
+            api_net::udp_socket_tx_rx_empty_msg(0xbeef, &"127.0.0.1:9".parse().unwrap());
+        udp_msg.payload.args_16_mut()[10] = 6;
+        udp_msg.payload.shared_pages_mut()[11] = forged_server_idx;
+        st_assert!(MotoSocket::udp_tx(&runtime, udp_msg, &sender).is_none());
+        st_assert!(!sender.may_alloc_page(1));
+        st_assert!(held_server.bytes().iter().all(|&b| b == 0xc3));
+
+        // 3. Single- and multi-page VsockStreamTx (authorized and CAP_VSOCK-denied).
+        let mut vsock_single = Msg::new();
+        vsock_single.id = 1;
+        vsock_single.command = NetCmd::VsockStreamTx as u16;
+        vsock_single.handle = 0xdead;
+        vsock_single.payload.shared_pages_mut()[0] = forged_server_idx;
+        vsock_single.payload.args_64_mut()[1] = 16;
+        runtime.on_vsock_msg(vsock_single, &sender).await;
+        st_assert_eq!(
+            client_rx.recv().await.unwrap().status(),
+            Err(moto_rt::Error::InvalidArgument)
+        );
+        st_assert!(!sender.may_alloc_page(1));
+
+        let donated = client.alloc_page(1).await.unwrap();
+        let mut vsock_multi = api_vsock::stream_tx_multi_msg(
+            0xdead,
+            &[IoPage::into_u16(donated), forged_server_idx],
+            (io_channel::PAGE_SIZE + 8) as u32,
+            0,
+        );
+        vsock_multi.id = 2;
+        runtime.on_vsock_msg(vsock_multi, &sender).await;
+        st_assert_eq!(
+            client_rx.recv().await.unwrap().status(),
+            Err(moto_rt::Error::InvalidArgument)
+        );
+        st_assert!(client.may_alloc_page(1));
+        st_assert!(!sender.may_alloc_page(1));
+
+        runtime
+            .inner
+            .borrow_mut()
+            .clients
+            .get_mut(&handle)
+            .unwrap()
+            .capabilities = moto_sys::caps::CAP_NET;
+        let donated = client.alloc_page(1).await.unwrap();
+        let mut denied_single = api_vsock::stream_tx_msg(0xdead, donated, 4, 0);
+        denied_single.id = 3;
+        runtime.on_vsock_msg(denied_single, &sender).await;
+        st_assert_eq!(
+            client_rx.recv().await.unwrap().status(),
+            Err(moto_rt::Error::NotAllowed)
+        );
+        st_assert!(client.may_alloc_page(1));
+
+        let donated = client.alloc_page(1).await.unwrap();
+        let mut denied_multi = api_vsock::stream_tx_multi_msg(
+            0xdead,
+            &[IoPage::into_u16(donated), forged_server_idx],
+            (io_channel::PAGE_SIZE + 8) as u32,
+            0,
+        );
+        denied_multi.id = 4;
+        runtime.on_vsock_msg(denied_multi, &sender).await;
+        st_assert_eq!(
+            client_rx.recv().await.unwrap().status(),
+            Err(moto_rt::Error::NotAllowed)
+        );
+        st_assert!(client.may_alloc_page(1));
+        st_assert!(!sender.may_alloc_page(1));
+        st_assert!(held_server.bytes().iter().all(|&b| b == 0xc3));
+
+        drop(held_server);
+        st_assert!(sender.may_alloc_page(1));
+        runtime.on_connection_done(handle).await;
+        Ok(())
+    })
+}
+
+fn udp_close_precedes_stale_tx() -> Result<(), String> {
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let device = add_device(&runtime, "wg0", "10.21.0.1/24");
+        let a = "10.21.0.1:4500".parse().unwrap();
+        let b = "10.21.0.1:4501".parse().unwrap();
+        let (sender, client, mut replies, requests) = channel(&runtime).await;
+        let old = bind_udp(&runtime, &sender, &mut replies, &a, 0).await?;
+        bind_udp(&runtime, &sender, &mut replies, &b, 1).await?;
+
+        // Hand the dispatcher close(A), TX(A -> B), bind(A) in a single batch.
+        let mut close = Msg::new();
+        close.command = NetCmd::UdpSocketDrop.as_u16();
+        close.handle = old;
+        let page = client.alloc_page(1).await.unwrap();
+        page.bytes_mut()[0] = 42;
+        send_udp_page(&client, api_net::udp_socket_tx_rx_msg(old, page, 0, 1, &b))?;
+        let mut bind = api_net::bind_udp_socket_request(&a, 0);
+        bind.id = 1;
+        client.try_send(bind).unwrap();
+        let server = serve(&runtime, sender, close, requests);
+
+        // The stale TX must neither reach B nor generate an acknowledgment.
+        let rebound = replies.recv().await.unwrap();
+        st_assert_eq!(rebound.id, bind.id);
+        st_assert_eq!(rebound.status, moto_rt::E_OK);
+        st_assert!(rebound.handle != old);
+        st_assert!(client.may_alloc_page(1));
+        st_assert_eq!(runtime.stats.udp_tx_dropped.get(), 1);
+        st_assert!(replies.recv().now_or_never().is_none());
+        drop((client, replies));
+        server.await;
+        runtime.remove_device(device).await;
+        Ok(())
+    })
+}
+
+fn udp_tx_full_reply_ring() -> Result<(), String> {
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now, yield_to_io};
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let device = add_device(&runtime, "wg0", "10.21.0.1/24");
+        let address = "10.21.0.1:4500".parse().unwrap();
+        let other_address = "10.21.0.1:4501".parse().unwrap();
+        let destination = "10.21.0.2:9999".parse().unwrap();
+        for disconnect in [false, true] {
+            let (sender, client, mut replies, requests) = channel(&runtime).await;
+            let bound = bind_udp(&runtime, &sender, &mut replies, &address, 0).await?;
+            let other = bind_udp(&runtime, &sender, &mut replies, &other_address, 1).await?;
+            for _ in 0..io_channel::QUEUE_SIZE {
+                sender.try_send(Msg::new()).unwrap();
+            }
+            st_assert_eq!(sender.try_send(Msg::new()), Err(moto_rt::Error::NotReady));
+
+            let page = client.alloc_page(1).await.unwrap();
+            page.bytes_mut()[0] = 42;
+            let tx = api_net::udp_socket_tx_rx_msg(bound, page, 0, 1, &destination);
+            if !disconnect {
+                let mut close = Msg::new();
+                close.command = NetCmd::UdpSocketDrop.as_u16();
+                close.handle = bound;
+                client.try_send(close).unwrap();
+            }
+            let server = serve(&runtime, sender, tx, requests);
+            yield_now().await;
+            st_assert!(client.may_alloc_page(1));
+            yield_now().await;
+            if !disconnect {
+                st_assert_eq!(runtime.stats.udp_sockets.get(), 1);
+                st_assert_eq!(replies.recv().await.unwrap().command, 0);
+                let second_page = client.alloc_page(1).await.unwrap();
+                second_page.bytes_mut()[0] = 43;
+                let second_tx =
+                    api_net::udp_socket_tx_rx_msg(other, second_page, 0, 1, &destination);
+                send_udp_page(&client, second_tx)?;
+                yield_to_io().await;
+                yield_now().await;
+
+                st_assert_eq!(replies.recv().await.unwrap().command, 0);
+                yield_to_io().await;
+                yield_now().await;
+                for _ in 2..io_channel::QUEUE_SIZE {
+                    st_assert_eq!(replies.recv().await.unwrap().command, 0);
+                }
+                for expected in [bound, other] {
+                    let ack = replies.recv().now_or_never();
+                    st_assert_eq!(
+                        ack.map(|res| res.map(|msg| (msg.command, msg.handle))),
+                        Some(Ok((NetCmd::UdpSocketTxRxAck.as_u16(), expected)))
+                    );
+                }
+            }
+            drop((client, replies));
+            server.await;
+            st_assert_eq!(runtime.stats.udp_sockets.get(), 0);
+            st_assert_eq!(runtime.channel_budget.net_channels(), 0);
+        }
+        runtime.remove_device(device).await;
+        Ok(())
+    })
+}
+
+fn udp_tx_ack_queue_saturation() -> Result<(), String> {
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now, yield_to_io};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Unsaturated,
+        Recover,
+        Disconnect,
+    }
+
+    const NONBLOCKING_ACK_CAP: usize = 1 + MAX_IN_FLIGHT;
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let device = add_device(&runtime, "wg0", "10.21.0.1/24");
+        let address: SocketAddr = "10.21.0.1:4500".parse().unwrap();
+        let other_address: SocketAddr = "10.21.0.1:4501".parse().unwrap();
+        let destination: SocketAddr = "10.21.0.2:9999".parse().unwrap();
+        let (probe_sender, probe_client, mut probe_replies, probe_requests) =
+            channel(&runtime).await;
+
+        async fn assert_rebind_succeeds(
+            runtime: &NetRuntime,
+            address: &SocketAddr,
+            probe_sender: &channel_budget::ClientSender,
+            probe_replies: &mut io_channel::Receiver,
+        ) -> Result<(), String> {
+            let mut drop_rebound = Msg::new();
+            drop_rebound.command = NetCmd::UdpSocketDrop.as_u16();
+            drop_rebound.handle =
+                bind_udp(runtime, probe_sender, probe_replies, address, 0).await?;
+            MotoSocket::udp_socket_drop(runtime, drop_rebound, probe_sender).unwrap();
+            Ok(())
+        }
+
+        async fn assert_rebind_in_use(
+            runtime: &NetRuntime,
+            address: &SocketAddr,
+            probe_sender: &channel_budget::ClientSender,
+        ) -> Result<(), String> {
+            let err = MotoSocket::udp_bind(
+                runtime,
+                api_net::bind_udp_socket_request(address, 0),
+                probe_sender,
+            )
+            .await
+            .unwrap_err();
+            st_assert_eq!(err.kind(), ErrorKind::AddrInUse);
+            Ok(())
+        }
+
+        async fn drain_ring_and_acks(
+            replies: &mut io_channel::Receiver,
+            remaining_filler: u64,
+            expected: &[u64],
+        ) -> Result<(), String> {
+            for _ in 0..remaining_filler {
+                st_assert_eq!(replies.recv().await.unwrap().command, 0);
+                yield_to_io().await;
+                yield_now().await;
+            }
+            for &handle in expected {
+                let ack = replies.recv().await.unwrap();
+                st_assert_eq!(ack.command, NetCmd::UdpSocketTxRxAck.as_u16());
+                st_assert_eq!(ack.handle, handle);
+                yield_to_io().await;
+                yield_now().await;
+            }
+            Ok(())
+        }
+
+        for mode in [Mode::Unsaturated, Mode::Recover, Mode::Disconnect] {
+            let blocked_acks = match mode {
+                Mode::Unsaturated => NONBLOCKING_ACK_CAP,
+                Mode::Recover | Mode::Disconnect => NONBLOCKING_ACK_CAP + 1,
+            };
+
+            let (sender, client, mut replies, requests) = channel(&runtime).await;
+            let bound = bind_udp(&runtime, &sender, &mut replies, &address, 0).await?;
+            let other = bind_udp(&runtime, &sender, &mut replies, &other_address, 1).await?;
+
+            for _ in 0..io_channel::QUEUE_SIZE {
+                sender.try_send(Msg::new()).unwrap();
+            }
+            st_assert_eq!(sender.try_send(Msg::new()), Err(moto_rt::Error::NotReady));
+
+            let expected: Vec<u64> = (0..blocked_acks)
+                .map(|idx| if idx % 2 == 0 { bound } else { other })
+                .collect();
+
+            let first_page = client.alloc_page(1).await.unwrap();
+            first_page.bytes_mut()[0] = 0;
+            let first_tx =
+                api_net::udp_socket_tx_rx_msg(expected[0], first_page, 0, 1, &destination);
+            let server = serve(&runtime, sender, first_tx, requests);
+
+            for (idx, &handle) in expected.iter().enumerate().skip(1) {
+                let page = client.alloc_page(1).await.unwrap();
+                page.bytes_mut()[0] = idx as u8;
+                let tx = api_net::udp_socket_tx_rx_msg(handle, page, 0, 1, &destination);
+                send_udp_page(&client, tx)?;
+                if idx % 16 == 0 {
+                    yield_to_io().await;
+                    yield_now().await;
+                }
+            }
+            yield_to_io().await;
+            yield_now().await;
+            yield_now().await;
+
+            let mut close = Msg::new();
+            close.command = NetCmd::UdpSocketDrop.as_u16();
+            close.handle = bound;
+            client.try_send(close).unwrap();
+            yield_to_io().await;
+            yield_now().await;
+            yield_now().await;
+
+            match mode {
+                Mode::Unsaturated => {
+                    st_assert_eq!(runtime.stats.udp_sockets.get(), 1);
+                    assert_rebind_succeeds(&runtime, &address, &probe_sender, &mut probe_replies)
+                        .await?;
+                    drain_ring_and_acks(&mut replies, io_channel::QUEUE_SIZE, &expected).await?;
+                }
+                Mode::Recover => {
+                    st_assert_eq!(runtime.stats.udp_sockets.get(), 2);
+                    assert_rebind_in_use(&runtime, &address, &probe_sender).await?;
+
+                    st_assert_eq!(replies.recv().await.unwrap().command, 0);
+                    yield_to_io().await;
+                    yield_now().await;
+                    yield_now().await;
+
+                    st_assert_eq!(runtime.stats.udp_sockets.get(), 1);
+                    assert_rebind_succeeds(&runtime, &address, &probe_sender, &mut probe_replies)
+                        .await?;
+                    drain_ring_and_acks(&mut replies, io_channel::QUEUE_SIZE - 1, &expected)
+                        .await?;
+                }
+                Mode::Disconnect => {
+                    st_assert_eq!(runtime.stats.udp_sockets.get(), 2);
+                    assert_rebind_in_use(&runtime, &address, &probe_sender).await?;
+                }
+            }
+
+            drop((client, replies));
+            server.await;
+            st_assert_eq!(runtime.stats.udp_sockets.get(), 0);
+            assert_rebind_succeeds(&runtime, &address, &probe_sender, &mut probe_replies).await?;
+        }
+
+        st_assert_eq!(runtime.stats.udp_tx_dropped.get(), 0);
+        st_assert_eq!(runtime.stats.udp_tx_buffer_full_drops.get(), 0);
+        drop((probe_client, probe_replies, probe_requests));
+        runtime
+            .on_connection_done(probe_sender.remote_handle())
+            .await;
+        drop(probe_sender);
+        st_assert_eq!(runtime.channel_budget.net_channels(), 0);
+        st_assert_eq!(runtime.stats.active_clients.get(), 0);
+        runtime.remove_device(device).await;
+        Ok(())
+    })
+}
+
+fn udp_tx_dispatches_inline_and_yields_to_io() -> Result<(), String> {
+    use core::task::Poll;
+    use moto_sdk::async_runtime::AsFuture;
+    use moto_sys::syscalls::RaiiHandle;
+
+    const BURST: usize = INLINE_DATA_YIELD_BUDGET + 8;
+
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let device = add_device(&runtime, "wg0", "10.21.0.1/24");
+        let (sender, client, mut client_rx, server_rx) = channel(&runtime).await;
+        let mut bind = api_net::bind_udp_socket_request(&"10.21.0.1:0".parse().unwrap(), 0);
+        bind.id = 1;
+        let server_task = serve(&runtime, sender, bind, server_rx);
+
+        let bound = client_rx.recv().await.unwrap();
+        st_assert_eq!(bound.id, 1);
+        st_assert_eq!(bound.status, moto_rt::E_OK);
+        let socket_id = bound.handle;
+
+        // Hold every control-path dispatch ticket on unanswered ICMP probes so
+        // UdpSocketTxRx can only make progress via the inline data fast path.
+        for seq in 0..u16::try_from(MAX_IN_FLIGHT).unwrap() {
+            let mut ping = api_net::icmp_echo_request(
+                "10.21.0.2".parse().unwrap(),
+                seq,
+                8,
+                std::time::Duration::from_secs(30),
+            )
+            .unwrap();
+            ping.id = 100 + u64::from(seq);
+            client.send(ping).await.unwrap();
+        }
+        moto_sdk::async_runtime::yield_to_io().await;
+        moto_sdk::async_runtime::yield_now().await;
+        let pending = runtime.inner.borrow().devices[device]
+            .sockets
+            .iter()
+            .filter(|(_, socket)| matches!(socket, moto_netstack::socket::Socket::Icmp(_)))
+            .count();
+        st_assert_eq!(pending, MAX_IN_FLIGHT);
+
+        let (wake_raw, wait_raw) =
+            moto_sys::SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
+        let wake_handle = RaiiHandle::from(wake_raw);
+        let wait_handle = RaiiHandle::from(wait_raw);
+        let wait_fut = wait_handle.syshandle().as_future();
+        let observer = moto_sdk::async_runtime::LocalRuntime::spawn(async move {
+            wait_fut.await.map_err(|err| format!("wait_fut: {err:?}"))?;
+            let mut count = 0;
+            while let Poll::Ready(res) =
+                core::future::poll_fn(|cx| Poll::Ready(client_rx.poll_recv(cx))).await
+            {
+                let ack = res.map_err(|err| format!("poll_recv: {err:?}"))?;
+                st_assert_eq!(ack.command, NetCmd::UdpSocketTxRxAck as u16);
+                st_assert_eq!(ack.handle, socket_id);
+                count += 1;
+            }
+            Ok::<_, String>((client_rx, count))
+        });
+        moto_sdk::async_runtime::yield_now().await;
+
+        let destination: SocketAddr = "10.21.0.2:9999".parse().unwrap();
+        for idx in 0..BURST {
+            let page = client.alloc_page(u64::MAX).await.unwrap();
+            page.bytes_mut()[0] = idx as u8;
+            let msg = api_net::udp_socket_tx_rx_msg(socket_id, page, 0, 1, &destination);
+            send_udp_page(&client, msg)?;
+        }
+
+        let wake_target = wake_handle.syshandle();
+        moto_sdk::async_runtime::LocalRuntime::spawn(async move {
+            moto_sys::SysCpu::wake(wake_target).unwrap();
+        });
+        moto_sdk::async_runtime::yield_to_io().await;
+
+        let (mut client_rx, acks_at_io_yield) = observer.await?;
+        st_assert_eq!(acks_at_io_yield, INLINE_DATA_YIELD_BUDGET);
+
+        for _ in INLINE_DATA_YIELD_BUDGET..BURST {
+            let ack = client_rx.recv().await.unwrap();
+            st_assert_eq!(ack.command, NetCmd::UdpSocketTxRxAck as u16);
+            st_assert_eq!(ack.handle, socket_id);
+        }
+        st_assert_eq!(runtime.stats.udp_tx_dropped.get(), 0);
+        st_assert_eq!(runtime.stats.udp_tx_buffer_full_drops.get(), 0);
+
+        drop((client, client_rx));
+        server_task.await;
+        runtime.remove_device(device).await;
+        st_assert_eq!(runtime.stats.udp_sockets.get(), 0);
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}

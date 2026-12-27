@@ -8,10 +8,8 @@ mod logger;
 mod rt_vdso;
 mod runtime;
 #[cfg(debug_assertions)]
-mod self_test;
+mod self_tests;
 mod stats_server;
-#[cfg(debug_assertions)]
-mod tests;
 mod util;
 
 extern crate alloc;
@@ -67,7 +65,7 @@ pub extern "C" fn motor_runtime_start() {
 
 fn main() {
     #[cfg(debug_assertions)]
-    self_test::run_before_boot();
+    self_tests::run_before_boot();
 
     runtime::init();
     runtime::spawn_async();
@@ -93,7 +91,7 @@ fn main() {
     runtime::net::stats::start_socket_stats_service();
 
     #[cfg(debug_assertions)]
-    self_test::run_at_boot();
+    self_tests::run_at_boot();
 
     init_join_handle.wait().unwrap();
 

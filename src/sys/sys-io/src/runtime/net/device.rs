@@ -13,20 +13,20 @@ use super::config;
 use super::stats::NetStats;
 use ipnetwork::IpNetwork;
 use virtio_async::virtio_net::NetDevice;
-use virtio_async::virtio_net::RxMeta;
+pub(crate) use virtio_async::virtio_net::RxMeta;
 
 use moto_sdk::iobuf::VirtioIoBuf;
 
 // Received frames travel with the per-frame metadata their virtio-net header
 // carried; today that is the L4 checksum verdict the netstack honors.
-struct RxQueue {
+pub(crate) struct RxQueue {
     work: RefCell<VecDeque<(VirtioIoBuf, RxMeta)>>,
     limit: usize,
     space: moto_sdk::async_runtime::LocalNotify,
 }
 
 impl RxQueue {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         assert!(limit > 0);
         Self {
             work: RefCell::new(VecDeque::new()),
@@ -37,19 +37,19 @@ impl RxQueue {
 
     // Only rx_task produces frames. Once it observes space, no other task
     // can take that slot while it waits for the next device completion.
-    async fn wait_for_space(&self) {
+    pub(crate) async fn wait_for_space(&self) {
         while self.work.borrow().len() == self.limit {
             self.space.notified().await;
         }
     }
 
-    fn push_back(&self, frame: (VirtioIoBuf, RxMeta)) {
+    pub(crate) fn push_back(&self, frame: (VirtioIoBuf, RxMeta)) {
         let mut work = self.work.borrow_mut();
         debug_assert!(work.len() < self.limit);
         work.push_back(frame);
     }
 
-    fn pop_front(&self) -> Option<(VirtioIoBuf, RxMeta)> {
+    pub(crate) fn pop_front(&self) -> Option<(VirtioIoBuf, RxMeta)> {
         let mut work = self.work.borrow_mut();
         let frame = work.pop_front()?;
         if work.len() + 1 == self.limit {
@@ -62,10 +62,10 @@ impl RxQueue {
 /// Dedicated byte budget for immediate ingress replies (ARP, NDISC, ICMP echo,
 /// SYN cookies, ACKs) so TSO saturation of `egress_limit` cannot starve L2/L3
 /// control replies and reply floods cannot consume egress capacity.
-const REPLY_BYTE_LIMIT: usize = 8 * SMALL_BUF_SIZE;
+pub(crate) const REPLY_BYTE_LIMIT: usize = 8 * SMALL_BUF_SIZE;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TxKind {
+pub(crate) enum TxKind {
     Egress,
     Reply,
 }
@@ -74,18 +74,18 @@ enum TxKind {
 // MTU-bounded packet; nonzero = a TCP super-segment the device splits).
 type TxWork = (VirtioIoBuf, u16, TxKind);
 
-struct TxQueueState {
-    work: VecDeque<TxWork>,
-    egress_bytes: usize,
-    reply_bytes: usize,
-    egress_limit: usize,
+pub(crate) struct TxQueueState {
+    pub(crate) work: VecDeque<TxWork>,
+    pub(crate) egress_bytes: usize,
+    pub(crate) reply_bytes: usize,
+    pub(crate) egress_limit: usize,
     // The largest buffer an egress transmit token can consume on this device.
     reservation: usize,
     exhausted: bool,
 }
 
 impl TxQueueState {
-    fn new(slots: usize, tso: bool) -> Self {
+    pub(crate) fn new(slots: usize, tso: bool) -> Self {
         let reservation = if tso { BIG_BUF_SIZE } else { SMALL_BUF_SIZE };
         Self {
             work: VecDeque::new(),
@@ -97,11 +97,11 @@ impl TxQueueState {
         }
     }
 
-    fn writable(&self) -> bool {
+    pub(crate) fn writable(&self) -> bool {
         self.egress_bytes <= self.egress_limit - self.reservation
     }
 
-    fn reserve(&mut self) -> Option<(usize, TxKind)> {
+    pub(crate) fn reserve(&mut self) -> Option<(usize, TxKind)> {
         if !self.writable() {
             self.exhausted = true;
             return None;
@@ -112,7 +112,7 @@ impl TxQueueState {
 
     // Ingress never emits TSO. Replies draw from dedicated headroom first and
     // spill into surplus egress capacity while preserving one full egress slot.
-    fn reserve_reply(&mut self) -> Option<(usize, TxKind)> {
+    pub(crate) fn reserve_reply(&mut self) -> Option<(usize, TxKind)> {
         if self.reply_bytes <= REPLY_BYTE_LIMIT - SMALL_BUF_SIZE {
             self.reply_bytes += SMALL_BUF_SIZE;
             Some((SMALL_BUF_SIZE, TxKind::Reply))
@@ -124,14 +124,14 @@ impl TxQueueState {
         }
     }
 
-    fn cancel_reservation(&mut self, reservation: usize, kind: TxKind) {
+    pub(crate) fn cancel_reservation(&mut self, reservation: usize, kind: TxKind) {
         match kind {
             TxKind::Egress => self.egress_bytes -= reservation,
             TxKind::Reply => self.reply_bytes -= reservation,
         }
     }
 
-    fn push_packet(
+    pub(crate) fn push_packet(
         &mut self,
         packet: VirtioIoBuf,
         tso_seg_size: u16,
@@ -148,7 +148,7 @@ impl TxQueueState {
     }
 
     /// Pop work and report whether doing so reopened packet admission.
-    fn pop_front(&mut self) -> (Option<(VirtioIoBuf, u16)>, bool) {
+    pub(crate) fn pop_front(&mut self) -> (Option<(VirtioIoBuf, u16)>, bool) {
         let was_full = !self.writable();
         let work = self.work.pop_front().map(|(packet, tso_seg_size, kind)| {
             match kind {
@@ -160,11 +160,11 @@ impl TxQueueState {
         (work, was_full && self.writable())
     }
 
-    fn take_exhausted(&mut self) -> bool {
+    pub(crate) fn take_exhausted(&mut self) -> bool {
         std::mem::take(&mut self.exhausted)
     }
 
-    fn discard_source(&mut self, address: IpAddr) {
+    pub(crate) fn discard_source(&mut self, address: IpAddr) {
         use moto_netstack::wire::{EthernetFrame, EthernetProtocol, Ipv4Packet, Ipv6Packet};
         self.work.retain(|(packet, _, kind)| {
             let bytes: &[u8] = packet.as_ref();
@@ -200,8 +200,8 @@ type TxQueue = Rc<RefCell<TxQueueState>>;
 /// (the IPv4 total-length field caps a packet at 65535 anyway).
 const TSO_MAX_PAYLOAD: usize = 60 * 1024;
 
-const SMALL_BUF_SIZE: usize = 2048; // RX buffers + MTU-sized TX packets.
-const BIG_BUF_SIZE: usize = 65536; // TSO TX super-segments.
+pub(crate) const SMALL_BUF_SIZE: usize = 2048; // RX buffers + MTU-sized TX packets.
+pub(crate) const BIG_BUF_SIZE: usize = 65536; // TSO TX super-segments.
 
 #[derive(Default, Clone)]
 struct BufCache {
@@ -240,7 +240,10 @@ impl BufCache {
 }
 
 /// Allocate one missing RX-ring buffer, retaining the deficit on failure.
-fn allocate_rx_refill<T>(deficit: &mut usize, allocate: impl FnOnce() -> Option<T>) -> Option<T> {
+pub(crate) fn allocate_rx_refill<T>(
+    deficit: &mut usize,
+    allocate: impl FnOnce() -> Option<T>,
+) -> Option<T> {
     if *deficit == 0 {
         return None;
     }
@@ -249,7 +252,7 @@ fn allocate_rx_refill<T>(deficit: &mut usize, allocate: impl FnOnce() -> Option<
     Some(buffer)
 }
 
-pub(super) struct VirtioDevice {
+pub(crate) struct VirtioDevice {
     inner: Rc<NetDevice>,
     rx_queue: Rc<RxQueue>,
     tx_queue: TxQueue,
@@ -270,7 +273,7 @@ pub(super) struct VirtioDevice {
 
 /// The IP MTU to assume when the device reports none. Ethernet's default, and
 /// what a tap gets unless it was configured otherwise.
-const DEFAULT_IP_MTU: u16 = 1500;
+pub(crate) const DEFAULT_IP_MTU: u16 = 1500;
 
 /// The largest IP MTU the receive path can actually take delivery of.
 ///
@@ -278,7 +281,8 @@ const DEFAULT_IP_MTU: u16 = 1500;
 /// `VIRTIO_NET_F_MRG_RXBUF` -- which is not negotiated -- the device cannot
 /// continue one frame into a second buffer. A larger MTU would advertise an MSS
 /// we are unable to receive, so believe the device only this far.
-const MAX_IP_MTU: u16 = (SMALL_BUF_SIZE - moto_netstack::wire::ETHERNET_HEADER_LEN) as u16;
+pub(crate) const MAX_IP_MTU: u16 =
+    (SMALL_BUF_SIZE - moto_netstack::wire::ETHERNET_HEADER_LEN) as u16;
 
 /// The smallest IP MTU worth believing.
 ///
@@ -315,7 +319,7 @@ const _: () = assert!(
 ///
 /// The device's own number is not trusted any further than the receive path can
 /// honor it; see [`MAX_IP_MTU`] and [`MIN_IP_MTU`].
-fn frame_mtu(device_ip_mtu: Option<u16>) -> usize {
+pub(crate) fn frame_mtu(device_ip_mtu: Option<u16>) -> usize {
     let ip_mtu = match device_ip_mtu {
         None => DEFAULT_IP_MTU,
         Some(mtu) if mtu < MIN_IP_MTU => {
@@ -332,7 +336,7 @@ fn frame_mtu(device_ip_mtu: Option<u16>) -> usize {
 }
 
 impl VirtioDevice {
-    pub(super) fn new(inner: Rc<NetDevice>, stats: Rc<NetStats>) -> Self {
+    pub(crate) fn new(inner: Rc<NetDevice>, stats: Rc<NetStats>) -> Self {
         let frame_mtu = frame_mtu(inner.mtu());
         let csum_offload = inner.csum_offload();
         let tso = inner.tso() && csum_offload;
@@ -721,7 +725,7 @@ impl moto_netstack::phy::Device for VirtioDevice {
     }
 }
 
-pub(super) enum NetstackDevice {
+pub(crate) enum NetstackDevice {
     VirtIo(VirtioDevice),
     Loopback(moto_netstack::phy::Loopback),
     Packet(super::packet_device::PacketDevice),
@@ -752,7 +756,7 @@ impl NetstackDevice {
 /// reason it is a cached value advanced by [`tick`] at the top of each poll
 /// rather than a clock read on the emit path: a poll is also exactly the
 /// granularity that matters, since every segment a poll emits leaves together.
-pub(super) mod tsval {
+pub(crate) mod tsval {
     use core::sync::atomic::{AtomicU32, Ordering};
 
     /// The current value, as [`generator`] hands it out.
@@ -771,7 +775,7 @@ pub(super) mod tsval {
 
     /// Draws the offset, before any socket exists. Idempotent, because each
     /// interface constructs itself and there is one clock between them.
-    pub(super) fn init() {
+    pub(crate) fn init() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             OFFSET.store(u32::from_ne_bytes(super::random_bytes()), Ordering::Relaxed);
@@ -789,7 +793,7 @@ pub(super) mod tsval {
     /// around, far longer than a segment can outlive the connection it belongs
     /// to. The truncation to `u32` *is* that wrap, and the comparison in the
     /// netstack is modular to match.
-    pub(super) fn tick() {
+    pub(crate) fn tick() {
         // Monotonic, unlike the wall clock the netstack's own timers run on. A
         // clock that stepped backwards here would take our timestamps with it,
         // and the peer's PAWS would then refuse everything we sent until its
@@ -802,30 +806,8 @@ pub(super) mod tsval {
     }
 
     /// What the netstack installs on each TCP socket.
-    pub(in crate::runtime::net) fn generator() -> u32 {
+    pub(crate) fn generator() -> u32 {
         NOW.load(Ordering::Relaxed)
-    }
-
-    #[cfg(debug_assertions)]
-    pub(super) fn the_timestamp_clock_is_offset_and_advances() -> Result<(), String> {
-        use crate::self_test::{st_assert, st_assert_eq};
-
-        init();
-        let offset = OFFSET.load(Ordering::Relaxed);
-        for _ in 0..2 {
-            init();
-            st_assert_eq!(OFFSET.load(Ordering::Relaxed), offset);
-            let before = moto_rt::time::since_system_start().as_millis();
-            tick();
-            let millis = generator().wrapping_sub(offset);
-            let after = moto_rt::time::since_system_start().as_millis();
-            // The sampled clock must fall inside the actual read interval,
-            // including preemption and the timestamp's 32-bit wrap. Comparing
-            // two estimated offsets instead can underflow at a millisecond
-            // boundary. Zero is also a valid randomly drawn offset.
-            st_assert!(u128::from(millis.wrapping_sub(before as u32)) <= after - before);
-        }
-        Ok(())
     }
 }
 
@@ -845,7 +827,7 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 /// second. Legitimate errors are rare, while each triggering packet may carry
 /// a forged source address and turn the reply into reflected traffic.
 /// `max_icmp_error_rate` in `/system/cfg/sys-net.toml` overrides it.
-pub(super) const DEFAULT_MAX_ICMP_ERROR_RATE: NonZeroU32 = NonZeroU32::new(200).unwrap();
+pub(crate) const DEFAULT_MAX_ICMP_ERROR_RATE: NonZeroU32 = NonZeroU32::new(200).unwrap();
 
 /// How many no-listener resets one external device may send per second:
 /// FreeBSD has shipped this figure for its closed-port response limit for
@@ -853,7 +835,7 @@ pub(super) const DEFAULT_MAX_ICMP_ERROR_RATE: NonZeroU32 = NonZeroU32::new(200).
 /// connects to ports that answer -- so the budget is only ever spent by scans
 /// and floods, and a suppressed reset costs its peer one retransmission
 /// round. `max_rst_rate` in `/system/cfg/sys-net.toml` overrides it.
-pub(super) const DEFAULT_MAX_RST_RATE: NonZeroU32 = NonZeroU32::new(200).unwrap();
+pub(crate) const DEFAULT_MAX_RST_RATE: NonZeroU32 = NonZeroU32::new(200).unwrap();
 
 /// The cookie SYN|ACK bound, higher because these answer the opposite
 /// population: connection requests at a listener that is merely flooded, so
@@ -861,19 +843,19 @@ pub(super) const DEFAULT_MAX_RST_RATE: NonZeroU32 = NonZeroU32::new(200).unwrap(
 /// long-standing challenge-ACK figure -- its closest bound on protocol
 /// responses -- and an order above any connection rate this rig's serving
 /// workloads have shown. `max_syn_cookie_rate` overrides it.
-pub(super) const DEFAULT_MAX_SYN_COOKIE_RATE: NonZeroU32 = NonZeroU32::new(1000).unwrap();
+pub(crate) const DEFAULT_MAX_SYN_COOKIE_RATE: NonZeroU32 = NonZeroU32::new(1000).unwrap();
 
 /// Aggregate ARP and NDP requests emitted per second by one external device.
 /// The one-second bucket absorbs ordinary discovery bursts, while the reserve
 /// keeps spoofable passive replies from starving local and established work.
-const DEFAULT_NEIGHBOR_SOLICIT_RATE: u32 = 20;
-const DEFAULT_NEIGHBOR_SOLICIT_RESERVE: u32 = 4;
+pub(crate) const DEFAULT_NEIGHBOR_SOLICIT_RATE: u32 = 20;
+pub(crate) const DEFAULT_NEIGHBOR_SOLICIT_RESERVE: u32 = 4;
 
 /// The netstack configuration every interface is constructed from, so that the
 /// draws above have exactly one call site and a self-test can take
 /// configurations the way two devices would.
 #[derive(Clone, Copy)]
-pub(super) struct InterfacePolicy {
+pub(crate) struct InterfacePolicy {
     auto_icmp_echo_reply: bool,
     max_icmp_error_rate: std::num::NonZeroU32,
     max_rst_rate: std::num::NonZeroU32,
@@ -891,7 +873,7 @@ impl From<&config::NetConfig> for InterfacePolicy {
     }
 }
 
-fn iface_config(
+pub(crate) fn iface_config(
     hardware_addr: moto_netstack::wire::HardwareAddress,
     net_cfg: &InterfacePolicy,
     external: bool,
@@ -930,8 +912,8 @@ fn iface_config(
 }
 
 /// The ephemeral port range, per IANA and RFC 6056 section 3.2.
-const EPHEMERAL_PORT_MIN: u16 = 49152;
-const EPHEMERAL_PORT_MAX: u16 = 65535;
+pub(crate) const EPHEMERAL_PORT_MIN: u16 = 49152;
+pub(crate) const EPHEMERAL_PORT_MAX: u16 = 65535;
 const EPHEMERAL_PORT_COUNT: u16 = EPHEMERAL_PORT_MAX - EPHEMERAL_PORT_MIN + 1;
 
 /// Where an ephemeral allocation starts looking.
@@ -948,7 +930,7 @@ const EPHEMERAL_PORT_COUNT: u16 = EPHEMERAL_PORT_MAX - EPHEMERAL_PORT_MIN + 1;
 /// One hardware draw per allocation, not a PRNG seeded once: the state of a
 /// small generator is recoverable from a few of its outputs, which is exactly
 /// the weakness patch 18 removed from sequence numbers.
-fn ephemeral_scan_start(external: bool) -> u16 {
+pub(crate) fn ephemeral_scan_start(external: bool) -> u16 {
     if !external {
         return EPHEMERAL_PORT_MIN;
     }
@@ -967,57 +949,57 @@ fn ephemeral_scan_start(external: bool) -> u16 {
 // TODO: do better than a linear search. Inherited from the lowest-free
 // allocator this replaced, and still true of it: a machine holding most of the
 // range costs one lookup per occupied port per allocation.
-fn find_ephemeral_port(start: u16, taken: impl Fn(u16) -> bool) -> Option<u16> {
+pub(crate) fn find_ephemeral_port(start: u16, taken: impl Fn(u16) -> bool) -> Option<u16> {
     let offset = start - EPHEMERAL_PORT_MIN;
     (0..EPHEMERAL_PORT_COUNT)
         .map(|step| EPHEMERAL_PORT_MIN + (offset + step) % EPHEMERAL_PORT_COUNT)
         .find(|port| !taken(*port))
 }
 
-pub(super) struct NetDev<'a> {
+pub(crate) struct NetDev<'a> {
     name: String,
-    config: config::DeviceCfg,
+    pub(crate) config: config::DeviceCfg,
     /// Authenticated external provider, retained until device retirement ends.
-    pub(super) provider_pid: Option<u64>,
+    pub(crate) provider_pid: Option<u64>,
 
     device: NetstackDevice,
-    iface: moto_netstack::iface::Interface,
-    pub(super) sockets: moto_netstack::iface::SocketSet<'a>,
-    pub(super) pending_tasks: usize,
-    dhcp_socket: Option<moto_netstack::iface::SocketHandle>,
-    dhcp_lease: Option<DhcpLease>,
-    pub(super) dhcp_details: Option<super::dhcp::Lease>,
+    pub(crate) iface: moto_netstack::iface::Interface,
+    pub(crate) sockets: moto_netstack::iface::SocketSet<'a>,
+    pub(crate) pending_tasks: usize,
+    pub(crate) dhcp_socket: Option<moto_netstack::iface::SocketHandle>,
+    pub(crate) dhcp_lease: Option<DhcpLease>,
+    pub(crate) dhcp_details: Option<super::dhcp::Lease>,
 
     /// [`NetstackDevice::is_external`], taken once at construction because both
     /// the netstack configuration and every ephemeral allocation need it.
-    external: bool,
+    pub(crate) external: bool,
 
     udp_ports_in_use: std::collections::HashSet<u16>,
     udp_addresses_in_use: std::collections::HashSet<SocketAddr>,
 
     tcp_ports_in_use: std::collections::HashSet<u16>,
-    icmp_identifiers_in_use:
+    pub(crate) icmp_identifiers_in_use:
         std::collections::HashMap<u16, Option<moto_sdk::async_runtime::oneshot::Sender<()>>>,
 
     // This is the notify that drives the netstack device runtime in net.rs.
-    pub(super) device_runtime_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
+    pub(crate) device_runtime_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
     poll_waiters: Vec<moto_sdk::async_runtime::oneshot::Sender<()>>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
-struct DhcpLease {
+pub(crate) struct DhcpLease {
     address: IpNetwork,
     route: Option<config::IpRoute>,
 }
 
-pub(super) struct PollResult {
+pub(crate) struct PollResult {
     pub activity: moto_netstack::iface::PollResult,
     pub addresses_changed: bool,
     pub dhcp_changed: bool,
     pub tx_exhausted: bool,
 }
 
-enum DhcpUpdate {
+pub(crate) enum DhcpUpdate {
     Deconfigured,
     Configured {
         address: IpNetwork,
@@ -1025,7 +1007,7 @@ enum DhcpUpdate {
     },
 }
 
-fn apply_dhcp_update(
+pub(crate) fn apply_dhcp_update(
     name: &str,
     config: &mut config::DeviceCfg,
     iface: &mut moto_netstack::iface::Interface,
@@ -1101,7 +1083,7 @@ fn apply_dhcp_update(
 }
 
 impl<'a> NetDev<'a> {
-    pub(super) fn new(
+    pub(crate) fn new(
         name: &str,
         dev_cfg: &config::DeviceCfg,
         net_cfg: &config::NetConfig,
@@ -1111,7 +1093,7 @@ impl<'a> NetDev<'a> {
             .expect("cannot allocate configured network interface")
     }
 
-    pub(super) fn try_new(
+    pub(crate) fn try_new(
         name: String,
         dev_cfg: config::DeviceCfg,
         policy: InterfacePolicy,
@@ -1219,11 +1201,11 @@ impl<'a> NetDev<'a> {
         })
     }
 
-    pub(super) fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
-    pub(super) fn is_packet(&self) -> bool {
+    pub(crate) fn is_packet(&self) -> bool {
         matches!(self.device, NetstackDevice::Packet(_))
     }
 
@@ -1240,7 +1222,7 @@ impl<'a> NetDev<'a> {
         completion
     }
 
-    pub(super) fn stop_polling(&mut self) {
+    pub(crate) fn stop_polling(&mut self) {
         self.poll_waiters.clear();
         // Keep identifiers reserved until their socket guards detach, but
         // cancel the probes now, including ones waiting for their timeout.
@@ -1329,7 +1311,7 @@ impl<'a> NetDev<'a> {
         Ok(())
     }
 
-    pub(super) fn poll(
+    pub(crate) fn poll(
         &mut self,
         stats: &NetStats,
         backlog: &super::backlog::BacklogBudget,
@@ -1579,7 +1561,7 @@ impl<'a> NetDev<'a> {
         }
     }
 
-    pub(super) fn ip_addesses(&self) -> Vec<IpAddr> {
+    pub(crate) fn ip_addesses(&self) -> Vec<IpAddr> {
         let cidrs = self.iface.ip_addrs();
         let mut addresses = Vec::with_capacity(cidrs.len());
         for cidr in cidrs {
@@ -1589,7 +1571,7 @@ impl<'a> NetDev<'a> {
         addresses
     }
 
-    pub(super) fn is_external(&self) -> bool {
+    pub(crate) fn is_external(&self) -> bool {
         self.external
     }
 
@@ -1644,7 +1626,7 @@ impl<'a> NetDev<'a> {
         self.tcp_ports_in_use.remove(&port);
     }
 
-    pub(super) fn ip_mtu(&self) -> usize {
+    pub(crate) fn ip_mtu(&self) -> usize {
         use moto_netstack::phy::Device;
 
         match &self.device {
@@ -1654,7 +1636,7 @@ impl<'a> NetDev<'a> {
         }
     }
 
-    pub(super) fn get_icmp_identifier(
+    pub(crate) fn get_icmp_identifier(
         &mut self,
     ) -> Option<(u16, moto_sdk::async_runtime::oneshot::Receiver<()>)> {
         let identifier = (1..=u16::MAX)
@@ -1665,697 +1647,12 @@ impl<'a> NetDev<'a> {
         Some((identifier, removed))
     }
 
-    pub(super) fn free_icmp_identifier(&mut self, identifier: u16) {
+    pub(crate) fn free_icmp_identifier(&mut self, identifier: u16) {
         if self.icmp_identifiers_in_use.remove(&identifier).is_none() {
             log::error!(
                 "{}: ICMP identifier {identifier} was not in use.",
                 self.name
             );
         }
-    }
-}
-
-/// Debug-only tests of the code above, run inside a live sys-io. See
-/// [`crate::self_test`].
-#[cfg(debug_assertions)]
-#[path = "udp_policy_tests.rs"]
-pub(super) mod udp_policy_tests;
-
-#[cfg(debug_assertions)]
-pub(crate) mod self_test {
-    use super::*;
-    use crate::self_test::{SelfTest, st_assert, st_assert_eq};
-
-    pub(crate) const TESTS: &[SelfTest] = &[
-        (
-            "net::device::packet_interface_owns_its_configuration",
-            packet_interface_owns_its_configuration,
-        ),
-        (
-            "net::device::interfaces_do_not_share_a_seed",
-            interfaces_do_not_share_a_seed,
-        ),
-        (
-            "net::device::interfaces_do_not_share_an_isn_key",
-            interfaces_do_not_share_an_isn_key,
-        ),
-        (
-            "net::device::only_the_loopback_device_is_a_loopback_iface",
-            only_the_loopback_device_is_a_loopback_iface,
-        ),
-        (
-            "net::device::external_ephemeral_ports_are_random",
-            external_ephemeral_ports_are_random,
-        ),
-        (
-            "net::device::loopback_ephemeral_ports_are_lowest_free",
-            loopback_ephemeral_ports_are_lowest_free,
-        ),
-        (
-            "net::device::the_ephemeral_scan_wraps",
-            the_ephemeral_scan_wraps,
-        ),
-        (
-            "net::device::the_frame_mtu_survives_the_round_trip",
-            the_frame_mtu_survives_the_round_trip,
-        ),
-        (
-            "net::device::the_timestamp_clock_is_offset_and_advances",
-            tsval::the_timestamp_clock_is_offset_and_advances,
-        ),
-        (
-            "net::device::a_large_config_is_installed_whole",
-            a_large_config_is_installed_whole,
-        ),
-        (
-            "net::device::dhcp_lease_updates_are_reversible",
-            dhcp_lease_updates_are_reversible,
-        ),
-        (
-            "net::device::only_external_devices_rate_limit_egress",
-            only_external_devices_rate_limit_egress,
-        ),
-        (
-            "net::device::rx_ring_refills_after_transient_allocation_failure",
-            rx_ring_refills_after_transient_allocation_failure,
-        ),
-        (
-            "net::device::rx_queue_is_bounded_and_reopens",
-            rx_queue_is_bounded_and_reopens,
-        ),
-        (
-            "net::device::tx_queue_is_bounded_and_reopens",
-            tx_queue_is_bounded_and_reopens,
-        ),
-        (
-            "net::device::removal_cancels_icmp_probes",
-            removal_cancels_icmp_probes,
-        ),
-    ];
-
-    fn packet_interface_owns_its_configuration() -> Result<(), String> {
-        let stats = Rc::new(NetStats::default());
-        let packet = super::super::packet_device::PacketDevice::new(1420, stats.clone())
-            .map_err(|error| error.to_string())?;
-        let cidrs: Vec<IpNetwork> = vec![
-            "10.50.0.1/24".parse().unwrap(),
-            "fd50::1/64".parse().unwrap(),
-        ];
-        let addresses = cidrs.iter().map(IpNetwork::ip).collect::<Vec<_>>();
-        let cfg = config::DeviceCfg {
-            mac: None,
-            dhcp: false,
-            routes: cidrs
-                .iter()
-                .map(|cidr| config::IpRoute {
-                    ip_network: IpNetwork::new(cidr.network(), cidr.prefix()).unwrap(),
-                    gateway: None,
-                })
-                .collect(),
-            cidrs,
-            dns_servers: Vec::new(),
-        };
-        let mut device = NetDev::try_new(
-            "wg_fixture".into(),
-            cfg,
-            (&net_cfg()).into(),
-            NetstackDevice::Packet(packet),
-        )
-        .map_err(|error| error.to_string())?;
-        st_assert!(device.is_packet() && device.is_external());
-        st_assert_eq!(device.ip_mtu(), 1420);
-        st_assert_eq!(device.ip_addesses(), addresses);
-        st_assert!(device.dhcp_socket.is_none());
-        let mut installed = (0, false);
-        device.iface.routes_mut().update(|routes| {
-            installed = (
-                routes.len(),
-                routes.iter().all(|route| route.via_router.is_none()),
-            );
-        });
-        st_assert_eq!(installed, (2, true));
-        st_assert!(stats.packet_buffer_bytes.get() >= 1420 * 128);
-        drop(device);
-        st_assert_eq!(stats.packet_buffer_bytes.get(), 0);
-        Ok(())
-    }
-
-    /// A minimal parsed `NetConfig`, carrying the compiled-in defaults for
-    /// everything the caps and limits read: what a device constructed by
-    /// [`super::super::init`] sees when the operator wrote no overrides.
-    fn net_cfg() -> config::NetConfig {
-        toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices]\n").unwrap()
-    }
-
-    fn removal_cancels_icmp_probes() -> Result<(), String> {
-        use futures::FutureExt;
-        let mut device = NetDev::new(
-            "wg0",
-            &config::DeviceCfg::new("02:00:00:00:00:01"),
-            &net_cfg(),
-            NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
-                moto_netstack::phy::Medium::Ip,
-            )),
-        );
-        let (first, mut first_removed) = device.get_icmp_identifier().unwrap();
-        let (second, mut second_removed) = device.get_icmp_identifier().unwrap();
-        st_assert!(first != second);
-        st_assert!((&mut first_removed).now_or_never().is_none());
-        st_assert!((&mut second_removed).now_or_never().is_none());
-        device.stop_polling();
-        st_assert!(first_removed.now_or_never().unwrap().is_err());
-        st_assert!(second_removed.now_or_never().unwrap().is_err());
-        // Guard cleanup remains valid after the cancellation notification.
-        device.free_icmp_identifier(first);
-        device.free_icmp_identifier(second);
-        st_assert!(device.icmp_identifiers_in_use.is_empty());
-        Ok(())
-    }
-
-    /// A failed refill remains recorded and is retried after a later RX
-    /// completion makes another allocation opportunity.
-    fn rx_ring_refills_after_transient_allocation_failure() -> Result<(), String> {
-        let mut deficit = 2;
-
-        let first = allocate_rx_refill(&mut deficit, || Some(1_u8));
-        st_assert_eq!(first, Some(1));
-        st_assert_eq!(deficit, 1);
-
-        let failed = allocate_rx_refill(&mut deficit, || None::<u8>);
-        st_assert_eq!(failed, None);
-        st_assert_eq!(deficit, 1);
-
-        let second = allocate_rx_refill(&mut deficit, || Some(2_u8));
-        st_assert_eq!(second, Some(2));
-        st_assert_eq!(deficit, 0);
-
-        let mut calls = 0;
-        st_assert_eq!(
-            allocate_rx_refill::<()>(&mut deficit, || {
-                calls += 1;
-                Some(())
-            }),
-            None
-        );
-        st_assert_eq!(calls, 0);
-        Ok(())
-    }
-
-    fn rx_queue_is_bounded_and_reopens() -> Result<(), String> {
-        use futures::FutureExt;
-
-        let queue = RxQueue::new(2);
-        let frame = |len| {
-            let mut buf = VirtioIoBuf::new_for_dma(SMALL_BUF_SIZE)
-                .ok_or_else(|| "could not allocate RX self-test buffer".to_owned())?;
-            buf.set_len(len);
-            Ok::<_, String>((buf, RxMeta::default()))
-        };
-        st_assert!(queue.pop_front().is_none());
-        queue.push_back(frame(10)?);
-        st_assert!(queue.wait_for_space().now_or_never().is_some());
-        queue.push_back(frame(20)?);
-
-        // Poll the same producer future across the full-to-open edge.
-        let mut waiting = std::pin::pin!(queue.wait_for_space());
-        st_assert!(waiting.as_mut().now_or_never().is_none());
-        st_assert_eq!(queue.pop_front().unwrap().0.len(), 10);
-        st_assert!(waiting.as_mut().now_or_never().is_some());
-        queue.push_back(frame(30)?);
-        st_assert!(queue.wait_for_space().now_or_never().is_none());
-        st_assert_eq!(queue.pop_front().unwrap().0.len(), 20);
-        st_assert_eq!(queue.pop_front().unwrap().0.len(), 30);
-        st_assert!(queue.pop_front().is_none());
-        Ok(())
-    }
-
-    /// Admission reserves the largest possible packet, never exceeds its byte
-    /// bound, and reports the full-to-writable edge when the device dequeues.
-    fn tx_queue_is_bounded_and_reopens() -> Result<(), String> {
-        let max_replies = REPLY_BYTE_LIMIT / SMALL_BUF_SIZE;
-        let tagged_buf = |size: usize, src: [u8; 4]| -> Result<VirtioIoBuf, String> {
-            let mut buf = VirtioIoBuf::new_for_dma(size)
-                .ok_or_else(|| "could not allocate TX self-test buffer".to_owned())?;
-            buf.set_len(34);
-            let bytes: &mut [u8] = buf.as_mut();
-            bytes[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-            bytes[14] = 0x45;
-            bytes[16..18].copy_from_slice(&20u16.to_be_bytes());
-            bytes[26..30].copy_from_slice(&src);
-            Ok(buf)
-        };
-
-        for (tso, size) in [(false, SMALL_BUF_SIZE), (true, BIG_BUF_SIZE)] {
-            let mut queue = TxQueueState::new(2 * size / SMALL_BUF_SIZE, tso);
-            st_assert_eq!(queue.reserve(), Some((size, TxKind::Egress)));
-            queue.cancel_reservation(size, TxKind::Egress);
-            st_assert_eq!(queue.egress_bytes, 0);
-            for _ in 0..2 {
-                let (res, kind) = queue.reserve().ok_or("unexpected TX exhaustion")?;
-                queue.push_packet(tagged_buf(size, [10, 0, 0, 1])?, 0, res, kind);
-            }
-            st_assert_eq!(queue.egress_bytes, queue.egress_limit);
-            st_assert!(queue.reserve().is_none());
-            st_assert!(queue.take_exhausted());
-            st_assert!(!queue.take_exhausted());
-
-            // Dedicated reply headroom remains available under 100% egress
-            // saturation without latching exhausted, and bounds the ninth.
-            for _ in 0..max_replies {
-                let (res, kind) = queue.reserve_reply().ok_or("missing reply headroom")?;
-                queue.push_packet(tagged_buf(SMALL_BUF_SIZE, [10, 0, 0, 2])?, 0, res, kind);
-            }
-            st_assert_eq!(queue.reply_bytes, REPLY_BYTE_LIMIT);
-            st_assert!(queue.reserve_reply().is_none());
-            st_assert!(!queue.take_exhausted());
-
-            let (packet, reopened) = queue.pop_front();
-            st_assert!(packet.is_some() && reopened);
-            let (packet, reopened) = queue.pop_front();
-            st_assert!(packet.is_some() && !reopened);
-            for _ in 0..max_replies {
-                let (reply, reopened) = queue.pop_front();
-                st_assert!(reply.is_some() && !reopened);
-            }
-            st_assert_eq!(queue.egress_bytes, 0);
-            st_assert_eq!(queue.reply_bytes, 0);
-
-            // With spare egress capacity, replies spill past the 8-packet
-            // headroom while preserving one maximum-size egress reservation,
-            // and both buffer sizes honor cancellation, discard, and reopening.
-            let mut spare = TxQueueState::new(2 * size / SMALL_BUF_SIZE, tso);
-            for i in 0..max_replies {
-                let (res, kind) = spare.reserve_reply().ok_or("missing dedicated reply")?;
-                st_assert_eq!((res, kind), (SMALL_BUF_SIZE, TxKind::Reply));
-                let src = if i == 0 { [10, 0, 0, 9] } else { [10, 0, 0, 3] };
-                spare.push_packet(tagged_buf(SMALL_BUF_SIZE, src)?, 0, res, kind);
-            }
-            let (res, kind) = spare.reserve_reply().ok_or("missing spillover reply")?;
-            st_assert_eq!((res, kind), (SMALL_BUF_SIZE, TxKind::Egress));
-            spare.cancel_reservation(res, kind);
-            st_assert_eq!(spare.egress_bytes, 0);
-            let (res, kind) = spare.reserve_reply().ok_or("missing spillover reply")?;
-            st_assert_eq!((res, kind), (SMALL_BUF_SIZE, TxKind::Egress));
-            spare.push_packet(tagged_buf(SMALL_BUF_SIZE, [10, 0, 0, 3])?, 0, res, kind);
-            st_assert!(spare.writable());
-            st_assert!(!spare.take_exhausted());
-
-            // Consuming the preserved maximum-size egress slot fills egress.
-            let (res, kind) = spare.reserve().ok_or("preserved egress slot missing")?;
-            spare.push_packet(tagged_buf(size, [10, 0, 0, 3])?, 0, res, kind);
-            st_assert!(!spare.writable());
-            st_assert!(spare.reserve().is_none());
-            st_assert!(spare.reserve_reply().is_none());
-
-            spare.discard_source(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)));
-            st_assert_eq!(spare.reply_bytes, REPLY_BYTE_LIMIT - SMALL_BUF_SIZE);
-            st_assert!(!spare.writable());
-            // Dequeuing the 7 remaining dedicated replies keeps egress full;
-            // dequeuing the 9th (spillover SMALL_BUF_SIZE) reopens writable().
-            for _ in 0..(max_replies - 1) {
-                let (pkt, reopened) = spare.pop_front();
-                st_assert!(pkt.is_some() && !reopened);
-            }
-            let (spill, reopened) = spare.pop_front();
-            st_assert!(spill.is_some() && reopened);
-            spare.discard_source(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)));
-            st_assert_eq!(spare.egress_bytes, 0);
-            st_assert_eq!(spare.reply_bytes, 0);
-        }
-        Ok(())
-    }
-
-    /// The egress rate limits reach external interfaces and skip loopback.
-    ///
-    /// Both directions, like the loopback-bit test below: a limiter left off
-    /// an external device silently reopens the reflector, and one applied to
-    /// loopback silently turns local connects to closed ports into
-    /// retransmit stalls. Neither failure announces itself.
-    fn only_external_devices_rate_limit_egress() -> Result<(), String> {
-        let cfg = net_cfg();
-
-        let external = iface_config(
-            moto_netstack::wire::HardwareAddress::Ip,
-            &(&cfg).into(),
-            true,
-        );
-        st_assert_eq!(
-            external.icmp_error_rate_limit,
-            DEFAULT_MAX_ICMP_ERROR_RATE.get()
-        );
-        st_assert_eq!(external.tcp_rst_rate_limit, DEFAULT_MAX_RST_RATE.get());
-        st_assert_eq!(
-            external.tcp_cookie_rate_limit,
-            DEFAULT_MAX_SYN_COOKIE_RATE.get()
-        );
-        st_assert_eq!(
-            external.discovery_silent_time,
-            moto_netstack::time::Duration::from_millis(50)
-        );
-        st_assert_eq!(
-            external.neighbor_solicit_rate_limit,
-            DEFAULT_NEIGHBOR_SOLICIT_RATE
-        );
-        st_assert_eq!(
-            external.neighbor_solicit_reserve,
-            DEFAULT_NEIGHBOR_SOLICIT_RESERVE
-        );
-
-        let loopback = iface_config(
-            moto_netstack::wire::HardwareAddress::Ip,
-            &(&cfg).into(),
-            false,
-        );
-        st_assert_eq!(loopback.icmp_error_rate_limit, 0);
-        st_assert_eq!(loopback.tcp_rst_rate_limit, 0);
-        st_assert_eq!(loopback.tcp_cookie_rate_limit, 0);
-        st_assert_eq!(loopback.neighbor_solicit_rate_limit, 0);
-        st_assert_eq!(loopback.neighbor_solicit_reserve, 0);
-        Ok(())
-    }
-
-    /// `/system/cfg/sys-net.toml` names as many addresses and routes as it
-    /// likes, and every one of them exists after boot: the interface's tables
-    /// grow to the configuration. The two behaviors this replaced -- an
-    /// `unwrap()` that took the I/O server down at boot (`0xbadc0de`,
-    /// reproduced at three routes against a two-slot table), then
-    /// drop-and-log at a fixed eight -- both left the machine routing
-    /// something other than what the file says; totality is the property now,
-    /// so the count is asserted exact at well past either old capacity.
-    fn a_large_config_is_installed_whole() -> Result<(), String> {
-        const ENTRIES: usize = 100;
-
-        let mut cfg = config::DeviceCfg::new("02:00:00:00:00:7f");
-        for n in 1..=ENTRIES {
-            cfg.cidrs.push(
-                format!("10.{n}.0.1/16")
-                    .parse()
-                    .map_err(|e| format!("{}:{}: {e:?}", file!(), line!()))?,
-            );
-            cfg.routes.push(config::IpRoute {
-                ip_network: format!("10.{n}.0.0/16")
-                    .parse()
-                    .map_err(|e| format!("{}:{}: {e:?}", file!(), line!()))?,
-                gateway: (n % 2 == 0).then_some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
-                    10, n as u8, 0, 254,
-                ))),
-            });
-        }
-
-        let mut dev = NetDev::new(
-            "self-test",
-            &cfg,
-            &net_cfg(),
-            NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
-                moto_netstack::phy::Medium::Ip,
-            )),
-        );
-
-        st_assert_eq!(dev.iface.ip_addrs().len(), ENTRIES);
-
-        let mut routes = 0;
-        let mut interface_routes = 0;
-        dev.iface.routes_mut().update(|storage| {
-            routes = storage.len();
-            interface_routes = storage
-                .iter()
-                .filter(|route| route.via_router.is_none())
-                .count();
-        });
-        st_assert_eq!(routes, ENTRIES);
-        st_assert_eq!(interface_routes, ENTRIES / 2);
-
-        Ok(())
-    }
-
-    fn dhcp_lease_updates_are_reversible() -> Result<(), String> {
-        let mut cfg = config::DeviceCfg::new("02:00:00:00:00:7f");
-        cfg.cidrs.push("2001:db8::2/64".parse().unwrap());
-        cfg.routes.push(config::IpRoute {
-            ip_network: "::/0".parse().unwrap(),
-            gateway: Some("2001:db8::1".parse().unwrap()),
-        });
-        let mut dev = NetDev::new(
-            "self-test",
-            &cfg,
-            &net_cfg(),
-            NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
-                moto_netstack::phy::Medium::Ip,
-            )),
-        );
-
-        let configured = DhcpUpdate::Configured {
-            address: "192.0.2.10/24".parse().unwrap(),
-            router: Some("192.0.2.1".parse().unwrap()),
-        };
-        let changed = apply_dhcp_update(
-            &dev.name,
-            &mut dev.config,
-            &mut dev.iface,
-            &mut dev.dhcp_lease,
-            configured,
-        );
-        st_assert!(changed);
-        st_assert!(dev.ip_addesses().contains(&"192.0.2.10".parse().unwrap()));
-        st_assert_eq!(dev.config.cidrs.len(), 2);
-        st_assert_eq!(dev.config.routes.len(), 2);
-
-        let changed = apply_dhcp_update(
-            &dev.name,
-            &mut dev.config,
-            &mut dev.iface,
-            &mut dev.dhcp_lease,
-            DhcpUpdate::Deconfigured,
-        );
-        st_assert!(changed);
-        st_assert_eq!(
-            dev.ip_addesses(),
-            vec!["2001:db8::2".parse::<std::net::IpAddr>().unwrap()]
-        );
-        st_assert_eq!(dev.config.cidrs, vec!["2001:db8::2/64".parse().unwrap()]);
-        st_assert_eq!(dev.config.routes.len(), 1);
-
-        Ok(())
-    }
-
-    /// What [`frame_mtu`] puts in must be what the netstack takes back out.
-    ///
-    /// The units are the whole bug: `max_transmission_unit` is a frame and the
-    /// virtio MTU is a packet, and the 14 bytes between them reach the wire as
-    /// the advertised MSS. Going through `ip_mtu()` rather than re-deriving the
-    /// arithmetic is the point -- that accessor is the other half of the
-    /// contract, and a test that did its own subtraction would agree with a
-    /// wrong answer.
-    fn the_frame_mtu_survives_the_round_trip() -> Result<(), String> {
-        let ip_mtu_of = |frame: usize| {
-            let mut caps = moto_netstack::phy::DeviceCapabilities::default();
-            caps.medium = moto_netstack::phy::Medium::Ethernet;
-            caps.max_transmission_unit = frame;
-            caps.ip_mtu()
-        };
-
-        for reported in [None, Some(1500_u16), Some(576), Some(MAX_IP_MTU)] {
-            st_assert_eq!(
-                ip_mtu_of(frame_mtu(reported)),
-                reported.unwrap_or(DEFAULT_IP_MTU) as usize
-            );
-        }
-
-        // A device that says nothing is an ordinary Ethernet link, so the
-        // default has to be the ordinary answer: a 1514-byte frame and IPv4 MSS
-        // 1460. The fallback this replaced gave 1536 and 1482, which is 22
-        // bytes more than a 1500-byte link carries.
-        st_assert_eq!(frame_mtu(None), 1514);
-        st_assert_eq!(ip_mtu_of(frame_mtu(None)) - 20 - 20, 1460);
-
-        // A jumbo link is capped, not honored: the receive path posts
-        // SMALL_BUF_SIZE buffers and cannot take delivery of more, so promising
-        // a peer more would be promising what we cannot receive.
-        st_assert_eq!(ip_mtu_of(frame_mtu(Some(9000))), MAX_IP_MTU as usize);
-        st_assert!(frame_mtu(Some(9000)) <= SMALL_BUF_SIZE);
-
-        // Below the smallest usable link the device is not believed at all: the
-        // netstack's own MSS arithmetic underflows down there, and sys-io
-        // aborts on panic.
-        st_assert_eq!(ip_mtu_of(frame_mtu(Some(68))), DEFAULT_IP_MTU as usize);
-        st_assert_eq!(ip_mtu_of(frame_mtu(Some(0))), DEFAULT_IP_MTU as usize);
-        Ok(())
-    }
-
-    /// How many interfaces one process's worth of configurations stands in for.
-    const DEVICES: usize = 8;
-
-    /// Every interface is seeded independently, and not from the clock.
-    ///
-    /// [`iface_config`] is the single source of a seed, so what two devices
-    /// would receive is what taking two configurations here produces. The high
-    /// half is checked separately because that is where a clock-derived seed
-    /// betrays itself: wall-clock nanoseconds advance through the low bits, so
-    /// draws taken moments apart share their top 32 bits for seconds at a time.
-    /// Against a working RNG both checks fail with probability below 1e-8.
-    fn interfaces_do_not_share_a_seed() -> Result<(), String> {
-        let seeds: [u64; DEVICES] = core::array::from_fn(|_| {
-            iface_config(
-                moto_netstack::wire::HardwareAddress::Ip,
-                &(&net_cfg()).into(),
-                true,
-            )
-            .random_seed
-        });
-
-        all_distinct(seeds, "seed")?;
-        all_distinct(seeds.map(|seed| seed >> 32), "seed's high half")
-    }
-
-    /// Every interface's RFC 6528 key is drawn independently.
-    ///
-    /// This key is what keeps one peer from computing the sequence numbers of
-    /// connections it cannot see, so a key shared between interfaces -- or one
-    /// left at [`moto_netstack::iface::Config`]'s all-zero default -- gives the
-    /// whole property away silently. Distinctness catches both.
-    fn interfaces_do_not_share_an_isn_key() -> Result<(), String> {
-        let keys: [[u8; 16]; DEVICES] = core::array::from_fn(|_| {
-            iface_config(
-                moto_netstack::wire::HardwareAddress::Ip,
-                &(&net_cfg()).into(),
-                true,
-            )
-            .tcp_isn_key
-        });
-
-        all_distinct(keys, "TCP ISN key")
-    }
-
-    /// Only the loopback device is configured as a loopback interface.
-    ///
-    /// Everything the netstack decides from that bit -- today, refusing
-    /// loopback addresses on ingress -- turns on this one call, and a wrong bit is
-    /// silent: the machine keeps working and merely stops refusing. Both
-    /// directions, since either one alone is satisfied by a constant.
-    fn only_the_loopback_device_is_a_loopback_iface() -> Result<(), String> {
-        for external in [true, false] {
-            let config = iface_config(
-                moto_netstack::wire::HardwareAddress::Ip,
-                &(&net_cfg()).into(),
-                external,
-            );
-            if config.loopback == external {
-                return Err(format!(
-                    "{}:{}: a device with external={external} was configured loopback={}",
-                    file!(),
-                    line!(),
-                    config.loopback
-                ));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// How many starts one round of the randomization check takes.
-    const STARTS: usize = 16;
-
-    /// An external device starts its scan somewhere unpredictable.
-    ///
-    /// Ascending order is the shape every way of getting this wrong produces:
-    /// a stuck entropy source repeats one start, and losing the randomization
-    /// altogether pins every start to the bottom of the range. Sixteen draws
-    /// from a working source land in ascending order with probability 1/16!,
-    /// about 5e-14.
-    fn external_ephemeral_ports_are_random() -> Result<(), String> {
-        let starts: [u16; STARTS] = core::array::from_fn(|_| ephemeral_scan_start(true));
-
-        if let Some(port) = starts.iter().find(|port| !is_ephemeral(**port)) {
-            return Err(format!(
-                "{}:{}: start {port} is outside the ephemeral range",
-                file!(),
-                line!()
-            ));
-        }
-        if starts.is_sorted() {
-            return Err(format!(
-                "{}:{}: {STARTS} scan starts came out in ascending order, so they are not \
-                 random: {starts:?}",
-                file!(),
-                line!()
-            ));
-        }
-
-        Ok(())
-    }
-
-    /// A loopback device keeps allocating the lowest free port, which is what
-    /// makes systest's `test_simultaneous_open` deterministic: the port a
-    /// just-released listener held is the port the next connect is given.
-    fn loopback_ephemeral_ports_are_lowest_free() -> Result<(), String> {
-        let mut taken = std::collections::HashSet::new();
-        for expected in EPHEMERAL_PORT_MIN..(EPHEMERAL_PORT_MIN + 4) {
-            let port =
-                find_ephemeral_port(ephemeral_scan_start(false), |port| taken.contains(&port))
-                    .ok_or_else(|| format!("{}:{}: the range ran out", file!(), line!()))?;
-            if port != expected {
-                return Err(format!(
-                    "{}:{}: loopback allocated {port}, not the lowest free {expected}",
-                    file!(),
-                    line!()
-                ));
-            }
-            taken.insert(port);
-        }
-
-        Ok(())
-    }
-
-    /// A scan that starts high still finds a port low in the range, so
-    /// randomizing the start does not cost the exhaustiveness the lowest-free
-    /// search had. Both edges: the last port of the range, and the wrap past
-    /// it that only a range-relative offset gets right.
-    fn the_ephemeral_scan_wraps() -> Result<(), String> {
-        let only = |wanted: u16| move |port: u16| port != wanted;
-
-        for wanted in [EPHEMERAL_PORT_MAX, EPHEMERAL_PORT_MIN] {
-            let found = find_ephemeral_port(EPHEMERAL_PORT_MAX, only(wanted));
-            if found != Some(wanted) {
-                return Err(format!(
-                    "{}:{}: a scan from {EPHEMERAL_PORT_MAX} for the only free port {wanted} \
-                     found {found:?}",
-                    file!(),
-                    line!()
-                ));
-            }
-        }
-
-        if find_ephemeral_port(EPHEMERAL_PORT_MAX, |_| true).is_some() {
-            return Err(format!(
-                "{}:{}: a fully occupied range still yielded a port",
-                file!(),
-                line!()
-            ));
-        }
-
-        Ok(())
-    }
-
-    fn is_ephemeral(port: u16) -> bool {
-        (EPHEMERAL_PORT_MIN..=EPHEMERAL_PORT_MAX).contains(&port)
-    }
-
-    /// Fails naming both draws that matched, so a stuck source is obvious.
-    fn all_distinct<T: PartialEq + core::fmt::Debug>(
-        values: [T; DEVICES],
-        what: &str,
-    ) -> Result<(), String> {
-        for (i, value) in values.iter().enumerate() {
-            if let Some(j) = values[i + 1..].iter().position(|other| other == value) {
-                return Err(format!(
-                    "{}:{}: draws {i} and {} share a {what}: {value:02x?}",
-                    file!(),
-                    line!(),
-                    i + 1 + j
-                ));
-            }
-        }
-
-        Ok(())
     }
 }

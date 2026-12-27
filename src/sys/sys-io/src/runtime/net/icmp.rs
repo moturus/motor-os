@@ -14,9 +14,6 @@ use moto_sdk::sys_io::api_net;
 use super::NetRuntime;
 use crate::util::{map_err_into_native, map_native_error};
 
-#[cfg(debug_assertions)]
-pub(super) mod self_test;
-
 struct IcmpSocketGuard {
     runtime: NetRuntime,
     device_idx: usize,
@@ -34,7 +31,7 @@ impl Drop for IcmpSocketGuard {
     }
 }
 
-fn make_payload(request_id: u64, sequence: u16, data_len: usize) -> Vec<u8> {
+pub(crate) fn make_payload(request_id: u64, sequence: u16, data_len: usize) -> Vec<u8> {
     let seed = request_id.wrapping_mul(31).wrapping_add(sequence as u64);
     (0..data_len)
         .map(|idx| (seed.wrapping_add(idx as u64) & 0xff) as u8)
@@ -76,7 +73,7 @@ fn emit_request(
     }
 }
 
-fn is_matching_reply(
+pub(crate) fn is_matching_reply(
     bytes: &[u8],
     source: IpAddr,
     destination: IpAddr,
@@ -126,7 +123,7 @@ fn is_matching_reply(
     }
 }
 
-pub(super) async fn echo(
+pub(crate) async fn echo(
     runtime: &NetRuntime,
     msg: io_channel::Msg,
     sender: &io_channel::Sender,

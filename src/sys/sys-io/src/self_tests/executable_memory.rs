@@ -1,8 +1,7 @@
 //! The two views of self-shared executable memory are one frame, and no
 //! kernel address has a translation to give out.
 
-use super::ok;
-use crate::self_test::{SelfTest, st_assert, st_assert_eq};
+use super::{SelfTest, ok, st_assert, st_assert_eq};
 use moto_sys::sys_mem::PAGE_SIZE_SMALL;
 use moto_sys::{KernelStaticPage, ProcessStaticPage, SysHandle, SysMem};
 

@@ -3,10 +3,8 @@
 //! adds the vDSO, and creates the process with the client as its parent. The
 //! child stays stopped; its parent writes the startup data and wakes it.
 
-mod elf;
+pub(crate) mod elf;
 pub(crate) mod pager;
-#[cfg(debug_assertions)]
-pub(super) mod self_test;
 mod vdso;
 
 use super::FsRuntime;
@@ -83,13 +81,13 @@ impl SpawnStats {
 }
 
 /// A construction reference on an executable, released on drop.
-struct ConstructionLock {
+pub(crate) struct ConstructionLock {
     runtime: FsRuntime,
     entry: EntryId,
 }
 
 impl ConstructionLock {
-    fn new(runtime: &FsRuntime, entry: EntryId) -> Self {
+    pub(crate) fn new(runtime: &FsRuntime, entry: EntryId) -> Self {
         runtime.exec_locks.borrow_mut().acquire(entry);
         Self {
             runtime: runtime.clone(),
@@ -129,7 +127,7 @@ async fn read_exact_at(
 
 /// Reads a file range in batches, prefetching each batch so its blocks are
 /// fetched from the device concurrently.
-async fn read_range(
+pub(crate) async fn read_range(
     runtime: &FsRuntime,
     role: Role,
     entry: EntryId,

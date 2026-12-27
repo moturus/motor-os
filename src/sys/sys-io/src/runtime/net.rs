@@ -15,57 +15,32 @@ use crate::runtime::channel_budget;
 use crate::runtime::net::socket::MotoSocket;
 use crate::util::map_err_into_native;
 
-mod backlog;
-mod completed;
-mod config;
-mod device;
-mod devices;
-mod dhcp;
+pub(crate) mod backlog;
+pub(crate) mod completed;
+pub(crate) mod config;
+pub(crate) mod device;
+pub(crate) mod devices;
+pub(crate) mod dhcp;
 mod half_open;
-mod icmp;
-mod linger;
-mod packet_device;
+pub(crate) mod icmp;
+pub(crate) mod linger;
+pub(crate) mod packet_device;
 mod registration;
-#[cfg(debug_assertions)]
-mod self_test;
-mod socket;
+pub(crate) mod socket;
 pub(crate) mod stats;
-mod tcp_listener;
-mod vsock;
+pub(crate) mod tcp_listener;
+pub(crate) mod vsock;
 
-/// The net runtime's self-tests, gathered here because the modules holding them
-/// are private to this one. See [`crate::self_test`].
-#[cfg(debug_assertions)]
-pub(crate) const SELF_TESTS: &[&[crate::self_test::SelfTest]] = &[
-    backlog::self_test::TESTS,
-    completed::self_test::TESTS,
-    config::self_test::TESTS,
-    device::self_test::TESTS,
-    device::udp_policy_tests::TESTS,
-    devices::self_test::TESTS,
-    dhcp::TESTS,
-    half_open::self_test::TESTS,
-    icmp::self_test::TESTS,
-    linger::self_test::TESTS,
-    packet_device::self_test::TESTS,
-    registration::self_test::TESTS,
-    self_test::TESTS,
-    stats::self_test::TESTS,
-];
+pub(crate) use half_open::HalfOpenBudget;
 
-/// What a deferred listening-pool replenishment needs to resume: the oneshot
-/// the replacement task is parked on (see `socket/tcp.rs`).
-type HalfOpenBudget =
-    half_open::HalfOpenBudget<(usize, moto_sdk::async_runtime::oneshot::Sender<()>)>;
-
-const MAX_IN_FLIGHT: usize = 64;
-const INLINE_DATA_YIELD_BUDGET: usize = 32;
+pub(crate) const MAX_IN_FLIGHT: usize = 64;
+pub(crate) const INLINE_DATA_YIELD_BUDGET: usize = 32;
 
 // The front entry stays in the queue while its send is parked.
 const MAX_PENDING_UDP_ACKS: usize = 1 + MAX_IN_FLIGHT;
 
 #[derive(Default)]
-struct UdpAcks {
+pub(crate) struct UdpAcks {
     queue: Option<Rc<UdpAckQueue>>,
     flusher: Option<moto_sdk::async_runtime::JoinHandle<()>>,
 }
@@ -85,7 +60,7 @@ fn udp_tx_ack(handle: u64) -> moto_sdk::ipc::io_channel::Msg {
 }
 
 impl UdpAcks {
-    async fn send(&mut self, sender: &channel_budget::ClientSender, handle: u64) {
+    pub(crate) async fn send(&mut self, sender: &channel_budget::ClientSender, handle: u64) {
         if let Some(queue) = &self.queue {
             // Only this dispatcher enqueues. No other task can run between
             // checking capacity and registering the space waiter.
@@ -140,14 +115,14 @@ impl UdpAcks {
     }
 }
 
-struct ClientConnection {
+pub(crate) struct ClientConnection {
     sender: channel_budget::ClientSender,
     sockets: HashSet<u64>,
     tcp_listeners: HashSet<u64>,
-    shutting_down: bool,
+    pub(crate) shutting_down: bool,
     pid: u64,
     /// The peer's capabilities, queried once at admission; they are immutable.
-    capabilities: u64,
+    pub(crate) capabilities: u64,
 }
 
 impl Drop for ClientConnection {
@@ -158,7 +133,7 @@ impl Drop for ClientConnection {
 }
 
 impl ClientConnection {
-    fn new(sender: channel_budget::ClientSender, capabilities: u64) -> Self {
+    pub(crate) fn new(sender: channel_budget::ClientSender, capabilities: u64) -> Self {
         Self {
             sender,
             sockets: HashSet::new(),
@@ -174,20 +149,20 @@ impl ClientConnection {
 /// All of them directly owned (rather than via Rc<RefCell>), as
 /// we never hold a reference over .await, and any cross-references
 /// happen via Rc<RefCell<NetRuntime>>.
-struct NetRuntimeInner {
-    next_socket_id: u64,
+pub(crate) struct NetRuntimeInner {
+    pub(crate) next_socket_id: u64,
 
-    sockets: HashMap<u64, Rc<RefCell<socket::MotoSocket>>>,
-    tcp_listeners: HashMap<u64, Rc<RefCell<tcp_listener::TcpListener>>>,
+    pub(crate) sockets: HashMap<u64, Rc<RefCell<socket::MotoSocket>>>,
+    pub(crate) tcp_listeners: HashMap<u64, Rc<RefCell<tcp_listener::TcpListener>>>,
 
-    devices: devices::Devices,
+    pub(crate) devices: devices::Devices,
 
     // IP => Dev idx.
-    ip_addresses: HashMap<IpAddr, usize>,
+    pub(crate) ip_addresses: HashMap<IpAddr, usize>,
 
-    vsock: vsock::VsockRuntime,
+    pub(crate) vsock: vsock::VsockRuntime,
 
-    clients: HashMap<SysHandle, ClientConnection>,
+    pub(crate) clients: HashMap<SysHandle, ClientConnection>,
 }
 
 impl NetRuntimeInner {
@@ -203,7 +178,7 @@ impl NetRuntimeInner {
         )
     }
 
-    fn udp_route_allowed(&self, device_idx: usize, destination: &IpAddr) -> bool {
+    pub(crate) fn udp_route_allowed(&self, device_idx: usize, destination: &IpAddr) -> bool {
         let packet_device = self.devices[device_idx].is_packet();
         let Some((selected, _)) = self.find_route(destination) else {
             return !packet_device;
@@ -239,38 +214,38 @@ impl NetRuntimeInner {
 }
 
 #[derive(Clone)]
-struct NetRuntime {
-    interface_policy: device::InterfacePolicy,
-    inner: Rc<RefCell<NetRuntimeInner>>,
+pub(crate) struct NetRuntime {
+    pub(crate) interface_policy: device::InterfacePolicy,
+    pub(crate) inner: Rc<RefCell<NetRuntimeInner>>,
 
-    stats: Rc<stats::NetStats>,
+    pub(crate) stats: Rc<stats::NetStats>,
 
     // Bounds the listening sockets waiting on unfinished handshakes.
-    half_open: Rc<HalfOpenBudget>,
+    pub(crate) half_open: Rc<HalfOpenBudget>,
 
     // Sizes each listening pool against the bursts it actually meets.
-    backlog: Rc<backlog::BacklogBudget>,
+    pub(crate) backlog: Rc<backlog::BacklogBudget>,
 
     // Bounds established sockets waiting for accept().
-    completed: Rc<completed::CompletedBacklog>,
+    pub(crate) completed: Rc<completed::CompletedBacklog>,
 
     // Bounds detached closing TCP sockets (pre-TIME-WAIT and TIME-WAIT).
-    linger: Rc<linger::LingerBudget>,
+    pub(crate) linger: Rc<linger::LingerBudget>,
 
     // Reclaim unused filesystem cache blocks when requests observe pressure.
-    free_caches: Rc<super::fs::memory::FreeCaches>,
+    pub(crate) free_caches: Rc<super::fs::memory::FreeCaches>,
 
     // Bounds sockets that finish a graceful close after their client exits.
-    orphan_lingers: Rc<Cell<usize>>,
+    pub(crate) orphan_lingers: Rc<Cell<usize>>,
 
     // DHCP state is published through the mounted filesystem namespace.
-    fs: super::fs::RootFs,
+    pub(crate) fs: super::fs::RootFs,
 
     // A fixed temporary filename is safe only while DHCP publications are
     // serialized; each waiter snapshots current state after acquiring.
-    dhcp_write_lock: Rc<moto_sdk::async_runtime::LocalMutex<()>>,
+    pub(crate) dhcp_write_lock: Rc<moto_sdk::async_runtime::LocalMutex<()>>,
 
-    channel_budget: Rc<channel_budget::ChannelBudget>,
+    pub(crate) channel_budget: Rc<channel_budget::ChannelBudget>,
 }
 
 // A canceled task may still own pages or queues after its socket disappears.
@@ -337,7 +312,11 @@ impl NetRuntime {
         }
     }
 
-    fn spawn_device_task(&self, device_idx: usize, task: impl Future<Output = ()> + 'static) {
+    pub(crate) fn spawn_device_task(
+        &self,
+        device_idx: usize,
+        task: impl Future<Output = ()> + 'static,
+    ) {
         {
             let mut inner = self.inner.borrow_mut();
             let Some(device) = inner.devices.get_mut(device_idx) else {
@@ -410,7 +389,7 @@ impl NetRuntime {
         // Note: we must not return until there is a started listener.
     }
 
-    fn spawn_device_runtime(&self, device_idx: usize) {
+    pub(crate) fn spawn_device_runtime(&self, device_idx: usize) {
         let this = self.clone();
 
         self.spawn_device_task(device_idx, async move {
@@ -716,7 +695,7 @@ impl NetRuntime {
         Ok(())
     }
 
-    async fn serve_net_client(
+    pub(crate) async fn serve_net_client(
         &self,
         first: moto_sdk::ipc::io_channel::Msg,
         sender: &channel_budget::ClientSender,
@@ -826,7 +805,7 @@ impl NetRuntime {
         client.pid
     }
 
-    async fn on_connection_done(&self, conn_id: SysHandle) {
+    pub(crate) async fn on_connection_done(&self, conn_id: SysHandle) {
         // First remove listeners, otherwise dropped listening sockets will spawn new ones.
         let tcp_listeners = {
             let mut inner = self.inner.borrow_mut();
@@ -940,11 +919,11 @@ impl NetRuntime {
     }
 
     // Find the device to route through.
-    fn find_route(&self, ip_addr: &IpAddr) -> Option<(usize, IpAddr)> {
+    pub(crate) fn find_route(&self, ip_addr: &IpAddr) -> Option<(usize, IpAddr)> {
         self.inner.borrow().find_route(ip_addr)
     }
 
-    fn rebuild_ip_addresses(&self) {
+    pub(crate) fn rebuild_ip_addresses(&self) {
         let (removed, added, listeners) = {
             let mut inner = self.inner.borrow_mut();
             let addresses: HashMap<IpAddr, usize> = inner
@@ -1003,13 +982,13 @@ impl NetRuntime {
         }
     }
 
-    async fn remove_device(&self, device_idx: usize) {
+    pub(crate) async fn remove_device(&self, device_idx: usize) {
         self.remove_device_inner(device_idx, true).await;
     }
 
     // A failed registration may briefly expand a listener whose old physical
     // address was withdrawn. Rollback preserves that listener and its accepts.
-    async fn remove_device_inner(&self, device_idx: usize, detach_listeners: bool) {
+    pub(crate) async fn remove_device_inner(&self, device_idx: usize, detach_listeners: bool) {
         if !self.inner.borrow_mut().devices.retire(device_idx) {
             return;
         }

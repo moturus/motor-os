@@ -20,7 +20,7 @@ type PendingSocket = (
 );
 type PendingAccept = (moto_sdk::ipc::io_channel::Msg, ClientSender);
 
-pub(super) struct TcpListener {
+pub(crate) struct TcpListener {
     listener_id: u64,
     runtime: super::NetRuntime,
 
@@ -100,7 +100,7 @@ impl TcpListener {
         (bound.is_unspecified() && bound.is_ipv4() == address.is_ipv4()) || bound == address
     }
 
-    pub(super) fn has_device(&self, device_idx: usize) -> bool {
+    pub(crate) fn has_device(&self, device_idx: usize) -> bool {
         self.listening_on
             .iter()
             .any(|(_, index)| *index == device_idx)
@@ -597,7 +597,7 @@ impl TcpListener {
     }
 
     /* ----------------------------------- API calls ------------------------------------ */
-    pub(super) async fn bind(
+    pub(crate) async fn bind(
         runtime: &super::NetRuntime,
         msg: moto_sdk::ipc::io_channel::Msg,
         client_sender: &ClientSender,
@@ -726,7 +726,7 @@ impl TcpListener {
         Err(ErrorKind::InvalidData.into())
     }
 
-    pub(super) async fn accept(
+    pub(crate) async fn accept(
         runtime: &super::NetRuntime,
         msg: moto_sdk::ipc::io_channel::Msg,
         sender: &ClientSender,

@@ -3,9 +3,6 @@
 //! and installs them. Each live mapping holds one executable-lock reference,
 //! released when the kernel retires the mapping.
 
-#[cfg(debug_assertions)]
-pub(in crate::runtime::fs) mod self_test;
-
 use super::elf;
 use super::{ExecLocks, RelocIndex, SpawnStats, native, read_range};
 use crate::runtime::fs::FsRuntime;
@@ -16,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
-const PAGE: u64 = elf::PAGE;
+pub(crate) const PAGE: u64 = elf::PAGE;
 /// The largest adaptive read window, in pages.
 const MAX_WINDOW: u64 = 32;
 /// Fills in flight at once; with `MAX_WINDOW` this bounds their page
@@ -91,7 +88,7 @@ impl Pager {
     }
 
     #[cfg(debug_assertions)]
-    pub(in crate::runtime::fs) fn new_isolated(exec_locks: Rc<RefCell<ExecLocks>>) -> Self {
+    pub(crate) fn new_isolated(exec_locks: Rc<RefCell<ExecLocks>>) -> Self {
         Self {
             serves_kernel: false,
             ..Self::new(exec_locks)
@@ -140,7 +137,7 @@ impl Pager {
         }
     }
 
-    fn is_live(&self, id: u64) -> bool {
+    pub(crate) fn is_live(&self, id: u64) -> bool {
         // Explicit drains apply retirements; the kernel rejects stale fills.
         self.mappings.borrow().contains_key(&id)
     }
@@ -160,8 +157,8 @@ impl Pager {
 }
 
 /// Page-aligned scratch memory for fills.
-struct PageBuf {
-    ptr: *mut u8,
+pub(crate) struct PageBuf {
+    pub(crate) ptr: *mut u8,
     pages: usize,
 }
 
@@ -170,7 +167,7 @@ impl PageBuf {
         std::alloc::Layout::from_size_align(pages * PAGE as usize, PAGE as usize).unwrap()
     }
 
-    fn new(pages: usize) -> Option<Self> {
+    pub(crate) fn new(pages: usize) -> Option<Self> {
         let ptr = unsafe { std::alloc::alloc_zeroed(Self::layout(pages)) };
         if ptr.is_null() {
             None
@@ -277,7 +274,7 @@ async fn relocate(
     Ok(())
 }
 
-async fn serve(runtime: FsRuntime, id: u64, page: u64) {
+pub(crate) async fn serve(runtime: FsRuntime, id: u64, page: u64) {
     let pager = &runtime.pager;
     pager.drain();
     let Some(mapping) = pager.mappings.borrow().get(&id).cloned() else {

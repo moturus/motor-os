@@ -1,8 +1,7 @@
 //! A copy refused at an absent anonymous page leaves the page absent: such a
 //! page is an ordinary copy error, never faulted in and never a pager retry.
 
-use super::ok;
-use crate::self_test::{SelfTest, st_assert_eq};
+use super::{SelfTest, ok, st_assert, st_assert_eq};
 use moto_sys::sys_mem::PAGE_SIZE_SMALL;
 use moto_sys::syscalls::{SYS_CPU, SYS_OBJ, do_syscall};
 use moto_sys::{SysCpu, SysHandle, SysMem, SysObj};
@@ -51,7 +50,6 @@ fn lazy_page_stays_absent() -> Result<(), String> {
 }
 
 fn vdso_vtable_readonly() -> Result<(), String> {
-    use crate::self_test::st_assert;
     use core::mem::size_of;
     use core::sync::atomic::AtomicU64;
 

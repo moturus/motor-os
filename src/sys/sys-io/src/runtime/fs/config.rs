@@ -48,18 +48,18 @@ enum MountConfig {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Size {
+pub(crate) enum Size {
     Bytes(u64),
     Text(String),
 }
 
-struct ValidatedMount {
-    path: String,
-    backend: Backend,
+pub(crate) struct ValidatedMount {
+    pub(crate) path: String,
+    pub(crate) backend: Backend,
 }
 
 #[derive(Clone, Copy)]
-enum Backend {
+pub(crate) enum Backend {
     MemFs {
         max_size: Option<u64>,
         mode: Option<RolePermissions>,
@@ -71,9 +71,9 @@ enum Backend {
     },
 }
 
-struct ValidatedConfig {
-    root_read_only: bool,
-    mounts: Vec<Result<ValidatedMount>>,
+pub(crate) struct ValidatedConfig {
+    pub(crate) root_read_only: bool,
+    pub(crate) mounts: Vec<Result<ValidatedMount>>,
 }
 
 fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> std::io::Error {
@@ -87,7 +87,7 @@ fn source_name(source: MountBlockSource) -> String {
     }
 }
 
-fn size(size: Size) -> Result<u64> {
+pub(crate) fn size(size: Size) -> Result<u64> {
     match size {
         Size::Bytes(bytes) => Ok(bytes),
         Size::Text(text) => {
@@ -141,7 +141,7 @@ fn ancestor(parent: &str, child: &str) -> bool {
         .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
-fn parse(
+pub(crate) fn parse(
     text: &str,
     root_source: Option<MountBlockSource>,
     budget: usize,
@@ -345,7 +345,7 @@ pub(crate) async fn read_root_file(
     Ok(Some(bytes))
 }
 
-async fn mount_one(
+pub(crate) async fn mount_one(
     table: &Rc<RefCell<mounts::MountTable>>,
     caches: &memory::FreeCaches,
     config: ValidatedMount,
@@ -444,7 +444,7 @@ async fn mount_motor(
     Ok(())
 }
 
-pub(super) async fn load(
+pub(crate) async fn load(
     table: &Rc<RefCell<mounts::MountTable>>,
     caches: &memory::FreeCaches,
     devices: &mut Devices,
@@ -512,338 +512,4 @@ pub(super) async fn load(
         if config.root_read_only { "ro" } else { "rw" }
     );
     Ok(())
-}
-
-#[cfg(debug_assertions)]
-pub(super) mod self_test {
-    use super::*;
-    use crate::self_test::{st_assert, st_assert_eq};
-
-    pub(in crate::runtime::fs) const TESTS: &[crate::self_test::SelfTest] = &[
-        ("fs::mount_config", run),
-        ("fs::disk_mount_config", disk_config),
-    ];
-
-    fn parse(text: &str) -> Result<Vec<ValidatedMount>> {
-        parse_with(
-            text,
-            Some(MountBlockSource {
-                device: 0,
-                partition: Some(3),
-            }),
-            4096,
-        )
-    }
-
-    /// The first invalid entry fails the configuration, to expose its error.
-    fn parse_with(
-        text: &str,
-        root_source: Option<MountBlockSource>,
-        budget: usize,
-    ) -> Result<Vec<ValidatedMount>> {
-        let config = super::parse(text, root_source, budget)?;
-        config.mounts.into_iter().collect()
-    }
-
-    fn disk_config() -> std::result::Result<(), String> {
-        let entry = |path: &str, device: u32, fields: &str| {
-            format!("[[mount]]\ntype='motor-fs'\npath='{path}'\ndevice={device}\n{fields}\n")
-        };
-        for fields in [
-            "partition=0",
-            "partition=5",
-            "partition=-1",
-            "partition=1.0",
-            "cache_mb=0",
-            "cache_mb=-1",
-            "cache_mb='1'",
-            "cache_mb=1.0",
-            "cache_mb=9223372036854775807",
-            "read_only=1",
-            "max_size='1M'",
-            "mode='rwxrwxrwx'",
-            "unknown=1",
-        ] {
-            st_assert!(
-                parse(&entry("/named", 1, fields))
-                    .is_err_and(|error| error.to_string().contains("/named"))
-            );
-        }
-        for config in [
-            "[[mount]]\ntype='motor-fs'\npath='/a'",
-            "[[mount]]\ntype='motor-fs'\npath='/a'\ndevice=-1",
-            "[[mount]]\ntype='memfs'\npath='/a'\ndevice=1",
-            "[[mount]]\ntype='memfs'\npath='/a'\ncache_mb=1",
-            "[[mount]]\ntype='memfs'\npath='/a'\nread_only=false",
-            "[root]\nunknown=true",
-            "[root]\nread_only='true'",
-            "[root]\ncache_mb=1",
-        ] {
-            st_assert!(parse(config).is_err());
-        }
-        for pair in [
-            entry("/a", 0, "partition=3"),
-            entry("/a", 0, ""),
-            entry("/a", 1, "partition=1") + &entry("/b", 1, "partition=1"),
-            entry("/a", 1, "") + &entry("/b", 1, "partition=1"),
-            entry("/a", 1, "partition=1") + &entry("/b", 1, ""),
-        ] {
-            st_assert!(parse(&pair).is_err());
-        }
-        st_assert!(parse(&(entry("/a", 0, "partition=4") + &entry("/a/b", 1, ""))).is_ok());
-        let bare_root = Some(MountBlockSource {
-            device: 0,
-            partition: None,
-        });
-        st_assert!(parse_with(&entry("/a", 0, "partition=1"), bare_root, 4096).is_err());
-
-        let two = entry("/a", 1, "") + &entry("/b", 2, "partition=4");
-        for budget in [1024, 4096] {
-            let mounts = parse_with(&two, None, budget).unwrap();
-            for mount in mounts {
-                st_assert!(
-                    matches!(mount.backend, Backend::MotorFs { cache_blocks, .. } if cache_blocks == budget / 2)
-                );
-            }
-        }
-        let overridden = entry("/a", 1, "cache_mb=32") + &entry("/b", 2, "");
-        let mounts = parse(&overridden).unwrap();
-        st_assert!(matches!(
-            mounts[0].backend,
-            Backend::MotorFs {
-                cache_blocks: 8192,
-                ..
-            }
-        ));
-        st_assert!(matches!(
-            mounts[1].backend,
-            Backend::MotorFs {
-                cache_blocks: 2048,
-                ..
-            }
-        ));
-        let four: String = (1..=4)
-            .map(|device| entry(&format!("/m{device}"), device, ""))
-            .collect();
-        st_assert!(parse_with(&four, None, 1024).is_ok());
-        st_assert!(parse_with(&(four + &entry("/fifth", 5, "")), None, 1024).is_err());
-
-        let root = "[root]\nread_only=true\n";
-        st_assert!(parse(root).is_err());
-        for bad in [
-            entry("/system/logs/child", 1, ""),
-            entry("/system/logs", 1, "read_only=true"),
-        ] {
-            st_assert!(parse(&(root.to_owned() + &bad)).is_err());
-        }
-        for logs in [
-            "[[mount]]\ntype='memfs'\npath='/system/logs'\n".to_owned(),
-            entry("/system/logs", 1, ""),
-        ] {
-            st_assert!(
-                super::parse(&(root.to_owned() + &logs), None, 4096)
-                    .unwrap()
-                    .root_read_only
-            );
-        }
-        Ok(())
-    }
-
-    fn run() -> std::result::Result<(), String> {
-        for path in [
-            "/",
-            "relative",
-            "/a/",
-            "//a",
-            "/a//b",
-            "/a/./b",
-            "/a/../b",
-            "/system",
-            "/system/cfg",
-            "/system/cfg/libc",
-        ] {
-            st_assert!(parse(&format!("[[mount]]\ntype='memfs'\npath='{path}'")).is_err());
-        }
-        for config in [
-            "[[mount]]\ntype='other'\npath='/a'",
-            "[[mount]]\ntype='memfs'\npath='/a'\nunknown=1",
-            "[[mount]]\ntype='memfs'\npath='/a'\nmax_size=-1",
-            "[[mount]]\ntype='memfs'\npath='/a'\nmax_size='18446744073709551615G'",
-            "[[mount]]\ntype='memfs'\npath='/a'\nmode='r--rwxrwx'",
-            "[[mount]]\ntype='memfs'\npath='/a/b'\n[[mount]]\ntype='memfs'\npath='/a'",
-            "[[mount]]\ntype='memfs'\npath='/a'\n[[mount]]\ntype='memfs'\npath='/a'",
-        ] {
-            st_assert!(parse(config).is_err());
-        }
-        // Errors in an entry name it.
-        for value in [
-            "max_size='12X'",
-            "mode='rwx'",
-            "max_size=-1",
-            "mode=123",
-            "unknown=1",
-        ] {
-            st_assert!(
-                parse(&format!("[[mount]]\ntype='memfs'\npath='/named'\n{value}"))
-                    .is_err_and(|err| err.to_string().contains("/named"))
-            );
-        }
-        st_assert!(
-            parse("[[mount]]\ntype='memfs'\npath='/a'\n[[mount]]\ntype='memfs'\npath=5")
-                .is_err_and(|err| err.to_string().contains("mount #2:"))
-        );
-        st_assert!(
-            parse(&format!(
-                "[[mount]]\ntype='memfs'\npath='/{}'",
-                "a".repeat(1024)
-            ))
-            .is_err()
-        );
-        let many: String = (0..256)
-            .map(|i| format!("[[mount]]\ntype='memfs'\npath='/m{i}'\n"))
-            .collect();
-        st_assert!(parse(&many).is_err());
-        st_assert!(parse(&many[..many.rfind("[[mount]]").unwrap()]).is_ok());
-        let valid =
-            parse("[[mount]]\ntype='memfs'\npath='/system/cfg2'\nmax_size='64M'\nmode='rwxr-x---'")
-                .map_err(|err| err.to_string())?;
-        st_assert!(
-            matches!(valid[0].backend, Backend::MemFs { max_size: Some(cap), .. } if cap == 64 << 20)
-        );
-        for (value, expected) in [("1024", 1024), ("2K", 2048), ("3G", 3 << 30)] {
-            st_assert_eq!(size(Size::Text(value.into())).unwrap(), expected);
-        }
-        st_assert!(
-            parse("[[mount]]\ntype='memfs'\npath='/a'\n[[mount]]\ntype='memfs'\npath='/a/b'")
-                .is_ok()
-        );
-        st_assert!(
-            parse("[[mount]]\ntype='memfs'\npath='/ab'\n[[mount]]\ntype='memfs'\npath='/a'")
-                .is_ok()
-        );
-
-        moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
-            let runtime = super::super::self_test::runtime().map_err(|err| err.to_string())?;
-            let mut devices = Devices::new(Vec::new(), runtime.fs_stats.clone());
-            load(&runtime.mounts, &runtime.free_caches, &mut devices)
-                .await
-                .map_err(|err| err.to_string())?;
-            st_assert_eq!(runtime.mounts.borrow().iter().count(), 1);
-            let root = runtime.root().map_err(|err| err.to_string())?;
-            let parent_mode = RolePermissions::new(
-                AccessPermissions::Rwx,
-                AccessPermissions::Rx,
-                AccessPermissions::R,
-            );
-            let point = root
-                .write()
-                .await
-                .map_err(|err| err.to_string())?
-                .create_entry(
-                    Role::System,
-                    ROOT_ID,
-                    EntryKind::Directory,
-                    "a",
-                    parent_mode,
-                )
-                .await
-                .map_err(|err| err.to_string())?;
-            root.check_local(point).map_err(|err| err.to_string())?;
-            root.write()
-                .await
-                .map_err(|err| err.to_string())?
-                .create_entry(Role::System, point, EntryKind::Directory, "b", parent_mode)
-                .await
-                .map_err(|err| err.to_string())?;
-            mount_one(
-                &runtime.mounts,
-                &runtime.free_caches,
-                ValidatedMount {
-                    path: "/a".into(),
-                    backend: Backend::MemFs {
-                        max_size: Some(4096),
-                        mode: None,
-                    },
-                },
-                Role::System,
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-            let point = runtime.resolve(point).map_err(|err| err.to_string())?;
-            st_assert_eq!(
-                point
-                    .read()
-                    .await
-                    .unwrap()
-                    .metadata(Role::System, point.local)
-                    .await
-                    .unwrap()
-                    .permissions()
-                    .unwrap(),
-                parent_mode
-            );
-            st_assert_eq!(
-                mount_one(
-                    &runtime.mounts,
-                    &runtime.free_caches,
-                    ValidatedMount {
-                        path: "/a/b".into(),
-                        backend: Backend::MemFs {
-                            max_size: None,
-                            mode: None
-                        },
-                    },
-                    Role::System
-                )
-                .await
-                .unwrap_err()
-                .kind(),
-                ErrorKind::NotFound
-            );
-
-            // Mounting needs no `x` on the directory, and a configured mode
-            // replaces the shadowed directory's.
-            let closed = root
-                .write()
-                .await
-                .map_err(|err| err.to_string())?
-                .create_entry(
-                    Role::System,
-                    ROOT_ID,
-                    EntryKind::Directory,
-                    "closed",
-                    RolePermissions::all(AccessPermissions::Rw),
-                )
-                .await
-                .map_err(|err| err.to_string())?;
-            let configured = RolePermissions::all(AccessPermissions::Rwx);
-            mount_one(
-                &runtime.mounts,
-                &runtime.free_caches,
-                ValidatedMount {
-                    path: "/closed".into(),
-                    backend: Backend::MemFs {
-                        max_size: Some(4096),
-                        mode: Some(configured),
-                    },
-                },
-                Role::System,
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-            let closed = runtime.resolve(closed).map_err(|err| err.to_string())?;
-            let mounted = closed
-                .read()
-                .await
-                .map_err(|err| err.to_string())?
-                .metadata(Role::System, closed.local)
-                .await
-                .map_err(|err| err.to_string())?;
-            st_assert_eq!(
-                mounted.permissions().map_err(|err| err.to_string())?,
-                configured
-            );
-            Ok(())
-        })
-    }
 }

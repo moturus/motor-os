@@ -18,7 +18,7 @@ use super::half_open::{DEFAULT_MAX_HALF_OPEN_GLOBAL, DEFAULT_MAX_HALF_OPEN_PER_L
 use std::num::NonZeroU32;
 
 #[derive(Clone)]
-pub(super) struct MacAddress([u8; 6]);
+pub(crate) struct MacAddress([u8; 6]);
 
 impl MacAddress {
     pub fn raw(&self) -> [u8; 6] {
@@ -86,7 +86,7 @@ impl<'de> Deserialize<'de> for MacAddress {
 }
 
 #[derive(Clone, Deserialize, Debug, Eq, PartialEq)]
-pub(super) struct IpRoute {
+pub(crate) struct IpRoute {
     pub ip_network: IpNetwork,
     // Boot configs still require a gateway; None is for registered devices.
     #[serde(deserialize_with = "deserialize_gateway")]
@@ -100,7 +100,7 @@ fn deserialize_gateway<'de, D: Deserializer<'de>>(
 }
 
 #[derive(Clone, Deserialize, Debug)]
-pub(super) struct DeviceCfg {
+pub(crate) struct DeviceCfg {
     /// Pin this entry to one NIC. When absent, entries are assigned the
     /// remaining virtio-net devices in configuration-name order.
     pub mac: Option<MacAddress>,
@@ -130,7 +130,7 @@ impl DeviceCfg {
 }
 
 #[derive(Deserialize, Debug)]
-pub(super) struct NetConfig {
+pub(crate) struct NetConfig {
     pub auto_icmp_echo_reply: bool,
     pub loopback: bool,
 
@@ -169,7 +169,7 @@ pub(super) struct NetConfig {
 }
 
 impl NetConfig {
-    fn validate(self) -> Result<Self, String> {
+    pub(crate) fn validate(self) -> Result<Self, String> {
         for (name, device) in &self.devices {
             if !device.dhcp {
                 continue;
@@ -196,7 +196,7 @@ impl NetConfig {
 
 /// A connection-count limit for this guest: guests below
 /// [`crate::runtime::SMALL_GUEST_MIB`] of RAM get a quarter of `limit`.
-pub(super) fn ram_scaled(limit: NonZeroUsize) -> NonZeroUsize {
+pub(crate) fn ram_scaled(limit: NonZeroUsize) -> NonZeroUsize {
     if crate::runtime::guest_ram_mib() >= crate::runtime::SMALL_GUEST_MIB {
         return limit;
     }
@@ -244,7 +244,7 @@ fn same_family(left: IpAddr, right: IpAddr) -> bool {
 /// A configured gateway must itself be reachable through one of the device's
 /// directly connected CIDRs. At equal lengths, connected routes win, then
 /// registered interface routes, then gateways; otherwise insertion order wins.
-pub(super) fn find_route<'a>(
+pub(crate) fn find_route<'a>(
     devices: impl Iterator<Item = (usize, &'a DeviceCfg)>,
     dst: IpAddr,
 ) -> Option<(usize, IpAddr)> {
@@ -368,394 +368,5 @@ fn addr_to_octets(addr: std::net::IpAddr) -> [u8; 16] {
             octets
         }
         IpAddr::V6(addr) => addr.octets(),
-    }
-}
-
-/// These ran nowhere before: they were `#[cfg(test)]`, and sys-io has no
-/// reachable `cargo test`. See [`crate::self_test`].
-#[cfg(debug_assertions)]
-pub(crate) mod self_test {
-    use super::*;
-    use crate::self_test::{SelfTest, st_assert, st_assert_eq};
-
-    pub(crate) const TESTS: &[SelfTest] = &[
-        (
-            "net::config::parses_echo_reply_policy",
-            parses_echo_reply_policy,
-        ),
-        (
-            "net::config::distinguishes_valid_zero_devices_from_invalid_config",
-            distinguishes_valid_zero_devices_from_invalid_config,
-        ),
-        (
-            "net::config::device_mac_is_optional",
-            device_mac_is_optional,
-        ),
-        (
-            "net::config::dhcp_owns_ipv4_configuration",
-            dhcp_owns_ipv4_configuration,
-        ),
-        (
-            "net::config::route_selection_handles_connected_and_default_routes",
-            route_selection_handles_connected_and_default_routes,
-        ),
-        (
-            "net::config::route_selection_prefers_the_longest_prefix",
-            route_selection_prefers_the_longest_prefix,
-        ),
-        (
-            "net::config::route_selection_rejects_wrong_family_and_off_link_gateway",
-            route_selection_rejects_wrong_family_and_off_link_gateway,
-        ),
-        (
-            "net::config::route_selection_includes_loopback_cidr",
-            route_selection_includes_loopback_cidr,
-        ),
-        (
-            "net::config::interface_route_priorities_and_sources",
-            interface_route_priorities_and_sources,
-        ),
-        (
-            "net::config::boot_routes_still_require_gateways",
-            boot_routes_still_require_gateways,
-        ),
-        (
-            "net::config::defaults_the_half_open_caps",
-            defaults_the_half_open_caps,
-        ),
-        (
-            "net::config::parses_the_half_open_caps",
-            parses_the_half_open_caps,
-        ),
-        (
-            "net::config::defaults_the_backlog_caps",
-            defaults_the_backlog_caps,
-        ),
-        (
-            "net::config::parses_the_backlog_caps",
-            parses_the_backlog_caps,
-        ),
-        (
-            "net::config::defaults_the_egress_rate_limits",
-            defaults_the_egress_rate_limits,
-        ),
-        (
-            "net::config::parses_the_egress_rate_limits",
-            parses_the_egress_rate_limits,
-        ),
-    ];
-
-    fn device(cidr: &str, routes: &[(&str, &str)]) -> DeviceCfg {
-        let mut device = DeviceCfg::new("02:00:00:00:00:01");
-        device.cidrs.push(cidr.parse().unwrap());
-        for (network, gateway) in routes {
-            device.routes.push(IpRoute {
-                ip_network: network.parse().unwrap(),
-                gateway: Some(gateway.parse().unwrap()),
-            });
-        }
-        device
-    }
-
-    fn parses_echo_reply_policy() -> Result<(), String> {
-        let config: NetConfig =
-            toml::from_str("auto_icmp_echo_reply = true\nloopback = true\n[devices]\n").unwrap();
-        st_assert!(config.auto_icmp_echo_reply);
-        st_assert!(config.loopback);
-        st_assert!(config.devices.is_empty());
-        Ok(())
-    }
-
-    /// A valid configuration may deliberately produce no interfaces; malformed
-    /// input is the startup-fatal case and must remain distinguishable.
-    fn distinguishes_valid_zero_devices_from_invalid_config() -> Result<(), String> {
-        let config = parse("auto_icmp_echo_reply = true\nloopback = false\n")?;
-        st_assert!(!config.loopback);
-        st_assert!(config.devices.is_empty());
-
-        st_assert!(parse("auto_icmp_echo_reply = true\nloopback = invalid\n").is_err());
-        Ok(())
-    }
-
-    fn device_mac_is_optional() -> Result<(), String> {
-        let without: NetConfig =
-            toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices.net0]\n")
-                .map_err(|err| err.to_string())?;
-        st_assert!(without.devices["net0"].mac.is_none());
-        st_assert!(!without.devices["net0"].dhcp);
-        st_assert!(without.devices["net0"].cidrs.is_empty());
-        st_assert!(without.devices["net0"].routes.is_empty());
-        st_assert!(without.devices["net0"].dns_servers.is_empty());
-
-        let with: NetConfig = toml::from_str(
-            "auto_icmp_echo_reply = false\nloopback = true\n[devices.net0]\n\
-             mac = \"02:00:00:00:00:01\"\n",
-        )
-        .map_err(|err| err.to_string())?;
-        st_assert_eq!(
-            with.devices["net0"].mac.as_ref().unwrap().raw(),
-            [2, 0, 0, 0, 0, 1]
-        );
-        Ok(())
-    }
-
-    fn dhcp_owns_ipv4_configuration() -> Result<(), String> {
-        let config: NetConfig = toml::from_str(
-            "auto_icmp_echo_reply = false\nloopback = true\n[devices.net0]\n\
-             dhcp = true\ncidrs = [\"2001:db8::2/64\"]\n",
-        )
-        .map_err(|err| err.to_string())?;
-        st_assert!(config.validate()?.devices["net0"].dhcp);
-
-        for static_config in [
-            "cidrs = [\"192.0.2.2/24\"]\n",
-            "routes = [{ ip_network = \"0.0.0.0/0\", gateway = \"192.0.2.1\" }]\n",
-            "dns_servers = [\"192.0.2.53\"]\n",
-        ] {
-            let parsed: NetConfig = toml::from_str(&format!(
-                "auto_icmp_echo_reply = false\nloopback = true\n[devices.net0]\n\
-                 dhcp = true\n{static_config}"
-            ))
-            .map_err(|err| err.to_string())?;
-            st_assert!(parsed.validate().is_err());
-        }
-        Ok(())
-    }
-
-    fn route_selection_handles_connected_and_default_routes() -> Result<(), String> {
-        let net0 = device("192.168.4.2/24", &[("0.0.0.0/0", "192.168.4.1")]);
-        let devices = [(0, &net0)];
-
-        st_assert_eq!(
-            find_route(devices.into_iter(), "192.168.4.99".parse().unwrap()),
-            Some((0, "192.168.4.2".parse().unwrap()))
-        );
-        st_assert_eq!(
-            find_route(devices.into_iter(), "1.1.1.1".parse().unwrap()),
-            Some((0, "192.168.4.2".parse().unwrap()))
-        );
-        Ok(())
-    }
-
-    fn route_selection_prefers_the_longest_prefix() -> Result<(), String> {
-        let net0 = device("192.168.4.2/24", &[("0.0.0.0/0", "192.168.4.1")]);
-        let net1 = device("192.168.6.2/24", &[("203.0.113.0/24", "192.168.6.1")]);
-        let devices = [(0, &net0), (1, &net1)];
-
-        st_assert_eq!(
-            find_route(devices.into_iter(), "203.0.113.7".parse().unwrap()),
-            Some((1, "192.168.6.2".parse().unwrap()))
-        );
-        Ok(())
-    }
-
-    fn route_selection_rejects_wrong_family_and_off_link_gateway() -> Result<(), String> {
-        let wrong_family = device("192.168.4.2/24", &[("::/0", "2001:db8::1")]);
-        let off_link = device("192.168.4.2/24", &[("0.0.0.0/0", "10.0.0.1")]);
-
-        st_assert_eq!(
-            find_route(
-                [(0, &wrong_family)].into_iter(),
-                "2001:db8::7".parse().unwrap()
-            ),
-            None
-        );
-        st_assert_eq!(
-            find_route([(0, &off_link)].into_iter(), "1.1.1.1".parse().unwrap()),
-            None
-        );
-        Ok(())
-    }
-
-    fn route_selection_includes_loopback_cidr() -> Result<(), String> {
-        let loopback = device("127.0.0.1/8", &[]);
-        st_assert_eq!(
-            find_route([(3, &loopback)].into_iter(), "127.0.0.2".parse().unwrap()),
-            Some((3, "127.0.0.1".parse().unwrap()))
-        );
-        Ok(())
-    }
-
-    fn interface_route_priorities_and_sources() -> Result<(), String> {
-        for (physical_cidr, gateway, tunnel_cidr, connected_cidr, remote, default) in [
-            (
-                "192.0.2.2/24",
-                "192.0.2.1",
-                "10.30.0.1/32",
-                "10.20.0.1/24",
-                "10.20.0.7",
-                "0.0.0.0/0",
-            ),
-            (
-                "2001:db8::2/64",
-                "2001:db8::1",
-                "fd00:30::1/128",
-                "fd00:20::1/64",
-                "fd00:20::7",
-                "::/0",
-            ),
-        ] {
-            let remote: IpAddr = remote.parse().unwrap();
-            let mut physical = device(physical_cidr, &[(default, gateway)]);
-            let mut tunnel = device(tunnel_cidr, &[]);
-            tunnel.cidrs.push(if remote.is_ipv4() {
-                "10.40.0.1/32".parse().unwrap()
-            } else {
-                "fd00:40::1/128".parse().unwrap()
-            });
-            tunnel.routes.push(IpRoute {
-                ip_network: default.parse().unwrap(),
-                gateway: None,
-            });
-            let tunnel_source = tunnel.cidrs[0].ip();
-            for devices in [
-                [(0, &physical), (1, &tunnel)],
-                [(1, &tunnel), (0, &physical)],
-            ] {
-                st_assert_eq!(
-                    find_route(devices.into_iter(), remote),
-                    Some((1, tunnel_source))
-                );
-                st_assert_eq!(
-                    find_route(devices.into_iter(), gateway.parse().unwrap()),
-                    Some((0, physical.cidrs[0].ip()))
-                );
-            }
-
-            let connected = device(connected_cidr, &[]);
-            let prefix = connected.cidrs[0].network();
-            let prefix = IpNetwork::new(prefix, connected.cidrs[0].prefix()).unwrap();
-            physical.routes[0].ip_network = prefix;
-            st_assert_eq!(
-                find_route([(1, &tunnel), (0, &physical)].into_iter(), remote),
-                Some((0, physical.cidrs[0].ip()))
-            );
-            tunnel.routes[0].ip_network = prefix;
-            for devices in [
-                [(0, &physical), (1, &tunnel)],
-                [(1, &tunnel), (0, &physical)],
-            ] {
-                st_assert_eq!(
-                    find_route(devices.into_iter(), remote),
-                    Some((1, tunnel_source))
-                );
-                st_assert_eq!(
-                    find_route(devices.into_iter().chain([(2, &connected)]), remote),
-                    Some((2, connected.cidrs[0].ip()))
-                );
-            }
-
-            // A host route outranks the local CIDRs, so source selection must
-            // still find the most-specific local address containing the peer.
-            let host_prefix = if remote.is_ipv4() { 32 } else { 128 };
-            tunnel.routes[0].ip_network = IpNetwork::new(remote, host_prefix).unwrap();
-            tunnel.cidrs.push(IpNetwork::new(tunnel_source, 0).unwrap());
-            tunnel.cidrs.push(connected.cidrs[0]);
-            st_assert_eq!(
-                find_route([(1, &tunnel)].into_iter(), remote),
-                Some((1, connected.cidrs[0].ip()))
-            );
-            tunnel.cidrs.clear();
-            tunnel.cidrs.push(if remote.is_ipv4() {
-                "2001:db8::2/64".parse().unwrap()
-            } else {
-                "192.0.2.2/24".parse().unwrap()
-            });
-            st_assert_eq!(find_route([(1, &tunnel)].into_iter(), remote), None);
-        }
-        Ok(())
-    }
-
-    fn boot_routes_still_require_gateways() -> Result<(), String> {
-        st_assert!(toml::from_str::<IpRoute>("ip_network = '0.0.0.0/0'").is_err());
-        let route: IpRoute = toml::from_str("ip_network = '0.0.0.0/0'\ngateway = '192.0.2.1'")
-            .map_err(|err| err.to_string())?;
-        st_assert_eq!(route.gateway, Some("192.0.2.1".parse().unwrap()));
-        Ok(())
-    }
-
-    const MINIMAL: &str = "auto_icmp_echo_reply = true\nloopback = true\n";
-
-    fn parse(config: &str) -> Result<NetConfig, String> {
-        toml::from_str(&format!("{config}[devices]\n"))
-            .map_err(|err| err.to_string())
-            .and_then(NetConfig::validate)
-    }
-
-    /// A config predating the caps must still load, on the defaults.
-    fn defaults_the_half_open_caps() -> Result<(), String> {
-        let config = parse(MINIMAL)?;
-        st_assert_eq!(
-            config.max_half_open_global,
-            ram_scaled(DEFAULT_MAX_HALF_OPEN_GLOBAL)
-        );
-        st_assert_eq!(
-            config.max_half_open_per_listener,
-            ram_scaled(DEFAULT_MAX_HALF_OPEN_PER_LISTENER)
-        );
-        Ok(())
-    }
-
-    fn parses_the_half_open_caps() -> Result<(), String> {
-        let config = parse(&format!(
-            "{MINIMAL}max_half_open_global = 64\nmax_half_open_per_listener = 8\n"
-        ))?;
-        st_assert_eq!(config.max_half_open_global.get(), 64);
-        st_assert_eq!(config.max_half_open_per_listener.get(), 8);
-
-        // Zero must be refused here rather than reach the budget, where it
-        // would hold the listening pool closed for the life of the process.
-        st_assert!(parse(&format!("{MINIMAL}max_half_open_global = 0\n")).is_err());
-        st_assert!(parse(&format!("{MINIMAL}max_half_open_per_listener = 0\n")).is_err());
-        Ok(())
-    }
-
-    fn defaults_the_backlog_caps() -> Result<(), String> {
-        let config = parse(MINIMAL)?;
-        st_assert_eq!(
-            config.max_backlog_global,
-            ram_scaled(DEFAULT_MAX_BACKLOG_GLOBAL)
-        );
-        st_assert_eq!(
-            config.max_backlog_per_listener,
-            ram_scaled(DEFAULT_MAX_BACKLOG_PER_LISTENER)
-        );
-        Ok(())
-    }
-
-    fn parses_the_backlog_caps() -> Result<(), String> {
-        let config = parse(&format!(
-            "{MINIMAL}max_backlog_global = 16\nmax_backlog_per_listener = 8\n"
-        ))?;
-        st_assert_eq!(config.max_backlog_global.get(), 16);
-        st_assert_eq!(config.max_backlog_per_listener.get(), 8);
-
-        st_assert!(parse(&format!("{MINIMAL}max_backlog_global = 0\n")).is_err());
-        st_assert!(parse(&format!("{MINIMAL}max_backlog_per_listener = 0\n")).is_err());
-        Ok(())
-    }
-
-    fn defaults_the_egress_rate_limits() -> Result<(), String> {
-        let config = parse(MINIMAL)?;
-        st_assert_eq!(config.max_icmp_error_rate, DEFAULT_MAX_ICMP_ERROR_RATE);
-        st_assert_eq!(config.max_rst_rate, DEFAULT_MAX_RST_RATE);
-        st_assert_eq!(config.max_syn_cookie_rate, DEFAULT_MAX_SYN_COOKIE_RATE);
-        Ok(())
-    }
-
-    fn parses_the_egress_rate_limits() -> Result<(), String> {
-        let config = parse(&format!(
-            "{MINIMAL}max_icmp_error_rate = 75\nmax_rst_rate = 50\nmax_syn_cookie_rate = 4000\n"
-        ))?;
-        st_assert_eq!(config.max_icmp_error_rate.get(), 75);
-        st_assert_eq!(config.max_rst_rate.get(), 50);
-        st_assert_eq!(config.max_syn_cookie_rate.get(), 4000);
-
-        // Zero is refused at the parse: "unlimited" and "never respond" are
-        // different intents and neither should reach a device as a limit.
-        st_assert!(parse(&format!("{MINIMAL}max_icmp_error_rate = 0\n")).is_err());
-        st_assert!(parse(&format!("{MINIMAL}max_rst_rate = 0\n")).is_err());
-        st_assert!(parse(&format!("{MINIMAL}max_syn_cookie_rate = 0\n")).is_err());
-        Ok(())
     }
 }

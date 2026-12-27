@@ -158,15 +158,3 @@ pub async fn write_file(
 
     Ok(total_len as usize)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::map_err_into_native;
-
-    #[test]
-    fn storage_full_is_propagated() {
-        let error = std::io::Error::from(std::io::ErrorKind::StorageFull);
-
-        assert_eq!(map_err_into_native(error), moto_rt::Error::StorageFull);
-    }
-}

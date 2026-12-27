@@ -1,7 +1,7 @@
 //! The virtqueue tests against a memory-backed device. The queue code asks
 //! for the DMA address of every buffer it hands to a device.
 
-use crate::self_test::SelfTest;
+use super::SelfTest;
 
 pub(super) const TESTS: &[SelfTest] = &[("virtio::descriptor_waiters", descriptor_waiters)];
 

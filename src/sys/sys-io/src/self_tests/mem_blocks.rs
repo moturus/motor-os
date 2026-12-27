@@ -1,8 +1,7 @@
 //! Physical placement by the kernel's block allocator: fresh eager
 //! allocations pack into few 2 MiB blocks.
 
-use super::ok;
-use crate::self_test::st_assert_eq;
+use super::{ok, st_assert_eq};
 use moto_sys::SysMem;
 use moto_sys::sys_mem::PAGE_SIZE_SMALL;
 
@@ -35,7 +34,7 @@ fn split_blocks() -> Result<u64, String> {
 
 /// The budget holds only while nothing else allocates, so this test runs
 /// alone, before sys-io has other threads and the system other processes.
-pub(crate) fn placement() -> Result<(), String> {
+pub(super) fn placement() -> Result<(), String> {
     let split_at_start = split_blocks()? as usize;
     let mut frames = Vec::with_capacity(PIECES * PIECE_PAGES as usize);
     let mut pieces = [0; PIECES];

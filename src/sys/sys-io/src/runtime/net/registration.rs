@@ -77,7 +77,7 @@ impl NetRuntime {
         }
     }
 
-    pub(super) async fn register_packet_device(
+    pub(crate) async fn register_packet_device(
         &self,
         registration: Registration,
     ) -> Result<(usize, packet_device::PacketDevice)> {
@@ -304,7 +304,3 @@ async fn send_packet(
         return Ok(());
     }
 }
-
-#[cfg(debug_assertions)]
-#[path = "registration_tests.rs"]
-pub(crate) mod self_test;

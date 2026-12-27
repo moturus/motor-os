@@ -7,14 +7,19 @@ use std::io::{ErrorKind, Result};
 use std::rc::Rc;
 
 #[derive(Clone, Copy)]
-pub(super) struct Source {
+pub(crate) struct Source {
     pub identity: MountBlockSource,
     offset: u64,
     sectors: u64,
 }
 
 impl Source {
-    fn new(identity: MountBlockSource, offset: u64, sectors: u64, capacity: u64) -> Result<Self> {
+    pub(crate) fn new(
+        identity: MountBlockSource,
+        offset: u64,
+        sectors: u64,
+        capacity: u64,
+    ) -> Result<Self> {
         if !sectors.is_multiple_of(8)
             || sectors / 8 < motor_fs::MIN_BLOCKS
             || offset.checked_add(sectors).is_none_or(|end| end > capacity)
@@ -29,7 +34,7 @@ impl Source {
     }
 }
 
-struct Owner {
+pub(crate) struct Owner {
     inbox: channel::Sender<block_io::Message>,
     capacity: u64,
     flush_supported: bool,
@@ -74,7 +79,7 @@ struct Device {
     owner: Option<Owner>,
 }
 
-pub(super) struct Devices {
+pub(crate) struct Devices {
     devices: Vec<Device>,
     stats: Rc<FsStats>,
 }
@@ -93,7 +98,7 @@ impl Devices {
         }
     }
 
-    fn owner(&mut self, index: u32) -> Result<&mut Owner> {
+    pub(crate) fn owner(&mut self, index: u32) -> Result<&mut Owner> {
         let device = self
             .devices
             .get_mut(index as usize)
@@ -173,57 +178,5 @@ impl Devices {
         )
         .await?;
         Ok(FS::MotorFs(fs))
-    }
-}
-
-#[cfg(debug_assertions)]
-pub(super) mod self_test {
-    use super::*;
-    use crate::self_test::{st_assert, st_assert_eq};
-
-    pub(in crate::runtime::fs) const TESTS: &[crate::self_test::SelfTest] =
-        &[("fs::block_sources", run)];
-
-    fn run() -> std::result::Result<(), String> {
-        let whole = MountBlockSource {
-            device: 0,
-            partition: None,
-        };
-        for sectors in [0, 8, 66 * 8, 67 * 8 + 1] {
-            st_assert!(Source::new(whole, 0, sectors, sectors).is_err());
-        }
-        st_assert!(Source::new(whole, 0, 67 * 8, 67 * 8).is_ok());
-        let partition = MountBlockSource {
-            device: 1,
-            partition: Some(4),
-        };
-        st_assert!(Source::new(partition, 1, 67 * 8, 67 * 8 + 1).is_ok());
-        st_assert!(Source::new(partition, 1, 67 * 8, 67 * 8).is_err());
-        st_assert!(Source::new(partition, u64::MAX - 7, 67 * 8, u64::MAX).is_err());
-        // A failed earlier function must not renumber later devices.
-        let mut devices = Devices::new(
-            vec![
-                Err(ErrorKind::InvalidData.into()),
-                Err(ErrorKind::Unsupported.into()),
-            ],
-            Rc::new(FsStats::default()),
-        );
-        st_assert!(
-            devices
-                .owner(1)
-                .is_err_and(|error| error.kind() == ErrorKind::Unsupported)
-        );
-        st_assert!(
-            devices
-                .owner(0)
-                .is_err_and(|error| error.kind() == ErrorKind::InvalidData)
-        );
-        st_assert!(
-            devices
-                .owner(2)
-                .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-        );
-        st_assert_eq!(devices.devices.len(), 2);
-        Ok(())
     }
 }

@@ -9,22 +9,22 @@ use std::io::{ErrorKind, Result};
 use std::rc::Rc;
 
 pub(super) type MountId = u32;
-const MAX_MOUNT_ID: MountId = (1 << 24) - 1;
-const LOCAL_MASK: u128 = (moto_sdk::async_fs::MAX_FS_BLOCKS - 1) as u128
+pub(crate) const MAX_MOUNT_ID: MountId = (1 << 24) - 1;
+pub(crate) const LOCAL_MASK: u128 = (moto_sdk::async_fs::MAX_FS_BLOCKS - 1) as u128
     | (((moto_sdk::async_fs::MAX_FS_GENERATIONS - 1) as u128) << 64);
 
-pub(super) fn split(id: EntryId) -> (MountId, EntryId) {
+pub(crate) fn split(id: EntryId) -> (MountId, EntryId) {
     (
         (((id >> 112) | ((id >> 40) & 0xff0000)) as u32),
         id & LOCAL_MASK,
     )
 }
 
-pub(super) fn join(mount: MountId, local: EntryId) -> EntryId {
+pub(crate) fn join(mount: MountId, local: EntryId) -> EntryId {
     local | (((mount & 0xffff) as u128) << 112) | (((mount >> 16) as u128) << 56)
 }
 
-pub(super) struct Mount {
+pub(crate) struct Mount {
     pub id: MountId,
     fs: Rc<LocalRwLock<FS>>,
     pub kind: MountKind,
@@ -34,7 +34,7 @@ pub(super) struct Mount {
     pub source: Option<MountBlockSource>,
 }
 
-pub(super) struct MountPoint {
+pub(crate) struct MountPoint {
     pub mount: MountId,
     pub shadowed: EntryId,
     pub path: String,
@@ -50,7 +50,7 @@ impl Mount {
 
 pub(crate) struct MountTable {
     mounts: Vec<Mount>,
-    next_id: MountId,
+    pub(crate) next_id: MountId,
 }
 
 impl MountTable {
@@ -69,11 +69,11 @@ impl MountTable {
         }
     }
 
-    pub(super) fn find(&self, id: MountId) -> Option<&Mount> {
+    pub(crate) fn find(&self, id: MountId) -> Option<&Mount> {
         self.mounts.iter().find(|mount| mount.id == id)
     }
 
-    pub(super) fn find_mut(&mut self, id: MountId) -> Option<&mut Mount> {
+    pub(crate) fn find_mut(&mut self, id: MountId) -> Option<&mut Mount> {
         self.mounts.iter_mut().find(|mount| mount.id == id)
     }
 
@@ -92,11 +92,11 @@ impl MountTable {
             .map_or((mount, local), |alias| (alias.id, ROOT_ID))
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = &Mount> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Mount> {
         self.mounts.iter()
     }
 
-    pub(super) fn insert(&mut self, fs: FS, parent: MountPoint) -> Result<MountId> {
+    pub(crate) fn insert(&mut self, fs: FS, parent: MountPoint) -> Result<MountId> {
         if self.next_id > MAX_MOUNT_ID {
             return Err(ErrorKind::StorageFull.into());
         }
@@ -281,7 +281,7 @@ pub(super) fn canonical_unchecked(table: &Rc<RefCell<MountTable>>, internal: Ent
     join(mount, local)
 }
 
-pub(super) async fn stat_path(
+pub(crate) async fn stat_path(
     table: &Rc<RefCell<MountTable>>,
     role: Role,
     path: &str,
@@ -322,7 +322,7 @@ pub(super) async fn stat_path(
     Ok((id, kind))
 }
 
-pub(super) async fn flush(table: &Rc<RefCell<MountTable>>) -> Result<()> {
+pub(crate) async fn flush(table: &Rc<RefCell<MountTable>>) -> Result<()> {
     let count = table.borrow().iter().count();
     let mut first_error = None;
     let mut corrupted = false;
@@ -355,7 +355,7 @@ pub(super) async fn flush(table: &Rc<RefCell<MountTable>>) -> Result<()> {
     }
 }
 
-pub(super) async fn info(table: &Rc<RefCell<MountTable>>, cursor: u32) -> Result<MountInfo> {
+pub(crate) async fn info(table: &Rc<RefCell<MountTable>>, cursor: u32) -> Result<MountInfo> {
     let mut info = {
         let mounts = table.borrow();
         let mount = mounts
@@ -412,7 +412,7 @@ pub(super) async fn info(table: &Rc<RefCell<MountTable>>, cursor: u32) -> Result
 
 /// Disk usage from the device's block count and the superblock's free count.
 /// A corrupt free count yields unknown usage instead of an underflow.
-fn disk_usage(blocks: u64, free: u64) -> Option<u64> {
+pub(crate) fn disk_usage(blocks: u64, free: u64) -> Option<u64> {
     blocks
         .checked_sub(free)
         .and_then(|used| used.checked_mul(moto_sdk::async_fs::BLOCK_SIZE as u64))
@@ -420,216 +420,7 @@ fn disk_usage(blocks: u64, free: u64) -> Option<u64> {
 
 /// Free bytes from the device's block count and the superblock's free count.
 /// A corrupt free count yields an unknown value instead of an overflow.
-pub(super) fn disk_free(blocks: u64, free: u64) -> Option<u64> {
+pub(crate) fn disk_free(blocks: u64, free: u64) -> Option<u64> {
     free.checked_mul(moto_sdk::async_fs::BLOCK_SIZE as u64)
         .filter(|_| free <= blocks)
-}
-
-#[cfg(debug_assertions)]
-pub(super) mod self_test {
-    use super::*;
-    use crate::self_test::{st_assert, st_assert_eq};
-    use std::task::Poll;
-
-    pub(in crate::runtime::fs) const TESTS: &[crate::self_test::SelfTest] = &[("fs::mounts", run)];
-
-    fn run() -> std::result::Result<(), String> {
-        moto_sdk::async_runtime::LocalRuntime::new()
-            .block_on(check())
-            .map_err(|err| err.to_string())
-    }
-
-    async fn check() -> std::result::Result<(), String> {
-        st_assert_eq!(disk_usage(10, 4), Some(6 * 4096));
-        st_assert_eq!(disk_usage(10, 11), None);
-        st_assert_eq!(disk_usage(u64::MAX, 0), None);
-        st_assert_eq!(disk_free(10, 4), Some(4 * 4096));
-        st_assert_eq!(disk_free(10, 11), None);
-        st_assert_eq!(disk_free(u64::MAX, u64::MAX), None);
-        let checked = async {
-            for mount in [0, 1, 65535, 65536, MAX_MOUNT_ID] {
-                for local in [0, 1, 1 << 64, LOCAL_MASK] {
-                    if split(join(mount, local)) != (mount, local) {
-                        return Err(std::io::Error::other("mount packing"));
-                    }
-                }
-            }
-            let runtime = super::super::self_test::runtime()?;
-            let root = runtime.root()?;
-            let shadowed = root
-                .write()
-                .await?
-                .create_entry(
-                    Role::System,
-                    ROOT_ID,
-                    EntryKind::Directory,
-                    "mounted",
-                    moto_sdk::async_fs::RolePermissions::all(
-                        moto_sdk::async_fs::AccessPermissions::Rwx,
-                    ),
-                )
-                .await?;
-            root.check_local(shadowed)?;
-            let id = runtime.mounts.borrow_mut().insert(
-                super::super::self_test::memfs(1 << 20)?,
-                MountPoint {
-                    mount: 0,
-                    shadowed,
-                    path: "/mounted".into(),
-                },
-            )?;
-            let canonical = join(id, ROOT_ID);
-            if root.export(shadowed)? != canonical
-                || runtime.resolve(shadowed)?.id != canonical
-                || stat_path(&runtime.mounts, Role::None, "/mounted").await?.0 != canonical
-            {
-                return Err(std::io::Error::other("mount aliases"));
-            }
-            let forwarded = runtime.resolve(canonical)?.namespace_entry()?;
-            if forwarded.mount != 0
-                || forwarded.local != shadowed
-                || forwarded.read().await?.name(Role::None, shadowed).await? != "mounted"
-            {
-                return Err(std::io::Error::other("name forwarding"));
-            }
-            Ok((runtime, root, id, shadowed))
-        }
-        .await
-        .map_err(|err: std::io::Error| err.to_string())?;
-        let (runtime, root, id, shadowed) = checked;
-        st_assert_eq!(
-            runtime.resolve(join(id + 1, 0)).err().unwrap().kind(),
-            ErrorKind::InvalidInput
-        );
-        st_assert!(!runtime.mounts.borrow().find(0).unwrap().corrupted);
-
-        // A queued accessor must recheck quarantine after acquiring its guard.
-        let entry = runtime
-            .resolve(join(id, 0))
-            .map_err(|err| err.to_string())?;
-        let forwarded = runtime
-            .resolve(entry.id)
-            .unwrap()
-            .namespace_entry()
-            .unwrap();
-        let writer = entry.write().await.map_err(|err| err.to_string())?;
-        let mut pending = core::pin::pin!(entry.read());
-        st_assert!(
-            core::future::poll_fn(|cx| Poll::Ready(pending.as_mut().poll(cx).is_pending())).await
-        );
-        st_assert_eq!(
-            entry.check_local(1 << 112).unwrap_err().kind(),
-            ErrorKind::InvalidData
-        );
-        drop(writer);
-        st_assert_eq!(pending.await.err().unwrap().kind(), ErrorKind::InvalidData);
-        st_assert_eq!(
-            forwarded.read().await.err().unwrap().kind(),
-            ErrorKind::InvalidData
-        );
-        super::super::spawn::self_test::quarantined_read(&runtime, entry.id).await?;
-        st_assert_eq!(
-            root.export(shadowed).unwrap_err().kind(),
-            ErrorKind::InvalidData
-        );
-        st_assert_eq!(
-            runtime.resolve(shadowed).err().unwrap().kind(),
-            ErrorKind::InvalidData
-        );
-        let record = info(&runtime.mounts, 1)
-            .await
-            .map_err(|err| err.to_string())?;
-        st_assert!(
-            record.corrupted
-                && record.used.is_none()
-                && record.cap.is_none()
-                && record.entries.is_none()
-        );
-        st_assert_eq!(
-            flush(&runtime.mounts).await.unwrap_err().kind(),
-            ErrorKind::InvalidData
-        );
-        st_assert!(root.read().await.is_ok());
-
-        // Conversely, a corrupted parent blocks forwarding but leaves already
-        // known IDs on another healthy mount usable.
-        let healthy = runtime
-            .mounts
-            .borrow_mut()
-            .insert(
-                super::super::self_test::memfs(1 << 20).map_err(|err| err.to_string())?,
-                MountPoint {
-                    mount: 0,
-                    shadowed: shadowed + 1,
-                    path: "/other".into(),
-                },
-            )
-            .map_err(|err| err.to_string())?;
-        let alias = runtime
-            .resolve(shadowed + 1)
-            .map_err(|err| err.to_string())?;
-        st_assert_eq!(
-            root.check_local(1 << 56).unwrap_err().kind(),
-            ErrorKind::InvalidData
-        );
-        st_assert_eq!(
-            alias.read().await.err().unwrap().kind(),
-            ErrorKind::InvalidData
-        );
-        st_assert!(
-            runtime
-                .resolve(join(healthy, 0))
-                .unwrap()
-                .read()
-                .await
-                .is_ok()
-        );
-        st_assert_eq!(
-            runtime
-                .resolve(join(healthy, 0))
-                .unwrap()
-                .namespace_entry()
-                .err()
-                .unwrap()
-                .kind(),
-            ErrorKind::InvalidData
-        );
-        st_assert_eq!(
-            runtime
-                .root_fs()
-                .read_root_file("/system/cfg/sys-net.toml")
-                .await
-                .unwrap_err()
-                .kind(),
-            ErrorKind::InvalidData
-        );
-        st_assert!(
-            super::super::stats::entries(&runtime)
-                .await
-                .iter()
-                .all(|metric| {
-                    ![1000, 1001, 1002, 1003, 1004, 1017, 1028, 1029, 1030].contains(&metric.metric)
-                })
-        );
-
-        let runtime = super::super::self_test::runtime().map_err(|err| err.to_string())?;
-        runtime.mounts.borrow_mut().next_id = MAX_MOUNT_ID + 1;
-        st_assert_eq!(
-            runtime
-                .mounts
-                .borrow_mut()
-                .insert(
-                    super::super::self_test::memfs(1 << 20).map_err(|err| err.to_string())?,
-                    MountPoint {
-                        mount: 0,
-                        shadowed: 1,
-                        path: "/full".into()
-                    },
-                )
-                .unwrap_err()
-                .kind(),
-            ErrorKind::StorageFull
-        );
-        Ok(())
-    }
 }

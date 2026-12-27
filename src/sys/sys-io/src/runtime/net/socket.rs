@@ -232,7 +232,7 @@ impl IpSocketBackend {
     }
 }
 
-pub(super) struct MotoSocket {
+pub(crate) struct MotoSocket {
     base: SocketBase,
     state: SocketState,
 }

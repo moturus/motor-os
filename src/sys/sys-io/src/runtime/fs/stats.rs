@@ -25,7 +25,7 @@ use std::{cell::Cell, sync::OnceLock};
 /// gated (see [`TIMINGS`]); the ticks->ns conversion happens only when the
 /// stats provider is queried.
 #[derive(Default)]
-pub(super) struct FsStats {
+pub(crate) struct FsStats {
     /// CMD_READ messages handled.
     pub read_msgs: Cell<u64>,
     /// Total TSC ticks spent in `on_cmd_read` (decode to response sent).
@@ -124,7 +124,7 @@ mod ids {
 
 /// Build a snapshot of the FS metrics in moto-stats wire form. Mirrors
 /// [`descriptors`].
-pub(super) async fn entries(runtime: &super::FsRuntime) -> Vec<MetricEntry> {
+pub(crate) async fn entries(runtime: &super::FsRuntime) -> Vec<MetricEntry> {
     let stats = &runtime.fs_stats;
     let channels = runtime.channel_budget.fs_channels();
     let locked_files = runtime.exec_locks.borrow().num_locked() as u64;
@@ -301,7 +301,7 @@ async fn stats_responder_task(
             }
             #[cfg(debug_assertions)]
             StatsRequest::TestLiveFilesystems(respond_to) => {
-                let result = super::spawn::self_test::test_live_filesystems(&runtime).await;
+                let result = crate::self_tests::fs::test_live_filesystems(&runtime).await;
                 let _ = respond_to.send(result);
             }
         }

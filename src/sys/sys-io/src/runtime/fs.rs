@@ -22,34 +22,17 @@ use crate::util::map_err_into_native;
 use crate::util::map_native_error;
 
 mod block_io;
-mod config;
-mod devices;
-mod entry_ids;
-mod lock_manager;
-mod mbr;
+pub(crate) mod config;
+pub(crate) mod devices;
+pub(crate) mod entry_ids;
+pub(crate) mod lock_manager;
+pub(crate) mod mbr;
 pub(crate) mod memory;
-mod mounts;
+pub(crate) mod mounts;
 mod runtime_config;
-#[cfg(debug_assertions)]
-pub(super) mod self_test;
-mod spawn;
+pub(crate) mod spawn;
 pub mod stats;
-mod virtio_partition;
-
-/// The fs runtime's self-tests, gathered here because the module holding them
-/// is private to this one. See [`crate::self_test`].
-#[cfg(debug_assertions)]
-pub(crate) const SELF_TESTS: &[&[crate::self_test::SelfTest]] = &[
-    entry_ids::self_test::TESTS,
-    lock_manager::self_test::TESTS,
-    mounts::self_test::TESTS,
-    config::self_test::TESTS,
-    memory::self_test::TESTS,
-    mbr::self_test::TESTS,
-    devices::self_test::TESTS,
-    virtio_partition::self_test::TESTS,
-    self_test::TESTS,
-];
+pub(crate) mod virtio_partition;
 
 /// The max number of "requests" in flight per connection.
 const MAX_IN_FLIGHT: usize = 64;
@@ -124,7 +107,7 @@ impl FS {
     }
 
     /// A name lookup without the traverse check, for sys-io's own protections.
-    async fn lookup_unchecked(
+    pub(crate) async fn lookup_unchecked(
         &self,
         parent: EntryId,
         name: &str,
@@ -377,15 +360,15 @@ impl FileSystem for FS {
 /// `runtime::net::NetRuntime`.
 #[derive(Clone)]
 pub(crate) struct FsRuntime {
-    mounts: Rc<RefCell<mounts::MountTable>>,
+    pub(crate) mounts: Rc<RefCell<mounts::MountTable>>,
     pub(crate) free_caches: Rc<memory::FreeCaches>,
-    entry_ids: Rc<entry_ids::EntryIds>,
-    fs_stats: Rc<stats::FsStats>,
-    locks: Rc<RefCell<lock_manager::LockManager<PendingLockResponse>>>,
-    channel_budget: Rc<channel_budget::ChannelBudget>,
-    exec_locks: Rc<RefCell<spawn::ExecLocks>>,
-    spawn_stats: Rc<spawn::SpawnStats>,
-    pager: Rc<spawn::pager::Pager>,
+    pub(crate) entry_ids: Rc<entry_ids::EntryIds>,
+    pub(crate) fs_stats: Rc<stats::FsStats>,
+    pub(crate) locks: Rc<RefCell<lock_manager::LockManager<PendingLockResponse>>>,
+    pub(crate) channel_budget: Rc<channel_budget::ChannelBudget>,
+    pub(crate) exec_locks: Rc<RefCell<spawn::ExecLocks>>,
+    pub(crate) spawn_stats: Rc<spawn::SpawnStats>,
+    pub(crate) pager: Rc<spawn::pager::Pager>,
 }
 
 /// Filesystem access for network configuration and mounted runtime state.
@@ -403,7 +386,7 @@ impl RootFs {
 }
 
 impl FsRuntime {
-    fn resolve(&self, internal: EntryId) -> Result<mounts::Resolved> {
+    pub(crate) fn resolve(&self, internal: EntryId) -> Result<mounts::Resolved> {
         mounts::Resolved::resolve(&self.mounts, internal)
     }
 
@@ -411,7 +394,7 @@ impl FsRuntime {
         self.resolve(self.entry_ids.decode(wire))
     }
 
-    fn root(&self) -> Result<mounts::Resolved> {
+    pub(crate) fn root(&self) -> Result<mounts::Resolved> {
         self.root_fs().root()
     }
 
@@ -446,7 +429,7 @@ fn refuse_if_executing(runtime: &FsRuntime, entry: EntryId) -> Result<()> {
     Ok(())
 }
 
-struct PendingLockResponse {
+pub(crate) struct PendingLockResponse {
     access: mounts::Resolved,
     connection_id: u64,
     open_id: u64,
@@ -638,7 +621,7 @@ async fn serve_fs_client(
 /// One request's task. frusa serves allocations up to 4 KiB from its slabs; a
 /// larger task is mapped and unmapped for every request, so handler futures
 /// must not hold big buffers across awaits (checked by a self-test).
-async fn request_task(
+pub(crate) async fn request_task(
     msg: moto_sdk::ipc::io_channel::Msg,
     sender: channel_budget::ClientSender,
     runtime: FsRuntime,
@@ -651,7 +634,7 @@ async fn request_task(
     let _ = ticket_tx.send(()).await;
 }
 
-async fn on_msg(
+pub(crate) async fn on_msg(
     msg: moto_sdk::ipc::io_channel::Msg,
     sender: channel_budget::ClientSender,
     runtime: FsRuntime,
@@ -1163,7 +1146,7 @@ async fn on_cmd_write_multi(
     Ok(())
 }
 
-async fn on_cmd_read(
+pub(crate) async fn on_cmd_read(
     msg: moto_sdk::ipc::io_channel::Msg,
     sender: &moto_sdk::ipc::io_channel::Sender,
     runtime: FsRuntime,
@@ -1421,7 +1404,7 @@ async fn on_cmd_set_all_permissions(
     Ok(())
 }
 
-async fn on_cmd_resize(
+pub(crate) async fn on_cmd_resize(
     msg: moto_sdk::ipc::io_channel::Msg,
     sender: &moto_sdk::ipc::io_channel::Sender,
     runtime: FsRuntime,
@@ -1444,7 +1427,7 @@ async fn on_cmd_resize(
     Ok(())
 }
 
-async fn on_cmd_delete_entry(
+pub(crate) async fn on_cmd_delete_entry(
     msg: moto_sdk::ipc::io_channel::Msg,
     sender: &moto_sdk::ipc::io_channel::Sender,
     runtime: FsRuntime,
@@ -1591,7 +1574,7 @@ async fn check_replacement(
     Ok(())
 }
 
-async fn move_entry(
+pub(crate) async fn move_entry(
     runtime: &FsRuntime,
     role: Role,
     entry: EntryId,
@@ -1650,7 +1633,7 @@ async fn on_cmd_copy_file_range(
     Ok(())
 }
 
-async fn copy_file_range(
+pub(crate) async fn copy_file_range(
     runtime: &FsRuntime,
     role: Role,
     from: EntryId,
