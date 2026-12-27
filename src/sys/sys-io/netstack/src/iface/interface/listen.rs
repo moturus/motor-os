@@ -1,0 +1,799 @@
+//! Per-interface TCP listener registry and lightweight `SYN-RECEIVED` request
+//! table with seamless hardened SYN-cookie overflow.
+//!
+//! Incoming `SYN` segments allocate a compact `SynRequest` (~104 bytes) rather
+//! than full RX/TX ring buffers; full `tcp::Socket` rings are only allocated
+//! fallibly once the 3-way handshake completes on a valid ACK.
+
+use alloc::collections::VecDeque;
+use std::collections::HashMap;
+
+use crate::iface::SocketHandle;
+use crate::socket::tcp::{
+    ACK_DELAY_DEFAULT, AcceptedParams, DEFAULT_MSS, ListenError, MIN_REMOTE_MSS,
+    win_shift_for_capacity,
+};
+use crate::time::{Duration, Instant, earlier_instant};
+use crate::wire::{
+    IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl,
+    TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr,
+};
+
+use super::syn_cookies::{DRAIN_WINDOW, TcpSynCookieConfig};
+
+/// Fixed 15-second lifetime for an unanswered `SynRequest`.
+const SYN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// RFC 6298 initial RTO for `SYN|ACK` retransmissions (1s, 2s, 4s, 8s).
+const SYN_INITIAL_RTO: Duration = Duration::from_secs(1);
+
+/// RFC 5961 per-request challenge-ACK (and duplicate-SYN reply) rate limit.
+const CHALLENGE_ACK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Sentinel `SynRequest::retransmits` value while the initial `SYN|ACK` is
+/// still queued for egress because ingress had no TX token.
+const RETRANSMIT_INITIAL_PENDING: u8 = u8::MAX;
+
+fn saturating_add(now: Instant, dur: Duration) -> Instant {
+    let delta = dur.total_micros().min(i64::MAX as u64) as i64;
+    Instant::from_micros(now.total_micros().saturating_add(delta))
+}
+
+/// Socket parameters applied when a listener promotes a completed handshake
+/// into an `Established` [`crate::socket::tcp::Socket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpListenConfig {
+    pub rx_capacity: usize,
+    pub tx_capacity: usize,
+    pub hop_limit: u8,
+    pub nagle: bool,
+    pub ack_delay: Option<Duration>,
+    pub keep_alive: Option<Duration>,
+    pub timeout: Option<Duration>,
+}
+
+impl TcpListenConfig {
+    pub fn new(rx_capacity: usize, tx_capacity: usize) -> Self {
+        Self {
+            rx_capacity,
+            tx_capacity,
+            hop_limit: 64,
+            nagle: true,
+            ack_delay: Some(ACK_DELAY_DEFAULT),
+            keep_alive: None,
+            timeout: None,
+        }
+    }
+
+    pub(crate) fn syn_window_len(&self) -> u16 {
+        u16::try_from(self.rx_capacity).unwrap_or(u16::MAX)
+    }
+
+    pub(crate) fn syn_cookie_config(&self) -> TcpSynCookieConfig {
+        TcpSynCookieConfig {
+            window_len: self.syn_window_len(),
+            wscale: win_shift_for_capacity(self.rx_capacity),
+        }
+    }
+}
+
+/// Read-only view of an active half-open `SYN-RECEIVED` request (for `ss`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SynRequestInfo {
+    pub id: u64,
+    pub listener_id: u64,
+    pub local: IpEndpoint,
+    pub remote: IpEndpoint,
+}
+
+/// Notification of a passive connection promoted into `SocketSet` on 3WHS completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpAccepted {
+    pub listener_id: u64,
+    pub handle: SocketHandle,
+    pub local: IpEndpoint,
+    pub remote: IpEndpoint,
+}
+
+struct ListenerEntry {
+    listener_id: u64,
+    config: TcpListenConfig,
+    cookies_valid_until: Option<Instant>,
+}
+
+struct SynRequest {
+    id: u64,
+    listener_id: u64,
+    local: IpEndpoint,
+    remote: IpEndpoint,
+    iss: TcpSeqNumber,
+    irs: TcpSeqNumber,
+    local_mss: u16,
+    remote_mss: u16,
+    window_len: u16,
+    local_wscale: Option<u8>,
+    remote_wscale: Option<u8>,
+    ts_recent: Option<u32>,
+    first_sent_at: Instant,
+    next_retransmit_at: Instant,
+    expires_at: Instant,
+    challenge_ack_at: Instant,
+    hop_limit: u8,
+    retransmits: u8,
+    sack_permitted: bool,
+    listen_wildcard: bool,
+}
+
+impl SynRequest {
+    fn listen_endpoint(&self) -> IpListenEndpoint {
+        IpListenEndpoint {
+            addr: (!self.listen_wildcard).then_some(self.local.addr),
+            port: self.local.port,
+        }
+    }
+
+    fn build_syn_ack(
+        &self,
+        tsval_generator: Option<TcpTimestampGenerator>,
+    ) -> (IpRepr, TcpRepr<'static>) {
+        let timestamp = self
+            .ts_recent
+            .and_then(|tsecr| TcpTimestampRepr::generate_reply_with_tsval(tsval_generator, tsecr));
+        let reply_repr = TcpRepr {
+            src_port: self.local.port,
+            dst_port: self.remote.port,
+            control: TcpControl::Syn,
+            seq_number: self.iss,
+            ack_number: Some(self.irs + 1),
+            window_len: self.window_len,
+            window_scale: self.local_wscale,
+            max_seg_size: Some(self.local_mss),
+            sack_permitted: self.sack_permitted,
+            sack_ranges: [None, None, None],
+            timestamp,
+            payload: &[],
+        };
+        let ip_repr = IpRepr::new(
+            self.local.addr,
+            self.remote.addr,
+            IpProtocol::Tcp,
+            reply_repr.buffer_len(),
+            self.hop_limit,
+        );
+        (ip_repr, reply_repr)
+    }
+
+    fn build_ack(
+        &self,
+        tsval_generator: Option<TcpTimestampGenerator>,
+    ) -> (IpRepr, TcpRepr<'static>) {
+        let timestamp = self
+            .ts_recent
+            .and_then(|tsecr| TcpTimestampRepr::generate_reply_with_tsval(tsval_generator, tsecr));
+        let reply_repr = TcpRepr {
+            src_port: self.local.port,
+            dst_port: self.remote.port,
+            control: TcpControl::None,
+            seq_number: self.iss + 1,
+            ack_number: Some(self.irs + 1),
+            // RFC 7323 §2.2: non-SYN segments carry a scaled window.
+            window_len: self.window_len >> self.local_wscale.unwrap_or(0),
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp,
+            payload: &[],
+        };
+        let ip_repr = IpRepr::new(
+            self.local.addr,
+            self.remote.addr,
+            IpProtocol::Tcp,
+            reply_repr.buffer_len(),
+            self.hop_limit,
+        );
+        (ip_repr, reply_repr)
+    }
+
+    fn challenge_ack(
+        &mut self,
+        now: Instant,
+        can_reply: bool,
+        tsval_generator: Option<TcpTimestampGenerator>,
+    ) -> Option<(IpRepr, TcpRepr<'static>)> {
+        if !can_reply || now < self.challenge_ack_at {
+            return None;
+        }
+        self.challenge_ack_at = saturating_add(now, CHALLENGE_ACK_INTERVAL);
+        Some(self.build_ack(tsval_generator))
+    }
+}
+
+/// Outcome of consulting [`ListenTable`] during TCP ingress.
+pub(crate) enum ListenIngress {
+    /// No active `SynRequest` or registered listener covers this destination.
+    NotMatched,
+    /// Segment was handled by the listener or a `SynRequest` (optionally with an
+    /// immediate reply to dispatch).
+    Handled(Option<(IpRepr, TcpRepr<'static>)>),
+    /// Unmatched ACK hit a registered listener whose cookies are inactive or
+    /// failed verification; fall through to the rate-limited reflector RST.
+    UnmatchedAck,
+    /// Valid completing ACK on a `SynRequest` or verified SYN cookie: ready to
+    /// fallibly construct an `Established` socket and run `socket.process()`.
+    Promote {
+        id: u64,
+        listener_id: u64,
+        from_syn_request: bool,
+        params: AcceptedParams,
+    },
+    /// Listener half-open cap reached on bare SYN: emit a rate-limited SYN
+    /// cookie `SYN|ACK` using this listener's configuration.
+    SendCookie {
+        config: TcpSynCookieConfig,
+        hop_limit: u8,
+    },
+}
+
+pub(crate) struct ListenTable {
+    max_global: usize,
+    max_per_listener: usize,
+    listeners: HashMap<IpListenEndpoint, ListenerEntry>,
+    listen_ports: HashMap<u16, u32>,
+    listener_half_open: HashMap<u64, usize>,
+    requests: HashMap<(IpEndpoint, IpEndpoint), SynRequest>,
+    accepted: VecDeque<TcpAccepted>,
+}
+
+impl ListenTable {
+    pub(crate) fn new(max_global: usize, max_per_listener: usize) -> Self {
+        Self {
+            max_global,
+            max_per_listener,
+            listeners: HashMap::new(),
+            listen_ports: HashMap::new(),
+            listener_half_open: HashMap::new(),
+            requests: HashMap::with_capacity(max_global),
+            accepted: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn register(
+        &mut self,
+        listener_id: u64,
+        endpoint: IpListenEndpoint,
+        config: TcpListenConfig,
+    ) -> Result<(), ListenError> {
+        if endpoint.port == 0 {
+            return Err(ListenError::Unaddressable);
+        }
+        #[cfg(not(target_pointer_width = "16"))]
+        if config.rx_capacity > (1 << 30) {
+            return Err(ListenError::InvalidState);
+        }
+        if self.listeners.contains_key(&endpoint) {
+            return Err(ListenError::InvalidState);
+        }
+        self.listeners.insert(
+            endpoint,
+            ListenerEntry {
+                listener_id,
+                config,
+                cookies_valid_until: None,
+            },
+        );
+        *self.listen_ports.entry(endpoint.port).or_insert(0) += 1;
+        Ok(())
+    }
+
+    pub(crate) fn unregister_endpoint(&mut self, endpoint: IpListenEndpoint) -> bool {
+        let Some(entry) = self.listeners.remove(&endpoint) else {
+            return false;
+        };
+        self.dec_listen_port(endpoint.port);
+        let mut removed = 0usize;
+        self.requests.retain(|_, req| {
+            let keep = !(req.listener_id == entry.listener_id && req.listen_endpoint() == endpoint);
+            if !keep {
+                removed += 1;
+            }
+            keep
+        });
+        if removed > 0 {
+            self.dec_listener_half_open(entry.listener_id, removed);
+        }
+        true
+    }
+
+    pub(crate) fn unregister_listener(&mut self, listener_id: u64) -> bool {
+        let mut removed_ports = Vec::new();
+        self.listeners.retain(|endpoint, entry| {
+            if entry.listener_id == listener_id {
+                removed_ports.push(endpoint.port);
+                false
+            } else {
+                true
+            }
+        });
+        if removed_ports.is_empty() {
+            return false;
+        }
+        for port in removed_ports {
+            self.dec_listen_port(port);
+        }
+        self.requests
+            .retain(|_, req| req.listener_id != listener_id);
+        self.listener_half_open.remove(&listener_id);
+        true
+    }
+
+    pub(crate) fn update_config(&mut self, listener_id: u64, config: TcpListenConfig) -> bool {
+        #[cfg(not(target_pointer_width = "16"))]
+        if config.rx_capacity > (1 << 30) {
+            return false;
+        }
+        let mut updated = false;
+        for entry in self.listeners.values_mut() {
+            if entry.listener_id == listener_id {
+                entry.config = config;
+                updated = true;
+            }
+        }
+        updated
+    }
+
+    pub(crate) fn has_listen_local_port(&self, port: u16) -> bool {
+        self.listen_ports.contains_key(&port)
+    }
+
+    pub(crate) fn contains_syn_request(&self, local: IpEndpoint, remote: IpEndpoint) -> bool {
+        self.requests.contains_key(&(local, remote))
+    }
+
+    pub(crate) fn half_open_len(&self) -> usize {
+        self.requests.len()
+    }
+
+    pub(crate) fn syn_requests(&self) -> impl Iterator<Item = SynRequestInfo> + '_ {
+        self.requests.values().map(|req| SynRequestInfo {
+            id: req.id,
+            listener_id: req.listener_id,
+            local: req.local,
+            remote: req.remote,
+        })
+    }
+
+    pub(crate) fn push_accepted(&mut self, accepted: TcpAccepted) {
+        self.accepted.push_back(accepted);
+    }
+
+    pub(crate) fn pop_accepted(&mut self) -> Option<TcpAccepted> {
+        self.accepted.pop_front()
+    }
+
+    pub(crate) fn has_accepted(&self) -> bool {
+        !self.accepted.is_empty()
+    }
+
+    pub(crate) fn remove_syn_request(&mut self, local: IpEndpoint, remote: IpEndpoint) {
+        if let Some(req) = self.requests.remove(&(local, remote)) {
+            self.dec_listener_half_open(req.listener_id, 1);
+        }
+    }
+
+    pub(crate) fn remove_expired(&mut self, now: Instant) -> bool {
+        if self.requests.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let listener_half_open = &mut self.listener_half_open;
+        self.requests.retain(|_, req| {
+            if req.expires_at <= now {
+                if let Some(count) = listener_half_open.get_mut(&req.listener_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        listener_half_open.remove(&req.listener_id);
+                    }
+                }
+                changed = true;
+                false
+            } else {
+                true
+            }
+        });
+        changed
+    }
+
+    pub(crate) fn has_due_retransmit(&self, now: Instant) -> bool {
+        self.requests
+            .values()
+            .any(|req| req.next_retransmit_at <= now && req.expires_at > now)
+    }
+
+    pub(crate) fn next_expiry(&self) -> Option<Instant> {
+        self.requests.values().map(|req| req.expires_at).min()
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        let mut earliest = None;
+        for req in self.requests.values() {
+            let wake = req.next_retransmit_at.min(req.expires_at);
+            earliest = earlier_instant(earliest, Some(wake));
+        }
+        earliest
+    }
+
+    pub(crate) fn peek_due_retransmit(
+        &self,
+        now: Instant,
+    ) -> Option<((IpEndpoint, IpEndpoint), IpAddress)> {
+        self.requests
+            .iter()
+            .find(|(_, req)| req.next_retransmit_at <= now && req.expires_at > now)
+            .map(|(&key, req)| (key, req.local.addr))
+    }
+
+    pub(crate) fn advance_due_retransmit(
+        &mut self,
+        key: (IpEndpoint, IpEndpoint),
+        now: Instant,
+        tsval_generator: Option<TcpTimestampGenerator>,
+    ) -> Option<(IpRepr, TcpRepr<'static>)> {
+        let req = self.requests.get_mut(&key)?;
+        if req.expires_at <= now {
+            self.remove_syn_request(key.0, key.1);
+            return None;
+        }
+        let packet = req.build_syn_ack(tsval_generator);
+        if req.retransmits == RETRANSMIT_INITIAL_PENDING {
+            req.retransmits = 0;
+            req.first_sent_at = now;
+            req.next_retransmit_at = saturating_add(now, SYN_INITIAL_RTO).min(req.expires_at);
+        } else {
+            req.retransmits = req
+                .retransmits
+                .saturating_add(1)
+                .min(RETRANSMIT_INITIAL_PENDING - 1);
+            let delay = Duration::from_secs(1u64 << req.retransmits.min(4));
+            req.next_retransmit_at = saturating_add(now, delay).min(req.expires_at);
+        }
+        Some(packet)
+    }
+
+    fn dec_listen_port(&mut self, port: u16) {
+        match self.listen_ports.get_mut(&port) {
+            Some(count) if *count > 1 => *count -= 1,
+            Some(_) => {
+                self.listen_ports.remove(&port);
+            }
+            None => debug_assert!(false, "ListenTable missing listen_ports count"),
+        }
+    }
+
+    fn dec_listener_half_open(&mut self, listener_id: u64, delta: usize) {
+        if let Some(count) = self.listener_half_open.get_mut(&listener_id) {
+            *count = count.saturating_sub(delta);
+            if *count == 0 {
+                self.listener_half_open.remove(&listener_id);
+            }
+        }
+    }
+
+    fn lookup_listener_key(&self, local: IpEndpoint) -> Option<IpListenEndpoint> {
+        let exact = IpListenEndpoint {
+            addr: Some(local.addr),
+            port: local.port,
+        };
+        if self.listeners.contains_key(&exact) {
+            return Some(exact);
+        }
+        let wild = IpListenEndpoint {
+            addr: None,
+            port: local.port,
+        };
+        self.listeners.contains_key(&wild).then_some(wild)
+    }
+
+    /// Process a TCP segment against existing `SynRequest`s and registered
+    /// listeners. Returns [`ListenIngress::NotMatched`] when neither applies.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn process(
+        &mut self,
+        local: IpEndpoint,
+        remote: IpEndpoint,
+        now: Instant,
+        can_reply: bool,
+        ip_repr: &IpRepr,
+        repr: &TcpRepr,
+        ip_mtu: usize,
+        tsval_generator: Option<TcpTimestampGenerator>,
+        iss: impl FnOnce() -> TcpSeqNumber,
+        alloc_id: impl FnOnce() -> u64,
+        verify_cookie: impl FnOnce() -> Option<crate::socket::tcp::TcpCookieRestore>,
+        tcp_half_open_total: &mut u64,
+        tcp_syn_cookies_rejected: &mut u64,
+        tcp_cookie_restores_dropped: &mut u64,
+    ) -> ListenIngress {
+        // 1. Existing SynRequest for (local, remote).
+        if let Some(expired) = self
+            .requests
+            .get(&(local, remote))
+            .map(|req| req.expires_at <= now)
+        {
+            if expired {
+                self.remove_syn_request(local, remote);
+            } else {
+                return self.process_syn_request(
+                    local,
+                    remote,
+                    now,
+                    can_reply,
+                    repr,
+                    tsval_generator,
+                );
+            }
+        }
+
+        // 2. Registered listener matching `local` (exact outranks wildcard).
+        let Some(listen_key) = self.lookup_listener_key(local) else {
+            return ListenIngress::NotMatched;
+        };
+
+        // Drop non-unicast source, port 0, or zero MSS silently.
+        if !remote.addr.is_unicast() || remote.port == 0 || repr.max_seg_size == Some(0) {
+            return ListenIngress::Handled(None);
+        }
+
+        // Never reply to RST on a listener.
+        if repr.control == TcpControl::Rst {
+            return ListenIngress::Handled(None);
+        }
+
+        // Bare SYN: admit into SynRequest table if under both caps, else
+        // engage SYN cookies on this listener and emit a stateless SYN|ACK.
+        if repr.control == TcpControl::Syn && repr.ack_number.is_none() {
+            let entry = self.listeners.get_mut(&listen_key).unwrap();
+            let listener_id = entry.listener_id;
+            let config = entry.config;
+            let per_listener = self
+                .listener_half_open
+                .get(&listener_id)
+                .copied()
+                .unwrap_or(0);
+
+            if self.requests.len() < self.max_global && per_listener < self.max_per_listener {
+                let id = alloc_id();
+                let local_mss = (ip_mtu.saturating_sub(ip_repr.header_len() + TCP_HEADER_LEN))
+                    .min(u16::MAX as usize) as u16;
+                let remote_mss = repr
+                    .max_seg_size
+                    .unwrap_or(DEFAULT_MSS as u16)
+                    .max(MIN_REMOTE_MSS);
+                let remote_wscale = repr.window_scale.map(|w| w.min(14));
+                let local_wscale =
+                    remote_wscale.map(|_| win_shift_for_capacity(config.rx_capacity));
+                let ts_recent = tsval_generator.and_then(|_| repr.timestamp.map(|ts| ts.tsval));
+                let expires_at = saturating_add(now, SYN_REQUEST_TIMEOUT);
+                let (retransmits, next_retransmit_at) = if can_reply {
+                    (0, saturating_add(now, SYN_INITIAL_RTO).min(expires_at))
+                } else {
+                    (RETRANSMIT_INITIAL_PENDING, now)
+                };
+                let req = SynRequest {
+                    id,
+                    listener_id,
+                    local,
+                    remote,
+                    iss: iss(),
+                    irs: repr.seq_number,
+                    local_mss,
+                    remote_mss,
+                    window_len: config.syn_window_len(),
+                    local_wscale,
+                    remote_wscale,
+                    ts_recent,
+                    first_sent_at: now,
+                    next_retransmit_at,
+                    expires_at,
+                    challenge_ack_at: Instant::from_micros_const(i64::MIN),
+                    hop_limit: config.hop_limit,
+                    retransmits,
+                    sack_permitted: repr.sack_permitted,
+                    listen_wildcard: listen_key.addr.is_none(),
+                };
+                let reply = can_reply.then(|| req.build_syn_ack(tsval_generator));
+                self.requests.insert((local, remote), req);
+                *self.listener_half_open.entry(listener_id).or_insert(0) += 1;
+                *tcp_half_open_total = tcp_half_open_total.wrapping_add(1);
+                return ListenIngress::Handled(reply);
+            }
+
+            // Half-open cap reached: engage cookies and emit stateless SYN|ACK.
+            entry.cookies_valid_until = Some(saturating_add(now, DRAIN_WINDOW));
+            return ListenIngress::SendCookie {
+                config: config.syn_cookie_config(),
+                hop_limit: config.hop_limit,
+            };
+        }
+
+        // Unmatched segment carrying ACK: check SYN cookie only when this
+        // listener engaged cookies within the drain window (and not on SYN|ACK).
+        if repr.ack_number.is_some() {
+            if repr.control != TcpControl::Syn {
+                let entry = self.listeners.get(&listen_key).unwrap();
+                if entry.cookies_valid_until.is_some_and(|until| now <= until) {
+                    if let Some(restore) = verify_cookie() {
+                        let cookie_queue_cap = self.max_global.max(64);
+                        if self.accepted.len() >= cookie_queue_cap {
+                            *tcp_cookie_restores_dropped =
+                                tcp_cookie_restores_dropped.wrapping_add(1);
+                            return ListenIngress::Handled(None);
+                        }
+                        let id = alloc_id();
+                        let listener_id = entry.listener_id;
+                        let config = entry.config;
+                        let local_wscale = restore
+                            .peer_wscale
+                            .map(|_| win_shift_for_capacity(config.rx_capacity));
+                        return ListenIngress::Promote {
+                            id,
+                            listener_id,
+                            from_syn_request: false,
+                            params: AcceptedParams {
+                                local: restore.local,
+                                remote: restore.remote,
+                                snd_nxt: restore.snd_nxt,
+                                rcv_nxt: restore.rcv_nxt,
+                                advertised_win: config.syn_window_len(),
+                                local_wscale,
+                                remote_mss: restore.remote_mss,
+                                remote_window: restore.remote_window,
+                                peer_wscale: restore.peer_wscale,
+                                peer_sack: restore.peer_sack,
+                                peer_tsval: restore.peer_tsval,
+                                tsval_generator,
+                                initial_rtt_us: None,
+                                config,
+                            },
+                        };
+                    }
+                    *tcp_syn_cookies_rejected = tcp_syn_cookies_rejected.wrapping_add(1);
+                }
+            }
+            return ListenIngress::UnmatchedAck;
+        }
+
+        // Unmatched non-ACK, non-RST, non-SYN (e.g. bare FIN probe) on a
+        // listening port: swallow silently (Linux parity).
+        ListenIngress::Handled(None)
+    }
+
+    fn process_syn_request(
+        &mut self,
+        local: IpEndpoint,
+        remote: IpEndpoint,
+        now: Instant,
+        can_reply: bool,
+        repr: &TcpRepr,
+        tsval_generator: Option<TcpTimestampGenerator>,
+    ) -> ListenIngress {
+        let req = self.requests.get_mut(&(local, remote)).unwrap();
+        let rcv_nxt = req.irs + 1;
+        let window_end = rcv_nxt + usize::from(req.window_len);
+
+        // RFC 5961 §3: RST at exact RCV.NXT aborts the half-open request;
+        // in-window RST draws a rate-limited challenge ACK; out-of-window drops.
+        if repr.control == TcpControl::Rst {
+            if repr.seq_number == rcv_nxt {
+                self.remove_syn_request(local, remote);
+                return ListenIngress::Handled(None);
+            }
+            let in_window = rcv_nxt < repr.seq_number && repr.seq_number < window_end;
+            let reply = if in_window {
+                req.challenge_ack(now, can_reply, tsval_generator)
+            } else {
+                None
+            };
+            return ListenIngress::Handled(reply);
+        }
+
+        // Duplicate bare SYN at original IRS: rate-limit SYN|ACK replies to
+        // prevent reflection amplification, clear pending initial egress so we
+        // do not double-send, and mark retransmitted per Karn's algorithm. Any
+        // other SYN draws a rate-limited challenge ACK (RFC 5961 §4).
+        if repr.control == TcpControl::Syn {
+            if repr.ack_number.is_none() && repr.seq_number == req.irs {
+                if !can_reply || now < req.challenge_ack_at {
+                    return ListenIngress::Handled(None);
+                }
+                req.challenge_ack_at = saturating_add(now, CHALLENGE_ACK_INTERVAL);
+                if req.retransmits == RETRANSMIT_INITIAL_PENDING {
+                    req.retransmits = 1;
+                    req.next_retransmit_at =
+                        saturating_add(now, SYN_INITIAL_RTO).min(req.expires_at);
+                } else if req.retransmits == 0 {
+                    req.retransmits = 1;
+                }
+                return ListenIngress::Handled(Some(req.build_syn_ack(tsval_generator)));
+            }
+            return ListenIngress::Handled(req.challenge_ack(now, can_reply, tsval_generator));
+        }
+
+        let Some(ack_number) = repr.ack_number else {
+            return ListenIngress::Handled(None);
+        };
+
+        // RFC 9293 §3.10.7.4: unacceptable ACK in SYN-RECEIVED keeps the
+        // half-open request alive and routes the RST through tcp_rst_limiter.
+        if ack_number != req.iss + 1 {
+            return ListenIngress::UnmatchedAck;
+        }
+
+        // RFC 7323 §5.3 R1 (PAWS): reject stale timestamps with challenge ACK.
+        if let (Some(ts_recent), Some(ts)) = (req.ts_recent, repr.timestamp)
+            && (ts.tsval.wrapping_sub(ts_recent) as i32) < 0
+        {
+            return ListenIngress::Handled(req.challenge_ack(now, can_reply, tsval_generator));
+        }
+
+        // Segment sequence acceptability against [rcv_nxt, rcv_nxt + window_len).
+        let seg_start = repr.seq_number;
+        let seg_end = seg_start + repr.payload.len();
+        let acceptable = if seg_start == seg_end {
+            if req.window_len == 0 {
+                seg_start == rcv_nxt
+            } else {
+                rcv_nxt <= seg_start && seg_start < window_end
+            }
+        } else if req.window_len == 0 {
+            false
+        } else {
+            (rcv_nxt <= seg_start && seg_start < window_end)
+                || (rcv_nxt < seg_end && seg_end <= window_end)
+        };
+        if !acceptable {
+            let reply = if repr.segment_len() > 0 {
+                can_reply.then(|| req.build_ack(tsval_generator))
+            } else {
+                req.challenge_ack(now, can_reply, tsval_generator)
+            };
+            return ListenIngress::Handled(reply);
+        }
+
+        // Valid completing ACK: look up the listener's current config and hand
+        // promotion parameters back to `process_tcp`. Note `SynRequest` stays
+        // in `self.requests` until socket ring allocation succeeds so OOM
+        // leaves the request intact for peer retransmission.
+        let Some(config) = self.listeners.get(&req.listen_endpoint()).map(|l| l.config) else {
+            self.remove_syn_request(local, remote);
+            return ListenIngress::Handled(None);
+        };
+        let initial_rtt_us = (req.retransmits == 0).then(|| {
+            now.total_micros()
+                .saturating_sub(req.first_sent_at.total_micros())
+                .clamp(0, u32::MAX as i64) as u32
+        });
+        let params = AcceptedParams {
+            local: req.local,
+            remote: req.remote,
+            snd_nxt: req.iss + 1,
+            rcv_nxt,
+            advertised_win: req.window_len,
+            local_wscale: req.local_wscale,
+            remote_mss: req.remote_mss,
+            remote_window: repr.window_len,
+            peer_wscale: req.remote_wscale,
+            peer_sack: req.sack_permitted,
+            peer_tsval: req.ts_recent,
+            tsval_generator,
+            initial_rtt_us,
+            config,
+        };
+        ListenIngress::Promote {
+            id: req.id,
+            listener_id: req.listener_id,
+            from_syn_request: true,
+            params,
+        }
+    }
+}

@@ -46,6 +46,25 @@ impl std::error::Error for ListenError {}
 /// The connection a verified SYN-cookie ACK proves, as
 /// [`Socket::restore_from_cookie`] adopts it. Produced where the cookie is
 /// verified; every field comes from the cookie, the timestamp echo, or the
+/// Parameters required to materialize an `Established` passive socket once a
+/// `ListenTable` `SynRequest` or verified SYN cookie receives its completing ACK.
+pub(crate) struct AcceptedParams {
+    pub(crate) local: IpEndpoint,
+    pub(crate) remote: IpEndpoint,
+    pub(crate) snd_nxt: TcpSeqNumber,
+    pub(crate) rcv_nxt: TcpSeqNumber,
+    pub(crate) advertised_win: u16,
+    pub(crate) local_wscale: Option<u8>,
+    pub(crate) remote_mss: u16,
+    pub(crate) remote_window: u16,
+    pub(crate) peer_wscale: Option<u8>,
+    pub(crate) peer_sack: bool,
+    pub(crate) peer_tsval: Option<u32>,
+    pub(crate) tsval_generator: Option<TcpTimestampGenerator>,
+    pub(crate) initial_rtt_us: Option<u32>,
+    pub(crate) config: crate::iface::TcpListenConfig,
+}
+
 /// restoring segment itself, because nothing else about the handshake was
 /// kept.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -385,7 +404,7 @@ enum Timer {
     },
 }
 
-const ACK_DELAY_DEFAULT: Duration = Duration::from_millis(10);
+pub(crate) const ACK_DELAY_DEFAULT: Duration = Duration::from_millis(10);
 
 /// RACK-TLP per-connection state (RFC 8985): the most recently sent
 /// segment known delivered, the RTT that delivery measured, and the
@@ -753,7 +772,7 @@ pub struct Socket {
     tx_waker: WakerRegistration,
 }
 
-const DEFAULT_MSS: usize = 536;
+pub(crate) const DEFAULT_MSS: usize = 536;
 
 /// Lowest peer-advertised MSS honored, preventing packet-per-byte output.
 pub(crate) const MIN_REMOTE_MSS: u16 = 48;
@@ -1364,6 +1383,51 @@ impl Socket {
         Ok(())
     }
 
+    /// Materialize an `Established` passive socket from a completed
+    /// `ListenTable` `SynRequest` or verified SYN cookie. Returns `None` on OOM
+    /// without panicking so the peer can retransmit.
+    pub(crate) fn try_new_accepted(now: Instant, params: AcceptedParams) -> Option<Self> {
+        let rx_buffer = SocketBuffer::try_new(params.config.rx_capacity)?;
+        let tx_buffer = SocketBuffer::try_new(params.config.tx_capacity)?;
+        let mut socket = Socket::new(rx_buffer, tx_buffer);
+        socket.set_hop_limit(Some(params.config.hop_limit));
+        socket.set_nagle_enabled(params.config.nagle);
+        socket.set_ack_delay(params.config.ack_delay);
+        socket.set_keep_alive(params.config.keep_alive);
+        socket.set_timeout(params.config.timeout);
+        socket.set_tsval_generator(params.tsval_generator);
+
+        socket.tuple = Some(Tuple {
+            local: params.local,
+            remote: params.remote,
+        });
+        socket.local_seq_no = params.snd_nxt;
+        socket.remote_last_seq = params.snd_nxt;
+        socket.local_seq_max = params.snd_nxt;
+        socket.remote_seq_no = params.rcv_nxt;
+        socket.remote_last_ack = Some(params.rcv_nxt);
+        socket.remote_last_win = u32::from(params.advertised_win);
+
+        socket.remote_mss = clamp_remote_mss(params.remote_mss);
+        socket.congestion_controller.set_mss(socket.remote_mss);
+        socket.remote_has_sack = params.peer_sack;
+        socket.remote_win_scale = params.peer_wscale;
+        socket.remote_win_shift = params.local_wscale.unwrap_or(0);
+        socket.remote_win_len = (params.remote_window as usize) << params.peer_wscale.unwrap_or(0);
+        socket
+            .congestion_controller
+            .set_remote_window(socket.remote_win_len);
+
+        socket.negotiate_timestamp(params.peer_tsval);
+        if let Some(rtt_us) = params.initial_rtt_us {
+            socket.rtte.sample(rtt_us);
+        }
+        socket.remote_last_ts = Some(now);
+        socket.set_state(State::Established);
+        socket.timer.set_for_idle(now, socket.keep_alive);
+        Some(socket)
+    }
+
     /// Adopt the connection a verified SYN cookie proves, going straight to
     /// ESTABLISHED: the stateless replacement for the handshake a socket
     /// would have carried.
@@ -1389,7 +1453,9 @@ impl Socket {
         {
             return Err(ListenError::Unaddressable);
         }
-        if cx.has_time_wait_tuple(restore.local, restore.remote) {
+        if cx.has_time_wait_tuple(restore.local, restore.remote)
+            || cx.has_syn_request_tuple(restore.local, restore.remote)
+        {
             return Err(ListenError::InvalidState);
         }
 
@@ -1518,7 +1584,9 @@ impl Socket {
         if local_endpoint.addr.version() != remote_endpoint.addr.version() {
             return Err(ConnectError::Unaddressable);
         }
-        if cx.has_time_wait_tuple(local_endpoint, remote_endpoint) {
+        if cx.has_time_wait_tuple(local_endpoint, remote_endpoint)
+            || cx.has_syn_request_tuple(local_endpoint, remote_endpoint)
+        {
             return Err(ConnectError::Unaddressable);
         }
 

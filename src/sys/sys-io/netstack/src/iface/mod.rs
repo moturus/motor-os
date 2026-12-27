@@ -24,7 +24,8 @@ pub use self::interface::{
 };
 #[cfg(feature = "socket-tcp")]
 pub use self::interface::{
-    MAX_COOKIE_RESTORES, MAX_SYN_COOKIE_LISTENERS, TcpSynCookieConfig, TimeWaitInfo,
+    MAX_COOKIE_RESTORES, MAX_SYN_COOKIE_LISTENERS, SynRequestInfo, TcpAccepted, TcpListenConfig,
+    TcpSynCookieConfig, TimeWaitInfo,
 };
 
 pub use self::route::{Route, Routes};

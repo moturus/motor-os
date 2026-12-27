@@ -1,4 +1,6 @@
+use alloc::sync::Arc;
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -282,17 +284,40 @@ impl PollIndex {
 }
 
 /// An extensible set of sockets, keyed by stable handles.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SocketSet {
     sockets: BTreeMap<u64, Item>,
     demux: DemuxIndex,
     poll_index: PollIndex,
+    id_counter: Arc<AtomicU64>,
+}
+
+impl Default for SocketSet {
+    fn default() -> Self {
+        Self::with_id_counter(Arc::new(AtomicU64::new(1)))
+    }
 }
 
 impl SocketSet {
-    /// Create an empty socket set.
+    /// Create an empty socket set with a fresh ID counter starting at `1`.
     pub fn new() -> SocketSet {
         Self::default()
+    }
+
+    /// Create an empty socket set sharing a monotonic ID counter across
+    /// interfaces, listeners, `SynRequest`s, sockets, and `TimeWaitTable`.
+    pub fn with_id_counter(id_counter: Arc<AtomicU64>) -> SocketSet {
+        SocketSet {
+            sockets: BTreeMap::new(),
+            demux: DemuxIndex::default(),
+            poll_index: PollIndex::default(),
+            id_counter,
+        }
+    }
+
+    /// Allocate the next unique non-zero ID from this set's counter.
+    pub fn alloc_id(&self) -> u64 {
+        self.id_counter.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Add a socket to the set under the caller-supplied `id`, and return its
@@ -303,6 +328,8 @@ impl SocketSet {
     /// See [`SocketHandle`] for the caller's wider contract: ids are never
     /// repeated, even after removal.
     pub fn add<T: AnySocket>(&mut self, id: u64, socket: T) -> SocketHandle {
+        self.id_counter
+            .fetch_max(id.saturating_add(1), Ordering::Relaxed);
         let handle = SocketHandle(id);
         net_trace!("[{}]: adding", id);
 

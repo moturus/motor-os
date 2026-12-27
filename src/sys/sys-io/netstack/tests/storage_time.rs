@@ -124,6 +124,11 @@ fn ring_buffer_grow_to_and_release_to() {
     assert_eq!(ring.capacity(), 3);
     assert_eq!(ring.dequeue_slice(&mut out[..3]), 3);
     assert_eq!(&out[..3], b"abc");
+
+    let empty = RingBuffer::<u8>::try_new(0).unwrap();
+    assert_eq!(empty.capacity(), 0);
+    let sized = RingBuffer::<u8>::try_new(16).unwrap();
+    assert_eq!(sized.capacity(), 16);
 }
 
 #[test]

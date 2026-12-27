@@ -1,6 +1,6 @@
 //! The same inner TCP/IP services run behind either host-peer transport.
 use crate::{bench, link::Link};
-use moto_netstack::iface::{Config, Interface, Route, SocketHandle, SocketSet};
+use moto_netstack::iface::{Config, Interface, Route, SocketHandle, SocketSet, TcpListenConfig};
 use moto_netstack::socket::{tcp, udp};
 use moto_netstack::time::{Duration, Instant};
 use moto_netstack::wire::{HardwareAddress, IpAddress, IpCidr};
@@ -12,13 +12,12 @@ pub const TCP_ECHO_PORT: u16 = 7000;
 pub const UDP_ECHO_PORT: u16 = 7001;
 pub const BENCH_PORT: u16 = 40000;
 const TCP_BUFFER: usize = 131_072;
-const LISTENERS: usize = 16;
 
 struct Service {
     handle: SocketHandle,
     port: u16,
     bench: bench::Session,
-    started: Option<Instant>,
+    started: Instant,
 }
 
 pub struct Stack {
@@ -56,39 +55,23 @@ impl Stack {
                 }
             }
         });
+        let mut tcp_cfg = TcpListenConfig::new(TCP_BUFFER, TCP_BUFFER);
+        tcp_cfg.nagle = false;
+        tcp_cfg.timeout = Some(Duration::from_secs(30));
+        interface.tcp_listen(1, TCP_ECHO_PORT, tcp_cfg).unwrap();
+        interface.tcp_listen(2, BENCH_PORT, tcp_cfg).unwrap();
+
         let mut sockets = SocketSet::new();
-        let mut services = Vec::with_capacity(2 * LISTENERS);
-        for port in [TCP_ECHO_PORT, BENCH_PORT] {
-            for _ in 0..LISTENERS {
-                let mut socket = tcp::Socket::new(
-                    tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
-                    tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
-                );
-                socket.set_nagle_enabled(false);
-                socket.set_timeout(Some(Duration::from_secs(30)));
-                let handle = sockets.add(services.len() as u64 + 1, socket);
-                sockets.tcp_listen(handle, port).unwrap();
-                services.push(Service {
-                    handle,
-                    port,
-                    bench: bench::Session::default(),
-                    started: None,
-                });
-            }
-        }
         let buffer =
             || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 65_536]);
-        let udp = sockets.add(
-            services.len() as u64 + 1,
-            udp::Socket::new(buffer(), buffer()),
-        );
+        let udp = sockets.add(1, udp::Socket::new(buffer(), buffer()));
         sockets.udp_bind(udp, UDP_ECHO_PORT).unwrap();
-        let probe = crate::probe::Probe::new(&mut sockets, services.len() as u64 + 2);
+        let probe = crate::probe::Probe::new(&mut sockets, 2);
         Ok(Self {
             interface,
             sockets,
             link,
-            services,
+            services: Vec::new(),
             udp,
             scratch: vec![0; 65_536],
             probe,
@@ -105,21 +88,24 @@ impl Stack {
 
     pub fn poll(&mut self, now: Instant) {
         self.interface.poll(now, &mut self.link, &mut self.sockets);
+        while let Some(accepted) = self.interface.pop_tcp_accepted() {
+            self.services.push(Service {
+                handle: accepted.handle,
+                port: accepted.local.port,
+                bench: bench::Session::default(),
+                started: now,
+            });
+        }
         self.service_udp();
-        for service in &mut self.services {
+        let mut idx = 0;
+        while idx < self.services.len() {
+            let service = &mut self.services[idx];
             let socket = self.sockets.get_mut::<tcp::Socket>(service.handle);
             if !socket.is_open() && !socket.can_recv() {
-                service.bench = bench::Session::default();
-                service.started = None;
-                self.sockets
-                    .tcp_listen(service.handle, service.port)
-                    .unwrap();
+                let removed = self.services.swap_remove(idx);
+                let _ = self.sockets.remove(removed.handle);
                 continue;
             }
-            if socket.is_listening() {
-                continue;
-            }
-            let started = *service.started.get_or_insert(now);
             for _ in 0..32 {
                 let mut progress = false;
                 if service.port == BENCH_PORT {
@@ -153,12 +139,17 @@ impl Stack {
             if service.bench.failed()
                 || (service.port == BENCH_PORT
                     && service.bench.handshaking()
-                    && now - started >= Duration::from_secs(5))
+                    && now - service.started >= Duration::from_secs(5))
             {
-                self.sockets.tcp_abort(service.handle);
-            } else if socket.state() == tcp::State::CloseWait && !socket.can_recv() {
+                let removed = self.services.swap_remove(idx);
+                self.interface
+                    .tcp_abort_and_remove(&mut self.sockets, removed.handle);
+                continue;
+            }
+            if socket.state() == tcp::State::CloseWait && !socket.can_recv() {
                 self.sockets.tcp_close(service.handle);
             }
+            idx += 1;
         }
         self.interface.poll(now, &mut self.link, &mut self.sockets);
     }

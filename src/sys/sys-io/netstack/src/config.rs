@@ -26,3 +26,9 @@ pub const TCP_RST_OUTBOX_CAPACITY: usize = 64;
 
 /// Default capacity of the per-interface TCP `TIME-WAIT` table.
 pub const DEFAULT_TIME_WAIT_CAPACITY: usize = 512;
+
+/// Default global cap on half-open `SYN-RECEIVED` requests per interface.
+pub const TCP_MAX_HALF_OPEN_GLOBAL: usize = 128;
+
+/// Default per-listener cap on half-open `SYN-RECEIVED` requests.
+pub const TCP_MAX_HALF_OPEN_PER_LISTENER: usize = 32;

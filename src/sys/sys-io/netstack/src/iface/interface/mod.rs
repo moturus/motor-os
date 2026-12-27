@@ -12,6 +12,8 @@ mod ipv6;
 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
 mod pmtu;
 
+#[cfg(feature = "socket-tcp")]
+mod listen;
 mod rate_limit;
 #[cfg(feature = "socket-tcp")]
 mod syn_cookies;
@@ -22,6 +24,8 @@ mod time_wait;
 #[cfg(feature = "socket-udp")]
 mod udp;
 
+#[cfg(feature = "socket-tcp")]
+pub use self::listen::{SynRequestInfo, TcpAccepted, TcpListenConfig};
 #[cfg(feature = "socket-tcp")]
 pub(crate) use self::time_wait::TimeWaitEntry;
 #[cfg(feature = "socket-tcp")]
@@ -316,6 +320,11 @@ pub struct InterfaceInner {
     #[cfg(feature = "socket-tcp")]
     tcp_syn_cookies_sent: u64,
 
+    /// Verified SYN cookies promoted to `Established` sockets, since the last
+    /// [`Interface::take_tcp_syn_cookies_accepted`].
+    #[cfg(feature = "socket-tcp")]
+    tcp_syn_cookies_accepted: u64,
+
     /// Unmatched ACKs at cookie-verifying endpoints that failed validation,
     /// since the last [`Interface::take_tcp_syn_cookies_rejected`].
     #[cfg(feature = "socket-tcp")]
@@ -330,6 +339,10 @@ pub struct InterfaceInner {
     /// terminal egress failure, since the last [`Interface::take_tcp_abort_failed`].
     #[cfg(feature = "socket-tcp")]
     tcp_abort_failed: u64,
+
+    /// Per-interface TCP listener registry and lightweight `SYN-RECEIVED` table.
+    #[cfg(feature = "socket-tcp")]
+    listen_table: listen::ListenTable,
 
     /// Compact per-interface `TIME-WAIT` table taking over wire handling once
     /// a TCP socket completes its close handshake.
@@ -443,6 +456,18 @@ pub struct Config {
     #[cfg(feature = "socket-tcp")]
     pub time_wait_capacity: usize,
 
+    /// Global cap on half-open `SYN-RECEIVED` entries in [`Interface`]'s
+    /// `ListenTable` before SYN cookies engage (defaults to
+    /// [`crate::config::TCP_MAX_HALF_OPEN_GLOBAL`]).
+    #[cfg(feature = "socket-tcp")]
+    pub tcp_max_half_open_global: usize,
+
+    /// Per-listener cap on half-open `SYN-RECEIVED` entries before SYN cookies
+    /// engage for that listener (defaults to
+    /// [`crate::config::TCP_MAX_HALF_OPEN_PER_LISTENER`]).
+    #[cfg(feature = "socket-tcp")]
+    pub tcp_max_half_open_per_listener: usize,
+
     /// Set the Hardware address the interface will use.
     ///
     /// # Panics
@@ -502,6 +527,10 @@ impl Config {
             tcp_cookie_rate_limit: 0,
             #[cfg(feature = "socket-tcp")]
             time_wait_capacity: crate::config::DEFAULT_TIME_WAIT_CAPACITY,
+            #[cfg(feature = "socket-tcp")]
+            tcp_max_half_open_global: crate::config::TCP_MAX_HALF_OPEN_GLOBAL,
+            #[cfg(feature = "socket-tcp")]
+            tcp_max_half_open_per_listener: crate::config::TCP_MAX_HALF_OPEN_PER_LISTENER,
             hardware_addr,
             #[cfg(feature = "proto-ipv6")]
             slaac: false,
@@ -624,11 +653,18 @@ impl Interface {
                 #[cfg(feature = "socket-tcp")]
                 tcp_syn_cookies_sent: 0,
                 #[cfg(feature = "socket-tcp")]
+                tcp_syn_cookies_accepted: 0,
+                #[cfg(feature = "socket-tcp")]
                 tcp_syn_cookies_rejected: 0,
                 #[cfg(feature = "socket-tcp")]
                 tcp_cookie_restores_dropped: 0,
                 #[cfg(feature = "socket-tcp")]
                 tcp_abort_failed: 0,
+                #[cfg(feature = "socket-tcp")]
+                listen_table: listen::ListenTable::new(
+                    config.tcp_max_half_open_global,
+                    config.tcp_max_half_open_per_listener,
+                ),
                 #[cfg(feature = "socket-tcp")]
                 time_wait: time_wait::TimeWaitTable::new(config.time_wait_capacity),
                 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
@@ -912,6 +948,89 @@ impl Interface {
     #[cfg(feature = "socket-tcp")]
     pub fn take_tcp_syn_cookies_sent(&mut self) -> u64 {
         core::mem::take(&mut self.inner.tcp_syn_cookies_sent)
+    }
+
+    /// Verified SYN cookies promoted to `Established` sockets in `ListenTable`.
+    /// Reading the count clears it, so the caller accumulates.
+    #[cfg(feature = "socket-tcp")]
+    pub fn take_tcp_syn_cookies_accepted(&mut self) -> u64 {
+        core::mem::take(&mut self.inner.tcp_syn_cookies_accepted)
+    }
+
+    /// Register a TCP listener endpoint on this interface's `ListenTable`.
+    ///
+    /// Exact `(Some(addr), port)` registrations outrank wildcard `(None, port)`
+    /// registrations on the same port.
+    #[cfg(feature = "socket-tcp")]
+    pub fn tcp_listen<T: Into<IpListenEndpoint>>(
+        &mut self,
+        listener_id: u64,
+        endpoint: T,
+        config: TcpListenConfig,
+    ) -> Result<(), crate::socket::tcp::ListenError> {
+        self.inner
+            .listen_table
+            .register(listener_id, endpoint.into(), config)
+    }
+
+    /// Unregister a single TCP listener `endpoint` and purge any pending
+    /// half-open `SynRequest`s owned by it.
+    #[cfg(feature = "socket-tcp")]
+    pub fn tcp_unlisten_endpoint<T: Into<IpListenEndpoint>>(&mut self, endpoint: T) -> bool {
+        self.inner.listen_table.unregister_endpoint(endpoint.into())
+    }
+
+    /// Unregister every endpoint belonging to `listener_id` and purge any
+    /// pending half-open `SynRequest`s owned by it.
+    #[cfg(feature = "socket-tcp")]
+    pub fn tcp_unlisten(&mut self, listener_id: u64) -> bool {
+        self.inner.listen_table.unregister_listener(listener_id)
+    }
+
+    /// Update the passive-open socket configuration for all endpoints owned by
+    /// `listener_id`.
+    #[cfg(feature = "socket-tcp")]
+    pub fn tcp_update_listen_config(&mut self, listener_id: u64, config: TcpListenConfig) -> bool {
+        self.inner.listen_table.update_config(listener_id, config)
+    }
+
+    /// Whether any listener on this interface is bound to local `port`.
+    #[cfg(feature = "socket-tcp")]
+    pub fn has_listen_local_port(&self, port: u16) -> bool {
+        self.inner.listen_table.has_listen_local_port(port)
+    }
+
+    /// Whether `(local, remote)` is currently reserved by a half-open
+    /// `SynRequest` in this interface's `ListenTable`.
+    #[cfg(feature = "socket-tcp")]
+    pub fn has_syn_request_tuple(&self, local: IpEndpoint, remote: IpEndpoint) -> bool {
+        self.inner.has_syn_request_tuple(local, remote)
+    }
+
+    /// Number of active half-open `SYN-RECEIVED` requests currently tracked in
+    /// this interface's `ListenTable`.
+    #[cfg(feature = "socket-tcp")]
+    pub fn tcp_half_open_len(&self) -> usize {
+        self.inner.listen_table.half_open_len()
+    }
+
+    /// Iterate active half-open `SYN-RECEIVED` requests on this interface.
+    #[cfg(feature = "socket-tcp")]
+    pub fn tcp_syn_requests(&self) -> impl Iterator<Item = SynRequestInfo> + '_ {
+        self.inner.listen_table.syn_requests()
+    }
+
+    /// Pop the next passive connection promoted into `SocketSet` by
+    /// `ListenTable`.
+    #[cfg(feature = "socket-tcp")]
+    pub fn pop_tcp_accepted(&mut self) -> Option<TcpAccepted> {
+        self.inner.listen_table.pop_accepted()
+    }
+
+    /// Whether [`Interface::pop_tcp_accepted`] has pending accepted sockets.
+    #[cfg(feature = "socket-tcp")]
+    pub fn has_tcp_accepted(&self) -> bool {
+        self.inner.listen_table.has_accepted()
     }
 
     /// Unmatched ACKs at cookie-verifying endpoints that failed validation
@@ -1334,6 +1453,22 @@ impl Interface {
             };
         }
 
+        #[cfg(feature = "socket-tcp")]
+        let _ = self.inner.listen_table.remove_expired(timestamp);
+        #[cfg(feature = "socket-tcp")]
+        let synack_emitted = self.listen_synack_egress(device);
+        #[cfg(feature = "socket-tcp")]
+        if self.inner.listen_table.has_due_retransmit(timestamp) {
+            if !synack_emitted {
+                self.egress_exhausted = true;
+            }
+            return if rst_emitted || tw_ack_emitted || synack_emitted {
+                PollResult::SocketStateChanged
+            } else {
+                PollResult::None
+            };
+        }
+
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled {
             self.ndisc_rs_egress(device);
@@ -1341,7 +1476,7 @@ impl Interface {
 
         let socket_res = self.socket_egress(device, sockets);
         #[cfg(feature = "socket-tcp")]
-        if rst_emitted || tw_ack_emitted {
+        if rst_emitted || tw_ack_emitted || synack_emitted {
             return PollResult::SocketStateChanged;
         }
         socket_res
@@ -1374,7 +1509,10 @@ impl Interface {
         self.remove_expired_fragments(timestamp);
 
         #[cfg(feature = "socket-tcp")]
-        self.inner.time_wait.remove_expired(timestamp);
+        {
+            self.inner.time_wait.remove_expired(timestamp);
+            let _ = self.inner.listen_table.remove_expired(timestamp);
+        }
 
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled && self.inner.slaac.sync_required(timestamp) {
@@ -1399,7 +1537,10 @@ impl Interface {
         }
 
         #[cfg(feature = "socket-tcp")]
-        if !self.rst_outbox.is_empty() || self.inner.time_wait.has_pending_ack() {
+        if !self.rst_outbox.is_empty()
+            || self.inner.time_wait.has_pending_ack()
+            || self.inner.listen_table.has_due_retransmit(timestamp)
+        {
             return Some(Instant::from_millis(0));
         }
 
@@ -1435,6 +1576,7 @@ impl Interface {
         #[cfg(feature = "socket-tcp")]
         {
             res = earlier_instant(res, self.inner.time_wait.next_expiry());
+            res = earlier_instant(res, self.inner.listen_table.next_deadline());
         }
 
         #[cfg(feature = "proto-ipv6-slaac")]
@@ -1500,6 +1642,7 @@ impl Interface {
         #[cfg(feature = "socket-tcp")]
         {
             res = earlier_instant(res, self.inner.time_wait.next_expiry());
+            res = earlier_instant(res, self.inner.listen_table.next_expiry());
         }
 
         #[cfg(feature = "proto-ipv6-slaac")]
@@ -1641,13 +1784,58 @@ impl Interface {
         sent_any
     }
 
+    #[cfg(feature = "socket-tcp")]
+    fn listen_synack_egress(&mut self, device: &mut (impl Device + ?Sized)) -> bool {
+        let mut sent_any = false;
+        while let Some((key, local_addr)) =
+            self.inner.listen_table.peek_due_retransmit(self.inner.now)
+        {
+            #[cfg(feature = "_proto-fragmentation")]
+            if !self.fragmenter.is_empty() {
+                break;
+            }
+            if !self.inner.has_ip_addr(local_addr) {
+                self.inner.listen_table.remove_syn_request(key.0, key.1);
+                continue;
+            }
+            let Some(tx_token) = device.transmit(self.inner.now) else {
+                net_debug!("failed to transmit ListenTable SYN|ACK: device exhausted");
+                break;
+            };
+            let tsval_gen = self.inner.tsval_generator;
+            let Some((ip_repr, tcp_repr)) =
+                self.inner
+                    .listen_table
+                    .advance_due_retransmit(key, self.inner.now, tsval_gen)
+            else {
+                continue;
+            };
+            match self.inner.dispatch_ip_with_neighbor_reserve(
+                tx_token,
+                PacketMeta::default(),
+                Packet::new(ip_repr, IpPayload::Tcp(tcp_repr)),
+                &mut self.fragmenter,
+                false,
+            ) {
+                Ok(()) => sent_any = true,
+                Err(err) => {
+                    Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err);
+                }
+            }
+        }
+        sent_any
+    }
+
     fn reservation_needed(&mut self, sockets: &mut SocketSet) -> bool {
         #[cfg(feature = "_proto-fragmentation")]
         if !self.fragmenter.is_empty() {
             return true;
         }
         #[cfg(feature = "socket-tcp")]
-        if !self.rst_outbox.is_empty() || self.inner.time_wait.has_pending_ack() {
+        if !self.rst_outbox.is_empty()
+            || self.inner.time_wait.has_pending_ack()
+            || self.inner.listen_table.has_due_retransmit(self.inner.now)
+        {
             return true;
         }
         #[cfg(feature = "proto-ipv6-slaac")]
@@ -2036,6 +2224,12 @@ impl InterfaceInner {
     #[cfg(feature = "socket-tcp")]
     pub(crate) fn has_time_wait_tuple(&self, local: IpEndpoint, remote: IpEndpoint) -> bool {
         self.time_wait.contains(local, remote)
+    }
+
+    /// Whether `(local, remote)` is held in this interface's `ListenTable`.
+    #[cfg(feature = "socket-tcp")]
+    pub(crate) fn has_syn_request_tuple(&self, local: IpEndpoint, remote: IpEndpoint) -> bool {
+        self.listen_table.contains_syn_request(local, remote)
     }
     fn has_neighbor_learned(&self) -> bool {
         #[cfg(feature = "medium-ethernet")]

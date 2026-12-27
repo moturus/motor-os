@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::iface::SocketHandle;
 use crate::socket::tcp::{Socket, State};
 
 /// Best-effort outgoing TCP reset queued by [`Interface::tcp_abort_and_remove`].
@@ -109,13 +110,131 @@ impl InterfaceInner {
         {
             return reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
         }
-        // What no connection claims may reach a listener -- but only what a
-        // Listen socket would accept: nothing carrying an ACK and no RST.
-        // The gate matters beyond SYNs: a bare FIN probe is *swallowed* by a
-        // listening port today (Linux parity), and consulting the pool for
-        // it keeps that -- `process` drops it -- where falling through would
-        // leak the listener's existence through the reflector's reset.
-        if taker.is_none() && tcp_repr.ack_number.is_none() && tcp_repr.control != TcpControl::Rst {
+
+        // 3. Per-interface ListenTable (existing SynRequests + registered
+        // listeners with seamless SYN-cookie overflow).
+        let mut listen_unmatched_ack = false;
+        if taker.is_none() {
+            let now = self.now;
+            let can_reply = self.ingress_can_reply();
+            let ip_mtu = self.ip_mtu_for(remote.addr);
+            let tsval_generator = self.tsval_generator;
+            let tcp_isn_key = &self.tcp_isn_key;
+            let tcp_cookie_key = &self.tcp_cookie_key;
+            let mut half_open_total = self.tcp_half_open_total;
+            let mut cookies_rejected = self.tcp_syn_cookies_rejected;
+            let mut cookie_restores_dropped = self.tcp_cookie_restores_dropped;
+
+            let outcome = self.listen_table.process(
+                local,
+                remote,
+                now,
+                can_reply,
+                &ip_repr,
+                &tcp_repr,
+                ip_mtu,
+                tsval_generator,
+                || tcp_isn(tcp_isn_key, now, local, remote),
+                || sockets.alloc_id(),
+                || {
+                    let ack = tcp_repr.ack_number?;
+                    let client_isn = tcp_repr.seq_number - 1;
+                    let remote_mss = syn_cookies::verify(
+                        tcp_cookie_key,
+                        local,
+                        remote,
+                        client_isn,
+                        syn_cookies::counter(now),
+                        ack - 1,
+                    )?;
+                    let echo = match tcp_repr.timestamp {
+                        Some(ts) => Some((
+                            syn_cookies::validate_tsecr(ts.tsecr, (tsval_generator?)())?,
+                            ts.tsval,
+                        )),
+                        None => None,
+                    };
+                    Some(crate::socket::tcp::TcpCookieRestore {
+                        local,
+                        remote,
+                        rcv_nxt: tcp_repr.seq_number,
+                        snd_nxt: ack,
+                        remote_mss,
+                        remote_window: tcp_repr.window_len,
+                        peer_wscale: echo.as_ref().and_then(|(e, _)| e.peer_wscale),
+                        peer_sack: echo.as_ref().is_some_and(|(e, _)| e.peer_sack),
+                        peer_tsval: echo.map(|(_, tsval)| tsval),
+                    })
+                },
+                &mut half_open_total,
+                &mut cookies_rejected,
+                &mut cookie_restores_dropped,
+            );
+            self.tcp_half_open_total = half_open_total;
+            self.tcp_syn_cookies_rejected = cookies_rejected;
+            self.tcp_cookie_restores_dropped = cookie_restores_dropped;
+
+            match outcome {
+                listen::ListenIngress::NotMatched => {}
+                listen::ListenIngress::Handled(reply) => {
+                    return reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+                }
+                listen::ListenIngress::SendCookie { config, hop_limit } => {
+                    if !self.ingress_can_reply() {
+                        return None;
+                    }
+                    if !self.tcp_cookie_limiter.try_take(self.now) {
+                        self.tcp_syn_cookies_suppressed =
+                            self.tcp_syn_cookies_suppressed.wrapping_add(1);
+                        return None;
+                    }
+                    self.tcp_syn_cookies_sent = self.tcp_syn_cookies_sent.wrapping_add(1);
+                    let (ip, tcp) =
+                        self.cookie_syn_ack(config, hop_limit, local, remote, &tcp_repr);
+                    return Some(Packet::new(ip, IpPayload::Tcp(tcp)));
+                }
+                listen::ListenIngress::Promote {
+                    id,
+                    listener_id,
+                    from_syn_request,
+                    params,
+                } => {
+                    let Some(socket) = Socket::try_new_accepted(self.now, params) else {
+                        if !from_syn_request {
+                            self.tcp_cookie_restores_dropped =
+                                self.tcp_cookie_restores_dropped.wrapping_add(1);
+                        }
+                        return None;
+                    };
+                    if from_syn_request {
+                        self.listen_table.remove_syn_request(local, remote);
+                    } else {
+                        self.tcp_syn_cookies_accepted =
+                            self.tcp_syn_cookies_accepted.wrapping_add(1);
+                    }
+                    let handle = sockets.add(id, socket);
+                    self.listen_table.push_accepted(TcpAccepted {
+                        listener_id,
+                        handle,
+                        local,
+                        remote,
+                    });
+                    // Process the completing ACK (plus any piggybacked payload
+                    // or FIN) on the newly materialized socket immediately.
+                    return self.process_tcp_on_socket(sockets, handle, &ip_repr, &tcp_repr);
+                }
+                listen::ListenIngress::UnmatchedAck => {
+                    listen_unmatched_ack = true;
+                }
+            }
+        }
+        // What no connection claims may reach a legacy Listen socket -- but only
+        // what a Listen socket would accept: nothing carrying an ACK and no RST.
+        if !listen_unmatched_ack
+            && taker.is_none()
+            && tcp_repr.ack_number.is_none()
+            && tcp_repr.control != TcpControl::Rst
+        {
             taker = sockets.tcp_listener(local);
         }
         #[cfg(debug_assertions)]
@@ -145,37 +264,7 @@ impl InterfaceInner {
         // under `process()` (a listener taking a SYN, an RST emptying a
         // connection), so its recorded demux key is re-derived after.
         if let Some(handle) = taker {
-            let socket = sockets.get_mut::<Socket>(handle);
-            let prev_state = socket.state();
-            let reply = socket.process(self, &ip_repr, &tcp_repr);
-            // Count the transition here: a poll can finish the handshake before
-            // the listener task gets to observe SynReceived.
-            if prev_state == State::Listen && socket.state() == State::SynReceived {
-                self.tcp_half_open_total = self.tcp_half_open_total.wrapping_add(1);
-            }
-            if prev_state != State::TimeWait && socket.state() == State::TimeWait {
-                let tw_reply = if let Some((mut entry, need_ack)) =
-                    socket.detach_to_time_wait(u64::from(handle), self.now)
-                {
-                    let ack = reply.or_else(|| {
-                        (need_ack && self.ingress_can_reply()).then(|| entry.build_ack(&tcp_repr))
-                    });
-                    if need_ack && ack.is_none() {
-                        entry.pending_ack = true;
-                    }
-                    self.time_wait.insert(entry);
-                    ack
-                } else {
-                    reply
-                };
-                sockets.sync_demux(handle);
-                return tw_reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
-            }
-            if let Some((_, tcp)) = &reply {
-                self.ingress_reply = IngressReply::Tcp(handle, tcp.control, tcp.sack_ranges);
-            }
-            sockets.sync_demux(handle);
-            return reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+            return self.process_tcp_on_socket(sockets, handle, &ip_repr, &tcp_repr);
         }
 
         if tcp_repr.control == TcpControl::Rst
@@ -190,7 +279,10 @@ impl InterfaceInner {
             // every listening socket is already spoken for. The two answers
             // differ, and only the second is a backlog running out.
             let endpoint = IpEndpoint::new(ip_repr.dst_addr(), tcp_repr.dst_port);
-            if tcp_repr.control == TcpControl::Syn && tcp_repr.ack_number.is_none() {
+            if !listen_unmatched_ack
+                && tcp_repr.control == TcpControl::Syn
+                && tcp_repr.ack_number.is_none()
+            {
                 // At the half-open cap the listener runs on SYN cookies: the
                 // request is answered without a socket, and the completing
                 // ACK will prove it came through here. The mode table
@@ -212,7 +304,7 @@ impl InterfaceInner {
                     }
                     self.tcp_syn_cookies_sent = self.tcp_syn_cookies_sent.wrapping_add(1);
                     let remote = IpEndpoint::new(ip_repr.src_addr(), tcp_repr.src_port);
-                    let (ip, tcp) = self.cookie_syn_ack(config, endpoint, remote, &tcp_repr);
+                    let (ip, tcp) = self.cookie_syn_ack(config, 64, endpoint, remote, &tcp_repr);
                     return Some(Packet::new(ip, IpPayload::Tcp(tcp)));
                 }
                 if listener_owns(sockets, &endpoint) {
@@ -237,7 +329,8 @@ impl InterfaceInner {
                 // what applications expect from a closed port, so this one
                 // keeps its reset.
                 self.tcp_syn_rst_unmatched = self.tcp_syn_rst_unmatched.wrapping_add(1);
-            } else if tcp_repr.ack_number.is_some()
+            } else if !listen_unmatched_ack
+                && tcp_repr.ack_number.is_some()
                 && tcp_repr.control != TcpControl::Syn
                 && self.syn_cookie_verifies(&endpoint)
             {
@@ -276,6 +369,44 @@ impl InterfaceInner {
             let (ip, tcp) = tcp::Socket::rst_reply(&ip_repr, &tcp_repr);
             Some(Packet::new(ip, IpPayload::Tcp(tcp)))
         }
+    }
+
+    fn process_tcp_on_socket<'frame>(
+        &mut self,
+        sockets: &mut SocketSet,
+        handle: SocketHandle,
+        ip_repr: &IpRepr,
+        tcp_repr: &TcpRepr<'frame>,
+    ) -> Option<Packet<'frame>> {
+        let socket = sockets.get_mut::<Socket>(handle);
+        let prev_state = socket.state();
+        let reply = socket.process(self, ip_repr, tcp_repr);
+        if prev_state == State::Listen && socket.state() == State::SynReceived {
+            self.tcp_half_open_total = self.tcp_half_open_total.wrapping_add(1);
+        }
+        if prev_state != State::TimeWait && socket.state() == State::TimeWait {
+            let tw_reply = if let Some((mut entry, need_ack)) =
+                socket.detach_to_time_wait(u64::from(handle), self.now)
+            {
+                let ack = reply.or_else(|| {
+                    (need_ack && self.ingress_can_reply()).then(|| entry.build_ack(tcp_repr))
+                });
+                if need_ack && ack.is_none() {
+                    entry.pending_ack = true;
+                }
+                self.time_wait.insert(entry);
+                ack
+            } else {
+                reply
+            };
+            sockets.sync_demux(handle);
+            return tw_reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+        }
+        if let Some((_, tcp)) = &reply {
+            self.ingress_reply = IngressReply::Tcp(handle, tcp.control, tcp.sack_ranges);
+        }
+        sockets.sync_demux(handle);
+        reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)))
     }
 }
 

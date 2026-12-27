@@ -88,10 +88,12 @@ impl InterfaceInner {
         let remote = IpEndpoint::new(ip_repr.src_addr(), repr.src_port);
         let ack = repr.ack_number?;
 
+        let client_isn = repr.seq_number - 1;
         let remote_mss = verify(
             &self.tcp_cookie_key,
             local,
             remote,
+            client_isn,
             counter(self.now),
             ack - 1,
         )?;
@@ -131,11 +133,12 @@ impl InterfaceInner {
     pub(super) fn cookie_syn_ack(
         &mut self,
         config: TcpSynCookieConfig,
+        hop_limit: u8,
         local: IpEndpoint,
         remote: IpEndpoint,
         repr: &TcpRepr,
     ) -> (IpRepr, TcpRepr<'static>) {
-        let mut ip_reply = IpRepr::new(local.addr, remote.addr, IpProtocol::Tcp, 0, 64);
+        let mut ip_reply = IpRepr::new(local.addr, remote.addr, IpProtocol::Tcp, 0, hop_limit);
 
         let timestamp = repr.timestamp.and_then(|peer_ts| {
             self.tsval_generator.map(|generate| {
@@ -154,6 +157,7 @@ impl InterfaceInner {
                 &self.tcp_cookie_key,
                 local,
                 remote,
+                repr.seq_number,
                 counter(self.now),
                 repr.max_seg_size,
             ),
@@ -193,58 +197,66 @@ pub(crate) fn counter(now: Instant) -> i64 {
     now.secs() >> 6
 }
 
-/// The ISN a cookie SYN|ACK carries, for a SYN from `remote` with the given
-/// advertised MSS (`None` when the SYN carried no MSS option).
+/// The ISN a cookie SYN|ACK carries, bound to the 4-tuple, `client_isn`,
+/// `counter`, and advertised MSS (`None` when the SYN carried no MSS option).
 pub(crate) fn mint(
     key: &SipHasher24,
     local: IpEndpoint,
     remote: IpEndpoint,
+    client_isn: TcpSeqNumber,
     counter: i64,
     peer_mss: Option<u16>,
 ) -> TcpSeqNumber {
     let mss = peer_mss.unwrap_or(536);
     let mss_idx = MSS_TABLE.iter().rposition(|&v| v <= mss).unwrap_or(0);
 
-    let isn = ((counter as u32) << 24)
+    let raw = ((counter as u32) << 24)
         | ((mss_idx as u32) << 21)
-        | (tag(key, local, remote, counter) & TAG_MASK);
-    TcpSeqNumber(isn as i32)
+        | (tag(key, local, remote, client_isn, counter) & TAG_MASK);
+    TcpSeqNumber(raw.wrapping_add(client_isn.0 as u32) as i32)
 }
 
 /// Whether `isn` (the completing ACK's `ack - 1`) is a cookie this machine
-/// minted for this 4-tuple within the validity window. `Some` carries the MSS
-/// the mint recorded.
+/// minted for `(local, remote, client_isn)` within the validity window. `Some`
+/// carries the MSS the mint recorded.
 ///
-/// The counter byte and MSS index ride in the clear: the counter byte only
-/// selects which full counter value the tag is recomputed under -- a
-/// 256-period-old cookie shares the byte but not the tag -- and the index is
-/// the peer's own MSS claim, every value of which is one it could have
-/// advertised anyway.
+/// Shifting `client_isn` (`ack_repr.seq_number - 1`) invalidates both the
+/// modular offset and the keyed SipHash tag, preventing forged `rcv_nxt`.
 pub(crate) fn verify(
     key: &SipHasher24,
     local: IpEndpoint,
     remote: IpEndpoint,
+    client_isn: TcpSeqNumber,
     counter_now: i64,
     isn: TcpSeqNumber,
 ) -> Option<u16> {
-    let isn = isn.0 as u32;
+    let raw = (isn.0 as u32).wrapping_sub(client_isn.0 as u32);
     for t in [counter_now, counter_now - 1] {
-        if t as u32 & 0xff == isn >> 24 && tag(key, local, remote, t) & TAG_MASK == isn & TAG_MASK {
-            return MSS_TABLE.get((isn >> 21 & 0x7) as usize).copied();
+        if t as u32 & 0xff == raw >> 24
+            && tag(key, local, remote, client_isn, t) & TAG_MASK == raw & TAG_MASK
+        {
+            return MSS_TABLE.get((raw >> 21 & 0x7) as usize).copied();
         }
     }
     None
 }
 
-/// The keyed tag binding a cookie to its 4-tuple and full counter value.
-fn tag(key: &SipHasher24, local: IpEndpoint, remote: IpEndpoint, counter: i64) -> u32 {
+/// The keyed tag binding a cookie to its 4-tuple, `client_isn`, and full counter.
+fn tag(
+    key: &SipHasher24,
+    local: IpEndpoint,
+    remote: IpEndpoint,
+    client_isn: TcpSeqNumber,
+    counter: i64,
+) -> u32 {
     let mut tuple = [0_u8; MAX_TUPLE_LEN];
     let len = write_tuple(&mut tuple, local, remote);
 
-    let mut msg = [0_u8; MAX_TUPLE_LEN + 8];
+    let mut msg = [0_u8; MAX_TUPLE_LEN + 12];
     msg[..len].copy_from_slice(&tuple[..len]);
-    msg[len..len + 8].copy_from_slice(&counter.to_le_bytes());
-    key.hash(&msg[..len + 8]) as u32
+    msg[len..len + 4].copy_from_slice(&client_isn.0.to_le_bytes());
+    msg[len + 4..len + 12].copy_from_slice(&counter.to_le_bytes());
+    key.hash(&msg[..len + 12]) as u32
 }
 
 /// What the peer's SYN offered, recovered from its timestamp echo.
@@ -264,16 +276,11 @@ const WSCALE_NONE: u32 = 0xf;
 /// the 64 ms ticks that survive the six-bit shift.
 const TS_FRESH_TICKS: u32 = 2000;
 
-/// The shifted clock is 26 bits wide; its arithmetic wraps there.
-const TS_CLOCK_MASK: u32 = (1 << 26) - 1;
-
-/// The TSval a cookie SYN|ACK advertises: the timestamp clock's current value
-/// with the six low bits repurposed to carry the peer's own offer back to us
-/// -- wscale nibble, SACK bit, and a spare bit kept zero.
-///
-/// The 64 ms the repurposing costs is noise to the peer's RTT estimate, and
-/// PAWS at the peer is per-connection, so the value only has to be plausible,
-/// not exact.
+/// The TSval a cookie SYN|ACK advertises: rounded downward to the largest
+/// timestamp `<= ts_now` (in RFC 7323 mod-2^32 order) whose six low bits carry
+/// the peer's own offer back to us -- wscale nibble, SACK bit, and a spare bit
+/// kept zero. Rounding downward guarantees a restored socket's subsequent
+/// `TSval` values never step backwards behind the SYN|ACK's `TSval`.
 pub(crate) fn pack_tsval(ts_now: u32, peer_wscale: Option<u8>, peer_sack: bool) -> u32 {
     // RFC 7323 caps the shift at 14; a larger advertisement means the peer is
     // broken and gets the cap, which is also all the nibble can hold.
@@ -281,25 +288,24 @@ pub(crate) fn pack_tsval(ts_now: u32, peer_wscale: Option<u8>, peer_sack: bool) 
         Some(w) => (w as u32).min(14),
         None => WSCALE_NONE,
     };
-    (ts_now & !0x3f) | (wscale << 2) | ((peer_sack as u32) << 1)
+    let low6 = (wscale << 2) | ((peer_sack as u32) << 1);
+    if low6 <= (ts_now & 0x3f) {
+        (ts_now & !0x3f) | low6
+    } else {
+        (ts_now & !0x3f).wrapping_sub(0x40) | low6
+    }
 }
 
 /// The second validation factor: whether `tsecr` is a TSval [`pack_tsval`]
-/// could have produced within the validity window. `None` refuses the
-/// restoration even when the cookie's tag verified.
-///
-/// Every wscale nibble decodes (fifteen stands for no option at all), so the
-/// checks with teeth are the spare bit -- always minted zero -- and the
-/// clock's freshness. An ACK without a timestamp option never reaches here;
-/// degraded restoration is the caller's decision.
+/// could have produced at or before `ts_now` within the validity window.
+/// `None` refuses the restoration even when the cookie's tag verified.
 pub(crate) fn validate_tsecr(tsecr: u32, ts_now: u32) -> Option<TsEcho> {
     if tsecr & 1 != 0 {
         return None;
     }
-    // Rejects the future as a special case of stale: a clock ahead of ours
-    // wraps into an enormous age.
-    let age = (ts_now >> 6).wrapping_sub(tsecr >> 6) & TS_CLOCK_MASK;
-    if age > TS_FRESH_TICKS {
+    // Rejects both stale (> 128 s + 63 ms downward rounding) and future
+    // (wrapping past 2^31) values in a single unsigned comparison.
+    if ts_now.wrapping_sub(tsecr) > (TS_FRESH_TICKS << 6) + 0x3f {
         return None;
     }
 

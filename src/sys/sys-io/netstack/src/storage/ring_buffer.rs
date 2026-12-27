@@ -40,6 +40,21 @@ impl<T> RingBuffer<T> {
         }
     }
 
+    /// Fallibly allocate a ring buffer of `capacity` default elements.
+    ///
+    /// Returns `None` instead of aborting on OOM.
+    pub fn try_new(capacity: usize) -> Option<RingBuffer<T>>
+    where
+        T: Clone + Default,
+    {
+        let mut storage = Vec::new();
+        if capacity > 0 {
+            storage.try_reserve_exact(capacity).ok()?;
+            storage.resize(capacity, T::default());
+        }
+        Some(RingBuffer::new(storage))
+    }
+
     /// Clear the ring buffer.
     pub fn clear(&mut self) {
         self.read_at = 0;

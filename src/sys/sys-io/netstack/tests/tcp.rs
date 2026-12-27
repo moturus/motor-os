@@ -4,12 +4,14 @@ mod common;
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use common::{TestDevice, build_tcp_ip, make_iface, millis, parse_tcp_ip, secs};
 use moto_netstack::config::TCP_RST_OUTBOX_CAPACITY;
 use moto_netstack::iface::{
-    Interface, PollResult, SocketHandle, SocketSet, TcpSynCookieConfig, TimeWaitInfo,
+    Interface, PollResult, SocketHandle, SocketSet, SynRequestInfo, TcpListenConfig,
+    TcpSynCookieConfig, TimeWaitInfo,
 };
 use moto_netstack::phy::{Medium, PacketMeta};
 use moto_netstack::socket::tcp;
@@ -2453,4 +2455,669 @@ fn orphan_deadline_auto_aborts_into_rst_outbox_open_and_tx_exhausted() {
     assert_eq!(sa.get::<tcp::Socket>(c3).state(), tcp::State::Closed);
     assert_eq!(sb.get::<tcp::Socket>(s3).state(), tcp::State::Closed);
     assert!(sb.get::<tcp::Socket>(s3).reset_received());
+}
+
+#[test]
+fn listen_table_handshake_exact_vs_wildcard_piggyback_and_unlisten() {
+    // 1. Exact endpoint outranks wildcard on the same port; duplicates & port 0 rejected.
+    let (mut ia, mut sa, mut da, mut ib, _sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    let cfg = TcpListenConfig::new(8192, 8192);
+    assert_eq!(
+        ib.tcp_listen(1, 0, cfg),
+        Err(tcp::ListenError::Unaddressable)
+    );
+    ib.tcp_listen(10, 8080, cfg).unwrap();
+    ib.tcp_listen(20, (PEER_V4, 8080), cfg).unwrap();
+    assert_eq!(
+        ib.tcp_listen(30, (PEER_V4, 8080), cfg),
+        Err(tcp::ListenError::InvalidState)
+    );
+    assert!(ib.has_listen_local_port(8080));
+
+    // Shared ID counter + manual add bump prevents handle collisions.
+    let shared_ids = Arc::new(AtomicU64::new(1));
+    let mut sb = SocketSet::with_id_counter(shared_ids.clone());
+    let dummy = sb.add(100, tcp_sock(512, 512));
+    assert_eq!(u64::from(dummy), 100);
+    assert!(sb.alloc_id() >= 101);
+
+    // 2. Normal 3WHS promotes under exact listener 20 with same id as SynRequest.
+    let c = sa.add(1, tcp_sock(8192, 8192));
+    sa.tcp_connect(c, ia.context(), (PEER_V4, 8080), 46_000)
+        .unwrap();
+    ia.poll(secs(0), &mut da, &mut sa);
+    for f in da.drain_tx() {
+        db.push_rx(f);
+    }
+    ib.poll(secs(0), &mut db, &mut sb);
+    assert_eq!(ib.tcp_half_open_len(), 1);
+    assert_eq!(ib.take_tcp_half_open_total(), 1);
+    let reqs: Vec<SynRequestInfo> = ib.tcp_syn_requests().collect();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].listener_id, 20);
+    let syn_req_id = reqs[0].id;
+    assert!(syn_req_id > 100);
+
+    // Deliver SYN|ACK -> client sends ACK -> server promotes under syn_req_id.
+    for f in db.drain_tx() {
+        da.push_rx(f);
+    }
+    ia.poll(millis(20), &mut da, &mut sa);
+    for f in da.drain_tx() {
+        db.push_rx(f);
+    }
+    ib.poll(millis(40), &mut db, &mut sb);
+    assert_eq!(ib.tcp_half_open_len(), 0);
+    assert!(ib.has_tcp_accepted());
+    let accepted = ib.pop_tcp_accepted().unwrap();
+    assert_eq!(accepted.listener_id, 20);
+    assert_eq!(u64::from(accepted.handle), syn_req_id);
+    assert_eq!(
+        sb.get::<tcp::Socket>(accepted.handle).state(),
+        tcp::State::Established
+    );
+    assert!(ib.pop_tcp_accepted().is_none());
+
+    // Bidirectional data transfer on the promoted socket works cleanly.
+    sa.get_mut::<tcp::Socket>(c).send_slice(b"ping").unwrap();
+    settle(
+        millis(60),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    let mut buf = [0u8; 32];
+    let n = sb
+        .get_mut::<tcp::Socket>(accepted.handle)
+        .recv_slice(&mut buf)
+        .unwrap();
+    assert_eq!(&buf[..n], b"ping");
+    sb.get_mut::<tcp::Socket>(accepted.handle)
+        .send_slice(b"pong")
+        .unwrap();
+    settle(
+        millis(80),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    let n = sa.get_mut::<tcp::Socket>(c).recv_slice(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"pong");
+    settle(
+        millis(100),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    // 3. Completing ACK carrying piggybacked data + trailing FIN segment in the
+    // same ingress batch delivers all data and transitions Established -> CloseWait.
+    let syn_pkt = build_tcp_ip(
+        LOCAL_V4.into(),
+        PEER_V4.into(),
+        TcpRepr {
+            src_port: 46_001,
+            dst_port: 8080,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(10_000),
+            ack_number: None,
+            window_len: 8192,
+            window_scale: None,
+            max_seg_size: Some(1460),
+            sack_permitted: true,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        },
+    );
+    db.push_rx(syn_pkt);
+    ib.poll(secs(1), &mut db, &mut sb);
+    let synack = db.drain_tx();
+    assert_eq!(synack.len(), 1);
+    let (_, sa_repr) = parse_tcp_ip(&synack[0]);
+    assert_eq!(sa_repr.control, TcpControl::Syn);
+    let server_isn = sa_repr.seq_number;
+
+    // Push completing ACK with payload AND trailing data+FIN in one batch.
+    db.push_rx(build_tcp_ip(
+        LOCAL_V4.into(),
+        PEER_V4.into(),
+        TcpRepr {
+            src_port: 46_001,
+            dst_port: 8080,
+            control: TcpControl::None,
+            seq_number: TcpSeqNumber(10_001),
+            ack_number: Some(server_isn + 1),
+            window_len: 8192,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: b"hello-",
+        },
+    ));
+    db.push_rx(build_tcp_ip(
+        LOCAL_V4.into(),
+        PEER_V4.into(),
+        TcpRepr {
+            src_port: 46_001,
+            dst_port: 8080,
+            control: TcpControl::Fin,
+            seq_number: TcpSeqNumber(10_007),
+            ack_number: Some(server_isn + 1),
+            window_len: 8192,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: b"world",
+        },
+    ));
+    ib.poll(millis(1020), &mut db, &mut sb);
+    let acc2 = ib.pop_tcp_accepted().unwrap();
+    assert_eq!(
+        sb.get::<tcp::Socket>(acc2.handle).state(),
+        tcp::State::CloseWait
+    );
+    let n = sb
+        .get_mut::<tcp::Socket>(acc2.handle)
+        .recv_slice(&mut buf)
+        .unwrap();
+    assert_eq!(&buf[..n], b"hello-world");
+    // Flush acc2's delayed ACK before testing bare FIN silence on port 8080.
+    ib.poll(millis(1040), &mut db, &mut sb);
+    assert_eq!(db.drain_tx().len(), 1);
+
+    // 4. Bare FIN probe on listening port is swallowed silently; unmatched ACK gets RST.
+    db.push_rx(build_tcp_ip(
+        LOCAL_V4.into(),
+        PEER_V4.into(),
+        TcpRepr {
+            src_port: 46_002,
+            dst_port: 8080,
+            control: TcpControl::Fin,
+            seq_number: TcpSeqNumber(1),
+            ack_number: None,
+            window_len: 8192,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        },
+    ));
+    ib.poll(secs(2), &mut db, &mut sb);
+    assert!(db.drain_tx().is_empty());
+
+    db.push_rx(build_tcp_ip(
+        LOCAL_V4.into(),
+        PEER_V4.into(),
+        TcpRepr {
+            src_port: 46_003,
+            dst_port: 8080,
+            control: TcpControl::None,
+            seq_number: TcpSeqNumber(55),
+            ack_number: Some(TcpSeqNumber(99)),
+            window_len: 8192,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        },
+    ));
+    ib.poll(secs(2), &mut db, &mut sb);
+    let rsts = db.drain_tx();
+    assert_eq!(rsts.len(), 1);
+    assert_eq!(parse_tcp_ip(&rsts[0]).1.control, TcpControl::Rst);
+
+    // 5. Unregistering endpoint purges pending SynRequests for that endpoint only.
+    db.push_rx(build_tcp_ip(
+        LOCAL_V4.into(),
+        PEER_V4.into(),
+        TcpRepr {
+            src_port: 46_004,
+            dst_port: 8080,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(20_000),
+            ack_number: None,
+            window_len: 8192,
+            window_scale: None,
+            max_seg_size: Some(1460),
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        },
+    ));
+    ib.poll(secs(3), &mut db, &mut sb);
+    assert_eq!(ib.tcp_half_open_len(), 1);
+    assert!(ib.tcp_unlisten_endpoint((PEER_V4, 8080)));
+    assert_eq!(ib.tcp_half_open_len(), 0);
+    // Wildcard listener 10 still owns port 8080 until unregistered.
+    assert!(ib.has_listen_local_port(8080));
+    assert!(ib.tcp_unlisten(10));
+    assert!(!ib.has_listen_local_port(8080));
+}
+
+#[test]
+fn listen_table_syn_request_retransmit_expiry_and_rfc5961() {
+    static LT_CLOCK: AtomicU32 = AtomicU32::new(1000);
+    LT_CLOCK.store(1000, Ordering::Relaxed);
+
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |cfg| {
+            cfg.tcp_isn_key = [3; 16];
+            cfg.tcp_rst_rate_limit = 1;
+        },
+    );
+    iface.set_tsval_generator(Some(|| LT_CLOCK.load(Ordering::Relaxed)));
+    let mut sockets = SocketSet::new();
+    iface
+        .tcp_listen(1, 8080, TcpListenConfig::new(131_072, 131_072))
+        .unwrap();
+
+    // 1. Initial SYN while TX is exhausted queues pending_initial SYN|ACK:
+    // poll_at is Now (0), poll_maintenance_at is 15s expiry.
+    let syn = build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 47_000,
+            dst_port: 8080,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(5000),
+            ack_number: None,
+            window_len: 4096,
+            window_scale: Some(2),
+            max_seg_size: Some(1460),
+            sack_permitted: true,
+            sack_ranges: [None, None, None],
+            timestamp: Some(TcpTimestampRepr::new(0, 0)),
+            payload: &[],
+        },
+    );
+    dev.tx_capacity = Some(0);
+    dev.push_rx(syn.clone());
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 1);
+    assert_eq!(iface.take_tcp_half_open_total(), 1);
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(
+        iface.poll_at(secs(0), &sockets),
+        Some(Instant::from_millis(0))
+    );
+    assert_eq!(iface.poll_maintenance_at(secs(0), &sockets), Some(secs(15)));
+
+    // Active open colliding with a live SynRequest tuple is refused.
+    let collide = sockets.add(99, tcp_sock(1024, 1024));
+    assert_eq!(
+        sockets.tcp_connect(
+            collide,
+            iface.context(),
+            (PEER_V4, 47_000),
+            (LOCAL_V4, 8080)
+        ),
+        Err(tcp::ConnectError::Unaddressable)
+    );
+    let _ = sockets.remove(collide);
+
+    // Reopen TX with a duplicate SYN arriving in the same poll(): clears
+    // pending_initial so exactly 1 SYN|ACK is emitted (no double-send), and
+    // back-to-back duplicate SYNs within 1s are rate-limited to 1 reply.
+    dev.tx_capacity = None;
+    dev.push_rx(syn.clone());
+    dev.push_rx(syn);
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    assert_eq!(iface.take_tcp_half_open_total(), 0);
+    let tx0 = dev.drain_tx();
+    assert_eq!(tx0.len(), 1);
+    let (_, synack) = parse_tcp_ip(&tx0[0]);
+    assert_eq!(synack.control, TcpControl::Syn);
+    assert_eq!(synack.ack_number, Some(TcpSeqNumber(5001)));
+    assert_eq!(synack.timestamp.unwrap().tsecr, 0);
+    assert_eq!(iface.poll_at(secs(0), &sockets), Some(secs(1)));
+
+    // Retransmit fires at 1s (backoff 1<<2 = 4s -> secs(5)), then expires at 15s under TX stall.
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 1);
+    assert_eq!(iface.poll_at(secs(1), &sockets), Some(secs(5)));
+
+    dev.tx_capacity = Some(0);
+    assert_eq!(iface.poll_maintenance_at(secs(1), &sockets), Some(secs(15)));
+    iface.poll(secs(15), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 0);
+    assert_eq!(iface.poll_at(secs(15), &sockets), None);
+    assert_eq!(iface.poll_maintenance_at(secs(15), &sockets), None);
+    dev.tx_capacity = None;
+
+    // 2. RFC 5961 + PAWS + scaled challenge-ACK window on SynRequest:
+    dev.push_rx(build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 47_001,
+            dst_port: 8080,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(8000),
+            ack_number: None,
+            window_len: 4096,
+            window_scale: Some(2),
+            max_seg_size: Some(1460),
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: Some(TcpTimestampRepr::new(500, 0)),
+            payload: &[],
+        },
+    ));
+    iface.poll(secs(20), &mut dev, &mut sockets);
+    let sa2_tx = dev.drain_tx();
+    let (_, sa2) = parse_tcp_ip(&sa2_tx[0]);
+    let iss = sa2.seq_number;
+    assert_eq!(sa2.window_scale, Some(2));
+
+    // Wrong ACK -> RST routed through tcp_rst_limiter; second within 1s suppressed.
+    let wrong_ack = build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 47_001,
+            dst_port: 8080,
+            control: TcpControl::None,
+            seq_number: TcpSeqNumber(8001),
+            ack_number: Some(iss + 99),
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: Some(TcpTimestampRepr::new(505, 1000)),
+            payload: &[],
+        },
+    );
+    dev.push_rx(wrong_ack.clone());
+    dev.push_rx(wrong_ack);
+    iface.poll(secs(20), &mut dev, &mut sockets);
+    let wrong_ack_tx = dev.drain_tx();
+    assert_eq!(wrong_ack_tx.len(), 1);
+    assert_eq!(parse_tcp_ip(&wrong_ack_tx[0]).1.control, TcpControl::Rst);
+    assert_eq!(iface.take_tcp_rst_suppressed(), 1);
+    assert_eq!(iface.tcp_half_open_len(), 1);
+
+    // Stale PAWS TSval -> rate-limited challenge ACK carrying scaled window (65535 >> 2 = 16383).
+    let stale = build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 47_001,
+            dst_port: 8080,
+            control: TcpControl::None,
+            seq_number: TcpSeqNumber(8001),
+            ack_number: Some(iss + 1),
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: Some(TcpTimestampRepr::new(400, 1000)),
+            payload: &[],
+        },
+    );
+    dev.push_rx(stale.clone());
+    dev.push_rx(stale);
+    iface.poll(secs(20), &mut dev, &mut sockets);
+    let paws_tx = dev.drain_tx();
+    assert_eq!(paws_tx.len(), 1);
+    let (_, paws_ack) = parse_tcp_ip(&paws_tx[0]);
+    assert_eq!(paws_ack.control, TcpControl::None);
+    assert_eq!(paws_ack.window_len, u16::MAX >> 2);
+    assert_eq!(iface.tcp_half_open_len(), 1);
+    assert!(!iface.has_tcp_accepted());
+
+    // Out-of-window RST -> silent drop; in-window non-exact RST -> challenge ACK; exact RCV.NXT RST -> deletes.
+    let make_rst = |seq: TcpSeqNumber| {
+        build_tcp_ip(
+            PEER_V4.into(),
+            LOCAL_V4.into(),
+            TcpRepr {
+                src_port: 47_001,
+                dst_port: 8080,
+                control: TcpControl::Rst,
+                seq_number: seq,
+                ack_number: None,
+                window_len: 0,
+                window_scale: None,
+                max_seg_size: None,
+                sack_permitted: false,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload: &[],
+            },
+        )
+    };
+    dev.push_rx(make_rst(TcpSeqNumber(7990)));
+    iface.poll(millis(20_500), &mut dev, &mut sockets);
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(iface.tcp_half_open_len(), 1);
+
+    // Advance past 1s SYN|ACK retry at secs(21) so the in-window RST below is isolated.
+    iface.poll(secs(21), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 1);
+
+    dev.push_rx(make_rst(TcpSeqNumber(8005)));
+    iface.poll(millis(21_500), &mut dev, &mut sockets);
+    let chall_tx = dev.drain_tx();
+    assert_eq!(chall_tx.len(), 1);
+    assert_eq!(parse_tcp_ip(&chall_tx[0]).1.control, TcpControl::None);
+    assert_eq!(iface.tcp_half_open_len(), 1);
+
+    dev.push_rx(make_rst(TcpSeqNumber(8001)));
+    iface.poll(millis(21_600), &mut dev, &mut sockets);
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(iface.tcp_half_open_len(), 0);
+}
+
+#[test]
+fn listen_table_syn_cookie_overflow_client_isn_binding_and_monotonic_tsval() {
+    // Low 6 bits of ts_now = 5, while wscale=5 + sack=true encodes low6 = (5<<2)|2 = 22 > 5,
+    // exercising downward rounding so cookie_tsval <= ts_now in mod-2^32 order.
+    static COOKIE_CLOCK: AtomicU32 = AtomicU32::new((100 << 6) + 5);
+    COOKIE_CLOCK.store((100 << 6) + 5, Ordering::Relaxed);
+
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |cfg| {
+            cfg.tcp_cookie_key = [0x42; 16];
+            cfg.tcp_max_half_open_per_listener = 2;
+            cfg.tcp_max_half_open_global = 3;
+            cfg.tcp_cookie_rate_limit = 4;
+        },
+    );
+    iface.set_tsval_generator(Some(|| COOKIE_CLOCK.load(Ordering::Relaxed)));
+    let mut sockets = SocketSet::new();
+    let cfg = TcpListenConfig::new(131_072, 131_072);
+    iface.tcp_listen(7, (LOCAL_V4, 8080), cfg).unwrap();
+
+    // Fill the per-listener cap (2 half-open SynRequests).
+    for i in 0u16..2 {
+        dev.push_rx(build_tcp_ip(
+            PEER_V4.into(),
+            LOCAL_V4.into(),
+            TcpRepr {
+                src_port: 48_000 + i,
+                dst_port: 8080,
+                control: TcpControl::Syn,
+                seq_number: TcpSeqNumber(1000 + i as i32),
+                ack_number: None,
+                window_len: 4096,
+                window_scale: Some(5),
+                max_seg_size: Some(1460),
+                sack_permitted: true,
+                sack_ranges: [None, None, None],
+                timestamp: Some(TcpTimestampRepr::new(9000, 0)),
+                payload: &[],
+            },
+        ));
+    }
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 2);
+    assert_eq!(iface.take_tcp_syn_cookies_sent(), 0);
+    let _ = dev.drain_tx();
+
+    // 3rd SYN overflows into SYN cookies.
+    let ts_mint = COOKIE_CLOCK.load(Ordering::Relaxed);
+    dev.push_rx(build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 48_002,
+            dst_port: 8080,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(55_000),
+            ack_number: None,
+            window_len: 4096,
+            window_scale: Some(5),
+            max_seg_size: Some(1460),
+            sack_permitted: true,
+            sack_ranges: [None, None, None],
+            timestamp: Some(TcpTimestampRepr::new(9100, 0)),
+            payload: &[],
+        },
+    ));
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 2);
+    assert_eq!(iface.take_tcp_syn_cookies_sent(), 1);
+    let tx = dev.drain_tx();
+    assert_eq!(tx.len(), 1);
+    let (_, cookie_sa) = parse_tcp_ip(&tx[0]);
+    assert_eq!(cookie_sa.control, TcpControl::Syn);
+    let cookie_isn = cookie_sa.seq_number;
+    let cookie_tsval = cookie_sa.timestamp.unwrap().tsval;
+    // Monotonic TSval: packed TSval must never be ahead of ts_mint.
+    assert!(
+        (ts_mint.wrapping_sub(cookie_tsval) as i32) >= 0,
+        "packed TSval {cookie_tsval} stepped ahead of ts_mint {ts_mint}"
+    );
+    assert!(ts_mint.wrapping_sub(cookie_tsval) <= 63);
+
+    // Client-ISN binding: shifted seq_number with the same cookie_isn + 1 MUST fail.
+    dev.push_rx(build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 48_002,
+            dst_port: 8080,
+            control: TcpControl::None,
+            seq_number: TcpSeqNumber(55_002),
+            ack_number: Some(cookie_isn + 1),
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: Some(TcpTimestampRepr::new(9105, cookie_tsval)),
+            payload: &[],
+        },
+    ));
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert_eq!(iface.take_tcp_syn_cookies_rejected(), 1);
+    assert!(!iface.has_tcp_accepted());
+    assert_eq!(parse_tcp_ip(&dev.drain_tx()[0]).1.control, TcpControl::Rst);
+
+    // Future tsecr (ts_mint + 2) MUST be rejected.
+    dev.push_rx(build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 48_002,
+            dst_port: 8080,
+            control: TcpControl::None,
+            seq_number: TcpSeqNumber(55_001),
+            ack_number: Some(cookie_isn + 1),
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: Some(TcpTimestampRepr::new(9105, ts_mint + 2)),
+            payload: &[],
+        },
+    ));
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert_eq!(iface.take_tcp_syn_cookies_rejected(), 1);
+    assert!(!iface.has_tcp_accepted());
+    let _ = dev.drain_tx();
+
+    // Valid completing ACK (with piggybacked payload!) at exact ts_mint promotes directly.
+    dev.push_rx(build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 48_002,
+            dst_port: 8080,
+            control: TcpControl::None,
+            seq_number: TcpSeqNumber(55_001),
+            ack_number: Some(cookie_isn + 1),
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: Some(TcpTimestampRepr::new(9110, cookie_tsval)),
+            payload: b"cookie-data",
+        },
+    ));
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert_eq!(iface.take_tcp_syn_cookies_accepted(), 1);
+    // Restored 128 KiB ring immediately advertises scaled window update with monotonic TSval.
+    for frame in dev.drain_tx() {
+        let (_, seg) = parse_tcp_ip(&frame);
+        let ts = seg.timestamp.unwrap().tsval;
+        assert!((ts.wrapping_sub(cookie_tsval) as i32) >= 0);
+    }
+    let acc = iface.pop_tcp_accepted().unwrap();
+    assert_eq!(acc.listener_id, 7);
+    let sock = sockets.get_mut::<tcp::Socket>(acc.handle);
+    assert_eq!(sock.state(), tcp::State::Established);
+    let mut buf = [0u8; 32];
+    let n = sock.recv_slice(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"cookie-data");
+
+    // Subsequent segment emitted by restored socket has TSval >= cookie_tsval (monotonic).
+    sock.send_slice(b"reply").unwrap();
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    let tx_after = dev.drain_tx();
+    assert_eq!(tx_after.len(), 1);
+    let (_, seg_after) = parse_tcp_ip(&tx_after[0]);
+    assert_eq!(seg_after.payload, b"reply");
+    let ts_after = seg_after.timestamp.unwrap().tsval;
+    assert!(
+        (ts_after.wrapping_sub(cookie_tsval) as i32) >= 0,
+        "subsequent TSval {ts_after} stepped behind cookie TSval {cookie_tsval}"
+    );
 }
