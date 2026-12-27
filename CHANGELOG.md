@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 # 2026-12
 
+* kloader is now verus-verified
+* toolchain ported to 1.101.0 Rust stable
+* aws-lc-rs ported
 * jujutsu
 
 # 2026-11
