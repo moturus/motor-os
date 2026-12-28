@@ -434,23 +434,30 @@ resolver's. Numeric addresses and <code>localhost</code> need no capability. See
 <p>The service checks numeric addresses and <code>/system/cfg/libc/hosts</code> first, then
 reads <code>/system/cfg/sys-net.toml</code> and the atomic runtime snapshot
 <code>/system/tmp/sys-io/dhcp.toml</code> on each lookup. Static devices supply
-<code>dns_servers</code>; DHCP devices supply servers from their unexpired leases. Absent
-interfaces and lost or expired leases contribute no servers. At most the first two unique
-nameservers are used, in device-name order, preserving each device's server order.
-Unspecified addresses (<code>0.0.0.0</code>, <code>::</code>) and <code>127.0.0.1</code>
-(including IPv4-mapped <code>::ffff:127.0.0.1</code>) are excluded so the loopback listener
-cannot forward to itself.</p>
-<p>sys-io atomically replaces the snapshot at boot and on DHCP acquisition, renewal
-(including unchanged addresses), and loss. It includes active interface names, addresses,
-routers, DNS servers, server identifiers, and lease deadlines (see
-<a href="networking.html">Networking</a>). System may write it, Interactive may read it,
-and None has no access (<code>rw-r-----</code>); <code>/system/tmp</code> and
-<code>/system/tmp/sys-io</code> permit Interactive traversal. Because the resolver runs in
-the Interactive role with <code>CAP_LOG</code>, <code>CAP_INTERACTIVE</code>, and
-<code>CAP_NET</code> (mask <code>328</code> / <code>0x148</code>) without
-<code>CAP_FS_WRITE</code>, and does not write under <code>/system/cfg/libc</code>,
-read-only roots work with writable <code>/system/tmp</code> and <code>/system/logs</code>
-mounts.</p>
+<code>dns_servers</code>; devices with <code>dhcp = true</code> supply unexpired IPv4
+servers from <code>[devices.NAME.lease]</code>, and devices with
+<code>ipv6_autoconf = true</code> supply unexpired IPv6 servers from
+<code>[devices.NAME.ipv6_lease]</code> (stateless DHCPv6 replies have no expiry timestamp
+and remain active until replaced or withdrawn). Both flags may be enabled together on one
+device, with IPv4 and IPv6 lease lifetimes filtered independently; static
+<code>dns_servers</code> cannot be combined with either flag. Absent interfaces and lost
+or expired leases contribute no servers. At most the first two unique nameservers are used,
+in device-name order, preserving each device's server order (IPv4 lease servers before IPv6
+lease servers on a dual-stack device). Unspecified addresses (<code>0.0.0.0</code>,
+<code>::</code>) and loopback addresses (<code>127.0.0.1</code>, <code>::1</code>, and
+IPv4-mapped <code>::ffff:127.0.0.1</code>) are excluded so the loopback listener cannot
+forward to itself.</p>
+<p>sys-io atomically replaces the snapshot at boot and on DHCPv4 or DHCPv6 acquisition,
+renewal (including unchanged addresses), and loss. It includes active interface names and
+independent IPv4/IPv6 lease tables with addresses, routers (DHCPv4), DNS servers, server
+identifiers, and lease deadlines (see <a href="networking.html">Networking</a>). System may
+write it, Interactive may read it, and None has no access (<code>rw-r-----</code>);
+<code>/system/tmp</code> and <code>/system/tmp/sys-io</code> permit Interactive traversal.
+Because the resolver runs in the Interactive role with <code>CAP_LOG</code>,
+<code>CAP_INTERACTIVE</code>, and <code>CAP_NET</code> (mask <code>328</code> /
+<code>0x148</code>) without <code>CAP_FS_WRITE</code>, and does not write under
+<code>/system/cfg/libc</code>, read-only roots work with writable <code>/system/tmp</code>
+and <code>/system/logs</code> mounts.</p>
 <p>The service also binds an optional IPv4-only loopback listener on
 <code>127.0.0.1:53</code> over UDP and TCP, with two fixed workers per transport. Startup
 failures are logged and IPC startup continues. Workers already started remain running if a
@@ -496,7 +503,8 @@ memory, unsupported family, system failure, resolver failure, invalid request, o
 The runtime maps these to stable Motor OS error codes, which surface through
 <code>std::io::Error</code>. Combined lookups collect IPv4 before IPv6 and then apply the
 destination-ordering policy: usable addresses first, with global IPv6 ranked last when the
-VM has no global IPv6 source so that a VM without IPv6 connectivity does not stall on
+VM currently has no global IPv6 source (re-evaluated dynamically as autoconfigured
+addresses appear or expire) so that a VM without IPv6 connectivity does not stall on
 it.</p>
 
 <h2>Testing</h2>
@@ -506,12 +514,15 @@ requests, result ordering, IPC restart behavior, live external resolution
 query, answers the retransmission with a truncated response, and completes the lookup over
 TCP. <code>dns-resolver --self-test-local</code> runs the hermetic subset, including both
 loopback transports, IPC, and snapshot permissions.</p>
-<p><code>src/tests/cross-test.sh</code> (invoked by <code>src/tests/full-test.sh</code>)
-runs <code>--self-test</code> as an accepted external-network check alongside external
-<code>ping</code>, runs <code>--self-test-local</code> on a read-only root containing
-<code>/system/cfg/libc</code>, and uses an isolated QEMU DHCP fixture with
+<p><code>src/tests/cross-test.sh</code> (invoked by <code>src/tests/full-test.sh</code> and
+<code>src/tests/core-test.sh</code>) runs <code>--self-test</code> as an accepted
+external-network check alongside external <code>ping</code>, runs
+<code>--self-test-local</code> on a read-only root containing
+<code>/system/cfg/libc</code>, uses an isolated QEMU DHCPv4 fixture with
 <code>--test-dhcp</code> and <code>--self-test-local</code> to verify real lease
-acquisition, resolver selection, and an unchanged root image.</p>
+acquisition, resolver selection, and an unchanged root image, and runs an isolated
+host-<code>dnsmasq</code> IPv6 autoconfiguration check covering SLAAC, stateful DHCPv6,
+DAD, off-link IPv6 routing, and independent IPv4/IPv6 DNS withdrawal.</p>
 <nav class="pager">
 <a class="pager-prev" href="networking.html"><span>Previous</span>Networking</a>
 <a class="pager-next" href="wireguard.html"><span>Next</span>WireGuard</a>

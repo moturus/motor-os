@@ -8,8 +8,9 @@ serving public TCP traffic (such as `httpd-axum`), excluding `vsock` and `WireGu
   with bounds-checked wire parsers; no remote RCE or memory-corruption vectors were found. However,
   because `sys-io` compiles with `panic = "abort"` and Motor OS fail-stops when `sys-io` exits, any
   remotely reachable panic or infallible-allocation OOM in `sys-io` halts the entire VM.
-- **Triage**: **RN-1**–**RN-5** are immediate-attention remote VM-halt, `httpd-axum` deadlock, or
-  permanent NIC-death vectors. **RN-6**–**RN-10** are secondary protocol-integrity and
+- **Triage**: **RN-1**–**RN-5** (immediate-attention remote VM-halt, `httpd-axum` deadlock, and
+  permanent NIC-death vectors) and **RN-6** (SYN-cookie client-ISN binding and monotonic `TSval`)
+  are now `[FIXED]`. **RN-7**–**RN-10** remain open secondary protocol-integrity and
   degradation-hardening items (cannot crash the VM or freeze `httpd-axum`).
 - **HTTP server baseline**: `src/bin/httpd-axum` caps active connections (`--max-active-connections
   128`, ~52 MiB active socket RAM) and enforces a 10 s first-header / HTTP/2 keepalive deadline. By
@@ -91,67 +92,43 @@ payload during `DrainThenFinish` so unread bytes are never silently ACKed and lo
 OOM aborts on shrink), and removed the `State::TimeWait` timer reset on out-of-window segments so
 `TIME-WAIT` expires at a fixed `CLOSE_DELAY` (10 s) from entry.
 
-Added pre-allocated `VecDeque`-backed `LingerBudget` (`src/sys/sys-io/src/runtime/net/linger.rs`)
-on `NetRuntime` with RAM-scaled caps (256 pre-`TIME-WAIT` and 512 `TIME-WAIT` on `>= 256 MiB` RAM;
-quartered to 64 and 128 below `256 MiB`) and zero runtime heap allocations. Evicting a
-pre-`TIME-WAIT` socket synchronously drops `tx_queue` and aborts/shrinks its rings to 1 byte before
-signaling `linger_cancel` (`RST` + teardown), while `TIME-WAIT` evicts silently; low-memory
-pressure and `create_tcp_socket` / detached-TX OOM evict oldest `TIME-WAIT` first and then oldest
-pre-`TIME-WAIT` synchronously. Coverage includes `moto-netstack` ring/TCP unit tests,
-`net::linger::*`, and `net::tcp_detached_linger_bounds_and_eviction` in `sys-io`.
+Added per-interface `TimeWaitTable` (`512` entries, `128` below `256 MiB`, fixed 10 s monotonic
+expiry) in `moto-netstack` and synchronous `OrphanQueue`
+(`src/sys/sys-io/src/runtime/net/orphan.rs`, `256` total / `64` below `256 MiB`,
+`MAX_DEAD_CLIENT_ORPHANS = 8`) in `sys-io`, replacing the earlier `LingerBudget` and
+`tcp_linger_task`. Closing sockets move to `TimeWaitTable` (freeing the full `tcp::Socket` and
+`MotoSocket` immediately) or into netstack-owned orphan `FIN-WAIT` via `Socket::close_orphaned`;
+low-memory pressure and OOM evict oldest detached orphans synchronously via `RstOutbox`. Coverage
+includes `moto-netstack` ring/TCP tests and `sys-io` `self_tests/net/`.
 
-#### RN-4. [HIGH] Infallible Heap Allocation in `VirtioTxToken::consume` OOM Fallback Aborts `sys-io` (**IO-15**)
-- **Locations**: `src/sys/sys-io/src/runtime/net/device.rs:647-686` (see also **IO-15**, **INV-7**).
-- **Mechanism**: When `BufCache::pop_buf(len)` returns `None` because `VirtioIoBuf::new_for_dma`
-  failed under memory pressure, `VirtioTxToken::consume` allocates `let mut scratch = vec![0u8;
-  len];` (`device.rs:683`, up to ~60 KiB for TSO super-segments or 54–1514 B for TCP/ARP/NDP
-  replies) on the infallible global heap — aborting `sys-io` (`panic = "abort"`) and halting the VM
-  on the exact OOM condition it attempts to recover from.
-- **Fix**: Satisfy `moto_netstack::phy::TxToken::consume`'s generic `FnOnce(&mut [u8]) -> R` drop
-  path using a single pre-allocated 64 KiB (`BIG_BUF_SIZE`) per-device scratch buffer allocated
-  once during `VirtioDevice` initialization so TX packet drops under OOM perform zero runtime heap
-  allocations (resolving **IO-15**).
+#### RN-4. [FIXED] [HIGH] Infallible Heap Allocation in `VirtioTxToken::consume` OOM Fallback Aborts `sys-io` (**IO-15**)
 
-#### RN-5. [HIGH] VirtIO-Net `rx_task` Exits Permanently on Empty Ring Before Running Deficit Refill
-- **Locations**: `src/sys/sys-io/src/runtime/net/device.rs:239-256, 408-498`; tracked in
-  `docs/plans/networking-remaining-steps.md:38-40`.
-- **Mechanism**: Under transient memory/buffer exhaustion (`buf_cache.small` empty and
-  `VirtioIoBuf::new_for_dma` returning `None`), a 128-frame ingress burst drains all 128 posted RX
-  completions in `rx_task` without yielding (`rx_deficit` reaches `128`, `completions` hits `0`)
-  before `rx_queue.wait_for_space().await` yields to `iface.poll()` to recycle those 128 buffers
-  back into `buf_cache.small`. When `rx_task` resumes at `device.rs:430`, it checks
-  `let Some(completion) = completions.pop_front() else { return; }` *before* reaching
-  `allocate_rx_refill` at `:490` — permanently exiting `rx_task` and killing all NIC RX until VM
-  reboot even after free buffers sit in `buf_cache.small`.
-- **Fix**: Add a `LocalNotify` (`buf_returned`) signaled in `BufCache::push_buf` (`device.rs:239`)
-  when a `SMALL_BUF_SIZE` buffer is recycled, attempt `allocate_rx_refill` at the top of `rx_task`
-  before `completions.pop_front()`, and whenever `completions.is_empty()` still holds (at startup
-  or under sustained OOM), `select!` on `buf_cache.buf_returned` and a short (~50 ms) retry timer
-  instead of exiting `rx_task` (preserving the ordinary zero-delay startup path when initial buffer
-  allocation succeeds).
+Pre-allocated one 64 KiB (`TX_DROP_SCRATCH_LEN`) scratch buffer per `VirtioDevice` at
+initialization (`src/sys/sys-io/src/runtime/net/device.rs`) and removed allocating log formatting
+on the `BufCache::pop_buf` failure path so dropping an egress frame under DMA buffer exhaustion
+performs zero heap allocations (resolving **IO-15**). Covered by
+`tx_token_drop_uses_preallocated_scratch_and_cancels_reservation` in `sys-io` self-tests.
+
+#### RN-5. [FIXED] [HIGH] VirtIO-Net `rx_task` Exits Permanently on Empty Ring Before Running Deficit Refill
+
+Added `BufCache::small_notified()` signaled when `SMALL_BUF_SIZE` buffers recycle back into
+`BufCache`, ran `allocate_rx_refill` at the top of `VirtioDevice::rx_task`
+(`src/sys/sys-io/src/runtime/net/device.rs`), and waited on `buf_cache.small_notified()` with a
+bounded retry timer whenever the posted RX ring is empty instead of exiting `rx_task`. Covered by
+`rx_ring_refills_after_transient_allocation_failure` and
+`buf_cache_recycles_small_buffers_and_wakes_rx_refill` in `sys-io` self-tests.
 
 ### Secondary Protocol Integrity & External Degradation Hardening
 
-#### RN-6. [HIGH] TCP SYN Cookies Omit Client `sseq` and Regress Post-Restore `TSval` (**IO-18**)
-- **Locations**: `src/sys/sys-io/netstack/src/iface/interface/syn_cookies.rs:82-147, 198-276`;
-  `src/sys/sys-io/netstack/src/iface/interface/tcp.rs:148-168`;
-  `src/sys/sys-io/netstack/src/socket/tcp.rs:1415-1478`;
-  `src/sys/sys-io/src/runtime/net.rs:344-357` (see also **IO-18** and
-  `docs/plans/networking-remaining-steps.md:7-9`).
-- **Mechanism**: Once `> 32` half-open SYNs on a listener engage SYN cookies: (1) `SynCookies::mint`
-  does not bind the client's `SYN` `seq_number`, so packet reordering silently deletes the first
-  MSS of an HTTP request, piggybacked 3WHS ACK payload is discarded, and same-batch `[ACK,
-  PSH|ACK]` drops the request segment forcing a client TLP/RTO stall (because `net.rs:344-357`
-  drains `tcp_cookie_restores` only *after* `iface.poll()` finishes the entire VirtIO RX batch,
-  causing trailing segments in the batch to hit the duplicate-restore filter at
-  `iface/interface/tcp.rs:155-159`); and (2) `pack_tsval` overwrites the low 6 bits of `ts_now` up
-  to +62 ms ahead of `tsval::generator()`, causing strict RFC 7323 PAWS peers on `< 62 ms` RTT
-  links to drop post-restore segments for up to 62 ms.
-- **Fix**: Bind `sseq` into the 32-bit cookie (`cookie = H1 + sseq + (slot << 24) + (H2_mss &
-  0x00ff_ffff)`, verifying `repr.seq_number == sseq + 1` on completion), deliver payload on the
-  completing ACK and prevent same-batch trailing `PSH|ACK` drops, and carry the `SYN|ACK`'s `<= 62
-  ms` positive `TSval` offset into the restored socket so outbound timestamps never step backward
-  (resolving **IO-18**).
+#### RN-6. [FIXED] [HIGH] TCP SYN Cookies Omit Client `sseq` and Regress Post-Restore `TSval` (**IO-18**)
+
+Bound the client's SYN sequence number into 32-bit SYN cookies in
+`src/sys/sys-io/netstack/src/iface/interface/syn_cookies.rs`, rounded cookie `SYN|ACK` `TSval`
+downward to preserve post-restore monotonicity, and promoted verified cookie ACKs inline inside
+`ListenTable` (`iface/interface/{listen.rs, tcp.rs}`) with immediate completing-ACK payload
+delivery so pipelined same-batch segments never drop (resolving **IO-18**). Covered by
+`listen_table_syn_cookie_overflow_client_isn_binding_and_monotonic_tsval` and
+`syn_cookies_mint_restore_rate_limit_and_reject_forged` in `moto-netstack/tests/tcp.rs`.
 
 #### RN-7. [MEDIUM] 68-Byte IPv4 PMTU Floor, Unchecked Option-Unaware MSS Subtractions, & UDP->TCP PMTU Bleed
 - **Locations**: `src/sys/sys-io/netstack/src/iface/route.rs:34-55, 93`;
@@ -267,21 +244,21 @@ This review covers Motor OS's core subsystems under `src/sys/`:
      (**IO-5**, fixed), and silent post-I/O-error transaction commits (**IO-6**, fixed) abort
      `sys-io` or scramble/lose blocks.
    - TCP SYN cookies fail to bind the client's SYN sequence number, silently deleting the prefix of
-     a TCP stream under initial packet reordering/loss (**IO-18**).
+     a TCP stream under initial packet reordering/loss (**IO-18**, fixed).
 3. **Root Cause of VirtIO/WireGuard Stalls**:
    - `LocalRuntime` starves `SysCpu::wait` (and therefore `Virtqueue::reclaim_task`) under sustained
      UDP/WireGuard load because UDP paths omit `yield_to_io()` (**IO-7**, fixed), compounded by
      TX-gated `receive()` (**IO-8**, fixed) and a `u16` wraparound lost-kick bug in `virtio-async`
      (**IO-9**, fixed).
 4. **High-Leverage Simplifications (~5,400+ LOC removable across single-issue patches)**:
-   - Replacing pre-spawned TCP listener socket pools with table-driven passive open (**S-1**),
-     collapsing per-socket multi-task webs (**S-2**) and sharing listener supervision (**S-3**),
-     deduplicating `io_channel` (**S-6**) + `Send + Sync` `FsClient` (**S-7**) + `rt.vdso` I/O
-     runtimes/relays/wakers (**S-8**, **S-9**, **S-10**), removing kernel `StaticPerCpu` and
-     `Process`/`Thread` `get_mut` UB (**S-11**, **S-12**) and streamlining `timers` (**S-13**),
-     `SegmentCache` (**S-14**), `paging` (**S-15**), and `virt_intrusive` (**S-16**), and
-     consolidating `sys-io`'s three ELF loaders (**S-18**) + dead `BlockCache::pinned_blocks`
-     (**S-19**).
+   - Replacing pre-spawned TCP listener socket pools with table-driven passive open (**S-1**,
+     fixed), collapsing per-socket multi-task webs (**S-2**, partially landed) and sharing listener
+     supervision (**S-3**), deduplicating `io_channel` (**S-6**) + `Send + Sync` `FsClient`
+     (**S-7**) + `rt.vdso` I/O runtimes/relays/wakers (**S-8** fixed, **S-9**, **S-10** partially
+     landed), removing kernel `StaticPerCpu` and `Process`/`Thread` `get_mut` UB (**S-11**,
+     **S-12**) and streamlining `timers` (**S-13**), `SegmentCache` (**S-14**), `paging`
+     (**S-15**), and `virt_intrusive` (**S-16**), and consolidating `sys-io`'s three ELF loaders
+     (**S-18**) + dead `BlockCache::pinned_blocks` (**S-19**).
 
 ---
 
@@ -607,13 +584,10 @@ Dedicated listener-OOM backoff and recovery test coverage is tracked under **T-9
 - **Fix**: Bound `DT_RELASZ` against valid ELF segment bounds/limits and yield periodically during
   large relocation scans.
 
-#### IO-15. [HIGH] Infallible Allocation in `VirtioTxToken::consume` OOM Fallback Aborts `sys-io`
-- **Locations**: `src/sys/sys-io/src/runtime/net/device.rs:505-522`.
-- **Mechanism**: Because `panic = "abort"` in `sys-io`, `VirtioTxToken::consume`'s fallback when
-  `VirtioIoBuf` allocation fails allocates `vec![0u8; len]` (up to 65,549 bytes) on the infallible
-  global heap — aborting `sys-io` on the exact OOM condition it is trying to handle.
-- **Fix**: Drop the outgoing packet cleanly without heap allocation when `VirtioIoBuf` allocation
-  fails.
+#### IO-15. [FIXED] [HIGH] Infallible Allocation in `VirtioTxToken::consume` OOM Fallback Aborts `sys-io`
+
+Fixed with **RN-4**: `VirtioDevice` now pre-allocates one 64 KiB `tx_drop_scratch` buffer at init
+and skips allocating log formatting on DMA buffer exhaustion.
 
 #### IO-16. [MEDIUM-HIGH] Unconditional 256 KiB Infallible Allocation per Loopback `icmp::echo`
 - **Locations**: `src/sys/sys-io/src/runtime/net/icmp.rs:157-184`.
@@ -630,19 +604,10 @@ Dedicated listener-OOM backoff and recovery test coverage is tracked under **T-9
 - **Fix**: Make `BlockHolder` allocation fallible, bound `SupportingCaches::free_blocks`, and
   release cached free buffers on `reclaim()`.
 
-#### IO-18. [HIGH] TCP SYN Cookies Omit Client `sseq`, Deleting Stream Prefix on Packet Reordering
-- **Locations**: `src/sys/sys-io/netstack/src/iface/interface/syn_cookies.rs:82-120, 198-237`;
-  `src/sys/sys-io/netstack/src/iface/interface/tcp.rs:148-168`.
-- **Mechanism**: `syn_cookies::mint` does not bind the client's SYN `seq_number`, and
-  `check_cookie_ack` sets `rcv_nxt = repr.seq_number` from whichever post-handshake packet carrying
-  `ack == cookie + 1` arrives first (also discarding any payload on that packet and dropping
-  pipelined `PSH|ACK` segments in the same `poll()` batch). If initial data segment #1 is lost or
-  reordered behind segment #2, segment #2 restores the socket at `rcv_nxt = ISN_C + 1461`, and
-  retransmitted segment #1 is ACKed and discarded as pre-window duplicate data — **silently
-  deleting the first MSS of the TCP stream**.
-- **Fix**: Bind `sseq` in the SYN cookie (`cookie = H1 + sseq + (t << 24) + (H2_mss & 0xffffff)`,
-  verifying `repr.seq_number == sseq + 1` on completion) and deliver any payload on the completing
-  ACK into the restored socket's RX buffer.
+#### IO-18. [FIXED] [HIGH] TCP SYN Cookies Omit Client `sseq`, Deleting Stream Prefix on Packet Reordering
+
+Fixed with **RN-6** and **S-1**: `ListenTable` + `SynCookies` now bind client `sseq`, keep
+post-restore `TSval` monotonic, and deliver completing-ACK payload immediately on inline promotion.
 
 #### IO-19. [HIGH] Vsock `SHUTDOWN_RECEIVE` Buffers RX Data & `RST` Misses Queued Control Frames
 - **Locations**: `src/sys/sys-io/src/runtime/vsock/connection.rs:150-195, 257-269`;
@@ -1517,15 +1482,15 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
 `Virtqueue::reclaim_task` now creates one `SysHandleFuture` before its loop and calls `rearm()`
 after each completed wait (with **IO-7** / **RT-10**).
 
-#### P-11. `NetPool` Eager `1 -> 0` 65-Page `io_channel` & OS-Thread Teardown
+#### P-11. `NetPool` Eager `1 -> 0` 65-Page `io_channel` Teardown
 - **Locations**: `src/sys/lib/rt.vdso/src/net/pool.rs:133-288`;
-  `src/sys/lib/moto-sdk/src/io/net/channel.rs:1624-1648`.
-- **Bottleneck**: Closing the last active socket immediately destroys the 65-page (`260 KiB`)
-  `io_channel` and kills its worker OS thread, forcing processes like `dns-resolver` (which opens
-  and closes one `UdpSocket` per query) to pay full thread + 65-page shared-memory setup/teardown on
-  every query.
-- **Fix**: Retain one warm `NetChannel` per process (and multiplex `NetDriver`s onto
-  `rt::io_runtime`, **S-8**).
+  `src/sys/lib/moto-sdk/src/io/net/channel.rs`.
+- **Bottleneck**: OS-thread creation/teardown per channel was eliminated by multiplexing
+  `NetDriver`s onto `rt::io_runtime` (**S-8**, fixed). However, closing the last active socket
+  still immediately tears down the 65-page (`260 KiB`) `io_channel`, forcing processes like
+  `dns-resolver` (which opens and closes one `UdpSocket` per query) to pay full shared-memory
+  channel setup/teardown on every query.
+- **Fix**: Retain one warm `NetChannel` per process.
 
 #### P-12. Double `Vec` Heap Allocation on Every `readv` / `writev` Across `moto-rt` and `rt.vdso`
 - **Locations**: `src/sys/lib/moto-rt/src/fs.rs:254-307`;
@@ -1940,24 +1905,14 @@ after each completed wait (with **IO-7** / **RT-10**).
   `has_new_used()`; (3) non-spinning local receive for `block_io`'s `inbox`; and (4) `inbox` depth
   tuning relative to VirtIO queue size and concurrent networking.
 
-#### P-47. [LOW] Lightweight TCP `TIME-WAIT` Footprint
-- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:104, 1909-2056` (`tcp_linger_task`,
-  `tcp_linger_inner`); `src/sys/sys-io/netstack/src/socket/tcp.rs:406, 465, 2156-2177`
-  (`CLOSE_DELAY = 10_000 ms`, `TIME_WAIT_RING_FLOOR = 1`, `release_orphan_rings`);
-  `docs/plans/networking-remaining-steps.md:116-120`.
-- **Mechanism**: **Partially mitigated**: on `TIME-WAIT` entry, `sys-io` already drops the client
-  IPC channel (`release_client_sender()`), shrinks RX/TX rings to 1 byte
-  (`release_orphan_rings()`), bounds `TIME-WAIT` to a fixed 10 s `CLOSE_DELAY` and RAM-scaled FIFO
-  cap (`LingerBudget`, **RN-3**), and decrements `orphan_linger`. However, for the full 10 s
-  `CLOSE_DELAY` (unless evicted), each `TIME-WAIT` connection still retains a full
-  `moto_netstack::tcp::Socket` in `SocketSet`, a `MotoSocket` (`TcpState`) in
-  `runtime.inner.sockets`, and a live `tcp_linger_task` + 60 s fallback timer.
-- **Fix**: Keep low priority unless high short-lived connection-churn benchmarks show `SocketSet`
-  scan or memory pressure. When needed, add a compact `TimeWaitTable` in `moto-netstack` storing
-  only `(4-tuple, rcv_nxt, snd_nxt, ts_recent, expiry)` swept on one timer so `sys-io` can drop the
-  `MotoSocket`, `SocketSet` entry, and `tcp_linger_task` immediately upon entering `TimeWait`.
-  Small TCP writes and receive batching remain tracked in the [networking
-  plan](networking-remaining-steps.md).
+#### P-47. [FIXED] [LOW] Lightweight TCP `TIME-WAIT` Footprint
+
+Moved `TIME-WAIT` wire handling into a compact per-interface `TimeWaitTable`
+(`src/sys/sys-io/netstack/src/iface/interface/time_wait.rs`, 512 entries or 128 below 256 MiB RAM,
+fixed 10 s monotonic expiry). Detached `MotoSocket` and `SocketSet` entries are dropped immediately
+on `TIME-WAIT` entry, attached clients keep unread RX until closed, and `collect_tcp_socket_stats`
+reports each `TIME-WAIT` connection once. Small TCP writes and receive batching remain tracked in
+the [networking plan](networking-remaining-steps.md).
 
 ---
 
@@ -1965,25 +1920,22 @@ after each completed wait (with **IO-7** / **RT-10**).
 
 Each item below is a single cohesive simplification scoped for an incremental 100–300 LOC patch.
 
-#### S-1. Table-Driven TCP Passive Open in `moto-netstack` (~1,500 LOC & ~1 MiB/Listener Removed)
-- **Current complexity**: `moto-netstack` requires a full pre-allocated `tcp::Socket` (16 KiB RX/TX
-  buffers) in `State::Listen` for every concurrent handshake
-  (`sys-io/src/runtime/net/{tcp_listener.rs, tcp_listener/backlog.rs, tcp_listener/half_open.rs,
-  socket/tcp.rs}`, ~2,500 LOC). Each listener pre-spawns up to 64 full sockets + async tasks,
-  manually evicts half-open sockets, and switches to SYN cookies when all 64 slots fill.
-- **Simplification**: Add a lightweight passive-open listener entry + bounded mini-request table
-  (with seamless SYN-cookie overflow incorporating **IO-18**) directly in `moto-netstack`'s
-  `Interface`, instantiating a `tcp::Socket` only upon valid 3WHS completion and deleting
-  `half_open.rs` and `backlog.rs`.
+#### S-1. [FIXED] Table-Driven TCP Passive Open in `moto-netstack` (~1,500 LOC & ~1 MiB/Listener Removed)
 
-#### S-2. Single Per-Stream Event Loop & Shared `StreamChannelIo` for TCP/Vsock (~700 LOC Removed)
-- **Current complexity**: Active TCP connections spawn 5 cooperative tasks and Vsock connections
-  spawn 4 tasks on the same single-threaded `LocalRuntime`, coordinating via `Rc<RefCell<...>>`,
-  `state_notify`, and `output_lock` while duplicating `io_channel` stream framing, subchannel page
-  allocation, and TX queuing across `socket/tcp.rs` and `vsock.rs`.
-- **Simplification**: Drive each TCP or Vsock stream from one per-stream `select!` loop backed by a
-  shared `StreamChannelIo` helper enforcing `get_remote_page`, `subchannel_mask` validation, and
-  bounded TX queues (**IO-1**, **IO-11**, **IO-20**).
+Added `ListenTable` (`src/sys/sys-io/netstack/src/iface/interface/listen.rs`) with bounded
+half-open `SynRequest` slots and seamless hardened SYN-cookie overflow (**RN-6** / **IO-18**),
+allocating full `tcp::Socket` rings only upon 3WHS completion. Migrated `sys-io` `TcpListener` and
+`wg/host-peer`, deleted `backlog.rs`, `half_open.rs`, `tcp_listen_task`, and pre-spawned listener
+pools, and unified listener caps on `max_backlog_global` (128) and `max_backlog_per_listener` (32).
+
+#### S-2. Single Per-Stream Event Loop & Shared `StreamChannelIo` for TCP/Vsock (Partially Landed)
+- **Current complexity**: Shared IPC page validation and framing
+  (`sys-io/src/runtime/net/stream_io.rs`), synchronous `tcp_tx` fast-path writes, and shared client
+  `StreamCore` (`moto-sdk/src/io/net/stream.rs`) have landed, and `tcp_linger_task` /
+  `tcp_listen_task` were removed. Active TCP connections still run per-open-socket `tcp_read_task`
+  and `tcp_write_task`, and raw IPC clients remain unbounded on `TcpState::tx_queue` (**IO-11**).
+- **Simplification**: Collapse remaining per-stream TCP/Vsock read/write tasks if profiling or
+  maintenance warrants it, and bound `TcpState::tx_queue` for raw IPC clients (**IO-11**).
 
 #### S-3. Shared `io_channel` Listener Supervisor With OOM Backoff (~200 LOC Removed)
 - **Current complexity**: `fs.rs` and `net.rs` maintain separate `io_channel::listen` pool
@@ -2018,12 +1970,11 @@ Each item below is a single cohesive simplification scoped for an incremental 10
   `(NetClient, NetDriver)`), letting caller threads enqueue FS requests directly and deleting
   `AsyncFsClient`.
 
-#### S-8. Multiplex `rt.vdso` `NetPool` / `NetDriver` Onto `rt::io_runtime` (~200 LOC Removed)
-- **Current complexity**: `rt.vdso` runs a separate thread-per-4-sockets `LocalRuntime` pool in
-  `net/pool.rs` alongside `rt::io_runtime`, driving `NetPool`'s eager `1 -> 0` OS-thread teardown
-  (**P-11**).
-- **Simplification**: Run `NetDriver` tasks on `rt::io_runtime` and remove `net/pool.rs`'s dedicated
-  worker-thread pool.
+#### S-8. [FIXED] Multiplex `rt.vdso` `NetPool` / `NetDriver` Onto `rt::io_runtime` (~200 LOC Removed)
+
+Extended `LocalRuntime::set_wake_on_sleep` to support multiple handles on one runtime, made
+`rt::io_runtime::spawn` re-entrant on the runtime thread, and ran all pooled `NetDriver` tasks on
+`rt::io_runtime` instead of spawning dedicated OS worker threads in `rt.vdso/src/net/pool.rs`.
 
 #### S-9. Unify `stdio_relay.rs` Thread Relays With `rt::io_runtime` Tasks (~150 LOC Removed)
 - **Current complexity**: `rt.vdso` maintains two separate stdio relay implementations: dedicated OS
@@ -2031,12 +1982,11 @@ Each item below is a single cohesive simplification scoped for an incremental 10
 - **Simplification**: Consolidate stdio relay forwarding onto `rt::io_runtime` async tasks and
   delete `stdio_relay.rs`.
 
-#### S-10. Consolidate `net/blocking.rs` & Custom Wakers Onto `sync_bridge` (~150 LOC Removed)
-- **Current complexity**: `rt.vdso/src/net/blocking.rs` duplicates
-  `moto_sdk::async_runtime::sync_bridge`'s futex blocking poll bridge while `rt.vdso` defines 6
-  separate custom `RawWaker` implementations.
-- **Simplification**: Merge `net/blocking.rs` into `sync_bridge` and standardize custom wakers on
-  `WaitSet` + `AtomicNotify`.
+#### S-10. Consolidate `net/blocking.rs` & Custom Wakers Onto `sync_bridge` (Partially Landed)
+- **Current complexity**: `rt.vdso/src/net/blocking.rs` and shared POSIX socket descriptor helpers
+  have been consolidated; non-network custom `RawWaker` implementations in `rt.vdso` remain
+  separate from `sync_bridge`.
+- **Simplification**: Standardize the remaining custom wakers on `WaitSet` + `AtomicNotify`.
 
 #### S-11. Remove `StaticPerCpu::get_per_cpu() -> &'static mut T` UB (~60 LOC Net Cleanup)
 - **Current complexity**: `StaticPerCpu::get_per_cpu()` hands out `&'static mut T` from `&self` and
@@ -2452,24 +2402,23 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 
 #### INV-1. [MEDIUM] Occasional Loopback Resets in Debug `systest`
 - **Locations**: Tests: `src/sys/tests/systest/src/poll.rs:103-163`,
-  `src/sys/tests/systest/src/net_driver.rs:1330-1435`. Reset paths:
-  `src/sys/sys-io/src/runtime/net/socket/tcp.rs:103-112, 1640-1700, 1740-1792, 1876-1915,
-  2061-2116, 2220-2302`; `src/sys/sys-io/src/runtime/net.rs:694-738, 761-860`;
-  `src/sys/sys-io/netstack/src/socket/tcp.rs:1529-1531, 2156-2160, 2803-2825`;
-  `src/sys/lib/moto-sdk/src/io/net/channel.rs:1440-1515, 1648-1696`;
-  `src/sys/lib/rt.vdso/src/net/rt_tcp.rs:344-347` (**RT-12**).
-- **Mechanism**: Six distinct branches can emit RST on loopback close: `linger_secs == Some(0)`
-  (`tcp.rs:1755`), unread peer data `recv_queue() > 0` (`:1763`), `stat_tx_bytes == 0` (`:1774`,
-  racing with `on_connection_done` channel teardown), `orphan_lingers >= MAX_ORPHAN_LINGERS` (`8`,
-  `:2092`, reachable under eager `1 -> 0` channel teardown in `net_driver.rs:1395-1397` / **P-11**),
-  `DEFAULT_LINGER_SECS` timeout (`:1895-1907`), and netstack post-FIN `rx_shutdown` RST. **IO-7**,
-  **IO-8**, **K-9**, and **RT-10** (fixed) reduced debug starvation; **RT-12**, **P-11**, and
-  **IO-18** remain open intersections.
+  `src/sys/tests/systest/src/net_driver.rs`. Reset paths:
+  `src/sys/sys-io/src/runtime/net/socket/tcp.rs`, `src/sys/sys-io/src/runtime/net/orphan.rs`,
+  `src/sys/sys-io/src/runtime/net.rs`, `src/sys/sys-io/netstack/src/socket/tcp.rs`,
+  `src/sys/lib/moto-sdk/src/io/net/channel.rs`,
+  `src/sys/lib/rt.vdso/src/net/rt_tcp.rs` (**RT-12**).
+- **Mechanism**: Six distinct branches can emit RST on loopback close: `linger_secs == Some(0)`,
+  unread peer data `recv_queue() > 0`, `stat_tx_bytes == 0` (racing with `on_connection_done`
+  channel teardown), `OrphanQueue` `MAX_DEAD_CLIENT_ORPHANS` (`8`, reachable under eager `1 -> 0`
+  channel teardown / **P-11**), `DEFAULT_LINGER_SECS` orphan deadline expiry, and netstack
+  post-FIN `rx_shutdown` RST. **IO-7**, **IO-8**, **IO-18**, **K-9**, **RT-10**, **P-47**, and
+  **S-8** (fixed) reduced debug starvation and simplified teardown; **RT-12** and **P-11** remain
+  open intersections.
 - **Fix**: Add a `ResetReason` enum + diagnostic log/counters across `close_tcp_socket_inner`,
-  `reclaim_tcp_socket`, `tcp_linger_task`, and netstack `rx_shutdown` recording `(socket_id, reason,
-  stat_tx_bytes, recv_queue, send_queue, tx_queue_len, orphan_lingers, protocol_state)`. On
-  recurrence, fix the identified branch (alongside **RT-12**/**P-11**) with a deterministic
-  regression test.
+  `reclaim_tcp_socket`, `OrphanQueue` eviction/expiry, and netstack `rx_shutdown` recording
+  `(socket_id, reason, stat_tx_bytes, recv_queue, send_queue, tx_queue_len, dead_client_orphans,
+  protocol_state)`. On recurrence, fix the identified branch (alongside **RT-12**/**P-11**) with a
+  deterministic regression test.
 
 #### INV-2. [HIGH] Native Lorry Self-Build Stall
 - **Locations**: Lorry: `src/bin/lorry/src/{executor.rs:447-520, 1147, process.rs:117-170,
@@ -2542,18 +2491,17 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   **IO-33** directly; never rely on the debug monitor for liveness.
 
 #### INV-6. [HIGH] Network Loss After SSH Disconnect
-- **Locations**: `sys-io` teardown/stall vectors: `src/sys/sys-io/src/runtime/net.rs:761-860`,
-  `src/sys/sys-io/src/runtime/net/socket/tcp.rs:300, 1640-1700, 1740-1870, 2061-2116, 2234-2302`
-  (**IO-11**), `src/sys/sys-io/src/runtime/net/device.rs:626` (**IO-15**). `russhd`/`rt.vdso`
-  vectors: `src/bin/russhd/src/main.rs:265-277, 667-675`,
+- **Locations**: `sys-io` teardown/stall vectors: `src/sys/sys-io/src/runtime/net.rs`,
+  `src/sys/sys-io/src/runtime/net/socket/tcp.rs` (**IO-11**). `russhd`/`rt.vdso` vectors:
+  `src/bin/russhd/src/main.rs:265-277, 667-675`,
   `src/sys/lib/rt.vdso/src/runtime.rs:397-417` (**RT-9**),
-  `src/sys/lib/rt.vdso/src/net/{rt_tcp.rs:307-368, 606-647, pool.rs:112-160}` (**RT-12**,
-  **RT-25**). Stack capture limit: `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165`.
-- **Mechanism**: Symptom matches either a system-wide `sys-io`/VirtIO-net stall (**IO-11** ->
-  **IO-15**, or teardown deadlock in `on_connection_done`; historically also **IO-7**, **IO-8**,
-  **IO-9**, **IO-10**, **K-9**, **K-14**, **RT-10**, now fixed) or a `russhd`-local hang on child
-  exit/disconnect (**RT-9** 100% CPU spin on exited `ChildFd`, **RT-25** unnotified `NetPool`
-  waiter, or **RT-12** delayed socket close).
+  `src/sys/lib/rt.vdso/src/net/{rt_tcp.rs, pool.rs}` (**RT-12**, **RT-25**). Stack capture limit:
+  `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165`.
+- **Mechanism**: Symptom matches either a system-wide `sys-io`/VirtIO-net stall (**IO-11**, or
+  teardown deadlock in `on_connection_done`; historically also **IO-7**, **IO-8**, **IO-9**,
+  **IO-10**, **IO-15**/**RN-4**, **RN-5**, **K-9**, **K-14**, **RT-10**, now fixed) or a
+  `russhd`-local hang on child exit/disconnect (**RT-9** 100% CPU spin on exited `ChildFd`,
+  **RT-25** unnotified `NetPool` waiter, or **RT-12** delayed socket close).
 - **Fix**: Fix the implicated open bugs (**RT-9**, **RT-12**, **RT-25**). On
   recurrence from the serial console, run `top`, `ss` (tests `sys-io:runtime` liveness), `stats`
   (`net.poll_runs`, RX/TX packet counts, `net_listeners_armed`, `clients_refused`, `tcp_sockets`),
@@ -2563,20 +2511,22 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 #### INV-7. [HIGH] Unresolved `sys-io` Abort During Listener Exhaustion (2026-09-10)
 - **Locations**: Panic/abort config & hook: `src/sys/Cargo.toml:54, 57` (`panic = "abort"`),
   `src/sys/sys-io/src/main.rs:49-65`, `src/sys/kernel/src/uspace/process.rs:1017-1019, 2483-2492`.
-  Already-fallible TCP ring growth: `src/sys/sys-io/netstack/src/storage/ring_buffer.rs:84-108`,
-  `src/sys/sys-io/src/runtime/net/socket/tcp.rs:537-543`. Open infallible abort/panic sites under
-  listener exhaustion/OOM: **IO-15** (`src/sys/sys-io/src/runtime/net/device.rs:626`), **IO-17**
-  (`block_cache.rs:52`), `tcp_listener.rs:64-71, 348, 377-379, 639, 656-665`, `socket/tcp.rs:571-574,
-  676, 699-718` (`SocketSet::add` + `LocalRuntime::spawn` **P-9**), `net/socket.rs:460-470`,
-  `net/half_open.rs:84-96`, `net/completed.rs:59-68`.
-- **Mechanism**: TCP `RingBuffer::grow_to` and `create_tcp_socket` already use `try_reserve_exact`
-  and degrade gracefully on OOM, so TCP ring growth is not the abort site. Under listener pressure,
-  however, **IO-15** (`vec![0u8; len]` on TX OOM), **IO-17**, `SocketSet::add`,
-  `LocalRuntime::spawn`, and listener `.unwrap()`/`assert!()` sites abort `sys-io` (halting the VM).
-  Moreover, Rust's alloc-error handler bypasses `std::panic::set_hook` (`main.rs:49`), and even
-  when the panic hook runs under OOM, `log::error!("{info}")` (`main.rs:62`) allocates before
-  `log_backtrace(-1)` (`:63`), risking a silent double-abort with no backtrace.
-- **Fix**: Fix **IO-15** and **IO-17** and advance **S-1** (table-driven passive open). In
+  Already-fallible TCP ring growth & table-driven passive open:
+  `src/sys/sys-io/netstack/src/storage/ring_buffer.rs`,
+  `src/sys/sys-io/netstack/src/iface/interface/listen.rs` (**S-1**, fixed),
+  `src/sys/sys-io/src/runtime/net/device.rs` (**IO-15**/**RN-4**, fixed). Remaining open infallible
+  abort/panic sites under OOM: **IO-17** (`block_cache.rs:52`), `SocketSet::add` +
+  `LocalRuntime::spawn` (**P-9**), and remaining listener/map allocation sites in
+  `tcp_listener.rs`, `net/socket.rs`, and `net/completed.rs`.
+- **Mechanism**: **IO-15** (`vec![0u8; len]` on TX OOM) and **S-1** (pre-spawned listener pools,
+  `backlog.rs`, `half_open.rs`) are now fixed, and TCP `RingBuffer::grow_to`/`release_to` degrade
+  gracefully on OOM. Under extreme memory pressure, however, **IO-17**, `SocketSet::add`,
+  `LocalRuntime::spawn`, and remaining infallible map/vector sites can still abort `sys-io`
+  (halting the VM). Moreover, Rust's alloc-error handler bypasses `std::panic::set_hook`
+  (`main.rs:49`), and even when the panic hook runs under OOM, `log::error!("{info}")`
+  (`main.rs:62`) allocates before `log_backtrace(-1)` (`:63`), risking a silent double-abort with
+  no backtrace.
+- **Fix**: Fix **IO-17** and remaining infallible OOM sites (**P-9**). In
   `sys-io/src/main.rs:49-65`, call `moto_rt::error::log_backtrace(-1)` and log a stack-formatted
   (allocation-free) panic location + `MemoryStats` via `SysRay::log` *before* any heap-allocating
   `log::error!`. On recurrence, retain the full kernel serial log (symbolicating `KILLED: sys-io:

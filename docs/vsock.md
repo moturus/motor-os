@@ -15,8 +15,9 @@ cover terminal failure and ownership, not live VMM reset injection.
 
 `moto_sdk::io::net::connect()` returns a `NetClient` and its `NetDriver`. The
 driver must be continuously polled on a `moto_sdk::async_runtime::LocalRuntime`
-while any operation or socket on that channel is live. Run only one network
-driver on a given local runtime. This example gives the listener and accepted
+while any operation or socket on that channel is live. Multiple `NetDriver`s
+may share a single `LocalRuntime` (for example via `LocalRuntime::spawn`) or
+run on separate runtimes/threads. This example gives the listener and accepted
 stream different channels and drives each on its own thread/runtime:
 
 ```rust
@@ -203,11 +204,17 @@ cleanup. The limit bounds server work, not client-side rollback.
 - [sys-io/runtime/vsock/](../src/sys/sys-io/src/runtime/vsock/): `Connection`
   owns protocol phase, RX storage/credit, and shutdown flags; helpers manage
   buffers, tuple admission, and listener backlog.
+- [sys-io/runtime/net/stream_io.rs](../src/sys/sys-io/src/runtime/net/stream_io.rs):
+  Shared TCP and vsock IPC page validation, framing, and subchannel TX/RX
+  helpers.
 - [sys-io/runtime/net/vsock.rs](../src/sys/sys-io/src/runtime/net/vsock.rs):
   Protocol pumps, native IPC, client ownership, pending accepts/shutdowns, and
   cleanup.
 - [moto-sdk/sys_io/api_vsock.rs](../src/sys/lib/moto-sdk/src/sys_io/api_vsock.rs):
   Native control-message layouts and checked codecs.
+- [moto-sdk/io/net/stream.rs](../src/sys/lib/moto-sdk/src/io/net/stream.rs):
+  Shared client stream core (RX queue, readiness edges, half-close/reset state,
+  and async I/O futures) used by both TCP and vsock on fixed 4-slot channels.
 - [moto-sdk/io/net/vsock.rs](../src/sys/lib/moto-sdk/src/io/net/vsock.rs):
   Native streams/listeners, application waits, and client IPC resources within
   the SDK's `no_std` boundary.

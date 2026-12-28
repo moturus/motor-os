@@ -128,13 +128,11 @@ The normal metadata and save-check commands use the configured settings.
 The Motor OS checkout's `.helix/languages.toml` sets `check.workspace = false`
 because `src/sys` has member-specific compiler requirements. This exception
 belongs to that checkout. Saving a file outside its members, including files
-under `src/third_party`, starts no member check. The editable member
-`moto-netstack` has a build script. Without Cargo's cache, Lorry runs it only
-with a rule in your own configuration under the checkout's `src/sys` workspace
-table — for example
-`[workspaces."/none/dev/motor-os/src/sys".policy.rules.moto-netstack]` with
-`action = "allow"`, `source = "path"`, `name = "moto-netstack"`, and
-`allow-build-script = true`. Commands started at `src/sys` do not read
+under `src/third_party`, starts no member check. When a workspace member adds a
+build script, Lorry runs it without Cargo's cache only when permitted by a rule
+under the checkout's workspace policy table (for example with
+`action = "allow"`, `source = "path"`, `name = "<crate>"`, and
+`allow-build-script = true`). Commands started at `src/sys` do not read
 member-local Cargo configuration; the `tokio_unstable` settings in `motor-fs`
 and `tokio-tests` therefore do not apply to those root-started editor checks.
 Run their real builds from their normal directories.

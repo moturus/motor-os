@@ -400,8 +400,9 @@ a.card h3 { color: var(--accent); }
 <h1>Networking</h1>
 <p class="lead">Networking lives in sys-io, on moto-netstack, the Motor OS networking
 stack. It is configured from one file, <code>/system/cfg/sys-net.toml</code>, read when
-sys-io starts. It supports static IPv4 and IPv6, DHCPv4, TCP and UDP, native DNS,
-WireGuard, native virtio-vsock, and fail-stop diagnostics.</p>
+sys-io starts. It supports static IPv4 and IPv6, DHCPv4, IPv6 autoconfiguration (SLAAC,
+DHCPv6, and DAD), TCP and UDP, native DNS, WireGuard, native virtio-vsock, and fail-stop
+diagnostics.</p>
 
 <h2>Configuration</h2>
 <p>A malformed file prevents sys-io from starting. A valid file that matches no network
@@ -409,8 +410,8 @@ device logs the unmatched devices and leaves only loopback when <code>loopback =
 If neither an IP device (NIC or loopback) nor a virtio-vsock device is available, the NET
 service stays disabled; with an attached virtio-vsock device, the NET service still starts
 for vsock without starting IP or DNS tasks. <code>sys-net.toml</code> is an image input, so
-use DHCP for one reusable cloud image, or provision a distinct file into each static-address
-image.</p>
+use DHCPv4 and/or <code>ipv6_autoconf</code> for one reusable cloud image, or provision a
+distinct file into each static-address image.</p>
 
 <h3>Interfaces</h3>
 <p>Top-level <code>loopback</code> and <code>auto_icmp_echo_reply</code> are required
@@ -439,15 +440,36 @@ gateway = "2001:db8::1"</code></pre>
 gateway must be reachable through a CIDR on the same device. Route selection uses the
 longest matching prefix and prefers a connected route over an equally specific gateway
 route.</p>
-<p>For a reusable DHCPv4 image:</p>
+<p>For a reusable dual-stack dynamic image:</p>
 <pre><code>[devices.net0]
-dhcp = true</code></pre>
-<p>DHCP owns the device's IPv4 address, default route, and advertised DNS servers. Static
-IPv4 CIDRs, IPv4 routes, or any static <code>dns_servers</code> (IPv4 or IPv6) on the same
-device are rejected; only static IPv6 <code>cidrs</code> and <code>routes</code> may coexist
-with DHCPv4. On renewal, replacement, or lease loss, sys-io updates the address and route
-and atomically replaces <code>/system/tmp/sys-io/dhcp.toml</code> (System writable,
-Interactive readable, mode <code>rw-r-----</code>). For example:</p>
+dhcp = true
+ipv6_autoconf = true</code></pre>
+<p>Either boolean may be used alone or together. <code>dhcp = true</code> owns the device's
+IPv4 address, default route, and advertised IPv4 DNS servers; static IPv4 <code>cidrs</code>
+and <code>routes</code> on the same device are rejected. <code>ipv6_autoconf = true</code>
+owns the device's IPv6 addresses, routes, and advertised IPv6 DNS servers; static IPv6
+<code>cidrs</code> and <code>routes</code> on the same device are rejected. Static
+<code>dns_servers</code> (IPv4 or IPv6) cannot be combined with either
+<code>dhcp = true</code> or <code>ipv6_autoconf = true</code>.</p>
+<p>On an Ethernet NIC with <code>ipv6_autoconf = true</code>, sys-io derives an EUI-64
+<code>fe80::/64</code> link-local address, processes Router Advertisements for default
+routes and <code>L=1</code> on-link / <code>A=1</code> SLAAC prefixes, and drives an
+RFC 9915 DHCPv6 client following the RA <code>M</code>/<code>O</code> flags
+(<code>M=1</code> runs stateful <code>/128</code> <code>IA_NA</code> plus DNS option 23;
+<code>M=0, O=1</code> runs stateless <code>Information-Request</code> for DNS option 23).
+Every autoconfigured IPv6 address undergoes RFC 4862 Duplicate Address Detection (DAD)
+while tentative, never enters use if a duplicate is detected (sending DHCPv6
+<code>Decline</code> for a duplicate lease), and withdraws automatically when its address
+or router lifetime expires. Static IPv6 addresses install immediately with zero DAD delay
+while still answering peer DAD probes. IPv6 source selection applies destination-scoped
+RFC 6724 rules across link-local RA gateways and avoids tentative and deprecated
+addresses.</p>
+<p>On acquisition, renewal, replacement, or lease loss, sys-io updates the device's
+addresses and routes and atomically replaces <code>/system/tmp/sys-io/dhcp.toml</code>
+(System writable, Interactive readable, mode <code>rw-r-----</code>), publishing active
+interface names alongside independent <code>[devices.NAME.lease]</code> (DHCPv4) and
+<code>[devices.NAME.ipv6_lease]</code> (DHCPv6) tables with independent lifetimes. For
+example:</p>
 <pre><code>active_devices = ["loopback", "net0"]
 [devices.net0.lease]
 address = "192.0.2.10/24"
@@ -458,34 +480,46 @@ server_identifier = "192.0.2.1"
 acquired_at_unix_ms = 1794000000000
 renew_at_unix_ms = 1794001800000
 rebind_at_unix_ms = 1794003150000
-expires_at_unix_ms = 1794003600000</code></pre>
-<p>Before acquisition and after loss, <code>[devices.net0]</code> has no <code>lease</code>
-table. Renewal republishes deadlines even when the address and DNS list are unchanged. The
-<a href="dns.html">DNS service</a> reads this snapshot with <code>sys-net.toml</code>,
-excludes expired leases, and deduplicates servers in device-name order; it serves native
-IPC and loopback port 53, and sys-io does not create <code>resolv.conf</code>. Wildcard
-TCP listeners begin accepting on an address when a lease installs it and stop accepting new
-connections when the address disappears; established and already-progressing connections are
-not aborted solely because a lease was lost, and applications must still handle the ordinary
-I/O failure that follows when the old address is no longer usable.</p>
+expires_at_unix_ms = 1794003600000
+
+[devices.net0.ipv6_lease]
+address = "2001:db8::10/128" # omitted for stateless DNS-only replies
+dns_servers = ["2001:db8::53"]
+server_id = "0001000132c4bf0a020000000001"
+acquired_at_unix_ms = 1794000001000
+renew_at_unix_ms = 1794001801000
+rebind_at_unix_ms = 1794003151000
+expires_at_unix_ms = 1794003601000</code></pre>
+<p>Before acquisition and after loss, the corresponding <code>lease</code> or
+<code>ipv6_lease</code> table is absent (stateless DHCPv6 replies omit <code>address</code>
+and renewal/expiry timestamps). Renewal republishes deadlines even when the address and DNS
+list are unchanged. The <a href="dns.html">DNS service</a> reads this snapshot with
+<code>sys-net.toml</code>, filters IPv4 and IPv6 leases independently by expiry, and
+deduplicates servers in device-name order; it serves native IPC and loopback port 53, and
+sys-io does not create <code>resolv.conf</code>. Wildcard TCP listeners begin accepting on
+an address when a lease or post-DAD autoconfigured address installs it and stop accepting
+new connections when the address disappears; established and already-progressing connections
+are not aborted solely because a lease or prefix expired, and applications must still handle
+the ordinary I/O failure that follows when the old address is no longer usable.</p>
 
 <h3>Admission limits</h3>
-<p><code>max_half_open_global</code> and <code>max_half_open_per_listener</code> (defaults
-128 and 32) bound sockets in SYN-RECEIVED. <code>max_backlog_global</code> and
-<code>max_backlog_per_listener</code> (defaults 128 and 32) bound the demand-grown pools of
-listening sockets behind listeners. Below 256 MiB of RAM each default is a quarter of that,
-and so is the limit on connections waiting to be accepted (128, and 32 per listener).
-Detached closing TCP sockets are likewise bounded globally to 256 pre-TIME-WAIT and 512
-TIME-WAIT sockets (quartered below 256 MiB of RAM): reaching either cap evicts its oldest
-entry (dropping TIME-WAIT silently and aborting pre-TIME-WAIT with RST), and low memory
-evicts oldest TIME-WAIT entries before aborting oldest pre-TIME-WAIT entries. A pool
-starts at the size the program asked for, 4 by default, and doubles whenever a burst of
-simultaneous connections empties it. While a listener's pool is drained, incoming SYNs are
-dropped so the peer retransmits once the pool has been replenished and deepened; only a
-closed port with no listener replies with RST. All four values must be nonzero. Each socket
-reserves receive and transmit rings, so large values have a direct memory cost; lower them
-on a small VM, or raise them for a server facing large connection bursts or many slow,
-distant clients.</p>
+<p>Two configurable limits, <code>max_backlog_global</code> (default 128) and
+<code>max_backlog_per_listener</code> (default 32, quartered below 256 MiB of RAM; zero
+rejected), independently bound two stages of passive open: per-interface
+<code>ListenTable</code> half-open <code>SYN-RECEIVED</code> request slots before stateless
+client-ISN-bound, monotonic-<code>TSval</code> SYN cookies engage (full TCP sockets and
+receive/transmit rings are allocated only once the three-way handshake completes), and
+sys-io <code>CompletedBacklog</code> holding established connections waiting for
+<code>accept()</code>.</p>
+<p>Detached closing TCP sockets are likewise bounded: each interface holds a compact
+<code>TimeWaitTable</code> (default 512 entries, or 128 below 256 MiB of RAM, with a fixed
+10 s monotonic expiry, freeing full TCP sockets immediately upon <code>TIME-WAIT</code>
+entry), and sys-io holds a global <code>OrphanQueue</code> for pre-<code>TIME-WAIT</code>
+detached connections (256 entries, or 64 below 256 MiB of RAM, with an 8-socket sub-cap for
+disconnected client channels). Reaching either cap evicts its oldest entry (dropping
+<code>TIME-WAIT</code> silently and aborting pre-<code>TIME-WAIT</code> with RST), and low
+memory evicts oldest detached orphans synchronously. Lower the backlog caps on a small VM,
+or raise them for a server facing large connection bursts or many slow, distant clients.</p>
 
 <h3>Response rate limits</h3>
 <p><code>max_icmp_error_rate</code>, <code>max_rst_rate</code>, and
@@ -502,11 +536,11 @@ rejected; omit a key to keep its default.</p>
 <table>
   <tr><th>Area</th><th>Supported</th><th>Not supported yet</th></tr>
   <tr><td>IPv4</td><td>Static addresses, DHCPv4, ARP, fragmentation and reassembly, path MTU discovery, longest-prefix routing.</td><td></td></tr>
-  <tr><td>IPv6</td><td>Static addresses and routes, neighbor discovery, fragmentation, a bounded 64-entry neighbor cache, a reduced source-address selection policy.</td><td>DHCPv6, SLAAC, router advertisements, and general extension-header support.</td></tr>
+  <tr><td>IPv6</td><td>Static addresses and routes, <code>ipv6_autoconf</code> (EUI-64 link-local, Router Advertisement default router and on-link/SLAAC prefixes, stateful and stateless RFC 9915 DHCPv6, RFC 4862 DAD, destination-scoped RFC 6724 source selection), neighbor discovery, fragmentation, a bounded 64-entry neighbor cache.</td><td>General extension-header support beyond hop-by-hop and fragmentation.</td></tr>
   <tr><td>TCP</td><td>CUBIC congestion control with a 10-segment initial window; SACK; RACK-TLP loss recovery (RFC 8985); RFC 7323 timestamps and window scaling; SYN cookies under flood; keepalive; zero-window probing; TIME-WAIT retention; per-connection linger on close; family-correct wildcard listeners.</td><td><code>SO_KEEPALIVE</code> is always on and not yet configurable.</td></tr>
   <tr><td>UDP</td><td>Unicast, connected and unconnected, IPv4 and IPv6, with bounded receive queues.</td><td>Multicast and broadcast.</td></tr>
   <tr><td>ICMP</td><td>Echo request and reply (<code>ping</code>), with automatic replies configurable; incoming errors are validated before they affect a flow.</td><td>Raw sockets.</td></tr>
-  <tr><td>Names</td><td>The <a href="dns.html">DNS resolver service</a>, a hosts file, static settings in <code>sys-net.toml</code>, and live DHCP state from sys-io.</td><td></td></tr>
+  <tr><td>Names</td><td>The <a href="dns.html">DNS resolver service</a>, a hosts file, static settings in <code>sys-net.toml</code>, and live DHCPv4/DHCPv6 state from sys-io.</td><td></td></tr>
   <tr><td>VPN</td><td><a href="wireguard.html">WireGuard</a> tunnels with IPv4/IPv6, peer configuration, detached daemons, status and diagnostics. Each <code>wg</code> process registers one IP device with sys-io; applications use normal TCP, UDP, and ICMP APIs.</td><td>Inter-interface forwarding, live reload and a persistent kill switch.</td></tr>
   <tr><td>Vsock</td><td>Native virtio-vsock stream sockets to host CID 2 through <code>moto_sdk::io::net::vsock</code> (modern PCI, lazy activation, works with IP disabled).</td><td>Datagram, seqpacket, guest-to-guest routing, loopback, hot-plug, and <code>std::net</code>/libc sockets.</td></tr>
 </table>
@@ -536,10 +570,10 @@ for examples, error semantics, transport details, and tested VMM launch configur
   less under QEMU. The transmit path uses checksum and TSO offload; receive
   coalescing and jumbo frames are deliberately not used yet.</li>
   <li>sys-io serves at most 896 network channels, each with four sub-channels (roughly
-  3,500 concurrent sockets per machine). In each client process, the runtime drives each
-  pooled channel with one 64 KiB-stack thread. There is no per-process quota yet: one
-  process can hold every channel, and any role with <code>CAP_NET</code> can bind any
-  port.</li>
+  3,500 concurrent sockets per machine). In each client process, <code>rt.vdso</code>
+  multiplexes all pooled channel drivers onto its single shared I/O runtime thread. There
+  is no per-process quota yet: one process can hold every channel, and any role with
+  <code>CAP_NET</code> can bind any port.</li>
   <li>Network services retain their socket/channel limits and ordinary backpressure.
   Low memory does not refuse network requests or clients (see
   <a href="memory.html">Memory</a>).</li>
@@ -592,7 +626,7 @@ and backlog counts, SYN cookie and suppression counters, reassembly outcomes); s
   need a separate review of the per-process quota and platform items on the follow-up
   list.</li>
 </ul>
-<p>The remaining networking work (31 robustness, completeness, and test items) is tracked
+<p>The remaining networking work is tracked
 in <a href="https://github.com/moturus/motor-os/blob/main/docs/plans/networking-remaining-steps.md">docs/plans/networking-remaining-steps.md</a>
 in the repository.</p>
 <nav class="pager">

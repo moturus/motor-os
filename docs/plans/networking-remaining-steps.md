@@ -5,10 +5,8 @@ locations under **RN-1**–**RN-10** in [active backlog](active-backlog.md#remot
 
 ## TCP correctness
 
-- Use a monotonic clock for netstack timers. `time::Instant::now` reads
-  `SystemTime`, so a clock correction can advance or suspend timeouts.
-- Keep TCP timestamps monotonic across SYN-cookie restoration and obtain an
-  initial RTT sample for the restored connection.
+- Obtain an initial RTT sample for a SYN-cookie-restored TCP connection
+  (post-restore `TSval` monotonicity is already preserved).
 - Use saturating header subtraction wherever a path MTU determines the TCP
   payload. Define a usable IPv4 floor that accounts for TCP options.
 - Process in-window payload independently of an old ACK field. Apply
@@ -24,7 +22,7 @@ locations under **RN-1**–**RN-10** in [active backlog](active-backlog.md#remot
   `RCV.NXT` advances before a delayed ACK goes out, so the ACK can echo
   the second segment's timestamp instead of the first. A peer relying on
   `TSecr` may underestimate RTT and retransmit early, reducing throughput.
-  Motor times its own sends. No direct effect on connection setup or
+  Motor OS times its own sends. No direct effect on connection setup or
   initial slow start is expected.
 - **Very low priority** — Have `Socket::ack_reply` include negotiated
   timestamps on challenge ACKs even when the triggering RST lacks one.
@@ -45,23 +43,22 @@ locations under **RN-1**–**RN-10** in [active backlog](active-backlog.md#remot
   the originating flow, including asynchronous errors on connected UDP.
 - Extend off-loopback address checks to IPv4-mapped IPv6 loopback
   addresses. Report an error when an oversized non-UDP IPv6 packet cannot
-  be transmitted. Respond to duplicate-address probes for static IPv4
-  and IPv6 addresses.
+  be transmitted. Respond to RFC 5227 duplicate-address ARP probes for
+  static IPv4 addresses (IPv6 DAD probe replies for static and
+  autoconfigured addresses are already implemented).
 - Clarify the exact unsolicited ARP and NDP cache-refresh rules (including
   NDP `OVERRIDE` and `NeighborSolicit` target-address checks) beyond the
   summary in [Networking configuration](../networking.md), and decide
   whether deployments need static neighbor entries for gateways.
-- Recover a virtio RX queue if the first buffer allocation fails. Deficit
-  repair needs an RX completion, which cannot arrive on an empty queue.
-  Preserve the ordinary startup path. Handle carrier changes reported
-  through the virtio link-status feature.
+- Handle carrier changes reported through the virtio link-status feature
+  (empty-ring RX refill recovery is already implemented).
 
 ## Service resources and socket behavior
 
 - Decide per-process limits for network channels, sockets, listeners and
   committed ring memory among clients with `CAP_NET`. Decide separately
   who may reserve service ports. Size the limits using idle, half-open and
-  established sockets, channel threads and kernel wait-set costs.
+  established sockets, channel counts and kernel wait-set costs.
 - Remove a canceled `TcpListener::accept` waiter from the SDK queue even
   on an idle listener. Make oneshot delivery and concurrent receiver
   closure agree on whether a value was accepted.
@@ -69,19 +66,17 @@ locations under **RN-1**–**RN-10** in [active backlog](active-backlog.md#remot
   local shutdown and pending errors after connect failure or peer reset.
   Retain an established connection's reset for `SO_ERROR`.
 - A nonblocking connect can return `NotReady` when the channel staging
-  queue fills. Give it a way to queue the request. TCP write readiness
-  also needs to account for room to enqueue a TX marker when accepting
-  another page.
+  queue fills. Give it a way to queue the request.
 - Preserve refused, reset, unreachable and broken-pipe errors through
   sys-io's native error mapping. Report an unroutable UDP send and release
   its send credit on the `Unaddressable` path.
 - Record client UDP receive-queue overflow and relate TX limits to the
   channel page budget. Make the bound local TCP address available while a
   nonblocking connect is in progress and expose configurable keepalive.
-- The Motor stdlib TCP connector consumes only the first resolved address
-  and unwraps an empty iterator. Handle empty results and try the remaining
-  addresses before returning an error. Review lookup capacity under load
-  with four synchronous DNS IPC workers.
+- The Motor OS stdlib TCP connector consumes only the first resolved
+  address and unwraps an empty iterator. Handle empty results and try the
+  remaining addresses before returning an error. Review lookup capacity
+  under load with four synchronous DNS IPC workers.
 - Unify explicit and ephemeral port reservation within each transport.
   Preserve wildcard binds, live TCP tuples and simultaneous open on
   loopback when changing port selection.
@@ -89,39 +84,28 @@ locations under **RN-1**–**RN-10** in [active backlog](active-backlog.md#remot
   stdio. Clarify the supported behavior in the socket documentation.
 - Correct the description of server-page double frees on sys-io's
   `on_channel_error`. It terminates the peer for both page-error cases.
-  Remove the redundant `src/sys/sys-io/Cargo.lock` if the workspace
-  lockfile is the sole supported build input.
 
 ## Protocol features and operator documentation
 
-- Design production IPv6 autoconfiguration as one address and route
-  lifecycle. Router Advertisements supply the default router, SLAAC can
-  supply addresses, and DHCPv6 can supply addresses or other settings.
 - Decide the scope of multicast, raw-socket access and bounded IPv6
-  extension-header parsing. Complete the applicable RFC 6724 rules for
-  source selection, including address state, labels and outgoing interface.
-- Document the 16 KiB per-direction starting allocation for a spare or
-  half-open TCP socket separately from the configured established-socket
-  sizes in [Networking configuration](../networking.md) (and synced
-  `networking.html`).
+  extension-header parsing beyond hop-by-hop and fragmentation. Complete
+  the remaining RFC 6724 source-selection rules (policy-table labels and
+  outgoing-interface tie-breakers; destination scope, deprecated-address
+  avoidance, and longest-prefix matching are implemented).
 
 ## Coverage gaps
 
 - Cover SYN-cookie restoration end to end and the global completed-accept
   backlog across multiple listeners in a guest. Exercise the TCP accept
-  path when its client process exits with a request still queued. Check
-  that an abort's reset reaches the peer before socket teardown.
-- Exercise startup with invalid configuration, recovery from empty or
-  partially filled RX rings, and rejection of an undersized virtio TX
-  queue. Add coverage of randomness retries and external-device checksums
-  when those paths change.
+  path when its client process exits with a request still queued.
+- Exercise startup with invalid configuration and rejection of an
+  undersized virtio TX queue. Add coverage of randomness retries and
+  external-device checksums when those paths change.
 - Cover sys-io UDP TX admission and buffer-full drop accounting, the
   receive byte limit during fragmented delivery, neighbor advertisements
   whose source differs from the target, and mapped loopback addresses.
 - Make the end-to-end negative DNS fixture deterministic, including
   name-wide absence and a transient failure in only one address family.
-  Make IPv6 fragmentation coverage discoverable to contributors running
-  the netstack's default unit-test configuration.
 
 ## Performance decisions
 

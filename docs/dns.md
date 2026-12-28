@@ -48,20 +48,26 @@ continues. Unmodified `mlibc` uses this listener as its default nameserver when
 The service checks numeric addresses and `/system/cfg/libc/hosts` first. For
 other names it reads `/system/cfg/sys-net.toml` and the current
 `/system/tmp/sys-io/dhcp.toml` snapshot on each lookup. Static devices supply
-`dns_servers`; devices with `dhcp = true` use an unexpired lease's servers.
+`dns_servers`; devices with `dhcp = true` read unexpired IPv4 servers from
+`[devices.NAME.lease]`, and devices with `ipv6_autoconf = true` read unexpired
+IPv6 servers from `[devices.NAME.ipv6_lease]` (stateless DHCPv6 replies have no
+expiry timestamp and remain active until replaced or withdrawn). Both flags may
+be enabled together on one device, with IPv4 and IPv6 lease lifetimes filtered
+independently; static `dns_servers` cannot be combined with either flag.
 Absent interfaces and lost or expired leases supply no servers. At most the
 first two unique nameservers are used in device-name order, preserving each
-device's server order. Unspecified addresses (`0.0.0.0`, `::`) and `127.0.0.1`
-(including IPv4-mapped `::ffff:127.0.0.1`) are excluded so the loopback
-listener cannot forward to itself.
+device's server order (IPv4 lease servers before IPv6 lease servers on a
+dual-stack device). Unspecified addresses (`0.0.0.0`, `::`) and loopback
+addresses (`127.0.0.1`, `::1`, and IPv4-mapped `::ffff:127.0.0.1`) are excluded
+so the loopback listener cannot forward to itself.
 
-`sys-io` atomically replaces `/system/tmp/sys-io/dhcp.toml` at boot and on DHCP
-acquisition, renewal (including unchanged addresses), and loss. It contains
-`active_devices` and a `[devices.NAME.lease]` table for each current DHCP lease,
-with address/prefix, router, DNS servers, server address and identifier, and
-acquisition, renewal, rebinding, and expiry timestamps in Unix milliseconds. An
-unleased DHCP device has an empty `[devices.NAME]` table. See
-[networking.md](networking.md).
+`sys-io` atomically replaces `/system/tmp/sys-io/dhcp.toml` at boot and on
+DHCPv4 or DHCPv6 acquisition, renewal (including unchanged addresses), and loss.
+It contains `active_devices` and optional `[devices.NAME.lease]` and
+`[devices.NAME.ipv6_lease]` tables with address/prefix, router (DHCPv4), DNS
+servers, server identifiers, and acquisition, renewal, rebinding, and expiry
+timestamps in Unix milliseconds. An unleased dynamic device omits the
+corresponding table. See [networking.md](networking.md).
 
 The snapshot's mode is `rw-r-----`: System writes, Interactive reads, and None
 has no access. `/system/tmp` and `/system/tmp/sys-io` permit Interactive
@@ -112,8 +118,9 @@ of memory, unsupported family, system failure, resolver failure, invalid
 request, and busy. `rt.vdso` maps these to stable Motor OS error codes
 (surfaced through `std::io::Error`). Combined lookups collect IPv4 before IPv6
 and then apply the destination-ordering policy: usable addresses rank first,
-while global IPv6 addresses rank last when the VM has no global IPv6 source so
-a VM without IPv6 connectivity does not stall on them.
+while global IPv6 addresses rank last when the VM currently has no global IPv6
+source (re-evaluated dynamically as autoconfigured addresses appear or expire)
+so a VM without IPv6 connectivity does not stall on them.
 
 ## Testing
 
@@ -125,8 +132,11 @@ completes the lookup over TCP.
 
 `dns-resolver --self-test-local` covers the hermetic subset, both loopback
 transports, IPC, and snapshot permissions. `src/tests/cross-test.sh` (invoked
-transitively by `src/tests/full-test.sh`) runs `--self-test`, runs
-`--self-test-local` on a read-only root containing `/system/cfg/libc` during its
-block-mount phase, and uses an isolated QEMU DHCP fixture with `--test-dhcp` and
-`--self-test-local` to verify lease acquisition, resolver selection, and that
-the root image stays byte-for-byte unchanged.
+transitively by `src/tests/full-test.sh` and `src/tests/core-test.sh`) runs
+`--self-test`, runs `--self-test-local` on a read-only root containing
+`/system/cfg/libc` during its block-mount phase, uses an isolated QEMU DHCPv4
+fixture with `--test-dhcp` and `--self-test-local` to verify lease acquisition,
+resolver selection, and that the root image stays byte-for-byte unchanged, and
+runs an isolated host-`dnsmasq` IPv6 autoconfiguration check covering SLAAC,
+stateful DHCPv6, DAD, off-link IPv6 routing, and independent IPv4/IPv6 DNS
+withdrawal.

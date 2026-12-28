@@ -466,17 +466,17 @@ pages describe each piece.</p>
   <a href="filesystem.html#mounts">mounts</a>, and in-memory <code>memfs</code> for temporary
   directories (see <a href="filesystem.html">Filesystem</a>).</li>
   <li><code>moto-netstack</code>, the Motor OS networking stack, configured from one TOML
-  file (<code>/system/cfg/sys-net.toml</code>): IPv4 and IPv6, DHCPv4, ARP
-  and neighbor discovery, TCP with CUBIC congestion control, SACK, RACK-TLP loss recovery,
-  timestamps and window scaling, SYN cookies, and rate limits; UDP; ICMP echo. Host-to-guest
-  TCP throughput is about 10 Gbps under Cloud Hypervisor (see
-  <a href="networking.html">Networking</a>).</li>
+  file (<code>/system/cfg/sys-net.toml</code>): IPv4 and IPv6, DHCPv4, IPv6
+  autoconfiguration (SLAAC, DHCPv6, and DAD), ARP and neighbor discovery, TCP with CUBIC
+  congestion control, SACK, RACK-TLP loss recovery, timestamps and window scaling, SYN
+  cookies, and rate limits; UDP; ICMP echo. Host-to-guest TCP throughput is about 10 Gbps
+  under Cloud Hypervisor (see <a href="networking.html">Networking</a>).</li>
   <li><a href="wireguard.html">WireGuard</a> VPN tunnels (<code>wg</code>,
   <code>wg-tool</code>) with IPv4/IPv6 support and detached daemons, plus VirtIO-vsock
   host/guest streams gated by <code>CAP_VSOCK</code>.</li>
-  <li>A DNS resolver service with hosts-file, static and DHCP configuration, loopback DNS,
-  UDP with TCP fallback, and strict response validation (see <a href="dns.html">DNS
-  resolver</a>).</li>
+  <li>A DNS resolver service with hosts-file, static, DHCPv4, and DHCPv6 configuration,
+  loopback DNS, UDP with TCP fallback, and strict response validation (see
+  <a href="dns.html">DNS resolver</a>).</li>
 </ul>
 
 <h3>Userspace, Rust, C/C++, WebAssembly, and JavaScript</h3>

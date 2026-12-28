@@ -28,11 +28,22 @@ max_syn_cookie_rate = 1000
 # deterministic name order. Set `mac = "a4:a1:c2:00:00:01"` to pin an entry
 # when device order is not the desired mapping.
 #
-# For a DHCP-configured cloud interface, replace the IPv4 CIDR, IPv4 route, and
-# `dns_servers` below with `dhcp = true`. DHCP owns that device's IPv4 address,
-# default route, and DNS servers; static IPv4 configuration and any static
-# `dns_servers` cannot be combined with it. A static IPv6 CIDR and IPv6 routes
-# may remain alongside DHCPv4.
+# For a DHCPv4-configured cloud interface, replace the IPv4 CIDR, IPv4 route,
+# and `dns_servers` below with `dhcp = true`. DHCPv4 owns that device's IPv4
+# address, default route, and advertised IPv4 DNS servers; static IPv4
+# configuration cannot be combined with it.
+#
+# For IPv6 autoconfiguration (SLAAC, DHCPv6, and RFC 4862 DAD), replace the
+# IPv6 CIDR, IPv6 route, and `dns_servers` below with `ipv6_autoconf = true`.
+# It owns the device's IPv6 addresses (EUI-64 `fe80::/64` link-local, RA `A=1`
+# SLAAC addresses, and stateful RFC 9915 DHCPv6 `/128` `IA_NA` when RA `M=1`),
+# RA default and `L=1` on-link routes, and advertised IPv6 DNS servers (DHCPv6
+# option 23, stateful on `M=1` or stateless `Information-Request` on `M=0, O=1`).
+#
+# `dhcp = true` and `ipv6_autoconf = true` may be combined for dual-stack
+# autoconfiguration. Static IPv6 `cidrs`/`routes` cannot be combined with
+# `ipv6_autoconf = true`, and static `dns_servers` cannot be combined with
+# either `dhcp = true` or `ipv6_autoconf = true`.
 cidrs = ["192.168.4.2/24", "2001:db8::2/64"]
 dns_servers = ["8.8.8.8"]
 
