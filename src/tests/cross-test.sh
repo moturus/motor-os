@@ -5083,6 +5083,317 @@ cross_fresh_boot() {
   check_guest_image_layout
 }
 
+cross_ipv6_autoconf_in_netns() {
+  local dnsmasq_bin="$1" peer_bin="$2"
+  IPV6_DNSMASQ_PID=
+  IPV6_PEER_PID=
+  local slaac_addr='2001:db8:1:0:a6a1:c2ff:fe00:1'
+  local bad_slaac='2001:db8:bad:0:a6a1:c2ff:fe00:1'
+  local ll_addr='fe80::a6a1:c2ff:fe00:1'
+  # dnsmasq hashes DUID-LL 00:03:00:01:a4:a1:c2:00:00:01 to ::11 first in ::10..::11.
+  local dhcp6_conflict='2001:db8:2::11'
+  local dhcp6_clean='2001:db8:2::10'
+  local dhcp6_addr= deadline
+  local dnsmasq_log="$RUN_DIR/ipv6-dnsmasq.log"
+  local lease_file="$RUN_DIR/ipv6-dnsmasq.leases"
+  local peer_log="$RUN_DIR/ipv6-offlink-peer.log"
+  local dhcp_toml="$RUN_DIR/ipv6-dhcp.toml"
+  local ss_out="$RUN_DIR/ipv6-ss.out"
+
+  ipv6_netns_cleanup() {
+    local status=$? signal_pid
+    trap - EXIT
+    set +e
+    for signal_pid in "${IPV6_PEER_PID:-}" "${IPV6_DNSMASQ_PID:-}"; do
+      if [ -n "$signal_pid" ]; then
+        kill "$signal_pid" 2>/dev/null
+        wait "$signal_pid" 2>/dev/null
+      fi
+    done
+    if [ -n "${VMM_PID:-}" ]; then
+      signal_pid="${VM_CHILD_PID:-$VMM_PID}"
+      kill "$signal_pid" 2>/dev/null
+      if ! wait_vm_exit 10; then
+        kill -KILL "$signal_pid" 2>/dev/null
+      fi
+      wait "$VMM_PID" 2>/dev/null
+    fi
+    [ -z "${VM_SERIAL_FD:-}" ] || exec {VM_SERIAL_FD}>&-
+    exit "$status"
+  }
+  trap ipv6_netns_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  vm_ssh_v6() {
+    local host="$1"; shift
+    ssh "${SSH_OPTIONS[@]}" -o ConnectTimeout=5 "motor@$host" "$@"
+  }
+
+  wait_dnsmasq_ready() {
+    local pid="$1" pattern="$2" start_line="$3" tries=0
+    while [ "$tries" -lt 100 ]; do
+      kill -0 "$pid" 2>/dev/null || {
+        cat "$dnsmasq_log" >&2
+        cross_fail 'dnsmasq exited during startup'
+      }
+      if [ -f "$dnsmasq_log" ] && tail -n "+$start_line" "$dnsmasq_log" | grep -Fq "$pattern"; then
+        return 0
+      fi
+      sleep 0.05
+      tries=$((tries + 1))
+    done
+    cat "$dnsmasq_log" >&2
+    cross_fail "dnsmasq did not log '$pattern' within 5s"
+  }
+
+  # Build an isolated L2/L3 topology inside this unprivileged netns.
+  ip link set lo up
+  ip tuntap add mode tap moto-tap
+  ip link set moto-tap addrgenmode none
+  ip addr add 192.168.4.1/24 dev moto-tap
+  ip -6 addr add fe80::1/64 dev moto-tap nodad
+  ip -6 addr add 2001:db8:1::1/64 dev moto-tap nodad
+  ip -6 addr add 2001:db8:2::1/64 dev moto-tap nodad
+  ip -6 addr add 2001:db8:3::1/64 dev moto-tap nodad
+  ip -6 addr add 2001:db8:bad::1/64 dev moto-tap nodad
+  # Pre-stage real DAD conflicts on moto-tap so Linux answers the guest's DAD NS.
+  ip -6 addr add "$bad_slaac/64" dev moto-tap nodad
+  ip -6 addr add "$dhcp6_conflict/128" dev moto-tap nodad
+  ip link set moto-tap up
+
+  # Off-link IPv6 destination reachable only through moto-tap's fe80::1 RA gateway.
+  ip link add offlink0 type veth peer name offlink1
+  ip -6 addr add 2001:db8:99::1/64 dev offlink0 nodad
+  ip link set offlink0 up
+  ip link set offlink1 up
+  sysctl -qw net.ipv6.conf.all.forwarding=1
+
+  "$dnsmasq_bin" \
+    --no-daemon \
+    --pid-file= \
+    --no-resolv --no-hosts \
+    --bind-interfaces --interface=moto-tap --except-interface=lo \
+    --dhcp-leasefile="$lease_file" \
+    --log-dhcp --log-facility=- \
+    --enable-ra \
+    --ra-param=moto-tap,5,60 \
+    --dhcp-range=192.168.4.2,192.168.4.2,255.255.255.0,120 \
+    --dhcp-option=option:dns-server,192.168.4.1 \
+    --dhcp-range=2001:db8:1::,ra-stateless,64 \
+    --dhcp-range=2001:db8:bad::,ra-stateless,64 \
+    --dhcp-range=2001:db8:3::,static,64 \
+    --dhcp-range="$dhcp6_clean,$dhcp6_conflict,64,120" \
+    --dhcp-option=option6:dns-server,[2001:db8:1::1] \
+    --address=/offlink-v6.motor.test/2001:db8:99::1 \
+    >"$dnsmasq_log" 2>&1 &
+  IPV6_DNSMASQ_PID=$!
+  wait_dnsmasq_ready "$IPV6_DNSMASQ_PID" 'DHCP, sockets bound exclusively to interface moto-tap' 1
+
+  local boot_args=()
+  [ "$VMM" = qemu ] || boot_args=(--system-tty)
+  boot_test_image ipv6-autoconf "${boot_args[@]}"
+
+  # Wait for boot-bound wildcard russhd ([::]:2222) to expand onto post-DAD SLAAC,
+  # and for dual-stack dhcp.toml after DAD conflict + DHCPDECLINE on ::11.
+  deadline=$((SECONDS + 30))
+  while :; do
+    if vm_ssh_v6 "$slaac_addr" '/user/bin/cat /system/tmp/sys-io/dhcp.toml' > "$dhcp_toml" 2>/dev/null \
+      && grep -Fq '[devices.net0.lease]' "$dhcp_toml" \
+      && grep -Fq '[devices.net0.ipv6_lease]' "$dhcp_toml" \
+      && grep -Fq "address = \"$dhcp6_clean/128\"" "$dhcp_toml"; then
+      break
+    fi
+    vm_alive || cross_fail "VM exited waiting for dual-stack dhcp.toml; see $CONSOLE_LOG"
+    [ "$SECONDS" -lt "$deadline" ] || {
+      cat "$dhcp_toml" "$dnsmasq_log" >&2 || true
+      cross_fail "dual-stack dhcp.toml did not publish $dhcp6_clean/128; see $RUN_DIR"
+    }
+    sleep 0.5
+  done
+
+  dhcp6_addr="$dhcp6_clean"
+  grep -Fq 'dns_servers = ["2001:db8:1::1"]' "$dhcp_toml" ||
+    cross_fail "ipv6_lease missing DHCPv6 DNS server: $(cat "$dhcp_toml")"
+  for field in acquired_at_unix_ms renew_at_unix_ms rebind_at_unix_ms expires_at_unix_ms; do
+    [ "$(grep -c "^$field = " "$dhcp_toml")" -eq 2 ] ||
+      cross_fail "dhcp.toml missing independent $field entries: $(cat "$dhcp_toml")"
+  done
+
+  # Verify DHCPv4 alongside SLAAC /64 and stateful DHCPv6 /128 wildcard SSH.
+  # Allow 2 probes so the guest's cold ARP cache after DHCPv4 install warms on seq 1.
+  ping -4 -c 2 -W 2 192.168.4.2 >/dev/null ||
+    cross_fail 'DHCPv4 address 192.168.4.2 did not answer ICMP echo'
+  [ "$(vm_ssh_v6 "$slaac_addr" '/user/bin/echo slaac-ok')" = slaac-ok ] ||
+    cross_fail "SSH over SLAAC $slaac_addr failed"
+  [ "$(vm_ssh_v6 "$dhcp6_addr" '/user/bin/echo dhcp6-ok')" = dhcp6-ok ] ||
+    cross_fail "SSH over DHCPv6 $dhcp6_addr failed"
+
+  # Verify assigned IPv6 addresses vs DAD-blocked conflicts via wildcard listener list.
+  vm_ssh_v6 "$slaac_addr" '/user/bin/sysbox ss' > "$ss_out"
+  for expected in "[::1]:2222" "[$ll_addr]:2222" "[$slaac_addr]:2222" "[$dhcp6_addr]:2222"; do
+    grep -Fq "$expected" "$ss_out" ||
+      cross_fail "missing expected assigned listener $expected in ss: $(cat "$ss_out")"
+  done
+  ! grep -Fq "[$bad_slaac]:2222" "$ss_out" ||
+    cross_fail "DAD-conflicted SLAAC address $bad_slaac was assigned"
+  ! grep -Fq "[$dhcp6_conflict]:2222" "$ss_out" ||
+    cross_fail "DAD-conflicted DHCPv6 address $dhcp6_conflict was assigned"
+  grep -Fq 'DHCPDECLINE' "$dnsmasq_log" ||
+    cross_fail "dnsmasq log missing DHCPDECLINE for conflicted $dhcp6_conflict: $(cat "$dnsmasq_log")"
+
+  # Verify L=1, A=0 on-link prefix (2001:db8:3::/64) and off-link routing via fe80::1.
+  vm_ssh_v6 "$slaac_addr" '/user/bin/ping -c 1 -W 2 2001:db8:3::1' >/dev/null ||
+    cross_fail 'L=1 A=0 on-link ping to 2001:db8:3::1 failed'
+  vm_ssh_v6 "$slaac_addr" '/user/bin/ping -c 1 -W 2 offlink-v6.motor.test' >/dev/null ||
+    cross_fail 'off-link DNS + IPv6 ping to offlink-v6.motor.test failed'
+
+  # Verify off-link TCP connection uses a global 2001:db8: source (never fe80::).
+  local peer_ready= peer_line= peer_in= peer_out=
+  coproc IPV6_PEER_PROC { exec "$peer_bin" '[2001:db8:99::1]:18080'; }
+  IPV6_PEER_PID="$IPV6_PEER_PROC_PID"
+  exec {peer_out}<&"${IPV6_PEER_PROC[0]}"
+  peer_in="${IPV6_PEER_PROC[1]}"
+  exec {peer_in}>&-
+  IFS= read -r -t 5 peer_ready <&"$peer_out" && [ "$peer_ready" = READY ] ||
+    cross_fail 'tcp-peer-source did not become ready'
+  vm_ssh_v6 "$slaac_addr" \
+    '/user/bin/ssh -F /dev/null -p 18080 -o BatchMode=yes -o ConnectTimeout=3 motor@offlink-v6.motor.test true' \
+    >/dev/null 2>&1 || true
+  IFS= read -r -t 5 peer_line <&"$peer_out" || true
+  exec {peer_out}<&-
+  wait "$IPV6_PEER_PID" 2>/dev/null || true
+  IPV6_PEER_PID=
+  printf '%s\n' "$peer_line" > "$peer_log"
+  grep -Eq '^PEER=2001:db8:(1:0:|2::)' "$peer_log" ||
+    cross_fail "off-link TCP did not use a global IPv6 source: '$peer_line'"
+  ! grep -Fq 'fe80:' "$peer_log" ||
+    cross_fail "off-link TCP leaked a link-local source: '$peer_line'"
+
+  # Remove IPv4 on moto-tap: DNS must keep working via DHCPv6 DNS over IPv6.
+  ip addr del 192.168.4.1/24 dev moto-tap
+  vm_ssh_v6 "$slaac_addr" '/user/bin/ping -c 1 -W 2 offlink-v6.motor.test' >/dev/null ||
+    cross_fail 'DNS resolution failed after IPv4 withdrawal (DHCPv6 DNS should remain)'
+
+  # On VMMs with --system-tty, verify independent v4/v6 dhcp.toml expiry withdrawal.
+  if [ "$VMM" != qemu ]; then
+    local expired_v4="$RUN_DIR/dhcp-v4-expired.toml"
+    local expired_both="$RUN_DIR/dhcp-both-expired.toml"
+    awk '
+      /^\[devices\.net0\.lease\]/ { s = "v4" }
+      /^\[devices\.net0\.ipv6_lease\]/ { s = "v6" }
+      s == "v4" && /^expires_at_unix_ms = / { print "expires_at_unix_ms = 1"; next }
+      { print }
+    ' "$dhcp_toml" > "$expired_v4"
+    sed 's/^expires_at_unix_ms = .*/expires_at_unix_ms = 1/' "$dhcp_toml" > "$expired_both"
+    vm_ssh_v6 "$slaac_addr" '/user/bin/cat > /none/tmp/dhcp-v4-expired.toml' < "$expired_v4"
+    vm_ssh_v6 "$slaac_addr" '/user/bin/cat > /none/tmp/dhcp-both-expired.toml' < "$expired_both"
+
+    wait_console_line 1 '/user\$'
+    console_status '/user/bin/cat /none/tmp/dhcp-v4-expired.toml > /system/tmp/sys-io/dhcp.toml' IPV6_EXPIRE_V4
+    vm_ssh_v6 "$slaac_addr" '/user/bin/ping -c 1 -W 2 offlink-v6.motor.test' >/dev/null ||
+      cross_fail 'DNS failed when only IPv4 lease expired'
+
+    console_status '/user/bin/cat /none/tmp/dhcp-both-expired.toml > /system/tmp/sys-io/dhcp.toml' IPV6_EXPIRE_BOTH
+    if vm_ssh_v6 "$slaac_addr" '/user/bin/ping -c 1 -W 1 offlink-v6.motor.test' >/dev/null 2>&1; then
+      cross_fail 'DNS succeeded after both IPv4 and IPv6 leases expired'
+    fi
+  fi
+
+  # Decommission fe80::1 as default router (RFC 4861 router_lifetime = 0) and
+  # verify ::/0 via fe80::1 is withdrawn while on-link IPv6 SSH still works.
+  kill "$IPV6_DNSMASQ_PID" 2>/dev/null || true
+  wait "$IPV6_DNSMASQ_PID" 2>/dev/null || true
+  IPV6_DNSMASQ_PID=
+  local restart_line=$(( $(wc -l < "$dnsmasq_log") + 1 ))
+  "$dnsmasq_bin" \
+    --no-daemon \
+    --pid-file= \
+    --port=0 \
+    --no-resolv --no-hosts \
+    --bind-interfaces --interface=moto-tap --except-interface=lo \
+    --dhcp-leasefile="$lease_file" \
+    --log-dhcp --log-facility=- \
+    --enable-ra \
+    --ra-param=moto-tap,5,0 \
+    --dhcp-range=2001:db8:1::,ra-stateless,64 \
+    >>"$dnsmasq_log" 2>&1 &
+  IPV6_DNSMASQ_PID=$!
+  wait_dnsmasq_ready "$IPV6_DNSMASQ_PID" 'IPv6 router advertisement enabled' "$restart_line"
+  deadline=$((SECONDS + 10))
+  while :; do
+    if ! vm_ssh_v6 "$slaac_addr" '/user/bin/ping -c 1 -W 1 2001:db8:99::1' >/dev/null 2>&1; then
+      break
+    fi
+    [ "$SECONDS" -lt "$deadline" ] ||
+      cross_fail 'off-link IPv6 route was not withdrawn after router_lifetime=0 RA'
+    sleep 0.5
+  done
+
+  # On-link IPv6 SSH still works cleanly to shut the guest down.
+  vm_ssh_v6 "$slaac_addr" shutdown
+  finish_test_image 20
+  kill "$IPV6_DNSMASQ_PID" 2>/dev/null || true
+  wait "$IPV6_DNSMASQ_PID" 2>/dev/null || true
+  IPV6_DNSMASQ_PID=
+  echo "IPv6 autoconfiguration (SLAAC + DHCPv6 + DAD + routing + DNS): PASS ($VMM)"
+}
+
+cross_ipv6_autoconf() {
+  local dnsmasq_bin imager="$ROOT_DIR/vm_images/$BUILD/tools/imager"
+  local peer_bin="$ROOT_DIR/src/sys/tests/cross-peer/target/$BUILD/tcp-peer-source"
+  dnsmasq_bin="$(command -v dnsmasq || ([ -x /usr/sbin/dnsmasq ] && echo /usr/sbin/dnsmasq) || true)"
+  [ -n "$dnsmasq_bin" ] || cross_fail 'missing dnsmasq (install dnsmasq-base)'
+  command -v unshare >/dev/null || cross_fail 'missing unshare'
+  if [ ! -x "$peer_bin" ]; then
+    local profile=()
+    [ "$BUILD" != release ] || profile=(--release)
+    (cd "$ROOT_DIR/src/sys/tests/cross-peer" && cargo build --locked --offline "${profile[@]}" --bin tcp-peer-source)
+  fi
+  [ -x "$peer_bin" ] || cross_fail 'tcp-peer-source was not built'
+
+  copy_test_image "$CROSS_IMAGE" ipv6-autoconf
+  cat > "$RUN_DIR/sys-net-ipv6.toml" <<'TOML'
+auto_icmp_echo_reply = true
+loopback = true
+
+[devices.net0]
+dhcp = true
+ipv6_autoconf = true
+TOML
+  "$imager" put --mode r--r--r-- "$VM_DIR/$MOTO_IMAGE" "$RUN_DIR/sys-net-ipv6.toml" /system/cfg/sys-net.toml
+  sed "s/listen_on = '0.0.0.0:2222'/listen_on = '[::]:2222'/" \
+    "$ROOT_DIR/img_files/motor-os-base/user/cfg/sshd.toml" > "$RUN_DIR/sshd-v6.toml"
+  "$imager" put --mode rwxrw---- "$VM_DIR/$MOTO_IMAGE" "$RUN_DIR/sshd-v6.toml" /user/cfg/sshd.toml
+
+  local host_key ipv6_known_hosts="$RUN_DIR/ipv6-known-hosts"
+  host_key="$(awk '{ print $2, $3; exit }' "$KNOWN_HOSTS")"
+  {
+    printf '[2001:db8:1:0:a6a1:c2ff:fe00:1]:2222 %s\n' "$host_key"
+    printf '[2001:db8:2::10]:2222 %s\n' "$host_key"
+    printf '[2001:db8:2::11]:2222 %s\n' "$host_key"
+  } > "$ipv6_known_hosts"
+
+  export MOTO_QEMU_LOCK="${MOTO_QEMU_LOCK:-/tmp/motor-os-qemu.$(id -u).lock}"
+  export ROOT_DIR BUILD VMM RUN_DIR VM_DIR MOTO_IMAGE TEST_KEY VM_BOOT_COUNT
+  local status=0
+  unshare --user --map-root-user --net bash -c '
+    set -euo pipefail
+    source "$1"
+    KNOWN_HOSTS="$2"
+    shift 2
+    SSH_OPTIONS=(-F /dev/null -p 2222 -o IdentitiesOnly=yes -o BatchMode=yes
+      -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$KNOWN_HOSTS" -i "$TEST_KEY")
+    VMM_PID=
+    VM_CHILD_PID=
+    VM_SERIAL_FD=
+    cross_ipv6_autoconf_in_netns "$@"
+  ' _ "$ROOT_DIR/src/tests/cross-test.sh" "$ipv6_known_hosts" "$dnsmasq_bin" "$peer_bin" || status=$?
+
+  VM_BOOT_COUNT=$((VM_BOOT_COUNT + 1))
+  [ "$status" -eq 0 ] || cross_fail "cross_ipv6_autoconf failed (status $status)"
+}
+
 cross_run() {
   cross_prepare_programs
   prepare_identity_workspace
@@ -5105,6 +5416,7 @@ cross_run() {
   cross_vsock_outgoing
   cross_sshd_keys
   cross_wasm
+  cross_ipv6_autoconf
   cross_oom_abort
   echo "cross-test: PASS ($BUILD, $VMM)"
 }

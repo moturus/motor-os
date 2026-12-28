@@ -206,6 +206,7 @@ core_main() {
   core_step 'vm: upload native test inputs' full_upload_native_inputs
   core_step 'vm: lorry test (src/sys crates)' core_motor_tests
   core_step 'vm: System console checks' cross_system_console
+  core_step 'vm: IPv6 autoconfiguration (SLAAC + DHCPv6 + DAD)' cross_ipv6_autoconf
   core_step 'vm: System OOM abort' cross_oom_abort
   echo "core-test: PASS ($BUILD image, $TEST_BUILD tests, $VMM)"
 }
