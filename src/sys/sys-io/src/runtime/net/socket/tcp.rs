@@ -1082,8 +1082,6 @@ impl MotoSocket {
         assert!(state.rx_closed);
         assert!(state.tx_queue.is_empty());
 
-        base.runtime.orphans.remove(base.socket_id);
-
         base.runtime
             .stats
             .tcp_sockets
@@ -1093,18 +1091,17 @@ impl MotoSocket {
     pub(super) fn prepare_removed_tcp(
         socket: &Rc<RefCell<Self>>,
     ) -> Option<moto_sdk::ipc::io_channel::Msg> {
-        let (runtime, socket_id, connect_req) = {
+        let (orphan_cleanup, connect_req) = {
             let mut socket = socket.borrow_mut();
-            socket.base.lingering = false;
-            let state = socket.unwrap_tcp_mut();
-            let connect_req = state.connect_req.take();
-            (
-                socket.base.runtime.clone(),
-                socket.base.socket_id,
-                connect_req,
-            )
+            let was_lingering = std::mem::replace(&mut socket.base.lingering, false);
+            let orphan_cleanup =
+                was_lingering.then(|| (socket.base.runtime.clone(), socket.base.socket_id));
+            let connect_req = socket.unwrap_tcp_mut().connect_req.take();
+            (orphan_cleanup, connect_req)
         };
-        runtime.orphans.remove(socket_id);
+        if let Some((runtime, socket_id)) = orphan_cleanup {
+            runtime.orphans.remove(socket_id);
+        }
         connect_req
     }
 
@@ -1133,7 +1130,10 @@ impl MotoSocket {
             let handle = base.ip_backend().handle(socket_id);
             let tcp_state = state.unwrap_tcp_mut();
 
-            base.lingering = false;
+            let was_lingering = std::mem::replace(&mut base.lingering, false);
+            if was_lingering {
+                base.runtime.orphans.remove(socket_id);
+            }
             tcp_state.rx_closed = true;
             tcp_state.tx_closed = true;
             // A stream can be dropped before its client enables RX. Wake

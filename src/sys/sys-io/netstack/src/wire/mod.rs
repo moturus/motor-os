@@ -147,7 +147,8 @@ pub use self::ipv6::{
     Address as Ipv6Address, Cidr as Ipv6Cidr, HEADER_LEN as IPV6_HEADER_LEN,
     LINK_LOCAL_ALL_NODES as IPV6_LINK_LOCAL_ALL_NODES,
     LINK_LOCAL_ALL_ROUTERS as IPV6_LINK_LOCAL_ALL_ROUTERS, MIN_MTU as IPV6_MIN_MTU,
-    Packet as Ipv6Packet, Repr as Ipv6Repr,
+    Packet as Ipv6Packet, Repr as Ipv6Repr, SourceRank as Ipv6SourceRank,
+    source_rank as ipv6_source_rank,
 };
 
 #[cfg(feature = "proto-ipv6")]

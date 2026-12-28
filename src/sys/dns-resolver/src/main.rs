@@ -65,20 +65,24 @@ fn write_response(
 /// decides whether the combined result is useful.
 fn resolve(name: &[u8], family: AddressFamily) -> bridge::Result {
     let mut result = bridge::lookup(name, family);
-    if family == AddressFamily::Any
-        && result.status == Status::Ok
+    if result.status == Status::Ok
+        && order::has_global_v6_destination(&result.addresses[..result.len])
         && order::v6_ranks_last()
-        && order::only_unusable_answers(&result.addresses[..result.len])
     {
-        let retried = bridge::lookup(name, AddressFamily::V4);
-        match retried.status {
-            Status::Ok => result = merge_v4_first(&retried, &result),
-            // The name may genuinely have no A records; the answer stands.
-            Status::NotFound => {}
-            _ => return retried,
+        if family == AddressFamily::Any
+            && order::only_unusable_answers(&result.addresses[..result.len])
+        {
+            let retried = bridge::lookup(name, AddressFamily::V4);
+            match retried.status {
+                Status::Ok => result = merge_v4_first(&retried, &result),
+                // The name may genuinely have no A records; the answer stands.
+                Status::NotFound => {}
+                _ => return retried,
+            }
+        } else {
+            order::demote_global_v6(&mut result.addresses[..result.len]);
         }
     }
-    order::order_destinations(&mut result.addresses[..result.len]);
     result
 }
 

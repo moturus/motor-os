@@ -65,7 +65,7 @@ pub(super) struct SocketBase {
     // The socket is "detached" from its client and should be
     // dropped when last TX bytes are out (RX is not happening
     // because nobody is listening on our side).
-    lingering: bool,
+    pub(super) lingering: bool,
 }
 
 pub(super) struct IpSocketBackend {
@@ -239,7 +239,7 @@ impl IpSocketBackend {
 }
 
 pub(crate) struct MotoSocket {
-    base: SocketBase,
+    pub(super) base: SocketBase,
     state: SocketState,
 }
 

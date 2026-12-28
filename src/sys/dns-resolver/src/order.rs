@@ -8,7 +8,7 @@
 
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 
-use moto_dns::{Address, AddressFamily};
+use moto_dns::{Address, AddressFamily, MAX_ADDRESSES};
 
 /// Global unicast as far as reachability goes: everything but the scopes
 /// and special-purpose prefixes that never route on the public internet.
@@ -26,6 +26,10 @@ fn is_global_v6(addr: &Ipv6Addr) -> bool {
 
 pub fn is_global_v6_destination(address: &Address) -> bool {
     address.family == AddressFamily::V6 as u8 && is_global_v6(&Ipv6Addr::from(address.bytes))
+}
+
+pub fn has_global_v6_destination(addresses: &[Address]) -> bool {
+    addresses.iter().any(is_global_v6_destination)
 }
 
 /// The IPv6 source sys-io would pick toward the global internet: the
@@ -56,22 +60,22 @@ pub fn v6_ranks_last() -> bool {
 
 /// Stable partition: every address the node can use keeps its position
 /// ahead of the global IPv6 answers it cannot.
-fn demote_global_v6(addresses: &mut [Address]) {
-    let mut ordered = Vec::with_capacity(addresses.len());
-    ordered.extend(
-        addresses
-            .iter()
-            .copied()
-            .filter(|address| !is_global_v6_destination(address)),
-    );
-    ordered.extend(addresses.iter().copied().filter(is_global_v6_destination));
-    addresses.copy_from_slice(&ordered);
-}
-
-pub fn order_destinations(addresses: &mut [Address]) {
-    if v6_ranks_last() {
-        demote_global_v6(addresses);
+pub fn demote_global_v6(addresses: &mut [Address]) {
+    assert!(addresses.len() <= MAX_ADDRESSES);
+    let mut demoted = [Address::zeroed(); MAX_ADDRESSES];
+    let mut usable_len = 0;
+    let mut demoted_len = 0;
+    for i in 0..addresses.len() {
+        let address = addresses[i];
+        if is_global_v6_destination(&address) {
+            demoted[demoted_len] = address;
+            demoted_len += 1;
+        } else {
+            addresses[usable_len] = address;
+            usable_len += 1;
+        }
     }
+    addresses[usable_len..].copy_from_slice(&demoted[..demoted_len]);
 }
 
 /// True when a non-empty answer consists solely of addresses rule 1
@@ -117,6 +121,7 @@ pub fn self_test() {
         v6_address("2001:db8::7"),
         v6_address("2607:f8b0::2"),
     ];
+    assert!(has_global_v6_destination(&answer));
     assert!(!only_unusable_answers(&answer));
     demote_global_v6(&mut answer);
     assert_eq!(answer[0].bytes[..4], [142, 250, 1, 1]);
@@ -124,8 +129,44 @@ pub fn self_test() {
     assert_eq!(answer[2].bytes, v6_address("2607:f8b0::1").bytes);
     assert_eq!(answer[3].bytes, v6_address("2607:f8b0::2").bytes);
 
+    assert!(!has_global_v6_destination(&[]));
+    demote_global_v6(&mut []);
+    let non_global = [
+        v4_address([192, 0, 2, 1]),
+        v6_address("2001:db8::7"),
+        v6_address("fe80::1"),
+        v6_address("fd00::1"),
+        v4_address([198, 51, 100, 2]),
+    ];
+    assert!(!has_global_v6_destination(&non_global));
+    let mut non_global_copy = non_global;
+    demote_global_v6(&mut non_global_copy);
+    assert_eq!(non_global_copy, non_global);
+
+    let mut full = [Address::zeroed(); MAX_ADDRESSES];
+    for (idx, slot) in full.iter_mut().enumerate() {
+        let tag = (idx + 1) as u8;
+        *slot = if idx.is_multiple_of(2) {
+            v6_address(&format!("2607:f8b0::{tag:x}"))
+        } else {
+            v4_address([192, 0, 2, tag])
+        };
+    }
+    assert!(has_global_v6_destination(&full));
+    demote_global_v6(&mut full);
+    let half = MAX_ADDRESSES / 2;
+    for idx in 0..half {
+        assert_eq!(full[idx], v4_address([192, 0, 2, (idx * 2 + 2) as u8]));
+        assert_eq!(
+            full[half + idx],
+            v6_address(&format!("2607:f8b0::{:x}", idx * 2 + 1))
+        );
+    }
+
+    assert!(has_global_v6_destination(&[v6_address("2607:f8b0::1")]));
     assert!(only_unusable_answers(&[v6_address("2607:f8b0::1")]));
     assert!(!only_unusable_answers(&[]));
+    assert!(!has_global_v6_destination(&[v4_address([8, 8, 8, 8])]));
     assert!(!only_unusable_answers(&[v4_address([8, 8, 8, 8])]));
 
     // The probe must complete against the running sys-io; the verdict

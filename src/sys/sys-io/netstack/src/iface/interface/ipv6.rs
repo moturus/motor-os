@@ -533,30 +533,10 @@ impl InterfaceInner {
     pub(crate) fn get_source_address_ipv6(&self, dst_addr: &Ipv6Address) -> Ipv6Address {
         assert!(!dst_addr.is_unspecified());
 
-        // RFC 6724 § 2.2: Common Prefix Length, bounded by the candidate's prefix length.
-        fn common_prefix_length(src_cidr: &Ipv6Cidr, dst_addr: &Ipv6Address) -> usize {
-            let mut bits = 0u32;
-            for (l, r) in src_cidr
-                .address()
-                .octets()
-                .iter()
-                .zip(dst_addr.octets().iter())
-            {
-                if l == r {
-                    bits += 8;
-                } else {
-                    bits += (l ^ r).leading_zeros();
-                    break;
-                }
-            }
-            bits.min(src_cidr.prefix_len() as u32) as usize
-        }
-
         if dst_addr.is_loopback() {
             return Ipv6Address::LOCALHOST;
         }
 
-        let dst_scope = dst_addr.x_multicast_scope() as u8;
         let mut best = None;
 
         for cidr in self.ip_addrs.iter().filter_map(|a| match a {
@@ -569,20 +549,11 @@ impl InterfaceInner {
                 continue;
             }
 
-            let src_scope = src.x_multicast_scope() as u8;
-            let reaches_dst = src_scope >= dst_scope;
-            let scope_rank = if reaches_dst {
-                u8::MAX - src_scope
-            } else {
-                src_scope
-            };
-
-            let rank = (
-                src == *dst_addr,
-                reaches_dst,
-                scope_rank,
-                !self.is_ipv6_addr_deprecated(src),
-                common_prefix_length(cidr, dst_addr),
+            let rank = ipv6_source_rank(
+                src,
+                cidr.prefix_len(),
+                self.is_ipv6_addr_deprecated(src),
+                *dst_addr,
             );
             if best.is_none_or(|(_, best_rank)| rank > best_rank) {
                 best = Some((src, rank));

@@ -9,11 +9,14 @@ use crate::runtime::net::{
     },
     devices::Devices,
     dhcp,
+    orphan::{MAX_DEAD_CLIENT_ORPHANS, OrphanQueue},
     stats::{NetStats, RX_SIZE_BUCKETS, descriptors, rx_size_bucket},
 };
 use crate::self_tests::{SelfTest, st_assert, st_assert_eq};
 use ipnetwork::IpNetwork;
+use moto_sys::SysHandle;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -27,6 +30,10 @@ pub(super) const TESTS: &[SelfTest] = &[
     (
         "net::completed::release_restores_capacity",
         completed_release_restores_capacity,
+    ),
+    (
+        "net::orphan::single_pass_reap_and_dead_client_accounting",
+        orphan_single_pass_reap_and_dead_client_accounting,
     ),
     (
         "net::config::parses_echo_reply_policy",
@@ -149,6 +156,81 @@ fn completed_release_restores_capacity() -> Result<(), String> {
     budget.release(1);
     st_assert!(budget.try_admit(1));
     st_assert_eq!(stats.tcp_accept_backlog.get(), MAX_PER_LISTENER as u64);
+    Ok(())
+}
+
+fn orphan_single_pass_reap_and_dead_client_accounting() -> Result<(), String> {
+    let queue = OrphanQueue::new(NonZeroUsize::new(16).unwrap());
+    let conn_a = SysHandle::from_u64(0xa1);
+    let conn_b = SysHandle::from_u64(0xb2);
+    st_assert!(queue.is_empty());
+    st_assert!(queue.can_admit_dead_client());
+
+    // Enter MAX_DEAD_CLIENT_ORPHANS + 3 live-client orphans on conn_a across two
+    // devices, interleaved with 2 live-client orphans on conn_b.
+    let total_a = MAX_DEAD_CLIENT_ORPHANS + 3;
+    for idx in 0..total_a {
+        let id = (idx + 1) as u64;
+        st_assert_eq!(queue.enter(id, idx % 2, conn_a, false), None);
+    }
+    st_assert_eq!(queue.enter(101, 0, conn_b, false), None);
+    st_assert_eq!(queue.enter(102, 1, conn_b, false), None);
+    st_assert!(!queue.is_empty());
+    st_assert!(queue.can_admit_dead_client());
+
+    // Disconnecting conn_a admits its oldest MAX_DEAD_CLIENT_ORPHANS entries in
+    // place and returns the remaining 3 in FIFO order in one pass.
+    let mut evicted = Vec::new();
+    queue.mark_dead_client_and_take_excess(conn_a, &mut evicted);
+    let expected_excess: Vec<u64> = ((MAX_DEAD_CLIENT_ORPHANS + 1)..=total_a)
+        .map(|i| i as u64)
+        .collect();
+    st_assert_eq!(evicted, expected_excess);
+    st_assert!(!queue.can_admit_dead_client());
+
+    // Re-running on conn_a is a no-op; disconnecting conn_b while full evicts all of conn_b.
+    let mut repeat = Vec::new();
+    queue.mark_dead_client_and_take_excess(conn_a, &mut repeat);
+    st_assert!(repeat.is_empty());
+    st_assert_eq!(repeat.capacity(), 0);
+    let mut evicted_b = Vec::new();
+    queue.mark_dead_client_and_take_excess(conn_b, &mut evicted_b);
+    st_assert_eq!(evicted_b, vec![101, 102]);
+    st_assert!(!queue.can_admit_dead_client());
+
+    // Zero-match reap leaves `finished` unallocated and keeps dead_client_count at cap.
+    let mut finished = Vec::new();
+    queue.take_finished_for_device(0, |_| false, &mut finished);
+    st_assert!(finished.is_empty());
+    st_assert_eq!(finished.capacity(), 0);
+    st_assert!(!queue.can_admit_dead_client());
+
+    // Reaping multiple finished sockets on device 0 leaves device 1 untouched and
+    // decrements dead_client_count by the exact reaped count (ids 1, 3, 5 -> 3 slots).
+    queue.take_finished_for_device(0, |id| id <= 6, &mut finished);
+    st_assert_eq!(finished, vec![1, 3, 5]);
+    st_assert!(queue.can_admit_dead_client());
+
+    // Exactly 3 new dead-client slots are now available before hitting the cap again.
+    for id in [201_u64, 202, 203] {
+        st_assert!(queue.can_admit_dead_client());
+        st_assert_eq!(queue.enter(id, 1, conn_b, true), None);
+    }
+    st_assert!(!queue.can_admit_dead_client());
+
+    // Explicit remove and pop_oldest also decrement dead_client_count accurately.
+    st_assert!(queue.remove(7));
+    st_assert!(!queue.remove(7));
+    st_assert!(queue.can_admit_dead_client());
+    st_assert_eq!(queue.enter(204, 1, conn_b, true), None);
+    st_assert!(!queue.can_admit_dead_client());
+    st_assert_eq!(queue.pop_oldest(), Some(2));
+    st_assert!(queue.can_admit_dead_client());
+
+    let mut rest_dev1 = Vec::new();
+    queue.take_finished_for_device(1, |_| true, &mut rest_dev1);
+    st_assert_eq!(rest_dev1, vec![4, 6, 8, 201, 202, 203, 204]);
+    st_assert!(queue.is_empty());
     Ok(())
 }
 
@@ -326,6 +408,32 @@ fn ipv6_route_source_selection_rfc6724() -> Result<(), String> {
             "2001:db8:2::1".parse().unwrap()
         ),
         Some((0, "2001:db8:2::42".parse().unwrap()))
+    );
+
+    // Sub-byte RFC 6724 Rule 8 tie-breaking (/65 and /127 common prefixes).
+    let mut sub_byte = device_cfg(
+        "2001:db8:1:2:4000::1/65",
+        &[("::/0", "2001:db8:1:2:4000::fe")],
+    );
+    sub_byte
+        .cidrs
+        .push("2001:db8:1:2:8000::1/65".parse().unwrap());
+    sub_byte
+        .cidrs
+        .push("2001:db8:1:2:c000::2/127".parse().unwrap());
+    st_assert_eq!(
+        find_route(
+            [(0, &sub_byte)].into_iter(),
+            "2001:db8:1:2:8000::99".parse().unwrap()
+        ),
+        Some((0, "2001:db8:1:2:8000::1".parse().unwrap()))
+    );
+    st_assert_eq!(
+        find_route(
+            [(0, &sub_byte)].into_iter(),
+            "2001:db8:1:2:c000::3".parse().unwrap()
+        ),
+        Some((0, "2001:db8:1:2:c000::2".parse().unwrap()))
     );
     Ok(())
 }

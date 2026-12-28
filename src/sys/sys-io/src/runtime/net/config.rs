@@ -1,5 +1,5 @@
 use ipnetwork::IpNetwork;
-use moto_netstack::wire::{IpCidr, IpEndpoint, Ipv4Cidr, Ipv6Cidr};
+use moto_netstack::wire::{IpCidr, IpEndpoint, Ipv4Cidr, Ipv6Cidr, ipv6_source_rank};
 use moto_sdk::async_fs::FileSystem;
 use moto_sys::ErrorCode;
 use serde::{Deserialize, Deserializer, de};
@@ -240,38 +240,11 @@ fn same_family(left: IpAddr, right: IpAddr) -> bool {
     )
 }
 
-fn ipv6_scope(addr: std::net::Ipv6Addr) -> u8 {
-    let octets = addr.octets();
-    if addr.is_multicast() {
-        octets[1] & 0x0f
-    } else if addr.is_unicast_link_local() || addr.is_loopback() {
-        0x02
-    } else if octets[0] == 0xfe && (octets[1] & 0xc0) == 0xc0 {
-        0x05
-    } else {
-        0x0e
-    }
-}
-
-fn common_prefix_len_v6(src: std::net::Ipv6Addr, prefix_len: u8, dst: std::net::Ipv6Addr) -> u8 {
-    let mut bits = 0u32;
-    for (l, r) in src.octets().iter().zip(dst.octets().iter()) {
-        if l == r {
-            bits += 8;
-        } else {
-            bits += (l ^ r).leading_zeros();
-            break;
-        }
-    }
-    bits.min(u32::from(prefix_len)) as u8
-}
-
 /// Select the best RFC 6724 §4–§5 candidate IPv6 source on `device` for `dst`.
 fn select_ipv6_source(device: &DeviceCfg, dst: std::net::Ipv6Addr) -> Option<IpAddr> {
     if dst.is_unspecified() {
         return None;
     }
-    let dst_scope = ipv6_scope(dst);
     let dst_is_link_local =
         dst.is_unicast_link_local() || (dst.is_multicast() && (dst.octets()[1] & 0x0f) <= 0x02);
     let mut best = None;
@@ -289,19 +262,11 @@ fn select_ipv6_source(device: &DeviceCfg, dst: std::net::Ipv6Addr) -> Option<IpA
         if dst_is_link_local != src.is_unicast_link_local() {
             continue;
         }
-        let src_scope = ipv6_scope(src);
-        let reaches_dst = src_scope >= dst_scope;
-        let scope_rank = if reaches_dst {
-            u8::MAX - src_scope
-        } else {
-            src_scope
-        };
-        let rank = (
-            src == dst,
-            reaches_dst,
-            scope_rank,
-            !device.deprecated_ipv6.contains(&src),
-            common_prefix_len_v6(src, net.prefix(), dst),
+        let rank = ipv6_source_rank(
+            src,
+            net.prefix(),
+            device.deprecated_ipv6.contains(&src),
+            dst,
         );
         if best.is_none_or(|(best_rank, _)| rank > best_rank) {
             best = Some((rank, src));

@@ -212,6 +212,79 @@ fn ipv6_cidr_packet_fragment_and_hop_by_hop_roundtrip() {
     );
 }
 
+#[cfg(feature = "proto-ipv6")]
+#[test]
+fn ipv6_source_rank_rfc6724_rules_and_sub_byte_prefixes() {
+    let ll = Ipv6Address::from_str("fe80::1").unwrap();
+    let sl = Ipv6Address::from_str("fec0::1").unwrap();
+    let gl = Ipv6Address::from_str("2001:db8::1").unwrap();
+
+    // Rule 1: exact destination match beats a preferred longer-prefix candidate.
+    let dst_exact = Ipv6Address::from_str("2001:db8:1::10").unwrap();
+    let rank_exact: Ipv6SourceRank = ipv6_source_rank(dst_exact, 0, true, dst_exact);
+    let rank_other = ipv6_source_rank(
+        Ipv6Address::from_str("2001:db8:1::11").unwrap(),
+        128,
+        false,
+        dst_exact,
+    );
+    assert!(rank_exact > rank_other);
+
+    // Rule 2: smallest scope reaching dst wins; otherwise largest scope wins.
+    for ll_dst in ["fe80::9", "ff02::1"] {
+        let d = Ipv6Address::from_str(ll_dst).unwrap();
+        assert!(ipv6_source_rank(ll, 64, false, d) > ipv6_source_rank(sl, 64, false, d));
+        assert!(ipv6_source_rank(sl, 64, false, d) > ipv6_source_rank(gl, 64, false, d));
+    }
+    for mid_dst in ["fec0::9", "ff05::1", "ff03::1"] {
+        let d = Ipv6Address::from_str(mid_dst).unwrap();
+        assert!(ipv6_source_rank(sl, 64, false, d) > ipv6_source_rank(gl, 64, false, d));
+        assert!(ipv6_source_rank(gl, 64, false, d) > ipv6_source_rank(ll, 64, false, d));
+    }
+    for gl_dst in ["2001:db8::9", "ff0e::1"] {
+        let d = Ipv6Address::from_str(gl_dst).unwrap();
+        assert!(ipv6_source_rank(gl, 64, false, d) > ipv6_source_rank(sl, 64, false, d));
+        assert!(ipv6_source_rank(sl, 64, false, d) > ipv6_source_rank(ll, 64, false, d));
+    }
+
+    // Rule 3: preferred address beats deprecated address with a longer matching prefix.
+    let dst_r3 = Ipv6Address::from_str("2001:db8:1::99").unwrap();
+    let dep_long = Ipv6Address::from_str("2001:db8:1::1").unwrap();
+    let pref_short = Ipv6Address::from_str("2001:db8:2::1").unwrap();
+    assert!(
+        ipv6_source_rank(pref_short, 64, false, dst_r3)
+            > ipv6_source_rank(dep_long, 64, true, dst_r3)
+    );
+
+    // Rule 8: sub-byte common-prefix length boundaries (/0, /65, /127, /128) and clamping.
+    let dst = Ipv6Address::from_str("2001:db8:1:2:c000::3").unwrap();
+    let c0 = Ipv6Address::from_str("fd00::1").unwrap(); // 0 bits in common (still global scope)
+    let c64 = Ipv6Address::from_str("2001:db8:1:2:4000::1").unwrap(); // 64 bits
+    let c65 = Ipv6Address::from_str("2001:db8:1:2:8000::1").unwrap(); // 65 bits
+    let c126 = Ipv6Address::from_str("2001:db8:1:2:c000::1").unwrap(); // 126 bits
+    let c127 = Ipv6Address::from_str("2001:db8:1:2:c000::2").unwrap(); // 127 bits
+
+    assert_eq!(
+        ipv6_source_rank(c127, 0, false, dst),
+        ipv6_source_rank(c0, 0, false, dst)
+    );
+    assert_eq!(
+        ipv6_source_rank(c65, 64, false, dst),
+        ipv6_source_rank(c64, 64, false, dst)
+    );
+    assert!(ipv6_source_rank(c65, 65, false, dst) > ipv6_source_rank(c64, 65, false, dst));
+    assert_eq!(
+        ipv6_source_rank(c127, 65, false, dst),
+        ipv6_source_rank(c65, 65, false, dst)
+    );
+    assert!(ipv6_source_rank(c127, 127, false, dst) > ipv6_source_rank(c126, 127, false, dst));
+    assert!(ipv6_source_rank(c126, 127, false, dst) > ipv6_source_rank(c65, 127, false, dst));
+    assert_eq!(
+        ipv6_source_rank(c127, 128, false, dst),
+        ipv6_source_rank(c127, 127, false, dst)
+    );
+}
+
 #[cfg(feature = "proto-ipv4")]
 #[test]
 fn icmpv4_roundtrip_and_checksum() {

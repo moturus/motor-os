@@ -28,43 +28,41 @@ pub const LINK_LOCAL_ALL_NODES: Address = Address::new(0xff02, 0, 0, 0, 0, 0, 0,
 /// [all routers multicast address]: https://tools.ietf.org/html/rfc4291#section-2.7.1
 pub const LINK_LOCAL_ALL_ROUTERS: Address = Address::new(0xff02, 0, 0, 0, 0, 0, 0, 2);
 
-/// The [scope] of an address.
-///
-/// [scope]: https://www.rfc-editor.org/rfc/rfc4291#section-2.7
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MulticastScope {
-    /// Interface Local scope
-    InterfaceLocal = 0x1,
-    /// Link local scope
-    LinkLocal = 0x2,
-    /// Administratively configured
-    AdminLocal = 0x4,
-    /// Single site scope
-    SiteLocal = 0x5,
-    /// Organization scope
-    OrganizationLocal = 0x8,
-    /// Global scope
-    Global = 0xE,
-    /// Unknown scope
-    Unknown = 0xFF,
+pub use core::net::Ipv6Addr as Address;
+
+/// Candidate IPv6 source-address rank for a destination under RFC 6724 § 5
+/// (Rules 1, 2, 3, and 8; higher values are preferred).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceRank {
+    same_addr: bool,
+    reaches_dst: bool,
+    scope_rank: u8,
+    preferred: bool,
+    common_prefix_len: u8,
 }
 
-impl From<u8> for MulticastScope {
-    fn from(value: u8) -> Self {
-        match value {
-            0x1 => Self::InterfaceLocal,
-            0x2 => Self::LinkLocal,
-            0x4 => Self::AdminLocal,
-            0x5 => Self::SiteLocal,
-            0x8 => Self::OrganizationLocal,
-            0xE => Self::Global,
-            _ => Self::Unknown,
-        }
+/// Compute the RFC 6724 § 5 rank of candidate `src` (`prefix_len`, `deprecated`)
+/// for destination `dst` (Rules 1 -> 2 -> 3 -> 8).
+pub fn source_rank(src: Address, prefix_len: u8, deprecated: bool, dst: Address) -> SourceRank {
+    let src_scope = src.x_multicast_scope();
+    let dst_scope = dst.x_multicast_scope();
+    let reaches_dst = src_scope >= dst_scope;
+    let scope_rank = if reaches_dst {
+        u8::MAX - src_scope
+    } else {
+        src_scope
+    };
+    let common_prefix_len = (u128::from_be_bytes(src.octets()) ^ u128::from_be_bytes(dst.octets()))
+        .leading_zeros()
+        .min(u32::from(prefix_len)) as u8;
+    SourceRank {
+        same_addr: src == dst,
+        reaches_dst,
+        scope_rank,
+        preferred: !deprecated,
+        common_prefix_len,
     }
 }
-
-pub use core::net::Ipv6Addr as Address;
 
 pub(crate) trait AddressExt {
     /// Create an IPv6 address based on the provided prefix and hardware identifier.
@@ -96,10 +94,10 @@ pub(crate) trait AddressExt {
     /// Query whether this address is in the solicited-node multicast prefix `ff02::1:ff00:0/104`.
     fn is_solicited_node_multicast(&self) -> bool;
 
-    /// Return the scope of the address.
+    /// Return the 4-bit RFC 4291 / RFC 6724 § 3.1 scope value of the address.
     ///
     /// `x_` prefix is to avoid a collision with the still-unstable method in `core::ip`.
-    fn x_multicast_scope(&self) -> MulticastScope;
+    fn x_multicast_scope(&self) -> u8;
 
     /// If `self` is a CIDR-compatible subnet mask, return `Some(prefix_len)`,
     /// where `prefix_len` is the number of leading zeroes. Return `None` otherwise.
@@ -159,21 +157,21 @@ impl AddressExt for Address {
             ]
     }
 
-    fn x_multicast_scope(&self) -> MulticastScope {
+    fn x_multicast_scope(&self) -> u8 {
         if self.is_multicast() {
-            return MulticastScope::from(self.octets()[1] & 0b1111);
+            return self.octets()[1] & 0x0f;
         }
 
-        // RFC 6724 § 3.1: fe80::/10 and ::1 have link-local scope; deprecated
-        // fec0::/10 has site-local scope; all other unicast prefixes (including
-        // ULA and 64:ff9b::/96 NAT64) have global scope.
+        // RFC 6724 § 3.1: fe80::/10 and ::1 have link-local scope (0x2);
+        // deprecated fec0::/10 has site-local scope (0x5); all other unicast
+        // prefixes (including ULA and 64:ff9b::/96 NAT64) have global scope (0xe).
         let o = self.octets();
         if self.is_unicast_link_local() || self.is_loopback() {
-            MulticastScope::LinkLocal
+            0x02
         } else if o[0] == 0xfe && (o[1] & 0xc0) == 0xc0 {
-            MulticastScope::SiteLocal
+            0x05
         } else {
-            MulticastScope::Global
+            0x0e
         }
     }
 

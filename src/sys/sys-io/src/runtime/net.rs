@@ -278,6 +278,7 @@ impl NetRuntime {
     pub(super) fn evict_orphan_socket(&self, socket_id: u64) {
         let socket = self.inner.borrow().sockets.get(&socket_id).cloned();
         if let Some(socket) = socket {
+            socket.borrow_mut().base.lingering = false;
             socket::MotoSocket::drop_tcp_socket(socket);
         }
     }
@@ -290,30 +291,30 @@ impl NetRuntime {
         if self.orphans.is_empty() {
             return;
         }
-        loop {
-            let next = {
-                let inner = self.inner.borrow();
-                let device = inner.devices.get(device_idx);
-                self.orphans
-                    .pop_finished_for_device(device_idx, |socket_id| {
-                        let Some(device) = device else {
-                            return true;
-                        };
-                        if !inner.sockets.contains_key(&socket_id) {
-                            return true;
-                        }
-                        let handle: moto_netstack::iface::SocketHandle = socket_id.into();
-                        !device
-                            .sockets
-                            .get::<moto_netstack::socket::tcp::Socket>(handle)
-                            .is_open()
-                    })
-                    .and_then(|socket_id| inner.sockets.get(&socket_id).cloned())
-            };
-            let Some(socket) = next else {
-                break;
-            };
-            socket::MotoSocket::drop_tcp_socket(socket);
+        let mut finished = Vec::new();
+        {
+            let inner = self.inner.borrow();
+            let device = inner.devices.get(device_idx);
+            self.orphans.take_finished_for_device(
+                device_idx,
+                |socket_id| {
+                    let Some(device) = device else {
+                        return true;
+                    };
+                    if !inner.sockets.contains_key(&socket_id) {
+                        return true;
+                    }
+                    let handle: moto_netstack::iface::SocketHandle = socket_id.into();
+                    !device
+                        .sockets
+                        .get::<moto_netstack::socket::tcp::Socket>(handle)
+                        .is_open()
+                },
+                &mut finished,
+            );
+        }
+        for socket_id in finished {
+            self.evict_orphan_socket(socket_id);
         }
     }
 
@@ -909,7 +910,10 @@ impl NetRuntime {
 
         // Account already-detached orphans from this client against the
         // dead-client orphan cap, aborting any excess synchronously.
-        while let Some(socket_id) = self.orphans.mark_dead_client_or_evict(conn_id) {
+        let mut evicted_orphans = Vec::new();
+        self.orphans
+            .mark_dead_client_and_take_excess(conn_id, &mut evicted_orphans);
+        for socket_id in evicted_orphans {
             self.evict_orphan_socket(socket_id);
         }
 

@@ -28,7 +28,7 @@ pub(super) const LOW_MEMORY_ORPHAN_BATCH: usize = 16;
 
 /// Eight orphans from dead client channels retain bounded rings and ports;
 /// excess dead-client closes reset synchronously instead of lingering.
-pub(super) const MAX_DEAD_CLIENT_ORPHANS: usize = 8;
+pub(crate) const MAX_DEAD_CLIENT_ORPHANS: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 struct OrphanEntry {
@@ -59,11 +59,11 @@ impl OrphanQueue {
         }
     }
 
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.inner.borrow().entries.is_empty()
     }
 
-    pub(super) fn can_admit_dead_client(&self) -> bool {
+    pub(crate) fn can_admit_dead_client(&self) -> bool {
         self.inner.borrow().dead_client_count < MAX_DEAD_CLIENT_ORPHANS
     }
 
@@ -71,7 +71,7 @@ impl OrphanQueue {
     /// oldest socket to evict synchronously if the cap was reached. Pops before
     /// pushing so the pre-allocated `VecDeque` never reallocates at runtime.
     #[must_use]
-    pub(super) fn enter(
+    pub(crate) fn enter(
         &self,
         socket_id: u64,
         device_idx: usize,
@@ -107,50 +107,60 @@ impl OrphanQueue {
     }
 
     /// Account all live-client orphans belonging to disconnected `conn_id`
-    /// against `MAX_DEAD_CLIENT_ORPHANS`. Returns one excess `socket_id` to
-    /// evict synchronously per call until none remain above the cap.
-    pub(super) fn mark_dead_client_or_evict(&self, conn_id: SysHandle) -> Option<u64> {
+    /// against `MAX_DEAD_CLIENT_ORPHANS`, collecting any excess `socket_id`s to
+    /// evict synchronously in a single pass.
+    pub(crate) fn mark_dead_client_and_take_excess(
+        &self,
+        conn_id: SysHandle,
+        evicted: &mut Vec<u64>,
+    ) {
         let mut inner = self.inner.borrow_mut();
-        let mut idx = 0;
-        while idx < inner.entries.len() {
-            let entry = inner.entries[idx];
-            if entry.client_handle == conn_id && !entry.dead_client {
-                if inner.dead_client_count < MAX_DEAD_CLIENT_ORPHANS {
-                    inner.entries[idx].dead_client = true;
-                    inner.dead_client_count += 1;
-                    idx += 1;
-                } else {
-                    inner.entries.remove(idx);
-                    return Some(entry.socket_id);
-                }
-            } else {
-                idx += 1;
+        let OrphanQueueInner {
+            entries,
+            dead_client_count,
+        } = &mut *inner;
+        entries.retain_mut(|entry| {
+            if entry.client_handle != conn_id || entry.dead_client {
+                return true;
             }
-        }
-        None
+            if *dead_client_count < MAX_DEAD_CLIENT_ORPHANS {
+                entry.dead_client = true;
+                *dead_client_count += 1;
+                true
+            } else {
+                evicted.push(entry.socket_id);
+                false
+            }
+        });
     }
 
-    /// Pop the first tracked orphan on `device_idx` for which `is_finished`
-    /// returns `true`.
-    pub(super) fn pop_finished_for_device(
+    /// Drain all tracked orphans on `device_idx` for which `is_finished`
+    /// returns `true` into `finished` in a single pass.
+    pub(crate) fn take_finished_for_device(
         &self,
         device_idx: usize,
         mut is_finished: impl FnMut(u64) -> bool,
-    ) -> Option<u64> {
+        finished: &mut Vec<u64>,
+    ) {
         let mut inner = self.inner.borrow_mut();
-        let pos = inner
-            .entries
-            .iter()
-            .position(|e| e.device_idx == device_idx && is_finished(e.socket_id))?;
-        let entry = inner.entries.remove(pos).unwrap();
-        if entry.dead_client {
-            inner.dead_client_count -= 1;
-        }
-        Some(entry.socket_id)
+        let OrphanQueueInner {
+            entries,
+            dead_client_count,
+        } = &mut *inner;
+        entries.retain(|entry| {
+            if entry.device_idx != device_idx || !is_finished(entry.socket_id) {
+                return true;
+            }
+            if entry.dead_client {
+                *dead_client_count -= 1;
+            }
+            finished.push(entry.socket_id);
+            false
+        });
     }
 
     /// Remove `socket_id` if tracked. Idempotent for already-evicted sockets.
-    pub(super) fn remove(&self, socket_id: u64) -> bool {
+    pub(crate) fn remove(&self, socket_id: u64) -> bool {
         let mut inner = self.inner.borrow_mut();
         if let Some(pos) = inner.entries.iter().position(|e| e.socket_id == socket_id) {
             let entry = inner.entries.remove(pos).unwrap();
@@ -164,7 +174,7 @@ impl OrphanQueue {
 
     /// Pop the oldest tracked orphan, if any.
     #[must_use]
-    pub(super) fn pop_oldest(&self) -> Option<u64> {
+    pub(crate) fn pop_oldest(&self) -> Option<u64> {
         let mut inner = self.inner.borrow_mut();
         let entry = inner.entries.pop_front()?;
         if entry.dead_client {
