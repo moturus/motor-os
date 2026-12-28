@@ -409,6 +409,19 @@ pub trait TxToken {
     where
         F: FnOnce(&mut [u8]) -> R;
 
+    /// Fallibly consumes the token to send a single network packet.
+    ///
+    /// Returns `None` without invoking `f` when the device cannot materialize a
+    /// transmit buffer of size `len`, letting protocol state machines retain
+    /// unsent frames for retry.
+    fn try_consume<R, F>(self, len: usize, f: F) -> Option<R>
+    where
+        Self: Sized,
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        Some(self.consume(len, f))
+    }
+
     /// The Packet ID to be associated with the frame to be transmitted by this [`TxToken`].
     #[allow(unused_variables)]
     fn set_meta(&mut self, meta: PacketMeta) {}

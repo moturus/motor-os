@@ -652,6 +652,33 @@ impl VirtioTxToken {
             kind,
         }
     }
+
+    fn allocate_and_push<R, F>(mut self, len: usize, f: F) -> Result<R, (Self, F)>
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        let packet = (len <= self.reservation)
+            .then(|| self.buf_cache.pop_buf(len))
+            .flatten();
+        let Some(mut packet) = packet else {
+            self.stats
+                .device_tx_allocation_drops
+                .set(self.stats.device_tx_allocation_drops.get() + 1);
+            return Err((self, f));
+        };
+        packet.set_len(len);
+        let result = f(packet.as_mut());
+        self.tx_queue.borrow_mut().push_packet(
+            packet,
+            self.tso_seg_size,
+            self.reservation,
+            self.kind,
+        );
+        self.reservation = 0;
+        self.tx_notify.notify_one();
+        log::trace!("TxToken: consume {len}.");
+        Ok(result)
+    }
 }
 
 impl Drop for VirtioTxToken {
@@ -670,44 +697,34 @@ impl moto_netstack::phy::TxToken for VirtioTxToken {
         self.tcp_reset = meta.tcp_reset;
     }
 
-    fn consume<R, F>(mut self, len: usize, f: F) -> R
+    fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let packet = if len <= self.reservation {
-            self.buf_cache.pop_buf(len)
-        } else {
-            None
-        };
-        let Some(mut packet) = packet else {
-            // The netstack is owed a mutable slice even when DMA buffer
-            // allocation fails. Reuse the per-device scratch buffer and skip
-            // formatting logs so this OOM drop path performs zero allocations.
-            self.stats
-                .device_tx_allocation_drops
-                .set(self.stats.device_tx_allocation_drops.get() + 1);
-            if self.tcp_reset {
-                self.stats
-                    .tcp_abort_failed
-                    .set(self.stats.tcp_abort_failed.get() + 1);
+        match self.allocate_and_push(len, f) {
+            Ok(result) => result,
+            Err((this, f)) => {
+                // The netstack is owed a mutable slice even when DMA buffer
+                // allocation fails. Reuse the per-device scratch buffer and skip
+                // formatting logs so this OOM drop path performs zero allocations.
+                if this.tcp_reset {
+                    this.stats
+                        .tcp_abort_failed
+                        .set(this.stats.tcp_abort_failed.get() + 1);
+                }
+                let mut scratch = this.tx_drop_scratch.borrow_mut();
+                let slice = &mut scratch[..len];
+                slice.fill(0);
+                f(slice)
             }
-            let mut scratch = self.tx_drop_scratch.borrow_mut();
-            let slice = &mut scratch[..len];
-            slice.fill(0);
-            return f(slice);
-        };
-        packet.set_len(len);
-        let result = f(packet.as_mut());
-        self.tx_queue.borrow_mut().push_packet(
-            packet,
-            self.tso_seg_size,
-            self.reservation,
-            self.kind,
-        );
-        self.reservation = 0;
-        self.tx_notify.notify_one();
-        log::trace!("TxToken: consume {len}.");
-        result
+        }
+    }
+
+    fn try_consume<R, F>(self, len: usize, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut [u8]) -> R,
+    {
+        self.allocate_and_push(len, f).ok()
     }
 }
 
@@ -1080,6 +1097,7 @@ pub(crate) struct PollResult {
     pub addresses_changed: bool,
     pub dhcp_changed: bool,
     pub tx_exhausted: bool,
+    pub tx_alloc_oom: bool,
     pub passive_oom: bool,
 }
 
@@ -1522,16 +1540,21 @@ impl NetDev {
 
         let now = netstack_now();
         let packet_device = matches!(device, NetstackDevice::Packet(_));
-        let (result, tx_exhausted) = match device {
-            NetstackDevice::Loopback(loopback) => (iface.poll(now, loopback, sockets), false),
+        let (result, tx_exhausted, tx_alloc_oom) = match device {
+            NetstackDevice::Loopback(loopback) => {
+                (iface.poll(now, loopback, sockets), false, false)
+            }
             NetstackDevice::VirtIo(virtio_device) => {
+                let drops_before = virtio_device.stats.device_tx_allocation_drops.get();
                 let result = iface.poll(now, virtio_device, sockets);
                 let tx_exhausted = virtio_device.tx_queue.borrow_mut().take_exhausted();
-                (result, tx_exhausted)
+                let tx_alloc_oom =
+                    virtio_device.stats.device_tx_allocation_drops.get() > drops_before;
+                (result, tx_exhausted, tx_alloc_oom)
             }
             NetstackDevice::Packet(packet) => {
                 let result = iface.poll(now, packet, sockets);
-                (result, packet.take_exhausted())
+                (result, packet.take_exhausted(), false)
             }
         };
 
@@ -1771,6 +1794,7 @@ impl NetDev {
             addresses_changed,
             dhcp_changed,
             tx_exhausted,
+            tx_alloc_oom,
             passive_oom,
         }
     }

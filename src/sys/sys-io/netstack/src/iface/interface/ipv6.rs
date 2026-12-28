@@ -268,9 +268,12 @@ impl Interface {
             self.fragmenter.ipv6.ident = if ident == 0 { 1 } else { ident };
         }
 
-        if let Some(tx_token) = device.transmit(self.inner.now) {
-            self.inner
-                .dispatch_ipv6_frag(tx_token, &mut self.fragmenter);
+        if let Some(tx_token) = device.transmit(self.inner.now)
+            && self
+                .inner
+                .dispatch_ipv6_frag(tx_token, &mut self.fragmenter)
+                .is_ok()
+        {
             if self.fragmenter.finished() {
                 self.fragmenter.reset();
             }
@@ -282,7 +285,11 @@ impl Interface {
 
 #[cfg(feature = "proto-ipv6-fragmentation")]
 impl InterfaceInner {
-    pub(super) fn dispatch_ipv6_frag<Tx: TxToken>(&mut self, tx_token: Tx, frag: &mut Fragmenter) {
+    pub(super) fn dispatch_ipv6_frag<Tx: TxToken>(
+        &mut self,
+        tx_token: Tx,
+        frag: &mut Fragmenter,
+    ) -> Result<(), DispatchError> {
         const ALIGNMENT: usize = 8;
 
         let caps = self.caps.clone();
@@ -313,28 +320,31 @@ impl InterfaceInner {
             tx_len += EthernetFrame::<&[u8]>::header_len();
         }
 
-        tx_token.consume(tx_len, |mut tx_buffer| {
-            #[cfg(feature = "medium-ethernet")]
-            if matches!(caps.medium, Medium::Ethernet) {
-                let mut frame = EthernetFrame::new_unchecked(&mut *tx_buffer);
-                frame.set_src_addr(self.hardware_addr.ethernet_or_panic());
-                frame.set_dst_addr(frag.ipv6.dst_hardware_addr);
-                frame.set_ethertype(EthernetProtocol::Ipv6);
-                tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
-            }
+        tx_token
+            .try_consume(tx_len, |mut tx_buffer| {
+                #[cfg(feature = "medium-ethernet")]
+                if matches!(caps.medium, Medium::Ethernet) {
+                    let mut frame = EthernetFrame::new_unchecked(&mut *tx_buffer);
+                    frame.set_src_addr(self.hardware_addr.ethernet_or_panic());
+                    frame.set_dst_addr(frag.ipv6.dst_hardware_addr);
+                    frame.set_ethertype(EthernetProtocol::Ipv6);
+                    tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
+                }
 
-            ip_repr.emit(&mut Ipv6Packet::new_unchecked(
-                &mut tx_buffer[..ip_header_len],
-            ));
-            fragment_repr.emit(&mut Ipv6FragmentHeader::new_unchecked(
-                &mut tx_buffer[ip_header_len..][..fragment_header_len],
-            ));
-            tx_buffer[ip_header_len + fragment_header_len..][..payload_len]
-                .copy_from_slice(&frag.buffer[frag.sent_bytes..][..payload_len]);
-        });
+                ip_repr.emit(&mut Ipv6Packet::new_unchecked(
+                    &mut tx_buffer[..ip_header_len],
+                ));
+                fragment_repr.emit(&mut Ipv6FragmentHeader::new_unchecked(
+                    &mut tx_buffer[ip_header_len..][..fragment_header_len],
+                ));
+                tx_buffer[ip_header_len + fragment_header_len..][..payload_len]
+                    .copy_from_slice(&frag.buffer[frag.sent_bytes..][..payload_len]);
+            })
+            .ok_or(DispatchError::TxBufferExhausted)?;
         frag.sent_bytes += payload_len;
         self.ip_packet_stats.ipv6_fragments_tx =
             self.ip_packet_stats.ipv6_fragments_tx.wrapping_add(1);
+        Ok(())
     }
 }
 
@@ -1484,10 +1494,12 @@ impl Interface {
     }
 
     /// Emit a router solicitation when required by the interface's slaac state machine.
+    ///
+    /// Returns `false` if a due solicitation was blocked by TX exhaustion.
     #[cfg(feature = "proto-ipv6-slaac")]
-    pub(super) fn ndisc_rs_egress(&mut self, device: &mut (impl Device + ?Sized)) {
+    pub(super) fn ndisc_rs_egress(&mut self, device: &mut (impl Device + ?Sized)) -> bool {
         if !self.inner.slaac.rs_required(self.inner.now) {
-            return;
+            return true;
         }
         let (src_addr, lladdr) = match self.inner.link_local_ipv6_address() {
             Some(addr) => (addr, Some(self.hardware_addr().into())),
@@ -1504,7 +1516,7 @@ impl Interface {
         };
         let packet = Packet::new_ipv6(ipv6_repr, IpPayload::Icmpv6(rs_repr));
         let Some(tx_token) = device.transmit(self.inner.now) else {
-            return;
+            return false;
         };
         match self.inner.dispatch_ip(
             tx_token,
@@ -1512,9 +1524,20 @@ impl Interface {
             packet,
             &mut self.fragmenter,
         ) {
-            Ok(()) => self.inner.slaac.rs_sent(self.inner.now),
+            Ok(()) => {
+                self.inner.slaac.rs_sent(self.inner.now);
+                true
+            }
+            Err(DispatchError::TxBufferExhausted) => {
+                Self::record_socketless_dispatch_error(
+                    &mut self.inner.ip_packet_stats,
+                    DispatchError::TxBufferExhausted,
+                );
+                false
+            }
             Err(err) => {
-                Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err)
+                Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err);
+                true
             }
         }
     }

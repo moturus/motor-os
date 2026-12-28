@@ -302,8 +302,8 @@ fn tx_token_drop_uses_preallocated_scratch_and_cancels_reservation() -> Result<(
     let mut token = VirtioTxToken::new(
         tx_queue.clone(),
         tx_notify.clone(),
-        buf_cache,
-        scratch,
+        buf_cache.clone(),
+        scratch.clone(),
         stats.clone(),
         res,
         kind,
@@ -323,6 +323,64 @@ fn tx_token_drop_uses_preallocated_scratch_and_cancels_reservation() -> Result<(
     st_assert!(tx_notify.notified().now_or_never().is_none());
     st_assert_eq!(stats.device_tx_allocation_drops.get(), 2);
     st_assert_eq!(stats.tcp_abort_failed.get(), 1);
+
+    // 3. `try_consume` refusal returns `None` without invoking closure or touching
+    // `tcp_abort_failed`, cancels `TxQueueState` reservation, and leaves `tx_notify` idle.
+    let (res, kind) = tx_queue.borrow_mut().reserve().unwrap();
+    st_assert_eq!(tx_queue.borrow().egress_bytes, SMALL_BUF_SIZE);
+    let mut token = VirtioTxToken::new(
+        tx_queue.clone(),
+        tx_notify.clone(),
+        buf_cache.clone(),
+        scratch.clone(),
+        stats.clone(),
+        res,
+        kind,
+    );
+    token.set_meta(meta);
+    let mut called = false;
+    let refused = token.try_consume(SMALL_BUF_SIZE + 1, |_| {
+        called = true;
+    });
+    st_assert_eq!(refused, None);
+    st_assert!(!called);
+    st_assert_eq!(tx_queue.borrow().egress_bytes, 0);
+    st_assert_eq!(tx_queue.borrow().reply_bytes, 0);
+    st_assert!(tx_queue.borrow().work.is_empty());
+    st_assert!(tx_notify.notified().now_or_never().is_none());
+    st_assert_eq!(stats.device_tx_allocation_drops.get(), 3);
+    st_assert_eq!(stats.tcp_abort_failed.get(), 1);
+
+    // 4. `try_consume` with a cached DMA buffer populates the packet, queues it, and wakes TX.
+    let cached = VirtioIoBuf::new_for_dma(SMALL_BUF_SIZE)
+        .ok_or_else(|| "could not allocate TX self-test DMA buffer".to_owned())?;
+    let cached_phys = cached.phys_addr();
+    buf_cache.push_buf(cached);
+    let (res, kind) = tx_queue.borrow_mut().reserve().unwrap();
+    let token = VirtioTxToken::new(
+        tx_queue.clone(),
+        tx_notify.clone(),
+        buf_cache,
+        scratch,
+        stats.clone(),
+        res,
+        kind,
+    );
+    let emitted = token.try_consume(64, |slice| {
+        slice.fill(0x5a);
+        slice.len()
+    });
+    st_assert_eq!(emitted, Some(64));
+    st_assert_eq!(stats.device_tx_allocation_drops.get(), 3);
+    st_assert_eq!(tx_queue.borrow().work.len(), 1);
+    st_assert_eq!(tx_queue.borrow().egress_bytes, SMALL_BUF_SIZE);
+    st_assert!(tx_notify.notified().now_or_never().is_some());
+    let (popped, _) = tx_queue.borrow_mut().pop_front();
+    let (pkt, tso) = popped.unwrap();
+    st_assert_eq!((pkt.phys_addr(), pkt.len(), tso), (cached_phys, 64, 0));
+    let bytes: &[u8] = pkt.as_ref();
+    st_assert!(bytes.iter().all(|&b| b == 0x5a));
+    st_assert_eq!(tx_queue.borrow().egress_bytes, 0);
     Ok(())
 }
 

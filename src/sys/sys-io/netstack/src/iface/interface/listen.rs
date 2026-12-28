@@ -15,8 +15,8 @@ use crate::socket::tcp::{
 };
 use crate::time::{Duration, Instant, earlier_instant};
 use crate::wire::{
-    IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl,
-    TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr,
+    IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl, TcpRepr,
+    TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr,
 };
 
 use super::syn_cookies::{DRAIN_WINDOW, TcpCookieRestore, TcpSynCookieConfig};
@@ -551,28 +551,28 @@ impl ListenTable {
     pub(crate) fn peek_due_retransmit(
         &self,
         now: Instant,
-    ) -> Option<((IpEndpoint, IpEndpoint), IpAddress)> {
+        tsval_generator: Option<TcpTimestampGenerator>,
+    ) -> Option<((IpEndpoint, IpEndpoint), IpRepr, TcpRepr<'static>)> {
         if !self.next_retransmit_at.is_some_and(|t| t <= now) {
             return None;
         }
         self.requests
             .iter()
             .find(|(_, req)| req.next_retransmit_at <= now && req.expires_at > now)
-            .map(|(&key, req)| (key, req.local.addr))
+            .map(|(&key, req)| {
+                let (ip_repr, tcp_repr) = req.build_syn_ack(tsval_generator);
+                (key, ip_repr, tcp_repr)
+            })
     }
 
-    pub(crate) fn advance_due_retransmit(
-        &mut self,
-        key: (IpEndpoint, IpEndpoint),
-        now: Instant,
-        tsval_generator: Option<TcpTimestampGenerator>,
-    ) -> Option<(IpRepr, TcpRepr<'static>)> {
-        let req = self.requests.get_mut(&key)?;
+    pub(crate) fn advance_due_retransmit(&mut self, key: (IpEndpoint, IpEndpoint), now: Instant) {
+        let Some(req) = self.requests.get_mut(&key) else {
+            return;
+        };
         if req.expires_at <= now {
             self.remove_syn_request(key.0, key.1);
-            return None;
+            return;
         }
-        let packet = req.build_syn_ack(tsval_generator);
         if req.retransmits == RETRANSMIT_INITIAL_PENDING {
             req.retransmits = 0;
             req.first_sent_at = now;
@@ -586,7 +586,6 @@ impl ListenTable {
             req.next_retransmit_at = now.saturating_add(delay).min(req.expires_at);
         }
         self.recompute_deadlines();
-        Some(packet)
     }
 
     fn dec_listen_port(&mut self, port: u16) {

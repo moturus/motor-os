@@ -249,7 +249,10 @@ impl TimeWaitTable {
         self.pending_acks > 0
     }
 
-    pub(crate) fn peek_pending_ack_local_addr(&self) -> Option<crate::wire::IpAddress> {
+    /// Inspect the next deferred FIN-ACK waiting for TX capacity without clearing it.
+    pub(crate) fn peek_pending_ack(
+        &self,
+    ) -> Option<(u32, crate::wire::IpAddress, IpRepr, TcpRepr<'static>)> {
         if self.pending_acks == 0 {
             return None;
         }
@@ -257,31 +260,21 @@ impl TimeWaitTable {
         while cur != NONE_IDX {
             let slot = self.slots[cur as usize].as_ref().unwrap();
             if slot.entry.pending_ack {
-                return Some(slot.entry.local.addr);
+                let (ip_repr, tcp_repr) = slot.entry.build_ack_with_tsecr(None);
+                return Some((cur, slot.entry.local.addr, ip_repr, tcp_repr));
             }
             cur = slot.next;
         }
         None
     }
 
-    /// Clear and return the next deferred FIN-ACK that could not be transmitted
-    /// during ingress because the device TX ring was exhausted.
-    pub(crate) fn pop_pending_ack(&mut self) -> Option<(IpRepr, TcpRepr<'static>)> {
-        if self.pending_acks == 0 {
-            return None;
+    pub(crate) fn clear_pending_ack(&mut self, idx: u32) {
+        if let Some(slot) = self.slots.get_mut(idx as usize).and_then(Option::as_mut)
+            && slot.entry.pending_ack
+        {
+            slot.entry.pending_ack = false;
+            self.pending_acks -= 1;
         }
-        let mut cur = self.head;
-        while cur != NONE_IDX {
-            let slot = self.slots[cur as usize].as_mut().unwrap();
-            let next = slot.next;
-            if slot.entry.pending_ack {
-                slot.entry.pending_ack = false;
-                self.pending_acks -= 1;
-                return Some(slot.entry.build_ack_with_tsecr(None));
-            }
-            cur = next;
-        }
-        None
     }
 
     pub(crate) fn iter_at(&self, now: Instant) -> impl Iterator<Item = TimeWaitInfo> + '_ {

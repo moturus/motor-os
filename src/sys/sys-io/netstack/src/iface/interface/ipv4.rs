@@ -116,9 +116,11 @@ impl Interface {
         let pkt = &self.fragmenter;
         if pkt.packet_len > pkt.sent_bytes
             && let Some(tx_token) = device.transmit(self.inner.now)
+            && self
+                .inner
+                .dispatch_ipv4_frag(tx_token, &mut self.fragmenter)
+                .is_ok()
         {
-            self.inner
-                .dispatch_ipv4_frag(tx_token, &mut self.fragmenter);
             if self.fragmenter.finished() {
                 self.fragmenter.reset();
             }
@@ -604,17 +606,22 @@ impl InterfaceInner {
     }
 
     #[cfg(feature = "proto-ipv4-fragmentation")]
-    pub(super) fn dispatch_ipv4_frag<Tx: TxToken>(&mut self, tx_token: Tx, frag: &mut Fragmenter) {
+    pub(super) fn dispatch_ipv4_frag<Tx: TxToken>(
+        &mut self,
+        tx_token: Tx,
+        frag: &mut Fragmenter,
+    ) -> Result<(), DispatchError> {
         let caps = self.caps.clone();
 
-        let payload_mtu = frag.ipv4.path_mtu - frag.ipv4.repr.buffer_len();
+        let ip_header_len = frag.ipv4.repr.buffer_len();
+        let payload_mtu = frag.ipv4.path_mtu - ip_header_len;
         let max_fragment_size = payload_mtu - payload_mtu % IPV4_FRAGMENT_PAYLOAD_ALIGNMENT;
         let payload_len = (frag.packet_len - frag.sent_bytes).min(max_fragment_size);
-        let ip_len = payload_len + frag.ipv4.repr.buffer_len();
+        let ip_len = payload_len + ip_header_len;
 
         let more_frags = (frag.packet_len - frag.sent_bytes) != payload_len;
-        frag.ipv4.repr.payload_len = payload_len;
-        frag.sent_bytes += payload_len;
+        let mut frag_repr = frag.ipv4.repr;
+        frag_repr.payload_len = payload_len;
 
         let mut tx_len = ip_len;
         #[cfg(feature = "medium-ethernet")]
@@ -639,32 +646,35 @@ impl InterfaceInner {
             }
         };
 
-        tx_token.consume(tx_len, |mut tx_buffer| {
-            #[cfg(feature = "medium-ethernet")]
-            if matches!(self.caps.medium, Medium::Ethernet) {
-                emit_ethernet(&IpRepr::Ipv4(frag.ipv4.repr), tx_buffer);
-                tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
-            }
+        tx_token
+            .try_consume(tx_len, |mut tx_buffer| {
+                #[cfg(feature = "medium-ethernet")]
+                if matches!(self.caps.medium, Medium::Ethernet) {
+                    emit_ethernet(&IpRepr::Ipv4(frag_repr), tx_buffer);
+                    tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
+                }
 
-            let mut packet =
-                Ipv4Packet::new_unchecked(&mut tx_buffer[..frag.ipv4.repr.buffer_len()]);
-            frag.ipv4.repr.emit(&mut packet, &caps.checksum);
-            packet.set_ident(frag.ipv4.ident);
-            packet.set_more_frags(more_frags);
-            packet.set_dont_frag(false);
-            packet.set_frag_offset(frag.ipv4.frag_offset);
+                let mut packet = Ipv4Packet::new_unchecked(&mut tx_buffer[..ip_header_len]);
+                frag_repr.emit(&mut packet, &caps.checksum);
+                packet.set_ident(frag.ipv4.ident);
+                packet.set_more_frags(more_frags);
+                packet.set_dont_frag(false);
+                packet.set_frag_offset(frag.ipv4.frag_offset);
 
-            if caps.checksum.ipv4.tx() {
-                packet.fill_checksum();
-            }
+                if caps.checksum.ipv4.tx() {
+                    packet.fill_checksum();
+                }
 
-            tx_buffer[frag.ipv4.repr.buffer_len()..][..payload_len]
-                .copy_from_slice(&frag.buffer[frag.ipv4.frag_offset as usize..][..payload_len]);
+                tx_buffer[ip_header_len..][..payload_len]
+                    .copy_from_slice(&frag.buffer[frag.ipv4.frag_offset as usize..][..payload_len]);
+            })
+            .ok_or(DispatchError::TxBufferExhausted)?;
 
-            // Update the frag offset for the next fragment.
-            frag.ipv4.frag_offset += payload_len as u16;
-        });
+        frag.ipv4.repr.payload_len = payload_len;
+        frag.sent_bytes += payload_len;
+        frag.ipv4.frag_offset += payload_len as u16;
         self.ip_packet_stats.ipv4_fragments_tx =
             self.ip_packet_stats.ipv4_fragments_tx.wrapping_add(1);
+        Ok(())
     }
 }

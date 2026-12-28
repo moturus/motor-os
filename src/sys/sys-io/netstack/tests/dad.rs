@@ -458,3 +458,215 @@ fn dad_tx_backpressure_capacity_reconcile_and_fragmenter_withdrawal() {
     let mut small_iface = Interface::new(cfg, &mut small_dev, secs(0));
     assert!(!small_iface.add_autoconf_ipv6_cidr(v6(DHCP_ADDR, 128)));
 }
+
+#[test]
+fn dad_conflict_queued_at_completion_deadline_beats_promotion() {
+    use moto_netstack::iface::PollIngressSingleResult;
+
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = eth_iface(&mut dev, Some(v6(STATIC_GLOBAL, 64)), false);
+    let mut sockets = SocketSet::new();
+
+    #[cfg(feature = "proto-ipv6-fragmentation")]
+    {
+        iface.set_reassembly_timeout(Duration::from_millis(500));
+        let frag = Ipv6FragmentRepr {
+            next_header: IpProtocol::Udp,
+            frag_offset: 0,
+            more_frags: true,
+            ident: 0xbeef,
+        };
+        let mut buf = vec![0u8; frag.buffer_len() + 16];
+        frag.emit(&mut Ipv6FragmentHeader::new_unchecked(&mut buf[..8]));
+        let pkt = build_ipv6(PEER_GLOBAL, STATIC_GLOBAL, IpProtocol::Ipv6Frag, 64, &buf);
+        dev.push_rx(eth_wrap(PEER_MAC, LOCAL_MAC, EthernetProtocol::Ipv6, &pkt));
+    }
+
+    let a_na = Ipv6Address::new(0x2001, 0xdb8, 30, 0, 0, 0, 0, 1);
+    let a_ns = Ipv6Address::new(0x2001, 0xdb8, 30, 0, 0, 0, 0, 2);
+    assert!(iface.add_autoconf_ipv6_cidr(v6(a_na, 64)));
+    assert!(iface.add_autoconf_ipv6_cidr(v6(a_ns, 64)));
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 2);
+
+    // Both conflict frames arrive queued before the poll at the exact 1000ms DAD deadline.
+    dev.push_rx(peer_na(OVERRIDE, a_na, Some(PEER_MAC)));
+    dev.push_rx(dad_ns(sn(a_ns), 255, a_ns, None));
+    iface.poll(millis(1_000), &mut dev, &mut sockets);
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(iface.ipv6_dad_state(a_na), Ipv6DadState::Duplicate);
+    assert_eq!(iface.ipv6_dad_state(a_ns), Ipv6DadState::Duplicate);
+    assert!(!iface.has_ip_addr(a_na) && !iface.has_ip_addr(a_ns));
+    #[cfg(feature = "proto-ipv6-fragmentation")]
+    assert_eq!(iface.take_ip_packet_stats().reassembly_expiry_drops, 1);
+
+    // Same ordering guarantee across multi-packet `poll_ingress_single` drains.
+    let a_dup = Ipv6Address::new(0x2001, 0xdb8, 30, 0, 0, 0, 0, 3);
+    let a_ok = Ipv6Address::new(0x2001, 0xdb8, 30, 0, 0, 0, 0, 4);
+    assert!(iface.add_autoconf_ipv6_cidr(v6(a_dup, 64)));
+    assert!(iface.add_autoconf_ipv6_cidr(v6(a_ok, 64)));
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 2);
+
+    let echo = Icmpv6Repr::EchoRequest {
+        ident: 7,
+        seq_no: 1,
+        data: b"x",
+    };
+    dev.push_rx(icmpv6_eth(PEER_MAC, PEER_GLOBAL, STATIC_GLOBAL, 64, echo));
+    dev.push_rx(peer_na(OVERRIDE, a_dup, Some(PEER_MAC)));
+
+    assert_ne!(
+        iface.poll_ingress_single(secs(2), &mut dev, &mut sockets),
+        PollIngressSingleResult::None
+    );
+    assert_eq!(iface.ipv6_dad_state(a_dup), Ipv6DadState::Tentative);
+    assert_eq!(iface.ipv6_dad_state(a_ok), Ipv6DadState::Tentative);
+
+    assert_ne!(
+        iface.poll_ingress_single(secs(2), &mut dev, &mut sockets),
+        PollIngressSingleResult::None
+    );
+    assert_eq!(iface.ipv6_dad_state(a_dup), Ipv6DadState::Duplicate);
+    assert_eq!(iface.ipv6_dad_state(a_ok), Ipv6DadState::Tentative);
+
+    assert_eq!(
+        iface.poll_ingress_single(secs(2), &mut dev, &mut sockets),
+        PollIngressSingleResult::None
+    );
+    assert_eq!(iface.ipv6_dad_state(a_dup), Ipv6DadState::Duplicate);
+    assert_eq!(iface.ipv6_dad_state(a_ok), Ipv6DadState::Assigned);
+    assert!(iface.has_ip_addr(a_ok) && !iface.has_ip_addr(a_dup));
+}
+
+#[test]
+fn dad_probe_retried_after_tx_buffer_oom() {
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = eth_iface(&mut dev, None, false);
+    let mut sockets = SocketSet::new();
+
+    dev.tx_buffer_oom = true;
+    assert!(iface.add_autoconf_ipv6_cidr(v6(DHCP_ADDR, 128)));
+    for s in [0, 1, 2] {
+        iface.poll(secs(s), &mut dev, &mut sockets);
+        assert!(dev.drain_tx().is_empty());
+        assert_eq!(iface.ipv6_dad_state(DHCP_ADDR), Ipv6DadState::Tentative);
+        assert!(!iface.has_ip_addr(DHCP_ADDR));
+        assert_eq!(iface.poll_maintenance_at(secs(s), &sockets), None);
+        assert_eq!(iface.poll_delay(secs(s), &sockets), Some(Duration::ZERO));
+    }
+
+    dev.tx_buffer_oom = false;
+    iface.poll(secs(2), &mut dev, &mut sockets);
+    let tx = dev.drain_tx();
+    assert_eq!(tx.len(), 1);
+    let (_, _, nd) = parse_ndisc(&tx[0]);
+    assert_eq!(
+        nd,
+        NdiscRepr::NeighborSolicit {
+            target_addr: DHCP_ADDR,
+            lladdr: None,
+        }
+    );
+    assert_eq!(iface.ipv6_dad_state(DHCP_ADDR), Ipv6DadState::Tentative);
+    assert_eq!(iface.poll_at(secs(2), &sockets), Some(secs(3)));
+    assert_eq!(iface.poll_maintenance_at(secs(2), &sockets), Some(secs(3)));
+
+    iface.poll(millis(2_999), &mut dev, &mut sockets);
+    assert_eq!(iface.ipv6_dad_state(DHCP_ADDR), Ipv6DadState::Tentative);
+
+    iface.poll(secs(3), &mut dev, &mut sockets);
+    assert_eq!(iface.ipv6_dad_state(DHCP_ADDR), Ipv6DadState::Assigned);
+    assert!(iface.has_ip_addr(DHCP_ADDR));
+
+    // Fragmented egress (first + continuation) and RstOutbox also retain state on `tx_buffer_oom`.
+    #[cfg(all(feature = "proto-ipv6-fragmentation", feature = "socket-udp"))]
+    {
+        use moto_netstack::socket::udp;
+        iface.routes_mut().add_default_ipv6_route(PEER_GLOBAL);
+        dev.push_rx(peer_na(OVERRIDE, PEER_GLOBAL, Some(PEER_MAC)));
+        iface.poll(secs(3), &mut dev, &mut sockets);
+
+        let rx = udp::PacketBuffer::new(vec![], vec![]);
+        let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 4096]);
+        let h = sockets.add(1, udp::Socket::new(rx, tx));
+        sockets
+            .udp_bind(h, IpEndpoint::new(DHCP_ADDR.into(), 5000))
+            .unwrap();
+        sockets
+            .get_mut::<udp::Socket>(h)
+            .send_slice(&vec![0xcd; 3200], (PEER_GLOBAL, 6000))
+            .unwrap();
+
+        dev.tx_buffer_oom = true;
+        iface.poll(secs(4), &mut dev, &mut sockets);
+        assert!(dev.drain_tx().is_empty());
+
+        dev.tx_buffer_oom = false;
+        dev.tx_capacity = Some(1);
+        iface.poll(secs(4), &mut dev, &mut sockets);
+        assert_eq!(dev.drain_tx().len(), 1);
+
+        dev.tx_capacity = None;
+        dev.tx_buffer_oom = true;
+        iface.poll(secs(4), &mut dev, &mut sockets);
+        assert!(dev.drain_tx().is_empty());
+
+        dev.tx_buffer_oom = false;
+        iface.poll(secs(4), &mut dev, &mut sockets);
+        assert_eq!(dev.drain_tx().len(), 2);
+        assert_eq!(iface.take_ip_packet_stats().ipv6_fragments_tx, 3);
+        sockets.remove(h);
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    {
+        use moto_netstack::socket::tcp;
+        let rx = tcp::SocketBuffer::new(vec![0; 256]);
+        let tx = tcp::SocketBuffer::new(vec![0; 256]);
+        let c = sockets.add(2, tcp::Socket::new(rx, tx));
+        sockets
+            .tcp_connect(
+                c,
+                iface.context(),
+                (PEER_GLOBAL, 80),
+                IpEndpoint::new(DHCP_ADDR.into(), 50000),
+            )
+            .unwrap();
+        iface.poll(secs(5), &mut dev, &mut sockets);
+        let syn_tx = dev.drain_tx();
+        assert_eq!(syn_tx.len(), 1);
+        let (_, syn) = common::parse_tcp_ip(&syn_tx[0][14..]);
+        let syn_ack = TcpRepr {
+            src_port: 80,
+            dst_port: 50000,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(9000),
+            ack_number: Some(syn.seq_number + 1),
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: Some(1220),
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        };
+        let pkt = common::build_tcp_ip(PEER_GLOBAL.into(), DHCP_ADDR.into(), syn_ack);
+        dev.push_rx(eth_wrap(PEER_MAC, LOCAL_MAC, EthernetProtocol::Ipv6, &pkt));
+        iface.poll(secs(5), &mut dev, &mut sockets);
+        dev.drain_tx();
+
+        assert!(iface.tcp_abort_and_remove(&mut sockets, c));
+        dev.tx_buffer_oom = true;
+        iface.poll(secs(5), &mut dev, &mut sockets);
+        assert!(dev.drain_tx().is_empty());
+        assert_eq!(iface.take_tcp_abort_failed(), 0);
+
+        dev.tx_buffer_oom = false;
+        iface.poll(secs(5), &mut dev, &mut sockets);
+        let rst_tx = dev.drain_tx_captured();
+        assert_eq!(rst_tx.len(), 1);
+        assert!(rst_tx[0].meta.tcp_reset);
+        assert_eq!(iface.take_tcp_abort_failed(), 0);
+    }
+}

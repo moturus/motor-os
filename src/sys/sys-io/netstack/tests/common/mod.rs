@@ -45,6 +45,7 @@ pub struct TestDevice {
     pub tx_queue: VecDeque<CapturedFrame>,
     pub tx_capacity: Option<usize>,
     pub reply_holdback: bool,
+    pub tx_buffer_oom: bool,
 }
 
 impl TestDevice {
@@ -63,6 +64,7 @@ impl TestDevice {
             tx_queue: VecDeque::new(),
             tx_capacity: None,
             reply_holdback: false,
+            tx_buffer_oom: false,
         }
     }
 
@@ -120,17 +122,28 @@ impl RxToken for TestRxToken {
 pub struct TestTxToken<'a> {
     queue: &'a mut VecDeque<CapturedFrame>,
     meta: PacketMeta,
+    tx_buffer_oom: bool,
 }
 
 impl TxToken for TestTxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut bytes = vec![0u8; len];
         let res = f(&mut bytes);
-        self.queue.push_back(CapturedFrame {
-            bytes,
-            meta: self.meta,
-        });
+        if !self.tx_buffer_oom {
+            self.queue.push_back(CapturedFrame {
+                bytes,
+                meta: self.meta,
+            });
+        }
         res
+    }
+
+    fn try_consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> Option<R> {
+        if self.tx_buffer_oom {
+            None
+        } else {
+            Some(self.consume(len, f))
+        }
     }
 
     fn set_meta(&mut self, meta: PacketMeta) {
@@ -153,6 +166,7 @@ impl Device for TestDevice {
         let tx = allow_reply.then_some(TestTxToken {
             queue: &mut self.tx_queue,
             meta: PacketMeta::default(),
+            tx_buffer_oom: self.tx_buffer_oom,
         });
         Some((TestRxToken(frame), tx))
     }
@@ -162,6 +176,7 @@ impl Device for TestDevice {
             Some(TestTxToken {
                 queue: &mut self.tx_queue,
                 meta: PacketMeta::default(),
+                tx_buffer_oom: self.tx_buffer_oom,
             })
         } else {
             self.reply_holdback = true;

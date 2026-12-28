@@ -488,7 +488,7 @@ impl NetRuntime {
                 this.refresh_tcp_half_open();
                 this.reap_orphans(device_idx);
                 this.drain_tcp_accepted(device_idx);
-                if outcome.passive_oom {
+                if outcome.passive_oom || outcome.tx_alloc_oom {
                     this.free_caches.reclaim();
                     let _ = this.evict_detached_for_pressure();
                 }
@@ -510,6 +510,14 @@ impl NetRuntime {
                             let device = &mut inner.devices[device_idx];
                             if outcome.tx_exhausted {
                                 device.poll_maintenance_delay()
+                            } else if outcome.tx_alloc_oom {
+                                let retry = device
+                                    .poll_delay()
+                                    .map(|d| d.max(std::time::Duration::from_millis(50)));
+                                match (retry, device.poll_maintenance_delay()) {
+                                    (Some(a), Some(b)) => Some(a.min(b)),
+                                    (a, b) => a.or(b),
+                                }
                             } else {
                                 device.poll_delay()
                             }

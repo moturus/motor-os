@@ -1154,7 +1154,7 @@ impl Interface {
     ) -> PollResult {
         self.inner.now = timestamp;
 
-        self.poll_maintenance(timestamp);
+        self.poll_expiry_maintenance(timestamp);
 
         if self.inner.take_neighbor_learned() {
             sockets.mark_all_poll_stale();
@@ -1178,8 +1178,13 @@ impl Interface {
             }
         }
 
-        // A neighbor learned during ingress unsilences whoever waited on
-        // it; no single mark covers that, so everything is recomputed.
+        // Complete DAD only after queued conflict NAs/NSes have been processed.
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        self.poll_dad_maintenance(timestamp);
+
+        // A neighbor learned during ingress (or DAD promotion) unsilences
+        // whoever waited on it; no single mark covers that, so everything is
+        // recomputed.
         if self.inner.take_neighbor_learned() {
             sockets.mark_all_poll_stale();
         }
@@ -1401,8 +1406,21 @@ impl Interface {
         }
 
         #[cfg(feature = "proto-ipv6-slaac")]
-        if self.inner.slaac_enabled {
-            self.ndisc_rs_egress(device);
+        if self.inner.slaac_enabled && !self.ndisc_rs_egress(device) {
+            self.egress_exhausted = true;
+            #[cfg(feature = "socket-tcp")]
+            let tcp_emitted = rst_emitted || tw_ack_emitted || synack_emitted;
+            #[cfg(not(feature = "socket-tcp"))]
+            let tcp_emitted = false;
+            #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+            let prior_emitted = tcp_emitted || dad_emitted;
+            #[cfg(not(all(feature = "proto-ipv6", feature = "medium-ethernet")))]
+            let prior_emitted = tcp_emitted;
+            return if prior_emitted {
+                PollResult::SocketStateChanged
+            } else {
+                PollResult::None
+            };
         }
 
         let socket_res = self.socket_egress(device, sockets);
@@ -1430,14 +1448,16 @@ impl Interface {
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet,
     ) -> PollIngressSingleResult {
-        self.poll_maintenance(timestamp);
-        self.socket_ingress(device, sockets)
+        self.poll_expiry_maintenance(timestamp);
+        let res = self.socket_ingress(device, sockets);
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        if res == PollIngressSingleResult::None {
+            self.poll_dad_maintenance(timestamp);
+        }
+        res
     }
 
-    /// Maintain stateful processing on the device.
-    ///
-    /// This is guaranteed to always perform a bounded amount of work.
-    pub fn poll_maintenance(&mut self, timestamp: Instant) {
+    fn poll_expiry_maintenance(&mut self, timestamp: Instant) {
         self.inner.now = timestamp;
 
         #[cfg(feature = "_proto-fragmentation")]
@@ -1453,6 +1473,13 @@ impl Interface {
         if self.inner.slaac_enabled && self.inner.slaac.sync_required(timestamp) {
             self.sync_slaac_state(timestamp)
         }
+    }
+
+    /// Maintain stateful processing on the device.
+    ///
+    /// This is guaranteed to always perform a bounded amount of work.
+    pub fn poll_maintenance(&mut self, timestamp: Instant) {
+        self.poll_expiry_maintenance(timestamp);
 
         #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
         self.poll_dad_maintenance(timestamp);
@@ -1661,7 +1688,6 @@ impl Interface {
                 net_debug!("failed to transmit queued TCP RST: device exhausted");
                 break;
             };
-            self.inner.rst_outbox.pop();
 
             let tcp_repr = TcpRepr {
                 src_port: entry.local.port,
@@ -1695,8 +1721,16 @@ impl Interface {
                 Packet::new(ip_repr, IpPayload::Tcp(tcp_repr)),
                 &mut self.fragmenter,
             ) {
-                Ok(()) => sent_any = true,
+                Ok(()) => {
+                    self.inner.rst_outbox.pop();
+                    sent_any = true;
+                }
+                Err(DispatchError::TxBufferExhausted) => {
+                    net_debug!("failed to transmit queued TCP RST: TX buffer exhausted");
+                    break;
+                }
                 Err(err) => {
+                    self.inner.rst_outbox.pop();
                     self.inner.tcp_abort_failed = self.inner.tcp_abort_failed.wrapping_add(1);
                     Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err);
                 }
@@ -1708,20 +1742,19 @@ impl Interface {
     #[cfg(feature = "socket-tcp")]
     fn time_wait_ack_egress(&mut self, device: &mut (impl Device + ?Sized)) -> bool {
         let mut sent_any = false;
-        while let Some(local_addr) = self.inner.time_wait.peek_pending_ack_local_addr() {
+        while let Some((slot_idx, local_addr, ip_repr, tcp_repr)) =
+            self.inner.time_wait.peek_pending_ack()
+        {
             #[cfg(feature = "_proto-fragmentation")]
             if !self.fragmenter.is_empty() {
                 break;
             }
             if !self.inner.has_ip_addr(local_addr) {
-                self.inner.time_wait.pop_pending_ack();
+                self.inner.time_wait.clear_pending_ack(slot_idx);
                 continue;
             }
             let Some(tx_token) = device.transmit(self.inner.now) else {
                 net_debug!("failed to transmit deferred TIME-WAIT ACK: device exhausted");
-                break;
-            };
-            let Some((ip_repr, tcp_repr)) = self.inner.time_wait.pop_pending_ack() else {
                 break;
             };
             match self.inner.dispatch_ip(
@@ -1730,8 +1763,16 @@ impl Interface {
                 Packet::new(ip_repr, IpPayload::Tcp(tcp_repr)),
                 &mut self.fragmenter,
             ) {
-                Ok(()) => sent_any = true,
+                Ok(()) => {
+                    self.inner.time_wait.clear_pending_ack(slot_idx);
+                    sent_any = true;
+                }
+                Err(DispatchError::TxBufferExhausted) => {
+                    net_debug!("failed to transmit deferred TIME-WAIT ACK: TX buffer exhausted");
+                    break;
+                }
                 Err(err) => {
+                    self.inner.time_wait.clear_pending_ack(slot_idx);
                     Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err);
                 }
             }
@@ -1742,28 +1783,23 @@ impl Interface {
     #[cfg(feature = "socket-tcp")]
     fn listen_synack_egress(&mut self, device: &mut (impl Device + ?Sized)) -> bool {
         let mut sent_any = false;
-        while let Some((key, local_addr)) =
-            self.inner.listen_table.peek_due_retransmit(self.inner.now)
+        let tsval_gen = self.inner.tsval_generator;
+        while let Some((key, ip_repr, tcp_repr)) = self
+            .inner
+            .listen_table
+            .peek_due_retransmit(self.inner.now, tsval_gen)
         {
             #[cfg(feature = "_proto-fragmentation")]
             if !self.fragmenter.is_empty() {
                 break;
             }
-            if !self.inner.has_ip_addr(local_addr) {
+            if !self.inner.has_ip_addr(key.0.addr) {
                 self.inner.listen_table.remove_syn_request(key.0, key.1);
                 continue;
             }
             let Some(tx_token) = device.transmit(self.inner.now) else {
                 net_debug!("failed to transmit ListenTable SYN|ACK: device exhausted");
                 break;
-            };
-            let tsval_gen = self.inner.tsval_generator;
-            let Some((ip_repr, tcp_repr)) =
-                self.inner
-                    .listen_table
-                    .advance_due_retransmit(key, self.inner.now, tsval_gen)
-            else {
-                continue;
             };
             match self.inner.dispatch_ip_with_neighbor_reserve(
                 tx_token,
@@ -1772,8 +1808,20 @@ impl Interface {
                 &mut self.fragmenter,
                 false,
             ) {
-                Ok(()) => sent_any = true,
+                Ok(()) => {
+                    self.inner
+                        .listen_table
+                        .advance_due_retransmit(key, self.inner.now);
+                    sent_any = true;
+                }
+                Err(DispatchError::TxBufferExhausted) => {
+                    net_debug!("failed to transmit ListenTable SYN|ACK: TX buffer exhausted");
+                    break;
+                }
                 Err(err) => {
+                    self.inner
+                        .listen_table
+                        .advance_due_retransmit(key, self.inner.now);
                     Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err);
                 }
             }
@@ -2096,7 +2144,10 @@ impl Interface {
             }
 
             match dispatch_result {
-                Err(EgressError::Exhausted) => {
+                Err(
+                    EgressError::Exhausted
+                    | EgressError::Dispatch(DispatchError::TxBufferExhausted),
+                ) => {
                     self.egress_cursor = id;
                     self.socket_refused = true;
                     self.egress_exhausted = true;
@@ -2556,6 +2607,9 @@ impl InterfaceInner {
                     })
                 {
                     net_debug!("Failed to dispatch ARP request: {:?}", e);
+                    if e == DispatchError::TxBufferExhausted {
+                        return Err(e);
+                    }
                     return Err(DispatchError::NeighborPending(NeighborPending::Deferred));
                 }
             }
@@ -2587,6 +2641,9 @@ impl InterfaceInner {
                     self.dispatch_ip(tx_token, PacketMeta::default(), packet, fragmenter)
                 {
                     net_debug!("Failed to dispatch NDISC solicit: {:?}", e);
+                    if e == DispatchError::TxBufferExhausted {
+                        return Err(e);
+                    }
                     return Err(DispatchError::NeighborPending(NeighborPending::Deferred));
                 }
             }
@@ -2786,20 +2843,6 @@ impl InterfaceInner {
                     #[cfg(feature = "proto-ipv4-fragmentation")]
                     {
                         net_debug!("start fragmentation");
-
-                        // Calculate how much we will send now (including the Ethernet header).
-
-                        let ip_header_len = _repr.buffer_len();
-                        let payload_mtu = path_mtu - ip_header_len;
-                        let first_frag_data_len =
-                            payload_mtu - payload_mtu % IPV4_FRAGMENT_PAYLOAD_ALIGNMENT;
-                        let first_frag_ip_len = first_frag_data_len + ip_header_len;
-                        let mut tx_len = first_frag_ip_len;
-                        #[cfg(feature = "medium-ethernet")]
-                        if matches!(caps.medium, Medium::Ethernet) {
-                            tx_len += EthernetFrame::<&[u8]>::header_len();
-                        }
-
                         if frag.buffer.len() < _repr.payload_len {
                             net_debug!(
                                 "Fragmentation buffer is too small, at least {} needed. Dropping",
@@ -2808,59 +2851,32 @@ impl InterfaceInner {
                             return Ok(());
                         }
 
-                        let ipv4_id = self.ipv4_fragment_ids.next(
-                            _repr.src_addr,
-                            _repr.dst_addr,
-                            _repr.next_header,
-                        );
-
-                        #[cfg(feature = "medium-ethernet")]
-                        {
-                            frag.ipv4.dst_hardware_addr = dst_hardware_addr;
-                        }
-
                         // Stage only the fragmentable payload; each fragment
                         // receives a freshly emitted IP header.
-                        frag.packet_len = _repr.payload_len;
-                        frag.ip_version = Some(IpVersion::Ipv4);
-                        frag.ipv4.repr = *_repr;
-                        frag.ipv4.path_mtu = path_mtu;
                         packet.emit_payload(
                             &IpRepr::Ipv4(*_repr),
                             &mut frag.buffer[.._repr.payload_len],
                             &caps,
                         );
-
-                        _repr.payload_len = first_frag_data_len;
-                        let first_repr = *_repr;
-                        frag.sent_bytes = first_frag_data_len;
-                        frag.ipv4.ident = ipv4_id;
-
-                        // Transmit the first packet.
-                        tx_token.consume(tx_len, |mut tx_buffer| {
-                            #[cfg(feature = "medium-ethernet")]
-                            if matches!(self.caps.medium, Medium::Ethernet) {
-                                emit_ethernet(&IpRepr::Ipv4(first_repr), tx_buffer);
-                                tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
-                            }
-
-                            let mut ipv4_packet =
-                                Ipv4Packet::new_unchecked(&mut tx_buffer[..ip_header_len]);
-                            first_repr.emit(&mut ipv4_packet, &caps.checksum);
-                            ipv4_packet.set_ident(ipv4_id);
-                            ipv4_packet.set_more_frags(true);
-                            ipv4_packet.set_dont_frag(false);
-                            ipv4_packet.set_frag_offset(0);
-                            if caps.checksum.ipv4.tx() {
-                                ipv4_packet.fill_checksum();
-                            }
-                            tx_buffer[ip_header_len..first_frag_ip_len]
-                                .copy_from_slice(&frag.buffer[..first_frag_data_len]);
-                            frag.ipv4.frag_offset = first_frag_data_len as u16;
-                        });
-                        self.ip_packet_stats.ipv4_fragments_tx =
-                            self.ip_packet_stats.ipv4_fragments_tx.wrapping_add(1);
-
+                        frag.ipv4.repr = *_repr;
+                        frag.ipv4.path_mtu = path_mtu;
+                        #[cfg(feature = "medium-ethernet")]
+                        {
+                            frag.ipv4.dst_hardware_addr = dst_hardware_addr;
+                        }
+                        frag.ipv4.ident = self.ipv4_fragment_ids.next(
+                            _repr.src_addr,
+                            _repr.dst_addr,
+                            _repr.next_header,
+                        );
+                        frag.ipv4.frag_offset = 0;
+                        frag.sent_bytes = 0;
+                        frag.ip_version = Some(IpVersion::Ipv4);
+                        frag.packet_len = _repr.payload_len;
+                        if let Err(err) = self.dispatch_ipv4_frag(tx_token, frag) {
+                            frag.reset();
+                            return Err(err);
+                        }
                         Ok(())
                     }
 
@@ -2875,17 +2891,17 @@ impl InterfaceInner {
                     tx_token.set_meta(meta);
 
                     // No fragmentation is required.
-                    tx_token.consume(total_len, |mut tx_buffer| {
-                        #[cfg(feature = "medium-ethernet")]
-                        if matches!(self.caps.medium, Medium::Ethernet) {
-                            emit_ethernet(&ip_repr, tx_buffer);
-                            tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
-                        }
+                    tx_token
+                        .try_consume(total_len, |mut tx_buffer| {
+                            #[cfg(feature = "medium-ethernet")]
+                            if matches!(self.caps.medium, Medium::Ethernet) {
+                                emit_ethernet(&ip_repr, tx_buffer);
+                                tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
+                            }
 
-                        emit_ip(&ip_repr, tx_buffer);
-                    });
-
-                    Ok(())
+                            emit_ip(&ip_repr, tx_buffer);
+                        })
+                        .ok_or(DispatchError::TxBufferExhausted)
                 }
             }
             #[cfg(feature = "proto-ipv6")]
@@ -2918,7 +2934,10 @@ impl InterfaceInner {
                         frag.sent_bytes = 0;
                         frag.ip_version = Some(IpVersion::Ipv6);
                         frag.packet_len = _repr.payload_len;
-                        self.dispatch_ipv6_frag(tx_token, frag);
+                        if let Err(err) = self.dispatch_ipv6_frag(tx_token, frag) {
+                            frag.reset();
+                            return Err(err);
+                        }
                         Ok(())
                     }
                     #[cfg(not(feature = "proto-ipv6-fragmentation"))]
@@ -2931,16 +2950,17 @@ impl InterfaceInner {
                 } else {
                     tx_token.set_meta(meta);
 
-                    tx_token.consume(total_len, |mut tx_buffer| {
-                        #[cfg(feature = "medium-ethernet")]
-                        if matches!(self.caps.medium, Medium::Ethernet) {
-                            emit_ethernet(&ip_repr, tx_buffer);
-                            tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
-                        }
+                    tx_token
+                        .try_consume(total_len, |mut tx_buffer| {
+                            #[cfg(feature = "medium-ethernet")]
+                            if matches!(self.caps.medium, Medium::Ethernet) {
+                                emit_ethernet(&ip_repr, tx_buffer);
+                                tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
+                            }
 
-                        emit_ip(&ip_repr, tx_buffer);
-                    });
-                    Ok(())
+                            emit_ip(&ip_repr, tx_buffer);
+                        })
+                        .ok_or(DispatchError::TxBufferExhausted)
                 }
             }
         }
@@ -2959,6 +2979,8 @@ enum NeighborPending {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DispatchError {
+    /// Device had a TX token slot, but could not allocate a transmit buffer.
+    TxBufferExhausted,
     #[cfg(feature = "_proto-fragmentation")]
     /// Another fragmented datagram owns the single bounded staging slot.
     FragmenterBusy,
