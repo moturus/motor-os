@@ -1464,18 +1464,18 @@ impl MotoSocket {
         Ok(())
     }
 
-    pub async fn tcp_rx_ack_received(
+    pub fn tcp_rx_ack_received(
         runtime: &NetRuntime,
-        msg: moto_sdk::ipc::io_channel::Msg,
+        msg: &moto_sdk::ipc::io_channel::Msg,
         sender: &moto_sdk::ipc::io_channel::Sender,
-    ) -> std::io::Result<()> {
+    ) {
         runtime
             .stats
             .tcp_rx_acks
             .set(runtime.stats.tcp_rx_acks.get() + 1);
-        let socket = Self::lookup_client_tcp_socket(runtime, &msg, sender)?;
-        socket.borrow().unwrap_tcp().rx_ready.notify_one();
-        Ok(())
+        if let Ok(socket) = Self::lookup_client_tcp_socket(runtime, msg, sender) {
+            socket.borrow().unwrap_tcp().rx_ready.notify_one();
+        }
     }
 
     fn lookup_client_tcp_socket(

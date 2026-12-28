@@ -755,6 +755,11 @@ impl NetRuntime {
                     };
                     matches!(sender.try_send(msg), Err(moto_rt::Error::NotReady))
                 }
+                Ok(NetCmd::TcpStreamRxAck) => {
+                    self.reclaim_if_pressured();
+                    MotoSocket::tcp_rx_ack_received(self, &msg, sender);
+                    false
+                }
                 Ok(NetCmd::TcpStreamClose) => {
                     // Fire-and-forget inline close: ordered strictly after
                     // preceding TX and setsockopt messages with zero task spawn.
@@ -767,7 +772,6 @@ impl NetRuntime {
                 Ok(
                     NetCmd::UdpSocketDrop
                     | NetCmd::TcpStreamTx
-                    | NetCmd::TcpStreamRxAck
                     | NetCmd::VsockStreamTx
                     | NetCmd::VsockStreamShutdown,
                 ) => {
@@ -1186,9 +1190,6 @@ impl NetRuntime {
                 socket::MotoSocket::tcp_getsockopt(self, msg, sender).await
             }
             NetCmd::TcpStreamTx => socket::MotoSocket::tcp_tx(self, msg, sender),
-            NetCmd::TcpStreamRxAck => {
-                socket::MotoSocket::tcp_rx_ack_received(self, msg, sender).await
-            }
 
             NetCmd::UdpSocketBind => socket::MotoSocket::udp_bind(self, msg, sender).await,
             NetCmd::UdpSocketBindForRemote => {
@@ -1200,7 +1201,10 @@ impl NetRuntime {
             NetCmd::UdpSocketGetOption => {
                 socket::MotoSocket::udp_getsockopt(self, msg, sender).await
             }
-            NetCmd::TcpStreamSetOption | NetCmd::TcpStreamClose | NetCmd::UdpSocketTxRx => {
+            NetCmd::TcpStreamRxAck
+            | NetCmd::TcpStreamSetOption
+            | NetCmd::TcpStreamClose
+            | NetCmd::UdpSocketTxRx => {
                 unreachable!("handled inline in serve_net_client")
             }
             NetCmd::UdpSocketDrop => socket::MotoSocket::udp_socket_drop(self, msg, sender),

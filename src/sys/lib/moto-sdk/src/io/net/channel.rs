@@ -745,9 +745,14 @@ impl NetChannel {
                         }
                         WeakSocket::UdpSocket(w) => w.upgrade().map_or(Target::Orphan, Target::Udp),
                         WeakSocket::PendingAccept(queue) => {
-                            // Push under the slot lock so PendingAcceptCleanup::drop
-                            // cannot clear `queue` before this push completes.
-                            queue.lock().push_back(msg);
+                            if !matches!(
+                                api_net::NetCmd::try_from(msg.command),
+                                Ok(api_net::NetCmd::TcpStreamTx | api_net::NetCmd::TcpStreamRxAck)
+                            ) {
+                                // Push under the slot lock so PendingAcceptCleanup::drop
+                                // cannot clear `queue` before this push completes.
+                                queue.lock().push_back(msg);
+                            }
                             Target::Queued
                         }
                         WeakSocket::None | WeakSocket::TcpListener(_) => Target::Orphan,
@@ -1756,8 +1761,8 @@ impl NetChannel {
         };
 
         match cmd {
-            api_net::NetCmd::TcpStreamTx => {
-                log::debug!("Orphan TX reply for socket 0x{:x}", msg.handle);
+            api_net::NetCmd::TcpStreamTx | api_net::NetCmd::TcpStreamRxAck => {
+                log::debug!("Orphan TX/RX-ack reply for socket 0x{:x}", msg.handle);
             }
             api_net::NetCmd::TcpStreamRx => {
                 log::debug!("Orphan RX for socket 0x{:x}", msg.handle);

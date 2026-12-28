@@ -37,6 +37,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             removal_with_pending_replies,
         ),
         (
+            "net::removal_orders_reset_after_deferred_accept",
+            removal_orders_reset_after_deferred_accept,
+        ),
+        (
             "net::remote_page_pool_isolation",
             remote_page_pool_isolation,
         ),
@@ -344,6 +348,111 @@ fn removal_with_pending_replies() -> Result<(), String> {
         runtime.remove_device(replacement).await;
         runtime.remove_device(other).await;
         runtime.on_connection_done(sender.remote_handle()).await;
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn removal_orders_reset_after_deferred_accept() -> Result<(), String> {
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now, yield_to_io};
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let device = add_device(&runtime, "wg0", "10.21.0.1/24");
+        let (accept_sender, accept_client, mut accept_replies, accept_requests) =
+            channel(&runtime).await;
+        let (peer_sender, peer_client, mut peer_replies, peer_requests) = channel(&runtime).await;
+
+        let mut bind_req =
+            api_net::bind_tcp_listener_request(&"10.21.0.1:0".parse().unwrap(), Some(1));
+        bind_req.id = 40;
+        tcp_listener::TcpListener::bind(&runtime, bind_req, &accept_sender)
+            .await
+            .unwrap();
+        let bound = accept_replies.recv().await.unwrap();
+        st_assert_eq!(bound.status, moto_rt::E_OK);
+        let listen_addr = api_net::get_socket_addr(&bound.payload);
+
+        let mut accept_req =
+            api_net::accept_tcp_listener_request(bound.handle, api_net::io_subchannel_mask(0));
+        accept_req.id = 41;
+        tcp_listener::TcpListener::accept(&runtime, accept_req, &accept_sender)
+            .await
+            .unwrap();
+
+        let mut connect_req = api_net::tcp_stream_connect_request(&listen_addr, 0);
+        connect_req.id = 42;
+        MotoSocket::tcp_connect(&runtime, connect_req, &peer_sender)
+            .await
+            .unwrap();
+
+        // Fill the accepting client's reply ring so on_socket_accepted hits
+        // NotReady and schedules deferred publication.
+        for _ in 0..io_channel::QUEUE_SIZE {
+            accept_sender.try_send(Msg::new()).unwrap();
+        }
+        st_assert_eq!(
+            accept_sender.try_send(Msg::new()),
+            Err(moto_rt::Error::NotReady)
+        );
+
+        while runtime.stats.tcp_sockets.get() < 2 {
+            yield_now().await;
+        }
+        let connected = peer_replies.recv().now_or_never().unwrap().unwrap();
+        st_assert_eq!(connected.id, 42);
+        st_assert_eq!(connected.status, moto_rt::E_OK);
+
+        // Start device removal before draining accept_replies: the deferred
+        // publish task must not retain MotoSocket, and removal must queue a
+        // reset ordered strictly behind the accept E_OK reply.
+        let removal = runtime.remove_device(device);
+        futures::pin_mut!(removal);
+        st_assert!(futures::poll!(&mut removal).is_pending());
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+
+        for _ in 0..io_channel::QUEUE_SIZE {
+            st_assert_eq!(accept_replies.recv().await.unwrap().command, 0);
+        }
+        removal.await;
+
+        let accepted = accept_replies.recv().await.unwrap();
+        st_assert_eq!(accepted.id, 41);
+        st_assert_eq!(accepted.status, moto_rt::E_OK);
+        st_assert!(accepted.handle != 0);
+
+        let reset = accept_replies.recv().await.unwrap();
+        st_assert_eq!(reset.id, 0);
+        st_assert_eq!(reset.command, NetCmd::EvtTcpStreamStateChanged as u16);
+        st_assert_eq!(reset.handle, accepted.handle);
+        st_assert_eq!(reset.payload.args_32()[0], api_net::TcpState::Closed as u32);
+        st_assert_eq!(
+            reset.payload.args_32()[1],
+            api_net::TCP_STATE_CHANGE_CAUSE_RESET
+        );
+
+        // A late fire-and-forget TcpStreamRxAck for the invalidated handle
+        // must be counted and ignored without emitting an error reply.
+        let acks_before = runtime.stats.tcp_rx_acks.get();
+        let mut rx_ack = Msg::new();
+        rx_ack.command = NetCmd::TcpStreamRxAck as u16;
+        rx_ack.handle = accepted.handle;
+        let server_task = serve(&runtime, accept_sender, rx_ack, accept_requests);
+        yield_to_io().await;
+        yield_now().await;
+        st_assert_eq!(runtime.stats.tcp_rx_acks.get(), acks_before + 1);
+        st_assert!(accept_replies.recv().now_or_never().is_none());
+
+        drop((accept_client, accept_replies));
+        server_task.await;
+        drop((peer_client, peer_replies, peer_requests));
+        runtime
+            .on_connection_done(peer_sender.remote_handle())
+            .await;
+        drop(peer_sender);
         st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
         st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
         st_assert!(runtime.inner.borrow().sockets.is_empty());
@@ -1029,9 +1138,7 @@ fn tcp_tx_fast_path_backpressure_fifo_and_shut_wr() -> Result<(), String> {
         let mut rx_ack = Msg::new();
         rx_ack.command = NetCmd::TcpStreamRxAck as u16;
         rx_ack.handle = server_id;
-        MotoSocket::tcp_rx_ack_received(&runtime, rx_ack, &sender)
-            .await
-            .unwrap();
+        MotoSocket::tcp_rx_ack_received(&runtime, &rx_ack, &sender);
 
         let mut received = Vec::new();
         let mut server_saw_eof = false;

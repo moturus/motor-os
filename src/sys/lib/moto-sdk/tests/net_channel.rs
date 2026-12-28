@@ -281,6 +281,58 @@ fn multiple_drivers_share_one_local_runtime() {
     });
 }
 
+#[test]
+fn tcp_stream_ignores_id_zero_rx_ack_error_echo() {
+    use moto_sdk::ipc::io_channel::Msg;
+    use moto_sdk::sys_io::api_net::NetCmd;
+
+    LocalRuntime::new().block_on(async {
+        let (client, driver) = connect().await.unwrap();
+        let driver_task = LocalRuntime::spawn(driver.run());
+
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listener = TcpListener::bind_reserved(client.try_reserve().unwrap(), &addr, None, None)
+            .await
+            .unwrap();
+        let bound_addr = *listener.socket_addr();
+        listener.post_accept(client.try_reserve().unwrap());
+
+        let (writer, accepted) = futures_join(
+            TcpStream::connect_reserved(
+                client.try_reserve().unwrap(),
+                &bound_addr,
+                None,
+                None,
+                None,
+            ),
+            listener.accept(),
+        )
+        .await;
+        let writer = writer.unwrap();
+        let (reader, _) = accepted.unwrap();
+
+        let mut rx_ack_err = Msg::new();
+        rx_ack_err.command = NetCmd::TcpStreamRxAck as u16;
+        rx_ack_err.handle = reader.handle();
+        rx_ack_err.status = moto_rt::E_NOT_FOUND;
+
+        // Must be ignored both when recv_queue is empty and when RX bytes are queued.
+        reader.process_incoming_msg(rx_ack_err);
+        write_all(&writer, b"hello").await;
+        reader.readable().await;
+        assert!(reader.has_rx_bytes());
+        reader.process_incoming_msg(rx_ack_err);
+
+        writer.shutdown_async(Shutdown::Write).await.unwrap();
+        assert_eq!(read_all_until_eof(&reader).await, b"hello");
+
+        drop(writer);
+        drop(reader);
+        drop(listener);
+        driver_task.await;
+    });
+}
+
 async fn futures_join<F1: Future, F2: Future>(f1: F1, f2: F2) -> (F1::Output, F2::Output) {
     let mut f1 = core::pin::pin!(f1);
     let mut f2 = core::pin::pin!(f2);

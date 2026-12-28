@@ -400,17 +400,12 @@ impl MotoSocket {
         }
     }
 
-    /// Publish the handle before starting I/O. Removal can take the receiver
-    /// to order its terminal notification after this reply without retaining
-    /// the socket while a client is not reading its channel.
-    pub(super) async fn publish_ip_socket(
+    /// Enter `Sending` synchronously and drop the strong socket handle before
+    /// returning the send future so removal orders its reset after `reply`.
+    pub(super) fn defer_publish_ip_socket(
         socket: Rc<RefCell<Self>>,
         reply: moto_sdk::ipc::io_channel::Msg,
-    ) -> bool {
-        let reply = match Self::try_publish_ip_socket(&socket, reply) {
-            Ok(published) => return published,
-            Err(reply) => reply,
-        };
+    ) -> impl Future<Output = bool> + 'static {
         let sender = socket.borrow().base.sender().clone();
         let (sent, ready) = moto_sdk::async_runtime::oneshot();
         {
@@ -421,18 +416,33 @@ impl MotoSocket {
         }
         let weak = Rc::downgrade(&socket);
         drop(socket);
-        let success = sender.send(reply).await.is_ok();
-        let published = weak.upgrade().is_some_and(|socket| {
-            let mut socket = socket.borrow_mut();
-            let ip = socket.base.ip_backend_mut();
-            if !success || !matches!(ip.publication, IpSocketPublication::Sending(_)) {
-                return false;
-            }
-            ip.publication = IpSocketPublication::Published;
-            true
-        });
-        let _ = sent.send(success);
-        published
+        async move {
+            let success = sender.send(reply).await.is_ok();
+            let published = weak.upgrade().is_some_and(|socket| {
+                let mut socket = socket.borrow_mut();
+                let ip = socket.base.ip_backend_mut();
+                if !success || !matches!(ip.publication, IpSocketPublication::Sending(_)) {
+                    return false;
+                }
+                ip.publication = IpSocketPublication::Published;
+                true
+            });
+            let _ = sent.send(success);
+            published
+        }
+    }
+
+    /// Publish the handle before starting I/O. Removal can take the receiver
+    /// to order its terminal notification after this reply without retaining
+    /// the socket while a client is not reading its channel.
+    pub(super) async fn publish_ip_socket(
+        socket: Rc<RefCell<Self>>,
+        reply: moto_sdk::ipc::io_channel::Msg,
+    ) -> bool {
+        match Self::try_publish_ip_socket(&socket, reply) {
+            Ok(published) => published,
+            Err(reply) => Self::defer_publish_ip_socket(socket, reply).await,
+        }
     }
 
     pub(super) fn socket_id(&self) -> u64 {

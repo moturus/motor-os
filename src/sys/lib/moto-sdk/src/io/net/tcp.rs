@@ -776,12 +776,13 @@ impl TcpStream {
             msg.handle
         );
 
-        // sys-io returns the original id-zero TX message only when an
-        // asynchronous write fails (normally because it raced a close). It
-        // carries no RX page and must never enter recv_queue.
-        if msg.command == (api_net::NetCmd::TcpStreamTx as u16) {
+        // Ignore id-zero TX / RX-ack error echoes so they never enter recv_queue.
+        if matches!(
+            api_net::NetCmd::try_from(msg.command),
+            Ok(api_net::NetCmd::TcpStreamTx | api_net::NetCmd::TcpStreamRxAck)
+        ) {
             debug_assert_ne!(msg.status, moto_rt::E_OK);
-            log::debug!("TX reply for stream 0x{:x}", msg.handle);
+            log::debug!("TX/RX-ack reply for stream 0x{:x}", msg.handle);
             self.core.wake_rx_waiters();
             return;
         }
@@ -847,29 +848,38 @@ impl TcpStream {
     // readiness / state transitions for the front message.
     fn on_accepted(&self) {
         let mut recv_q = self.core.recv_queue().lock();
-        if recv_q.is_empty() || recv_q.have_loose_bytes() {
+        if recv_q.have_loose_bytes() {
             return;
         }
 
-        let msg = recv_q.pop_front().unwrap();
-        if msg.command == (api_net::NetCmd::TcpStreamRx as u16) {
-            let sz_read = msg.payload.args_64()[1] as usize;
-            if sz_read > 0 {
-                recv_q.push_front(msg);
-                drop(recv_q);
-                self.core.raise_readiness(Readiness::READABLE);
+        while let Some(msg) = recv_q.pop_front() {
+            if matches!(
+                api_net::NetCmd::try_from(msg.command),
+                Ok(api_net::NetCmd::TcpStreamTx | api_net::NetCmd::TcpStreamRxAck)
+            ) {
+                debug_assert_ne!(msg.status, moto_rt::E_OK);
+                continue;
             }
-        } else if msg.command == (api_net::NetCmd::EvtTcpStreamStateChanged as u16) {
-            drop(recv_q);
-            self.core.apply_tcp_state_msg(&msg);
-        } else {
-            panic!(
-                "{}:{}: Unrecognized msg {} for stream 0x{:x}",
-                file!(),
-                line!(),
-                msg.command,
-                msg.handle
-            );
+            if msg.command == (api_net::NetCmd::TcpStreamRx as u16) {
+                let sz_read = msg.payload.args_64()[1] as usize;
+                if sz_read > 0 {
+                    recv_q.push_front(msg);
+                    drop(recv_q);
+                    self.core.raise_readiness(Readiness::READABLE);
+                }
+            } else if msg.command == (api_net::NetCmd::EvtTcpStreamStateChanged as u16) {
+                drop(recv_q);
+                self.core.apply_tcp_state_msg(&msg);
+            } else {
+                panic!(
+                    "{}:{}: Unrecognized msg {} for stream 0x{:x}",
+                    file!(),
+                    line!(),
+                    msg.command,
+                    msg.handle
+                );
+            }
+            return;
         }
     }
 

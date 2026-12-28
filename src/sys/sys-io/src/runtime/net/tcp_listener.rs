@@ -520,9 +520,10 @@ impl TcpListener {
                 Ok(true) => MotoSocket::spawn_tcp_read_task(&runtime, device_idx, weak),
                 Ok(false) => MotoSocket::drop_tcp_socket(moto_socket),
                 Err(resp) => {
+                    let publish = MotoSocket::defer_publish_ip_socket(moto_socket, resp);
                     let task_runtime = runtime.clone();
                     runtime.spawn_device_task(device_idx, async move {
-                        if MotoSocket::publish_ip_socket(moto_socket, resp).await {
+                        if publish.await {
                             MotoSocket::spawn_tcp_read_task(&task_runtime, device_idx, weak);
                         } else if let Some(moto_socket) = weak.upgrade() {
                             MotoSocket::drop_tcp_socket(moto_socket);
