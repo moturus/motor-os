@@ -947,6 +947,7 @@ pub(crate) fn iface_config(
     hardware_addr: moto_netstack::wire::HardwareAddress,
     net_cfg: &InterfacePolicy,
     external: bool,
+    ipv6_autoconf: bool,
 ) -> moto_netstack::iface::Config {
     let auto_icmp_echo_reply = net_cfg.auto_icmp_echo_reply;
     let mut config = moto_netstack::iface::Config::new(hardware_addr);
@@ -963,6 +964,12 @@ pub(crate) fn iface_config(
     config.tcp_max_half_open_per_listener = net_cfg.max_backlog_per_listener.get();
     config.loopback = !external;
     config.auto_icmp_echo_reply = auto_icmp_echo_reply;
+    config.slaac = external
+        && ipv6_autoconf
+        && matches!(
+            hardware_addr,
+            moto_netstack::wire::HardwareAddress::Ethernet(_)
+        );
     // Keep lost-request latency low without sys-io's old 5 ms request rate;
     // the cache applies this quiet interval independently per destination.
     config.discovery_silent_time = moto_netstack::time::Duration::from_millis(50);
@@ -1042,6 +1049,8 @@ pub(crate) struct NetDev {
     pub(crate) dhcp_socket: Option<moto_netstack::iface::SocketHandle>,
     pub(crate) dhcp_lease: Option<DhcpLease>,
     pub(crate) dhcp_details: Option<super::dhcp::Lease>,
+    pub(crate) dhcpv6_socket: Option<moto_netstack::iface::SocketHandle>,
+    pub(crate) dhcpv6_details: Option<super::dhcp::Ipv6Lease>,
 
     /// [`NetstackDevice::is_external`], taken once at construction because both
     /// the netstack configuration and every ephemeral allocation need it.
@@ -1154,6 +1163,106 @@ pub(crate) fn apply_dhcp_update(
     addresses_changed
 }
 
+/// Mirror post-DAD IPv6 addresses, deprecation state, and RA/on-link routes
+/// from `iface` into `config` without disturbing IPv4 state. Allocation-free on
+/// the steady-state no-change path.
+pub(crate) fn sync_ipv6_autoconf(
+    name: &str,
+    config: &mut config::DeviceCfg,
+    iface: &moto_netstack::iface::Interface,
+) -> bool {
+    if !config.ipv6_autoconf {
+        return false;
+    }
+
+    let live_cidrs = iface.ip_addrs().iter().filter_map(|cidr| match cidr {
+        moto_netstack::wire::IpCidr::Ipv6(c) => {
+            IpNetwork::new(IpAddr::V6(c.address()), c.prefix_len()).ok()
+        }
+        moto_netstack::wire::IpCidr::Ipv4(_) => None,
+    });
+    let live_deprecated = iface.ip_addrs().iter().filter_map(|cidr| match cidr {
+        moto_netstack::wire::IpCidr::Ipv6(c) if iface.is_ipv6_addr_deprecated(c.address()) => {
+            Some(c.address())
+        }
+        _ => None,
+    });
+    let live_routes = || {
+        iface
+            .slaac_on_link_prefixes()
+            .filter_map(|p| {
+                IpNetwork::new(IpAddr::V6(p.address()), p.prefix_len())
+                    .ok()
+                    .map(|ip_network| config::IpRoute {
+                        ip_network,
+                        gateway: None,
+                    })
+            })
+            .chain(iface.routes().entries().iter().filter_map(|entry| {
+                let moto_netstack::wire::IpCidr::Ipv6(c) = entry.cidr else {
+                    return None;
+                };
+                let via_router = entry.via_router?;
+                IpNetwork::new(IpAddr::V6(c.address()), c.prefix_len())
+                    .ok()
+                    .map(|ip_network| config::IpRoute {
+                        ip_network,
+                        gateway: Some(via_router.into()),
+                    })
+            }))
+    };
+
+    let cidrs_changed = !config
+        .cidrs
+        .iter()
+        .filter(|c| c.is_ipv6())
+        .copied()
+        .eq(live_cidrs.clone());
+    let deprecated_changed = !config
+        .deprecated_ipv6
+        .iter()
+        .copied()
+        .eq(live_deprecated.clone());
+    let routes_changed = !config
+        .routes
+        .iter()
+        .filter(|r| r.ip_network.is_ipv6())
+        .cloned()
+        .eq(live_routes());
+
+    if cidrs_changed {
+        config.cidrs.retain(|c| !c.is_ipv6());
+        config.cidrs.extend(live_cidrs);
+        log::info!(
+            "{name}: IPv6 autoconf addresses updated: {:?}.",
+            config
+                .cidrs
+                .iter()
+                .filter(|c| c.is_ipv6())
+                .collect::<Vec<_>>()
+        );
+    }
+    if deprecated_changed {
+        config.deprecated_ipv6.clear();
+        config.deprecated_ipv6.extend(live_deprecated);
+    }
+    if routes_changed {
+        config.routes.retain(|r| !r.ip_network.is_ipv6());
+        config.routes.extend(live_routes());
+    }
+
+    cidrs_changed || deprecated_changed || routes_changed
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 /// Monotonic clock for `moto-netstack`, immune to wall-clock jumps.
 pub(super) fn netstack_now() -> moto_netstack::time::Instant {
     let since_boot =
@@ -1202,10 +1311,16 @@ impl NetDev {
             }
         };
         let external = device.is_external();
+        let ipv6_autoconf_eth = external
+            && dev_cfg.ipv6_autoconf
+            && matches!(
+                hardware_addr,
+                moto_netstack::wire::HardwareAddress::Ethernet(_)
+            );
         // Before any socket, since a socket's first SYN already carries a
         // timestamp and an unoffset one would be this machine's uptime.
         tsval::init();
-        let config = iface_config(hardware_addr, &policy, external);
+        let config = iface_config(hardware_addr, &policy, external, dev_cfg.ipv6_autoconf);
         log::debug!("Initializing net device {name} with\nmac {hardware_addr:?}");
 
         let now = netstack_now();
@@ -1256,6 +1371,11 @@ impl NetDev {
                 }),
         );
         iface.routes_mut().update(|storage| *storage = routes);
+        if ipv6_autoconf_eth {
+            let ll_cidr = moto_netstack::wire::Ipv6Cidr::from_eui64_link_local(hardware_addr)
+                .expect("Ethernet EUI-64 link-local address");
+            let _ = iface.add_autoconf_ipv6_cidr(ll_cidr);
+        }
 
         log::debug!("New NET device {name}.");
 
@@ -1263,6 +1383,10 @@ impl NetDev {
         let dhcp_socket = (external && dev_cfg.dhcp).then(|| {
             let id = sockets.alloc_id();
             sockets.add(id, moto_netstack::socket::dhcpv4::Socket::new())
+        });
+        let dhcpv6_socket = ipv6_autoconf_eth.then(|| {
+            let id = sockets.alloc_id();
+            sockets.add(id, moto_netstack::socket::dhcpv6::Socket::new())
         });
 
         Ok(Self {
@@ -1275,6 +1399,8 @@ impl NetDev {
             dhcp_socket,
             dhcp_lease: None,
             dhcp_details: None,
+            dhcpv6_socket,
+            dhcpv6_details: None,
             external,
             udp_ports_in_use: std::collections::HashSet::new(),
             udp_addresses_in_use: std::collections::HashSet::new(),
@@ -1376,6 +1502,8 @@ impl NetDev {
             dhcp_socket,
             dhcp_lease,
             dhcp_details,
+            dhcpv6_socket,
+            dhcpv6_details,
             udp_ports_in_use,
             udp_addresses_in_use,
             tcp_ports_in_use,
@@ -1405,6 +1533,13 @@ impl NetDev {
         };
 
         let dhcp_update = dhcp_socket.and_then(|handle| {
+            // Read-only check keeps SocketSet's poll_index clean on steady-state polls.
+            if !sockets
+                .get::<moto_netstack::socket::dhcpv4::Socket>(handle)
+                .has_event()
+            {
+                return None;
+            }
             let socket = sockets.get_mut::<moto_netstack::socket::dhcpv4::Socket>(handle);
             let times = socket.lease_times();
             socket.poll().map(|event| match event {
@@ -1442,9 +1577,61 @@ impl NetDev {
                 }
             })
         });
-        let dhcp_changed = dhcp_update.is_some();
-        let addresses_changed = dhcp_update
+        let dhcpv6_changed = dhcpv6_socket.is_some_and(|handle| {
+            if !sockets
+                .get::<moto_netstack::socket::dhcpv6::Socket>(handle)
+                .has_event()
+            {
+                return false;
+            }
+            let socket = sockets.get_mut::<moto_netstack::socket::dhcpv6::Socket>(handle);
+            let times = socket.lease_times();
+            let Some(event) = socket.poll() else {
+                return false;
+            };
+            match event {
+                moto_netstack::socket::dhcpv6::Event::Deconfigured => {
+                    *dhcpv6_details = None;
+                    log::warn!("{name}: DHCPv6 configuration lost.");
+                }
+                moto_netstack::socket::dhcpv6::Event::Configured(lease) => {
+                    let acquired_at_unix_ms = unix_now_ms();
+                    let to_unix_ms = |deadline: moto_netstack::time::Instant| {
+                        let delta_ms =
+                            deadline.total_micros().saturating_sub(now.total_micros()) / 1000;
+                        acquired_at_unix_ms.saturating_add(delta_ms)
+                    };
+                    let (renew_at_unix_ms, rebind_at_unix_ms, expires_at_unix_ms) = match times {
+                        Some(t) => (
+                            t.renew_at.map(to_unix_ms),
+                            t.rebind_at.map(to_unix_ms),
+                            t.expires_at.map(to_unix_ms),
+                        ),
+                        None => (None, None, None),
+                    };
+                    *dhcpv6_details = Some(super::dhcp::Ipv6Lease {
+                        address: lease.address.map(|c| c.to_string()),
+                        dns_servers: lease.dns_servers.clone(),
+                        server_id: hex_encode(lease.server_id.as_bytes()),
+                        acquired_at_unix_ms,
+                        renew_at_unix_ms,
+                        rebind_at_unix_ms,
+                        expires_at_unix_ms,
+                    });
+                    log::info!(
+                        "{name}: DHCPv6 configured address={:?} dns={:?}.",
+                        lease.address,
+                        lease.dns_servers
+                    );
+                }
+            }
+            true
+        });
+        let dhcp_changed = dhcp_update.is_some() || dhcpv6_changed;
+        let v4_addresses_changed = dhcp_update
             .is_some_and(|update| apply_dhcp_update(name, config, iface, dhcp_lease, update));
+        let v6_addresses_changed = sync_ipv6_autoconf(name, config, iface);
+        let addresses_changed = v4_addresses_changed || v6_addresses_changed;
 
         // One poll drains the whole receive queue, so a batch of dropped
         // frames costs one counter update here rather than one per frame.

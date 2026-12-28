@@ -21,6 +21,8 @@ struct Device {
     #[serde(default)]
     dhcp: bool,
     #[serde(default)]
+    ipv6_autoconf: bool,
+    #[serde(default)]
     dns_servers: Vec<IpAddr>,
 }
 
@@ -33,6 +35,7 @@ struct Snapshot {
 #[derive(Deserialize)]
 struct DhcpDevice {
     lease: Option<Lease>,
+    ipv6_lease: Option<Ipv6Lease>,
 }
 
 #[derive(Deserialize)]
@@ -41,17 +44,23 @@ struct Lease {
     expires_at_unix_ms: i64,
 }
 
+#[derive(Deserialize)]
+struct Ipv6Lease {
+    dns_servers: Vec<IpAddr>,
+    expires_at_unix_ms: Option<i64>,
+}
+
 impl Config {
     fn parse(contents: &str) -> io::Result<Self> {
         let config: Self = toml::from_str(contents).map_err(io::Error::other)?;
         if config
             .devices
             .values()
-            .any(|device| device.dhcp && !device.dns_servers.is_empty())
+            .any(|device| (device.dhcp || device.ipv6_autoconf) && !device.dns_servers.is_empty())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "DHCP and static DNS servers cannot be combined on one device",
+                "dynamic network configuration and static DNS servers cannot be combined on one device",
             ));
         }
         Ok(config)
@@ -64,20 +73,40 @@ impl Config {
             if !snapshot.active_devices.contains(name) {
                 continue;
             }
-            let candidates = if device.dhcp {
+            let dynamic = device.dhcp || device.ipv6_autoconf;
+            let v4_candidates = if device.dhcp {
                 snapshot
                     .devices
                     .get(name)
-                    .and_then(|device| device.lease.as_ref())
+                    .and_then(|dev| dev.lease.as_ref())
                     .filter(|lease| lease.expires_at_unix_ms > now)
                     .map_or(&[][..], |lease| lease.dns_servers.as_slice())
             } else {
-                &device.dns_servers
+                &[]
             };
-            for &server in candidates {
+            let v6_candidates = if device.ipv6_autoconf {
+                snapshot
+                    .devices
+                    .get(name)
+                    .and_then(|dev| dev.ipv6_lease.as_ref())
+                    .filter(|lease| lease.expires_at_unix_ms.is_none_or(|exp| exp > now))
+                    .map_or(&[][..], |lease| lease.dns_servers.as_slice())
+            } else {
+                &[]
+            };
+            let static_candidates = if dynamic {
+                &[][..]
+            } else {
+                device.dns_servers.as_slice()
+            };
+            for &server in v4_candidates
+                .iter()
+                .chain(v6_candidates)
+                .chain(static_candidates)
+            {
                 // The compatibility listener must never forward to itself.
                 if !server.is_unspecified()
-                    && server.to_canonical() != IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    && !server.to_canonical().is_loopback()
                     && !servers.contains(&server)
                 {
                     servers.push(server);
@@ -181,9 +210,37 @@ pub(super) fn self_test() {
     snapshot.active_devices.clear();
     assert!(config.nameservers(&snapshot, 0).is_empty());
     let self_forward =
-        Config::parse("[devices.a]\ndns_servers = ['127.0.0.1', '::ffff:127.0.0.1']").unwrap();
+        Config::parse("[devices.a]\ndns_servers = ['127.0.0.1', '::ffff:127.0.0.1', '::1']")
+            .unwrap();
     snapshot.active_devices.push("a".into());
     assert!(self_forward.nameservers(&snapshot, 0).is_empty());
+
+    // ipv6_autoconf validation, stateless/stateful ipv6_lease, and dual-stack independent expiry.
+    assert!(
+        Config::parse("[devices.net0]\nipv6_autoconf = true\ndns_servers = ['2001:db8::53']")
+            .is_err()
+    );
+    let dual = Config::parse("[devices.a]\ndhcp = true\nipv6_autoconf = true").unwrap();
+    let v4_dns: IpAddr = "192.0.2.53".parse().unwrap();
+    let v6_dns: IpAddr = "2001:db8::53".parse().unwrap();
+    let stateless_snap: Snapshot = toml::from_str(
+        "active_devices = ['a']\n\
+         [devices.a.lease]\ndns_servers = ['192.0.2.53']\nexpires_at_unix_ms = 1000\n\
+         [devices.a.ipv6_lease]\ndns_servers = ['::1', '2001:db8::53']\n",
+    )
+    .unwrap();
+    assert_eq!(dual.nameservers(&stateless_snap, 500), [v4_dns, v6_dns]);
+    assert_eq!(dual.nameservers(&stateless_snap, 1500), [v6_dns]);
+
+    let stateful_snap: Snapshot = toml::from_str(
+        "active_devices = ['a']\n\
+         [devices.a.lease]\ndns_servers = ['192.0.2.53']\nexpires_at_unix_ms = 2000\n\
+         [devices.a.ipv6_lease]\ndns_servers = ['2001:db8::53']\nexpires_at_unix_ms = 1000\n",
+    )
+    .unwrap();
+    assert_eq!(dual.nameservers(&stateful_snap, 500), [v4_dns, v6_dns]);
+    assert_eq!(dual.nameservers(&stateful_snap, 1000), [v4_dns]);
+    assert!(dual.nameservers(&stateful_snap, 2000).is_empty());
 }
 
 // QEMU's isolated user-network fixture acquires this lease over virtio-net.

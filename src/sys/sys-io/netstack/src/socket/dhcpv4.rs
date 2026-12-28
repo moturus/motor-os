@@ -699,6 +699,11 @@ impl Socket {
         }
     }
 
+    /// Whether [`Self::poll`] has a pending configuration event.
+    pub fn has_event(&self) -> bool {
+        self.config_changed
+    }
+
     /// Query the socket for configuration changes, including lease renewals.
     ///
     /// The socket has an internal "configuration changed" flag. If

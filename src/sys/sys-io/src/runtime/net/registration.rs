@@ -87,9 +87,11 @@ impl NetRuntime {
         let mut cfg = config::DeviceCfg {
             mac: None,
             dhcp: false,
+            ipv6_autoconf: false,
             cidrs: Vec::new(),
             routes: Vec::new(),
             dns_servers: Vec::new(),
+            deprecated_ipv6: Vec::new(),
         };
         cfg.cidrs
             .try_reserve_exact(registration.addresses.len())

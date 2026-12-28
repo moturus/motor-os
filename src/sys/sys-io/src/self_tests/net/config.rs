@@ -45,6 +45,14 @@ pub(super) const TESTS: &[SelfTest] = &[
         dhcp_owns_ipv4_configuration,
     ),
     (
+        "net::config::ipv6_autoconf_validation",
+        ipv6_autoconf_validation,
+    ),
+    (
+        "net::config::ipv6_route_source_selection_rfc6724",
+        ipv6_route_source_selection_rfc6724,
+    ),
+    (
         "net::config::route_selection_handles_connected_and_default_routes",
         route_selection_handles_connected_and_default_routes,
     ),
@@ -222,6 +230,103 @@ fn dhcp_owns_ipv4_configuration() -> Result<(), String> {
         .map_err(|err| err.to_string())?;
         st_assert!(parsed.validate().is_err());
     }
+    Ok(())
+}
+
+fn ipv6_autoconf_validation() -> Result<(), String> {
+    for valid in [
+        "dhcp = true\nipv6_autoconf = true\n",
+        "ipv6_autoconf = true\ncidrs = [\"192.0.2.2/24\"]\n\
+         routes = [{ ip_network = \"0.0.0.0/0\", gateway = \"192.0.2.1\" }]\n",
+        "dhcp = true\ncidrs = [\"2001:db8::2/64\"]\n\
+         routes = [{ ip_network = \"::/0\", gateway = \"2001:db8::1\" }]\n",
+    ] {
+        let parsed: NetConfig = toml::from_str(&format!(
+            "auto_icmp_echo_reply = false\nloopback = true\n[devices.net0]\n{valid}"
+        ))
+        .map_err(|err| err.to_string())?;
+        parsed.validate()?;
+    }
+
+    for invalid in [
+        "cidrs = [\"2001:db8::2/64\"]\n",
+        "routes = [{ ip_network = \"::/0\", gateway = \"fe80::1\" }]\n",
+        "routes = [{ ip_network = \"0.0.0.0/0\", gateway = \"fe80::1\" }]\n",
+        "dns_servers = [\"2001:db8::53\"]\n",
+    ] {
+        let parsed: NetConfig = toml::from_str(&format!(
+            "auto_icmp_echo_reply = false\nloopback = true\n[devices.net0]\n\
+             ipv6_autoconf = true\n{invalid}"
+        ))
+        .map_err(|err| err.to_string())?;
+        st_assert!(parsed.validate().is_err());
+    }
+    Ok(())
+}
+
+fn ipv6_route_source_selection_rfc6724() -> Result<(), String> {
+    // Link-local-only device with RA default route must not leak fe80:: off-link.
+    let mut ll_only = device_cfg("fe80::2/64", &[("::/0", "fe80::1")]);
+    st_assert_eq!(
+        find_route(
+            [(0, &ll_only)].into_iter(),
+            "2001:db8:9::1".parse().unwrap()
+        ),
+        None
+    );
+    st_assert_eq!(
+        find_route([(0, &ll_only)].into_iter(), "fe80::1".parse().unwrap()),
+        Some((0, "fe80::2".parse().unwrap()))
+    );
+
+    // Off-link global destination via fe80::1 picks global source, not fe80::2.
+    ll_only.cidrs.push("2001:db8:1::a/64".parse().unwrap());
+    st_assert_eq!(
+        find_route(
+            [(0, &ll_only)].into_iter(),
+            "2001:db8:9::1".parse().unwrap()
+        ),
+        Some((0, "2001:db8:1::a".parse().unwrap()))
+    );
+    st_assert_eq!(
+        find_route([(0, &ll_only)].into_iter(), "fe80::1".parse().unwrap()),
+        Some((0, "fe80::2".parse().unwrap()))
+    );
+
+    // RFC 6724 Rule 3 avoids deprecated addresses even when sharing a longer prefix.
+    ll_only.cidrs.push("2001:db8:2::b/64".parse().unwrap());
+    ll_only
+        .deprecated_ipv6
+        .push("2001:db8:1::a".parse().unwrap());
+    st_assert_eq!(
+        find_route(
+            [(0, &ll_only)].into_iter(),
+            "2001:db8:1::99".parse().unwrap()
+        ),
+        Some((0, "2001:db8:2::b".parse().unwrap()))
+    );
+    st_assert_eq!(
+        find_route(
+            [(0, &ll_only)].into_iter(),
+            "2001:db8:9::1".parse().unwrap()
+        ),
+        Some((0, "2001:db8:2::b".parse().unwrap()))
+    );
+
+    // L=1, A=0 on-link /64 route with DHCPv6 /128 lease selects /128, not fe80::2.
+    let mut dhcpv6_dev = device_cfg("fe80::2/64", &[]);
+    dhcpv6_dev.cidrs.push("2001:db8:2::42/128".parse().unwrap());
+    dhcpv6_dev.routes.push(IpRoute {
+        ip_network: "2001:db8:2::/64".parse().unwrap(),
+        gateway: None,
+    });
+    st_assert_eq!(
+        find_route(
+            [(0, &dhcpv6_dev)].into_iter(),
+            "2001:db8:2::1".parse().unwrap()
+        ),
+        Some((0, "2001:db8:2::42".parse().unwrap()))
+    );
     Ok(())
 }
 
@@ -424,6 +529,7 @@ fn dhcp_snapshot() -> Result<(), String> {
         toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices]\n").unwrap();
     let mut cfg = DeviceCfg::new("02:00:00:00:00:01");
     cfg.dhcp = true;
+    cfg.ipv6_autoconf = true;
     // TOML encoding must preserve arbitrary configuration names without
     // interpreting dots or quotes as extra tables or fields.
     let name = "net.\"0";
@@ -448,17 +554,41 @@ fn dhcp_snapshot() -> Result<(), String> {
         rebind_at_unix_ms: 875,
         expires_at_unix_ms: 1000,
     };
+    let v6_stateful = dhcp::Ipv6Lease {
+        address: Some("2001:db8:2::42/128".into()),
+        dns_servers: vec!["2001:db8::53".parse().unwrap()],
+        server_id: "00030001525400000001".into(),
+        acquired_at_unix_ms: 100,
+        renew_at_unix_ms: Some(500),
+        rebind_at_unix_ms: Some(800),
+        expires_at_unix_ms: Some(1000),
+    };
+    let v6_stateless = dhcp::Ipv6Lease {
+        address: None,
+        dns_servers: vec!["2001:db8::54".parse().unwrap()],
+        server_id: "00030001525400000002".into(),
+        acquired_at_unix_ms: 200,
+        renew_at_unix_ms: None,
+        rebind_at_unix_ms: None,
+        expires_at_unix_ms: None,
+    };
     for generation in 0..3 {
         if generation == 1 {
             lease.expires_at_unix_ms = 2000;
         }
         devices[idx].dhcp_details = (generation != 2).then(|| lease.clone());
+        devices[idx].dhcpv6_details = match generation {
+            0 => Some(v6_stateful.clone()),
+            1 => Some(v6_stateless.clone()),
+            _ => None,
+        };
         let text = dhcp::snapshot(&devices).map_err(|error| error.to_string())?;
         let value: toml::Value = toml::from_str(&text).map_err(|error| error.to_string())?;
         st_assert_eq!(value["active_devices"][0].as_str(), Some(name));
         let device = &value["devices"][name];
         if generation == 2 {
             st_assert!(device.get("lease").is_none());
+            st_assert!(device.get("ipv6_lease").is_none());
         } else {
             let state = &device["lease"];
             st_assert_eq!(state["address"].as_str(), Some("192.0.2.10/24"));
@@ -468,6 +598,16 @@ fn dhcp_snapshot() -> Result<(), String> {
                 state["expires_at_unix_ms"].as_integer(),
                 Some(lease.expires_at_unix_ms)
             );
+            let v6 = &device["ipv6_lease"];
+            if generation == 0 {
+                st_assert_eq!(v6["address"].as_str(), Some("2001:db8:2::42/128"));
+                st_assert_eq!(v6["dns_servers"][0].as_str(), Some("2001:db8::53"));
+                st_assert_eq!(v6["expires_at_unix_ms"].as_integer(), Some(1000));
+            } else {
+                st_assert!(v6.get("address").is_none());
+                st_assert!(v6.get("expires_at_unix_ms").is_none());
+                st_assert_eq!(v6["dns_servers"][0].as_str(), Some("2001:db8::54"));
+            }
         }
     }
     Ok(())

@@ -7,7 +7,6 @@
 //! address that would carry the packet, and sends nothing.
 
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::sync::OnceLock;
 
 use moto_dns::{Address, AddressFamily};
 
@@ -48,21 +47,11 @@ fn probed_v6_source() -> Option<Ipv6Addr> {
     }
 }
 
-/// Whether global IPv6 answers rank after everything else here. The
-/// address configuration changes only with a sys-io restart, and that
-/// takes this daemon down with it, so one completed probe settles the
-/// answer. A probe that fails (no v6 route, or the stack still coming
-/// up) reads as "nothing to prefer v6 with" for the current lookup
-/// without pinning the verdict.
+/// Whether global IPv6 answers rank after everything else here.
+/// Evaluated dynamically because `ipv6_autoconf` addresses can be acquired
+/// after boot and withdrawn on expiry.
 pub fn v6_ranks_last() -> bool {
-    static VERDICT: OnceLock<bool> = OnceLock::new();
-    if let Some(verdict) = VERDICT.get() {
-        return *verdict;
-    }
-    match probed_v6_source() {
-        Some(source) => *VERDICT.get_or_init(|| !is_global_v6(&source)),
-        None => true,
-    }
+    probed_v6_source().is_none_or(|source| !is_global_v6(&source))
 }
 
 /// Stable partition: every address the node can use keeps its position

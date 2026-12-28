@@ -106,6 +106,9 @@ pub(crate) struct DeviceCfg {
     /// Acquire this device's IPv4 address, default route, and DNS servers.
     #[serde(default)]
     pub dhcp: bool,
+    /// Acquire this device's IPv6 link-local, SLAAC, and DHCPv6 configuration.
+    #[serde(default)]
+    pub ipv6_autoconf: bool,
     #[serde(default)]
     pub cidrs: Vec<IpNetwork>,
     #[serde(default)]
@@ -113,6 +116,9 @@ pub(crate) struct DeviceCfg {
     /// Resolver addresses for a statically configured device.
     #[serde(default)]
     pub dns_servers: Vec<IpAddr>,
+    /// Autoconfigured IPv6 addresses whose preferred lifetime has elapsed.
+    #[serde(skip)]
+    pub deprecated_ipv6: Vec<std::net::Ipv6Addr>,
 }
 
 impl DeviceCfg {
@@ -121,9 +127,11 @@ impl DeviceCfg {
         Self {
             mac: Some(MacAddress::from_str(mac).unwrap()),
             dhcp: false,
+            ipv6_autoconf: false,
             cidrs: vec![],
             routes: vec![],
             dns_servers: vec![],
+            deprecated_ipv6: vec![],
         }
     }
 }
@@ -162,22 +170,33 @@ pub(crate) struct NetConfig {
 impl NetConfig {
     pub(crate) fn validate(self) -> Result<Self, String> {
         for (name, device) in &self.devices {
-            if !device.dhcp {
-                continue;
+            if device.dhcp {
+                let static_ipv4 = device.cidrs.iter().any(IpNetwork::is_ipv4)
+                    || device.routes.iter().any(|route| {
+                        route.ip_network.is_ipv4()
+                            || route.gateway.is_some_and(|gateway| gateway.is_ipv4())
+                    });
+                if static_ipv4 {
+                    return Err(format!(
+                        "devices.{name}: DHCP and static IPv4 configuration cannot be combined"
+                    ));
+                }
             }
-            let static_ipv4 = device.cidrs.iter().any(IpNetwork::is_ipv4)
-                || device.routes.iter().any(|route| {
-                    route.ip_network.is_ipv4()
-                        || route.gateway.is_some_and(|gateway| gateway.is_ipv4())
-                });
-            if static_ipv4 {
-                return Err(format!(
-                    "devices.{name}: DHCP and static IPv4 configuration cannot be combined"
-                ));
+            if device.ipv6_autoconf {
+                let static_ipv6 = device.cidrs.iter().any(IpNetwork::is_ipv6)
+                    || device.routes.iter().any(|route| {
+                        route.ip_network.is_ipv6()
+                            || route.gateway.is_some_and(|gateway| gateway.is_ipv6())
+                    });
+                if static_ipv6 {
+                    return Err(format!(
+                        "devices.{name}: ipv6_autoconf and static IPv6 configuration cannot be combined"
+                    ));
+                }
             }
-            if !device.dns_servers.is_empty() {
+            if (device.dhcp || device.ipv6_autoconf) && !device.dns_servers.is_empty() {
                 return Err(format!(
-                    "devices.{name}: DHCP and static DNS servers cannot be combined"
+                    "devices.{name}: dynamic network configuration and static DNS servers cannot be combined"
                 ));
             }
         }
@@ -221,12 +240,95 @@ fn same_family(left: IpAddr, right: IpAddr) -> bool {
     )
 }
 
+fn ipv6_scope(addr: std::net::Ipv6Addr) -> u8 {
+    let octets = addr.octets();
+    if addr.is_multicast() {
+        octets[1] & 0x0f
+    } else if addr.is_unicast_link_local() || addr.is_loopback() {
+        0x02
+    } else if octets[0] == 0xfe && (octets[1] & 0xc0) == 0xc0 {
+        0x05
+    } else {
+        0x0e
+    }
+}
+
+fn common_prefix_len_v6(src: std::net::Ipv6Addr, prefix_len: u8, dst: std::net::Ipv6Addr) -> u8 {
+    let mut bits = 0u32;
+    for (l, r) in src.octets().iter().zip(dst.octets().iter()) {
+        if l == r {
+            bits += 8;
+        } else {
+            bits += (l ^ r).leading_zeros();
+            break;
+        }
+    }
+    bits.min(u32::from(prefix_len)) as u8
+}
+
+/// Select the best RFC 6724 §4–§5 candidate IPv6 source on `device` for `dst`.
+fn select_ipv6_source(device: &DeviceCfg, dst: std::net::Ipv6Addr) -> Option<IpAddr> {
+    if dst.is_unspecified() {
+        return None;
+    }
+    let dst_scope = ipv6_scope(dst);
+    let dst_is_link_local =
+        dst.is_unicast_link_local() || (dst.is_multicast() && (dst.octets()[1] & 0x0f) <= 0x02);
+    let mut best = None;
+
+    for cidr in &device.cidrs {
+        let IpNetwork::V6(net) = cidr else {
+            continue;
+        };
+        let src = net.ip();
+        if src.is_unspecified() || src.is_multicast() || (src.is_loopback() && !dst.is_loopback()) {
+            continue;
+        }
+        // Keep link-local sources on link-local destinations and never leak
+        // link-local sources to global/ULA/site-local destinations.
+        if dst_is_link_local != src.is_unicast_link_local() {
+            continue;
+        }
+        let src_scope = ipv6_scope(src);
+        let reaches_dst = src_scope >= dst_scope;
+        let scope_rank = if reaches_dst {
+            u8::MAX - src_scope
+        } else {
+            src_scope
+        };
+        let rank = (
+            src == dst,
+            reaches_dst,
+            scope_rank,
+            !device.deprecated_ipv6.contains(&src),
+            common_prefix_len_v6(src, net.prefix(), dst),
+        );
+        if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+            best = Some((rank, src));
+        }
+    }
+    best.map(|(_, src)| IpAddr::V6(src))
+}
+
+fn gateway_reachable(device: &DeviceCfg, gateway: IpAddr) -> bool {
+    device
+        .cidrs
+        .iter()
+        .any(|cidr| same_family(cidr.ip(), gateway) && cidr.contains(gateway))
+        || device.routes.iter().any(|route| {
+            route.gateway.is_none()
+                && same_family(route.ip_network.ip(), gateway)
+                && route.ip_network.contains(gateway)
+        })
+}
+
 /// Select an active device and source address for `dst`.
 ///
 /// Directly connected networks and configured routes compete by prefix length.
 /// A configured gateway must itself be reachable through one of the device's
-/// directly connected CIDRs. At equal lengths, connected routes win, then
-/// registered interface routes, then gateways; otherwise insertion order wins.
+/// directly connected CIDRs or on-link interface routes. At equal lengths,
+/// connected routes win, then registered interface routes, then gateways;
+/// otherwise insertion order wins.
 pub(crate) fn find_route<'a>(
     devices: impl Iterator<Item = (usize, &'a DeviceCfg)>,
     dst: IpAddr,
@@ -248,7 +350,13 @@ pub(crate) fn find_route<'a>(
     for (device_idx, device) in devices {
         for cidr in &device.cidrs {
             if same_family(cidr.ip(), dst) && cidr.contains(dst) {
-                consider(cidr.prefix(), Kind::Connected, device_idx, cidr.ip());
+                let source = match dst {
+                    IpAddr::V4(_) => Some(cidr.ip()),
+                    IpAddr::V6(dst_v6) => select_ipv6_source(device, dst_v6),
+                };
+                if let Some(source) = source {
+                    consider(cidr.prefix(), Kind::Connected, device_idx, source);
+                }
             }
         }
 
@@ -257,26 +365,36 @@ pub(crate) fn find_route<'a>(
                 continue;
             }
             let (source, kind) = match route.gateway {
-                Some(gateway) if !gateway.is_unspecified() && same_family(gateway, dst) => (
-                    device
-                        .cidrs
-                        .iter()
-                        .filter(|cidr| same_family(cidr.ip(), dst) && cidr.contains(gateway))
-                        .max_by_key(|cidr| cidr.prefix())
-                        .map(IpNetwork::ip),
-                    Kind::Gateway,
-                ),
+                Some(gateway) if !gateway.is_unspecified() && same_family(gateway, dst) => {
+                    let source = match dst {
+                        IpAddr::V4(_) => device
+                            .cidrs
+                            .iter()
+                            .filter(|cidr| same_family(cidr.ip(), dst) && cidr.contains(gateway))
+                            .max_by_key(|cidr| cidr.prefix())
+                            .map(IpNetwork::ip),
+                        IpAddr::V6(dst_v6) => gateway_reachable(device, gateway)
+                            .then(|| select_ipv6_source(device, dst_v6))
+                            .flatten(),
+                    };
+                    (source, Kind::Gateway)
+                }
                 None => {
-                    let mut sources = device
-                        .cidrs
-                        .iter()
-                        .filter(|cidr| same_family(cidr.ip(), dst));
-                    let source = sources
-                        .clone()
-                        .filter(|cidr| cidr.contains(dst))
-                        .max_by_key(|cidr| cidr.prefix())
-                        .or_else(|| sources.next())
-                        .map(IpNetwork::ip);
+                    let source = match dst {
+                        IpAddr::V4(_) => {
+                            let mut sources = device
+                                .cidrs
+                                .iter()
+                                .filter(|cidr| same_family(cidr.ip(), dst));
+                            sources
+                                .clone()
+                                .filter(|cidr| cidr.contains(dst))
+                                .max_by_key(|cidr| cidr.prefix())
+                                .or_else(|| sources.next())
+                                .map(IpNetwork::ip)
+                        }
+                        IpAddr::V6(dst_v6) => select_ipv6_source(device, dst_v6),
+                    };
                     (source, Kind::Interface)
                 }
                 _ => continue,

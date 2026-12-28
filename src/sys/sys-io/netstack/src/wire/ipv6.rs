@@ -247,6 +247,13 @@ impl Cidr {
             .map(|address| Self::new(address, link_prefix.prefix_len()))
     }
 
+    /// Create an RFC 4291 § 2.5.6 EUI-64 link-local CIDR (`fe80::/64`) from a
+    /// hardware identifier.
+    pub fn from_eui64_link_local(interface_identifier: HardwareAddress) -> Option<Self> {
+        const LINK_LOCAL_64: Cidr = Cidr::new(Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 64);
+        Self::from_link_prefix(&LINK_LOCAL_64, interface_identifier)
+    }
+
     /// Return the address of this IPv6 CIDR block.
     pub const fn address(&self) -> Address {
         self.address

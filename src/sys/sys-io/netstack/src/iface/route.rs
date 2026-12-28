@@ -223,8 +223,8 @@ impl Routes {
         self.mutate(f);
     }
 
-    #[cfg(feature = "proto-ipv6-slaac")]
-    pub(crate) fn entries(&self) -> &[Route] {
+    /// Return the current routing table entries, ordered most-specific-first.
+    pub fn entries(&self) -> &[Route] {
         &self.storage
     }
 

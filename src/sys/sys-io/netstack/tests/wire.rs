@@ -141,6 +141,15 @@ fn ipv6_cidr_packet_fragment_and_hop_by_hop_roundtrip() {
         );
         let bad_len = Ipv6Cidr::new(prefix.address(), 48);
         assert!(Ipv6Cidr::from_link_prefix(&bad_len, HardwareAddress::Ethernet(mac)).is_none());
+        assert_eq!(
+            Ipv6Cidr::from_eui64_link_local(HardwareAddress::Ethernet(mac)),
+            Some(Ipv6Cidr::new(
+                Ipv6Address::new(0xfe80, 0, 0, 0, 0x0002, 0x02ff, 0xfe02, 0x0202),
+                64
+            ))
+        );
+        #[cfg(feature = "medium-ip")]
+        assert!(Ipv6Cidr::from_eui64_link_local(HardwareAddress::Ip).is_none());
     }
 
     let ip_repr = Ipv6Repr {

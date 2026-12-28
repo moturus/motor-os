@@ -289,6 +289,11 @@ impl Socket {
         self.inf_max_rt = DEFAULT_MAX_RT;
     }
 
+    /// Whether [`Self::poll`] has a pending configuration event.
+    pub fn has_event(&self) -> bool {
+        self.pending_event.is_some()
+    }
+
     /// Retrieve the next pending configuration event, if any.
     pub fn poll(&mut self) -> Option<Event> {
         self.pending_event.take()

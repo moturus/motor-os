@@ -9,7 +9,7 @@ use crate::runtime::net::{
         MAX_IP_MTU, NetDev, NetstackDevice, REPLY_BYTE_LIMIT, RxMeta, RxQueue, SMALL_BUF_SIZE,
         TX_DROP_SCRATCH_LEN, TxKind, TxQueueState, VirtioTxToken, allocate_rx_refill,
         apply_dhcp_update, ephemeral_scan_start, find_ephemeral_port, frame_mtu, iface_config,
-        new_tx_drop_scratch, tsval,
+        new_tx_drop_scratch, sync_ipv6_autoconf, tsval,
     },
     devices::Devices,
     packet_device::{PacketDevice, QUEUE_SIZE},
@@ -71,6 +71,10 @@ pub(super) const TESTS: &[SelfTest] = &[
         dhcp_lease_updates_are_reversible,
     ),
     (
+        "net::device::ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence",
+        ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence,
+    ),
+    (
         "net::device::only_external_devices_rate_limit_egress",
         only_external_devices_rate_limit_egress,
     ),
@@ -123,6 +127,7 @@ fn packet_interface_owns_its_configuration() -> Result<(), String> {
     let cfg = DeviceCfg {
         mac: None,
         dhcp: false,
+        ipv6_autoconf: false,
         routes: cidrs
             .iter()
             .map(|cidr| IpRoute {
@@ -132,6 +137,7 @@ fn packet_interface_owns_its_configuration() -> Result<(), String> {
             .collect(),
         cidrs,
         dns_servers: Vec::new(),
+        deprecated_ipv6: Vec::new(),
     };
     let mut device = NetDev::try_new(
         "wg_fixture".into(),
@@ -438,6 +444,7 @@ fn only_external_devices_rate_limit_egress() -> Result<(), String> {
         moto_netstack::wire::HardwareAddress::Ip,
         &(&cfg).into(),
         true,
+        false,
     );
     st_assert_eq!(
         external.icmp_error_rate_limit,
@@ -473,7 +480,25 @@ fn only_external_devices_rate_limit_egress() -> Result<(), String> {
         moto_netstack::wire::HardwareAddress::Ip,
         &(&cfg).into(),
         false,
+        false,
     );
+    st_assert!(!loopback.slaac);
+    let eth_autoconf = iface_config(
+        moto_netstack::wire::HardwareAddress::Ethernet(moto_netstack::wire::EthernetAddress([
+            2, 0, 0, 0, 0, 1,
+        ])),
+        &(&cfg).into(),
+        true,
+        true,
+    );
+    st_assert!(eth_autoconf.slaac);
+    let ip_autoconf = iface_config(
+        moto_netstack::wire::HardwareAddress::Ip,
+        &(&cfg).into(),
+        true,
+        true,
+    );
+    st_assert!(!ip_autoconf.slaac);
     st_assert_eq!(loopback.icmp_error_rate_limit, 0);
     st_assert_eq!(loopback.tcp_rst_rate_limit, 0);
     st_assert_eq!(loopback.tcp_cookie_rate_limit, 0);
@@ -584,6 +609,94 @@ fn dhcp_lease_updates_are_reversible() -> Result<(), String> {
     Ok(())
 }
 
+fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> {
+    use moto_netstack::iface::{Interface, Ipv6DadState, SocketSet};
+    use moto_netstack::phy::{Loopback, Medium};
+    use moto_netstack::time::Instant;
+    use moto_netstack::wire::{EthernetAddress, HardwareAddress, Ipv6Cidr};
+
+    let hw = HardwareAddress::Ethernet(EthernetAddress([0x02, 0x02, 0x02, 0x02, 0x02, 0x02]));
+    let mut loopback = Loopback::new(Medium::Ethernet);
+    let mut iface = Interface::new(
+        iface_config(hw, &(&net_cfg()).into(), true, true),
+        &mut loopback,
+        Instant::from_secs(0),
+    );
+    let mut sockets = SocketSet::new();
+    let mut cfg = DeviceCfg::new("02:02:02:02:02:02");
+    cfg.dhcp = true;
+    cfg.ipv6_autoconf = true;
+    let mut dhcp_lease = None;
+
+    let ll = Ipv6Cidr::from_eui64_link_local(hw).unwrap();
+    let dhcp_v6: Ipv6Cidr = "2001:db8:2::42/128".parse().unwrap();
+    st_assert!(iface.add_autoconf_ipv6_cidr(ll));
+    iface.poll(Instant::from_secs(0), &mut loopback, &mut sockets);
+    st_assert_eq!(iface.ipv6_dad_state(ll.address()), Ipv6DadState::Tentative);
+    st_assert!(!sync_ipv6_autoconf("net0", &mut cfg, &iface));
+    st_assert!(cfg.cidrs.is_empty());
+
+    // After 1s synthetic DAD promotion (no real sleep), sync mirrors fe80::/64.
+    iface.poll(Instant::from_secs(1), &mut loopback, &mut sockets);
+    st_assert_eq!(iface.ipv6_dad_state(ll.address()), Ipv6DadState::Assigned);
+    st_assert!(sync_ipv6_autoconf("net0", &mut cfg, &iface));
+    st_assert!(!sync_ipv6_autoconf("net0", &mut cfg, &iface));
+    st_assert_eq!(
+        &cfg.cidrs,
+        &vec![IpNetwork::new(IpAddr::V6(ll.address()), 64).unwrap()]
+    );
+
+    // Queue a tentative DHCPv6 /128 and apply/revoke IPv4 DHCPv4 leases:
+    // both tentative and assigned IPv6 DAD entries must survive intact.
+    st_assert!(iface.add_autoconf_ipv6_cidr(dhcp_v6));
+    iface.poll(Instant::from_secs(1), &mut loopback, &mut sockets);
+    st_assert_eq!(
+        iface.ipv6_dad_state(dhcp_v6.address()),
+        Ipv6DadState::Tentative
+    );
+
+    let v4_on = DhcpUpdate::Configured {
+        address: "192.0.2.10/24".parse().unwrap(),
+        router: Some("192.0.2.1".parse().unwrap()),
+    };
+    st_assert!(apply_dhcp_update(
+        "net0",
+        &mut cfg,
+        &mut iface,
+        &mut dhcp_lease,
+        v4_on
+    ));
+    st_assert_eq!(iface.ipv6_dad_state(ll.address()), Ipv6DadState::Assigned);
+    st_assert_eq!(
+        iface.ipv6_dad_state(dhcp_v6.address()),
+        Ipv6DadState::Tentative
+    );
+
+    iface.poll(Instant::from_secs(2), &mut loopback, &mut sockets);
+    st_assert_eq!(
+        iface.ipv6_dad_state(dhcp_v6.address()),
+        Ipv6DadState::Assigned
+    );
+    st_assert!(sync_ipv6_autoconf("net0", &mut cfg, &iface));
+    st_assert!(cfg.cidrs.contains(&"192.0.2.10/24".parse().unwrap()));
+    st_assert!(cfg.cidrs.contains(&"2001:db8:2::42/128".parse().unwrap()));
+
+    st_assert!(apply_dhcp_update(
+        "net0",
+        &mut cfg,
+        &mut iface,
+        &mut dhcp_lease,
+        DhcpUpdate::Deconfigured,
+    ));
+    st_assert!(!cfg.cidrs.contains(&"192.0.2.10/24".parse().unwrap()));
+    st_assert!(cfg.cidrs.contains(&"2001:db8:2::42/128".parse().unwrap()));
+    st_assert_eq!(
+        iface.ipv6_dad_state(dhcp_v6.address()),
+        Ipv6DadState::Assigned
+    );
+    Ok(())
+}
+
 fn the_frame_mtu_survives_the_round_trip() -> Result<(), String> {
     let ip_mtu_of = |frame: usize| {
         let mut caps = moto_netstack::phy::DeviceCapabilities::default();
@@ -641,6 +754,7 @@ fn interfaces_do_not_share_a_seed() -> Result<(), String> {
             moto_netstack::wire::HardwareAddress::Ip,
             &(&net_cfg()).into(),
             true,
+            false,
         )
         .random_seed
     });
@@ -655,6 +769,7 @@ fn interfaces_do_not_share_an_isn_key() -> Result<(), String> {
             moto_netstack::wire::HardwareAddress::Ip,
             &(&net_cfg()).into(),
             true,
+            false,
         )
         .tcp_isn_key
     });
@@ -668,6 +783,7 @@ fn only_the_loopback_device_is_a_loopback_iface() -> Result<(), String> {
             moto_netstack::wire::HardwareAddress::Ip,
             &(&net_cfg()).into(),
             external,
+            false,
         );
         if config.loopback == external {
             return Err(format!(
