@@ -6,8 +6,8 @@ use core::num::NonZeroU8;
 use crate::config::IFACE_MAX_PREFIX_COUNT;
 use crate::time::{Duration, Instant, earlier_instant};
 use crate::wire::{
-    HardwareAddress, Ipv6Address, Ipv6Cidr, NdiscPrefixInfoFlags, NdiscPrefixInformation,
-    NdiscRouterFlags, ipv6::AddressExt,
+    Ipv6Address, Ipv6Cidr, NdiscPrefixInfoFlags, NdiscPrefixInformation, NdiscRouterFlags,
+    ipv6::AddressExt,
 };
 
 /// RA-learned routes are network-driven state -- any router on the segment
@@ -87,9 +87,9 @@ impl PrefixInfo {
         self.valid_until.is_none_or(|until| until > now)
     }
 
-    /// Get whether the prefix's preferred lifetime has elapsed (RFC 4862 deprecated state).
-    pub(crate) fn is_deprecated(&self, now: Instant) -> bool {
-        self.preferred_until.is_some_and(|until| until <= now)
+    /// Deprecation instant, or `None` for an infinite preferred lifetime.
+    pub(crate) fn preferred_until(&self) -> Option<Instant> {
+        self.preferred_until
     }
 }
 
@@ -186,20 +186,6 @@ impl Slaac {
             .is_some_and(|until| until.is_none_or(|t| t > now))
     }
 
-    /// Query whether `addr` matches a valid but deprecated SLAAC `A=1` prefix.
-    pub(crate) fn is_addr_deprecated(
-        &self,
-        addr: Ipv6Address,
-        hw_addr: HardwareAddress,
-        now: Instant,
-    ) -> bool {
-        self.prefix.iter().any(|(prefix, info)| {
-            info.is_valid(now)
-                && info.is_deprecated(now)
-                && Ipv6Address::from_link_prefix(prefix, hw_addr) == Some(addr)
-        })
-    }
-
     /// Get whether RA flags or on-link prefixes changed (or expired) since last sync.
     pub(crate) fn has_meta_change(&self, now: Instant) -> bool {
         self.meta_changed || self.on_link_expire_sync_required(now)
@@ -208,9 +194,8 @@ impl Slaac {
     fn add_prefix(&mut self, cidr: &Ipv6Cidr, prefix: &NdiscPrefixInformation, now: Instant) {
         let prefix_info = PrefixInfo::from_prefix(prefix, now);
         if let Some(slot) = self.prefix.get_mut(cidr) {
-            if slot.is_deprecated(now) != prefix_info.is_deprecated(now) {
+            if slot.preferred_until != prefix_info.preferred_until {
                 self.sync_required = true;
-                self.meta_changed = true;
             }
             *slot = prefix_info;
         } else if self.prefix.len() < IFACE_MAX_PREFIX_COUNT {

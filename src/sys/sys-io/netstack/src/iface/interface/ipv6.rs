@@ -21,6 +21,16 @@ pub enum Ipv6DadState {
     Duplicate,
 }
 
+/// Configuration source claiming an autoconfigured IPv6 address in [`Ipv6Dad`].
+#[cfg(feature = "medium-ethernet")]
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoconfSource {
+    Manual = 0,
+    Slaac = 1,
+    Dhcpv6 = 2,
+}
+
 #[cfg(feature = "medium-ethernet")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DadEntryState {
@@ -31,11 +41,28 @@ enum DadEntryState {
 }
 
 #[cfg(feature = "medium-ethernet")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SourceClaim {
+    prefix_len: u8,
+    preferred_until: Option<Instant>,
+}
+
+#[cfg(feature = "medium-ethernet")]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DadRemove {
+    pub(super) claim_removed: bool,
+    #[allow(dead_code)]
+    pub(super) assigned_changed: bool,
+    pub(super) addr_unassigned: bool,
+}
+
+#[cfg(feature = "medium-ethernet")]
 #[derive(Debug, Clone, Copy)]
 struct DadEntry {
-    cidr: Ipv6Cidr,
+    addr: Ipv6Address,
     state: DadEntryState,
-    preferred_until: Option<Instant>,
+    claims: [Option<SourceClaim>; 3],
+    deprecated_observed: bool,
 }
 
 #[cfg(feature = "medium-ethernet")]
@@ -50,6 +77,60 @@ impl DadEntry {
 
     fn is_tentative(&self) -> bool {
         self.dad_state() == Ipv6DadState::Tentative
+    }
+
+    fn has_any_claim(&self) -> bool {
+        self.claims.iter().any(Option::is_some)
+    }
+
+    fn effective_cidr(&self) -> Option<Ipv6Cidr> {
+        let prefix_len = self.claims.iter().flatten().map(|c| c.prefix_len).min()?;
+        Some(Ipv6Cidr::new(self.addr, prefix_len))
+    }
+
+    fn effective_deprecation_at(&self) -> Option<Instant> {
+        let mut max_until: Option<Instant> = None;
+        for claim in self.claims.iter().flatten() {
+            let until = claim.preferred_until?;
+            max_until = Some(max_until.map_or(until, |cur| cur.max(until)));
+        }
+        max_until
+    }
+
+    fn is_deprecated_at(&self, now: Instant) -> bool {
+        self.state == DadEntryState::Assigned
+            && self.effective_deprecation_at().is_some_and(|at| at <= now)
+    }
+
+    fn pending_deprecation_at(&self) -> Option<Instant> {
+        (self.state == DadEntryState::Assigned && !self.deprecated_observed)
+            .then(|| self.effective_deprecation_at())
+            .flatten()
+    }
+
+    fn sync_after_claim_change(
+        &mut self,
+        prev_cidr: Option<Ipv6Cidr>,
+        prev_deprecated: bool,
+        now: Instant,
+        ip_addrs: &mut [IpCidr],
+    ) -> bool {
+        let next_cidr = self
+            .effective_cidr()
+            .expect("active claim yields an effective CIDR");
+        let next_deprecated = self.is_deprecated_at(now);
+        self.deprecated_observed = next_deprecated;
+        if self.state != DadEntryState::Assigned {
+            return false;
+        }
+        if prev_cidr != Some(next_cidr) {
+            for slot in ip_addrs.iter_mut() {
+                if matches!(slot, IpCidr::Ipv6(c) if c.address() == self.addr) {
+                    *slot = IpCidr::Ipv6(next_cidr);
+                }
+            }
+        }
+        prev_cidr != Some(next_cidr) || prev_deprecated != next_deprecated
     }
 }
 
@@ -68,13 +149,13 @@ impl Ipv6Dad {
     }
 
     fn find_mut(&mut self, addr: Ipv6Address) -> Option<&mut DadEntry> {
-        self.entries.iter_mut().find(|e| e.cidr.address() == addr)
+        self.entries.iter_mut().find(|e| e.addr == addr)
     }
 
     pub(super) fn state(&self, addr: Ipv6Address) -> Option<Ipv6DadState> {
         self.entries
             .iter()
-            .find(|e| e.cidr.address() == addr)
+            .find(|e| e.addr == addr)
             .map(DadEntry::dad_state)
     }
 
@@ -85,57 +166,90 @@ impl Ipv6Dad {
     pub(super) fn has_tentative_solicited_node(&self, addr: Ipv6Address) -> bool {
         self.entries
             .iter()
-            .any(|e| e.is_tentative() && addr == e.cidr.address().solicited_node())
+            .any(|e| e.is_tentative() && addr == e.addr.solicited_node())
     }
 
-    /// Queue `cidr` for DAD or update the prefix length / preferred deadline of
-    /// an existing non-duplicate entry. Returns `(ok, assigned_cidr_changed)`.
+    /// Queue `cidr` for `source` in DAD or update `source`'s claim on an
+    /// existing non-duplicate entry. Returns `(ok, assigned_state_changed)`.
     pub(super) fn add(
         &mut self,
+        source: AutoconfSource,
         cidr: Ipv6Cidr,
         preferred_until: Option<Instant>,
+        now: Instant,
         ip_addrs: &mut [IpCidr],
     ) -> (bool, bool) {
-        if let Some(entry) = self.find_mut(cidr.address()) {
+        let addr = cidr.address();
+        let claim = SourceClaim {
+            prefix_len: cidr.prefix_len(),
+            preferred_until,
+        };
+        if let Some(entry) = self.find_mut(addr) {
             if entry.state == DadEntryState::Duplicate {
                 return (false, false);
             }
-            entry.preferred_until = preferred_until;
-            if entry.cidr != cidr {
-                entry.cidr = cidr;
-                if entry.state == DadEntryState::Assigned {
-                    for slot in ip_addrs.iter_mut() {
-                        if matches!(slot, IpCidr::Ipv6(c) if c.address() == cidr.address()) {
-                            *slot = IpCidr::Ipv6(cidr);
-                        }
-                    }
-                    return (true, true);
-                }
-            }
-            return (true, false);
+            let (prev_cidr, prev_dep) = (entry.effective_cidr(), entry.is_deprecated_at(now));
+            entry.claims[source as usize] = Some(claim);
+            return (
+                true,
+                entry.sync_after_claim_change(prev_cidr, prev_dep, now, ip_addrs),
+            );
         }
         if self.entries.len() >= crate::config::IFACE_MAX_AUTOCONF_IPV6_ADDRS {
             return (false, false);
         }
+        let mut claims = [None; 3];
+        claims[source as usize] = Some(claim);
         self.entries.push(DadEntry {
-            cidr,
+            addr,
             state: DadEntryState::ProbePending,
-            preferred_until,
+            claims,
+            deprecated_observed: false,
         });
         (true, false)
     }
 
     pub(super) fn is_deprecated(&self, addr: Ipv6Address, now: Instant) -> bool {
-        self.entries.iter().any(|e| {
-            e.cidr.address() == addr
-                && e.state == DadEntryState::Assigned
-                && e.preferred_until.is_some_and(|until| until <= now)
-        })
+        self.entries
+            .iter()
+            .any(|e| e.addr == addr && e.is_deprecated_at(now))
     }
 
-    pub(super) fn remove(&mut self, addr: Ipv6Address) -> Option<Ipv6DadState> {
-        let idx = self.entries.iter().position(|e| e.cidr.address() == addr)?;
-        Some(self.entries.remove(idx).dad_state())
+    pub(super) fn remove(
+        &mut self,
+        source: AutoconfSource,
+        addr: Ipv6Address,
+        now: Instant,
+        ip_addrs: &mut alloc::vec::Vec<IpCidr>,
+    ) -> DadRemove {
+        let Some(idx) = self.entries.iter().position(|e| e.addr == addr) else {
+            return DadRemove::default();
+        };
+        let (prev_cidr, prev_dep) = (
+            self.entries[idx].effective_cidr(),
+            self.entries[idx].is_deprecated_at(now),
+        );
+        if self.entries[idx].claims[source as usize].take().is_none() {
+            return DadRemove::default();
+        }
+        if !self.entries[idx].has_any_claim() {
+            let addr_unassigned = self.entries.remove(idx).state == DadEntryState::Assigned;
+            if addr_unassigned {
+                ip_addrs.retain(|cidr| !matches!(cidr, IpCidr::Ipv6(c) if c.address() == addr));
+            }
+            return DadRemove {
+                claim_removed: true,
+                assigned_changed: addr_unassigned,
+                addr_unassigned,
+            };
+        }
+        let assigned_changed =
+            self.entries[idx].sync_after_claim_change(prev_cidr, prev_dep, now, ip_addrs);
+        DadRemove {
+            claim_removed: true,
+            assigned_changed,
+            addr_unassigned: false,
+        }
     }
 
     pub(super) fn has_unsent_probe(&self) -> bool {
@@ -146,7 +260,7 @@ impl Ipv6Dad {
         self.entries
             .iter()
             .find(|e| e.state == DadEntryState::ProbePending)
-            .map(|e| e.cidr.address())
+            .map(|e| e.addr)
     }
 
     pub(super) fn mark_probe_sent(&mut self, addr: Ipv6Address, now: Instant) {
@@ -180,6 +294,24 @@ impl Ipv6Dad {
             .min()
     }
 
+    pub(super) fn next_deprecation(&self) -> Option<Instant> {
+        self.entries
+            .iter()
+            .filter_map(DadEntry::pending_deprecation_at)
+            .min()
+    }
+
+    pub(super) fn observe_due_deprecations(&mut self, now: Instant) -> bool {
+        let mut observed = false;
+        for e in &mut self.entries {
+            if !e.deprecated_observed && e.is_deprecated_at(now) {
+                e.deprecated_observed = true;
+                observed = true;
+            }
+        }
+        observed
+    }
+
     pub(super) fn promote_due(
         &mut self,
         now: Instant,
@@ -191,12 +323,13 @@ impl Ipv6Dad {
                 && complete_at <= now
             {
                 e.state = DadEntryState::Assigned;
-                let addr = e.cidr.address();
-                if !ip_addrs
-                    .iter()
-                    .any(|c| matches!(c, IpCidr::Ipv6(c) if c.address() == addr))
+                e.deprecated_observed = e.is_deprecated_at(now);
+                if let Some(cidr) = e.effective_cidr()
+                    && !ip_addrs
+                        .iter()
+                        .any(|c| matches!(c, IpCidr::Ipv6(c) if c.address() == e.addr))
                 {
-                    ip_addrs.push(IpCidr::Ipv6(e.cidr));
+                    ip_addrs.push(IpCidr::Ipv6(cidr));
                 }
                 promoted = true;
             }
@@ -208,7 +341,7 @@ impl Ipv6Dad {
         self.entries.retain(|e| {
             let present = ip_addrs
                 .iter()
-                .any(|c| matches!(c, IpCidr::Ipv6(c) if c.address() == e.cidr.address()));
+                .any(|c| matches!(c, IpCidr::Ipv6(c) if c.address() == e.addr));
             (e.state == DadEntryState::Assigned) == present
         });
     }
@@ -370,19 +503,14 @@ impl InterfaceInner {
     /// Query whether `addr` is a deprecated autoconfigured IPv6 address.
     pub(crate) fn is_ipv6_addr_deprecated(&self, addr: Ipv6Address) -> bool {
         #[cfg(feature = "medium-ethernet")]
-        if self.ipv6_dad.is_deprecated(addr, self.now) {
-            return true;
-        }
-        #[cfg(feature = "proto-ipv6-slaac")]
-        if self.slaac_enabled
-            && self
-                .slaac
-                .is_addr_deprecated(addr, self.hardware_addr, self.now)
         {
-            return true;
+            self.ipv6_dad.is_deprecated(addr, self.now)
         }
-        let _ = addr;
-        false
+        #[cfg(not(feature = "medium-ethernet"))]
+        {
+            let _ = addr;
+            false
+        }
     }
 
     /// Latest RA `M`/`O` flags observed on this interface.
@@ -531,34 +659,39 @@ impl InterfaceInner {
     #[cfg(feature = "medium-ethernet")]
     pub(crate) fn add_autoconf_ipv6_cidr(
         &mut self,
+        source: AutoconfSource,
         cidr: Ipv6Cidr,
         preferred_until: Option<Instant>,
-    ) -> bool {
+    ) -> (bool, bool) {
         let addr = cidr.address();
         if !ipv6_dad_eligible(&self.caps) || !addr.x_is_unicast() || addr.is_loopback() {
-            return false;
+            return (false, false);
         }
         if self.ipv6_dad.state(addr).is_none() && self.has_assigned_ipv6_addr(addr) {
-            return true;
+            return (true, false);
         }
-        let (ok, changed) = self.ipv6_dad.add(cidr, preferred_until, &mut self.ip_addrs);
+        let (ok, changed) =
+            self.ipv6_dad
+                .add(source, cidr, preferred_until, self.now, &mut self.ip_addrs);
         if changed {
             self.mark_neighbor_learned();
         }
-        ok
+        (ok, changed)
     }
 
     #[cfg(feature = "medium-ethernet")]
-    pub(crate) fn remove_autoconf_ipv6_addr(&mut self, addr: Ipv6Address) -> bool {
-        let Some(state) = self.ipv6_dad.remove(addr) else {
-            return false;
-        };
-        if state == Ipv6DadState::Assigned {
-            self.ip_addrs
-                .retain(|cidr| !matches!(cidr, IpCidr::Ipv6(c) if c.address() == addr));
+    pub(crate) fn remove_autoconf_ipv6_addr(
+        &mut self,
+        source: AutoconfSource,
+        addr: Ipv6Address,
+    ) -> DadRemove {
+        let res = self
+            .ipv6_dad
+            .remove(source, addr, self.now, &mut self.ip_addrs);
+        if res.claim_removed {
+            self.mark_neighbor_learned();
         }
-        self.mark_neighbor_learned();
-        true
+        res
     }
 
     #[cfg(feature = "medium-ethernet")]
@@ -1273,7 +1406,9 @@ impl Interface {
     /// full.
     #[cfg(feature = "medium-ethernet")]
     pub fn add_autoconf_ipv6_cidr(&mut self, cidr: Ipv6Cidr) -> bool {
-        self.inner.add_autoconf_ipv6_cidr(cidr, None)
+        self.inner
+            .add_autoconf_ipv6_cidr(AutoconfSource::Manual, cidr, None)
+            .0
     }
 
     /// Withdraw an autoconfigured IPv6 address from DAD tracking and, if
@@ -1281,11 +1416,13 @@ impl Interface {
     /// affected. Returns `true` if a tracked entry was removed.
     #[cfg(feature = "medium-ethernet")]
     pub fn remove_autoconf_ipv6_addr(&mut self, addr: Ipv6Address) -> bool {
-        let removed = self.inner.remove_autoconf_ipv6_addr(addr);
-        if removed {
+        let res = self
+            .inner
+            .remove_autoconf_ipv6_addr(AutoconfSource::Manual, addr);
+        if res.addr_unassigned {
             self.reset_stale_fragmenter();
         }
-        removed
+        res.claim_removed
     }
 
     /// Query the RFC 4862 DAD status of `addr` on this interface.
@@ -1393,7 +1530,10 @@ impl Interface {
                     } else {
                         128
                     };
-                    Some(Ipv6Cidr::new(addr, prefix_len))
+                    Some((
+                        Ipv6Cidr::new(addr, prefix_len),
+                        prefixinfo.preferred_until(),
+                    ))
                 } else {
                     None
                 }
@@ -1414,21 +1554,23 @@ impl Interface {
             .collect();
 
         let mut addrs_changed = false;
+        let mut any_unassigned = false;
         for cidr in removed_addresses {
-            let was_assigned = self.inner.has_assigned_ipv6_addr(cidr.address());
-            if self.remove_autoconf_ipv6_addr(cidr.address()) && was_assigned {
-                addrs_changed = true;
-            }
+            let res = self
+                .inner
+                .remove_autoconf_ipv6_addr(AutoconfSource::Slaac, cidr.address());
+            addrs_changed |= res.assigned_changed;
+            any_unassigned |= res.addr_unassigned;
+        }
+        if any_unassigned {
+            self.reset_stale_fragmenter();
         }
 
-        for cidr in required_addresses {
-            let had_exact = self.inner.ip_addrs.contains(&IpCidr::Ipv6(cidr));
-            if self.add_autoconf_ipv6_cidr(cidr)
-                && !had_exact
-                && self.inner.ip_addrs.contains(&IpCidr::Ipv6(cidr))
-            {
-                addrs_changed = true;
-            }
+        for (cidr, preferred_until) in required_addresses {
+            let (_, changed) =
+                self.inner
+                    .add_autoconf_ipv6_cidr(AutoconfSource::Slaac, cidr, preferred_until);
+            addrs_changed |= changed;
         }
 
         let matches_route = |entry: &Route, slaac_route: &crate::iface::slaac::Route| match (

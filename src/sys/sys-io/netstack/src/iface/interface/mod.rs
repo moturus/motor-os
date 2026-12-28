@@ -24,6 +24,8 @@ mod time_wait;
 #[cfg(feature = "socket-udp")]
 mod udp;
 
+#[cfg(feature = "socket-dhcpv6")]
+pub(crate) use self::ipv6::AutoconfSource;
 #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
 pub use self::ipv6::Ipv6DadState;
 #[cfg(feature = "socket-tcp")]
@@ -1473,6 +1475,15 @@ impl Interface {
         if self.inner.slaac_enabled && self.inner.slaac.sync_required(timestamp) {
             self.sync_slaac_state(timestamp)
         }
+
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        if self.inner.ipv6_dad.observe_due_deprecations(timestamp) {
+            #[cfg(feature = "proto-ipv6-slaac")]
+            {
+                self.inner.slaac_updated = timestamp;
+            }
+            self.inner.mark_neighbor_learned();
+        }
     }
 
     /// Maintain stateful processing on the device.
@@ -1557,6 +1568,7 @@ impl Interface {
         #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
         {
             res = earlier_instant(res, self.inner.ipv6_dad.next_completion());
+            res = earlier_instant(res, self.inner.ipv6_dad.next_deprecation());
         }
 
         // The retired scan lives on as the oracle: the index may never
@@ -1628,6 +1640,7 @@ impl Interface {
         #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
         {
             res = earlier_instant(res, self.inner.ipv6_dad.next_completion());
+            res = earlier_instant(res, self.inner.ipv6_dad.next_deprecation());
         }
 
         let socket_expiry = sockets

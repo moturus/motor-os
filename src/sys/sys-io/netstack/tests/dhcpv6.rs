@@ -685,3 +685,199 @@ fn rejects_spoofed_malformed_and_bad_checksum_replies() {
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].3.msg_type, Dhcpv6MessageType::Request);
 }
+
+#[test]
+fn preferred_lifetime_wakes_poll_and_advances_without_busy_loop() {
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = make_eth_iface(&mut dev, true, false);
+    let mut sockets = SocketSet::new();
+    let mut sock = dhcpv6::Socket::new();
+    sock.set_mode(Mode::Stateful);
+    let h = sockets.add(1, sock);
+
+    // Reply arrives at t=20ms: pref=15s (15_020ms) < T1=40s (40_020ms) < T2=70s < valid=100s (100_020ms).
+    solicit_to_dad(
+        &mut dev,
+        &mut iface,
+        &mut sockets,
+        secs(0),
+        server_duid(1),
+        ia_na_lease(LEASE_A, 40, 70, 15, 100),
+    );
+    iface.poll(millis(1_020), &mut dev, &mut sockets);
+    assert!(matches!(
+        sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+        Some(Dhcpv6Event::Configured(_))
+    ));
+    assert!(!iface.is_ipv6_addr_deprecated(LEASE_A));
+    assert_eq!(iface.poll_at(millis(1_020), &sockets), Some(millis(15_020)));
+    assert_eq!(
+        iface.poll_maintenance_at(millis(1_020), &sockets),
+        Some(millis(15_020))
+    );
+
+    // Polling at preferred_until marks LEASE_A deprecated and advances to T1 / expires_at.
+    iface.poll(millis(15_020), &mut dev, &mut sockets);
+    assert!(iface.is_ipv6_addr_deprecated(LEASE_A));
+    assert_eq!(
+        iface.poll_at(millis(15_020), &sockets),
+        Some(millis(40_020))
+    );
+    assert_eq!(
+        iface.poll_maintenance_at(millis(15_020), &sockets),
+        Some(millis(100_020))
+    );
+}
+
+#[cfg(feature = "proto-ipv6-slaac")]
+#[test]
+fn slaac_and_dhcpv6_same_address_independent_claims_and_lifetimes() {
+    const SHARED_PREFIX: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0);
+    const SHARED_ADDR: Ipv6Address =
+        Ipv6Address::new(0x2001, 0xdb8, 1, 0, 0x0002, 0x02ff, 0xfe02, 0x0202);
+
+    let has_v6 = |iface: &Interface, len: u8| {
+        iface
+            .ip_addrs()
+            .contains(&IpCidr::Ipv6(Ipv6Cidr::new(SHARED_ADDR, len)))
+    };
+    let send_pio_ra = |dev: &mut TestDevice, pref_s: u64, valid_s: u64| {
+        let mut prefix_info = [None; moto_netstack::config::IFACE_MAX_PREFIX_COUNT];
+        prefix_info[0] = Some(NdiscPrefixInformation {
+            prefix_len: 64,
+            flags: NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF,
+            valid_lifetime: Duration::from_secs(valid_s),
+            preferred_lifetime: Duration::from_secs(pref_s),
+            prefix: SHARED_PREFIX,
+        });
+        let ra = Icmpv6Repr::Ndisc(NdiscRepr::RouterAdvert {
+            hop_limit: 64,
+            flags: NdiscRouterFlags::MANAGED,
+            router_lifetime: Duration::from_secs(600),
+            reachable_time: Duration::ZERO,
+            retrans_time: Duration::ZERO,
+            lladdr: None,
+            mtu: None,
+            prefix_info,
+        });
+        dev.push_rx(eth_wrap(
+            ROUTER_MAC,
+            ALL_NODES_MAC,
+            EthernetProtocol::Ipv6,
+            &build_icmpv6(SERVER_LL, IPV6_LINK_LOCAL_ALL_NODES, 255, ra),
+        ));
+    };
+
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = make_eth_iface(&mut dev, true, true);
+    let mut sockets = SocketSet::new();
+    let mut sock = dhcpv6::Socket::new();
+    sock.set_mode(Mode::Stateful);
+    let h = sockets.add(1, sock);
+    let sid = server_duid(1);
+
+    // 1. DHCPv6 assigns SHARED_ADDR/128 (600s pref/valid); RA adds SHARED_ADDR/64 (3s pref, 5s valid).
+    solicit_to_dad(
+        &mut dev,
+        &mut iface,
+        &mut sockets,
+        secs(0),
+        sid,
+        ia_na_lease(SHARED_ADDR, 300, 480, 600, 600),
+    );
+    iface.poll(millis(1_020), &mut dev, &mut sockets);
+    assert!(has_v6(&iface, 128));
+    assert!(matches!(
+        sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+        Some(Dhcpv6Event::Configured(_))
+    ));
+
+    send_pio_ra(&mut dev, 3, 5);
+    iface.poll(secs(2), &mut dev, &mut sockets);
+    assert!(!has_dad_ns_for(&dev.drain_tx(), SHARED_ADDR));
+    assert!(has_v6(&iface, 64) && !has_v6(&iface, 128));
+
+    // SLAAC preferred_lifetime elapses at t=5s, but DHCPv6 keeps SHARED_ADDR preferred;
+    // SLAAC valid_lifetime expires at t=7s -> narrows back to /128 while DHCPv6 stays Bound.
+    iface.poll(secs(5), &mut dev, &mut sockets);
+    assert!(!iface.is_ipv6_addr_deprecated(SHARED_ADDR));
+
+    iface.poll(secs(7), &mut dev, &mut sockets);
+    assert_eq!(iface.ipv6_dad_state(SHARED_ADDR), Ipv6DadState::Assigned);
+    assert!(has_v6(&iface, 128) && !has_v6(&iface, 64));
+    assert!(!iface.is_ipv6_addr_deprecated(SHARED_ADDR));
+    assert!(sockets.get::<dhcpv6::Socket>(h).lease_times().is_some());
+    assert_eq!(sockets.get_mut::<dhcpv6::Socket>(h).poll(), None);
+
+    // 2. Inverse direction: SLAAC holds SHARED_ADDR/64 (20s pref -> 30s, 600s valid -> 610s);
+    //    withdrawing DHCPv6 (Mode::Disabled) and later expiring a short DHCPv6 lease both keep /64.
+    send_pio_ra(&mut dev, 20, 600);
+    iface.poll(secs(10), &mut dev, &mut sockets);
+    assert!(has_v6(&iface, 64) && !has_v6(&iface, 128));
+
+    sockets
+        .get_mut::<dhcpv6::Socket>(h)
+        .set_mode(Mode::Disabled);
+    assert_eq!(
+        sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+        Some(Dhcpv6Event::Deconfigured)
+    );
+    iface.poll(secs(12), &mut dev, &mut sockets);
+    assert_eq!(iface.ipv6_dad_state(SHARED_ADDR), Ipv6DadState::Assigned);
+    assert!(has_v6(&iface, 64) && !iface.is_ipv6_addr_deprecated(SHARED_ADDR));
+
+    // Re-lease SHARED_ADDR/128 at t=15.02s (10s pref -> 25.02s, 25s valid -> 40.02s); binds without re-DAD.
+    sockets
+        .get_mut::<dhcpv6::Socket>(h)
+        .set_mode(Mode::Stateful);
+    iface.poll(secs(15), &mut dev, &mut sockets);
+    let sol = parse_dhcpv6_tx(&dev.drain_tx())[0].3;
+    let short_ia = ia_na_lease(SHARED_ADDR, u32::MAX, u32::MAX, 10, 25);
+    let adv = server_msg(
+        Dhcpv6MessageType::Advertise,
+        sol.transaction_id,
+        sid,
+        Some(short_ia),
+        &[DNS_1],
+    );
+    dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &adv, false));
+    iface.poll(millis(15_010), &mut dev, &mut sockets);
+    let req = parse_dhcpv6_tx(&dev.drain_tx())[0].3;
+    let rep = server_msg(
+        Dhcpv6MessageType::Reply,
+        req.transaction_id,
+        sid,
+        Some(short_ia),
+        &[DNS_2],
+    );
+    dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+    iface.poll(millis(15_020), &mut dev, &mut sockets);
+    assert!(!has_dad_ns_for(&dev.drain_tx(), SHARED_ADDR) && has_v6(&iface, 64));
+    assert!(matches!(
+        sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+        Some(Dhcpv6Event::Configured(_))
+    ));
+
+    // At t=26s DHCPv6 pref elapsed (25.02s), SLAAC still preferred until 30s -> not deprecated;
+    // at t=30s both elapsed -> deprecated; at t=40.02s DHCPv6 expires -> /64 stays Assigned.
+    iface.poll(secs(26), &mut dev, &mut sockets);
+    assert!(!iface.is_ipv6_addr_deprecated(SHARED_ADDR));
+    assert_eq!(iface.poll_at(secs(26), &sockets), Some(secs(30)));
+    assert_eq!(
+        iface.poll_maintenance_at(secs(26), &sockets),
+        Some(secs(30))
+    );
+
+    iface.poll(secs(30), &mut dev, &mut sockets);
+    assert!(iface.is_ipv6_addr_deprecated(SHARED_ADDR));
+    assert_eq!(iface.poll_at(secs(30), &sockets), Some(millis(40_020)));
+
+    iface.poll(millis(40_020), &mut dev, &mut sockets);
+    dev.drain_tx();
+    assert_eq!(
+        sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+        Some(Dhcpv6Event::Deconfigured)
+    );
+    assert_eq!(iface.ipv6_dad_state(SHARED_ADDR), Ipv6DadState::Assigned);
+    assert!(has_v6(&iface, 64) && iface.is_ipv6_addr_deprecated(SHARED_ADDR));
+}

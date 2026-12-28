@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 #[cfg(feature = "async")]
 use core::task::Waker;
 
-use crate::iface::{Context, Ipv6DadState};
+use crate::iface::{AutoconfSource, Context, Ipv6DadState};
 use crate::time::{Duration, Instant};
 #[cfg(feature = "proto-ipv6-slaac")]
 use crate::wire::NdiscRouterFlags;
@@ -441,14 +441,14 @@ impl Socket {
     pub(crate) fn maintain(&mut self, cx: &mut Context, now: Instant) -> bool {
         let mut changed = false;
         if let Some(addr) = self.pending_withdraw.take() {
-            cx.remove_autoconf_ipv6_addr(addr);
+            cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, addr);
             changed = true;
         }
         match &self.state {
             State::VerifyingDad(lease) => {
                 let addr = lease.addr();
                 if lease.times.expires_at.is_some_and(|exp| exp <= now) {
-                    cx.remove_autoconf_ipv6_addr(addr);
+                    cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, addr);
                     self.restart(cx, now);
                     return true;
                 }
@@ -477,7 +477,7 @@ impl Socket {
             }
             State::Bound { lease, .. } if lease.times.expires_at.is_some_and(|exp| exp <= now) => {
                 let addr = lease.addr();
-                cx.remove_autoconf_ipv6_addr(addr);
+                cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, addr);
                 self.deconfigure();
                 self.restart(cx, now);
                 return true;
@@ -614,7 +614,7 @@ impl Socket {
             && (top_status == Dhcpv6StatusCode::NoBinding
                 || ia_na.is_some_and(|ia| ia.status == Dhcpv6StatusCode::NoBinding))
         {
-            cx.remove_autoconf_ipv6_addr(prev);
+            cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
             self.deconfigure();
             self.state = State::Requesting {
                 exchange: Exchange::new(now, REQ_TIMEOUT),
@@ -625,7 +625,7 @@ impl Socket {
         }
         if top_status != Dhcpv6StatusCode::Success {
             if let Some(prev) = prev_addr {
-                cx.remove_autoconf_ipv6_addr(prev);
+                cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
                 self.deconfigure();
             }
             self.restart(cx, now);
@@ -639,7 +639,7 @@ impl Socket {
             .filter(|a| ia_na.status == Dhcpv6StatusCode::Success && a.is_usable())
         else {
             if let Some(prev) = prev_addr {
-                cx.remove_autoconf_ipv6_addr(prev);
+                cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
                 self.deconfigure();
             }
             self.restart(cx, now);
@@ -648,13 +648,15 @@ impl Socket {
         if let Some(prev) = prev_addr
             && ia_addr.addr != prev
         {
-            cx.remove_autoconf_ipv6_addr(prev);
+            cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
             self.deconfigure();
         }
 
         let (times, preferred_until) = compute_lease_times(now, &ia_na, &ia_addr);
         let cidr = Ipv6Cidr::new(ia_addr.addr, 128);
-        if !cx.add_autoconf_ipv6_cidr(cidr, preferred_until)
+        if !cx
+            .add_autoconf_ipv6_cidr(AutoconfSource::Dhcpv6, cidr, preferred_until)
+            .0
             && cx.ipv6_dad_state(ia_addr.addr) != Ipv6DadState::Duplicate
         {
             self.restart(cx, now);
@@ -756,7 +758,7 @@ impl Socket {
             send(cx, repr, emit)?;
             self.xid = xid;
             let dup = lease.addr();
-            cx.remove_autoconf_ipv6_addr(dup);
+            cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, dup);
             self.restart(cx, now);
             return Ok(true);
         }
