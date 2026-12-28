@@ -356,9 +356,10 @@ fn same_batch_packet_and_poll_ingress_single_replacement() {
     assert_eq!(parse_dad_ns_targets(&tx), vec![LOCAL_A]);
 
     // After 1s DAD completes; a subsequent EchoRequest is answered sourced from LOCAL_A.
-    dev.push_rx(echo_frame());
     iface.poll(secs(2), &mut dev, &mut sockets);
     assert!(iface.has_ip_addr(LOCAL_A));
+    dev.push_rx(echo_frame());
+    iface.poll(secs(2), &mut dev, &mut sockets);
     let saw_from_slaac = dev.drain_tx().iter().any(|f| {
         EthernetFrame::new_checked(f.as_slice())
             .ok()
