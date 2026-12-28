@@ -1,8 +1,6 @@
 //! Native virtio-vsock streams driven by the existing networking channel.
 
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use core::task::{Context, Poll};
 
 use crate::ipc::io_channel;
 use crate::sys_io::{api_net, api_vsock};
@@ -10,11 +8,15 @@ use moto_rt::mutex::Mutex;
 use moto_sys::ErrorCode;
 
 use super::channel::{ChannelReservation, NetChannel, Reservation};
-use super::inner_rx_stream::InnerRxStream;
-use super::wait::{WaitSet, WaiterId};
+use super::stream::{InnerRxStream, StreamCore, StreamKind, claim_rx_page};
 
 pub use super::Shutdown;
 pub use crate::sys_io::api_vsock::VsockAddr;
+
+pub type VsockReadFuture<'a, 'b, 'c> = super::stream::StreamReadFuture<'a, 'b, 'c>;
+pub type VsockWriteFuture<'a, 'b, 'c> = super::stream::StreamWriteFuture<'a, 'b, 'c>;
+pub type Readable<'a> = super::stream::StreamReadable<'a>;
+pub type Writable<'a> = super::stream::StreamWritable<'a>;
 
 /// Query whether sys-io discovered a vsock device.
 ///
@@ -146,21 +148,10 @@ impl Drop for VsockListener {
 /// Drop queues accepted TX and close without blocking. Keep driving the
 /// channel until its driver exits so queued teardown can reach sys-io.
 pub struct VsockStream {
-    channel_reservation: Option<ChannelReservation>,
+    core: StreamCore,
     local_addr: Mutex<Option<VsockAddr>>,
     peer_addr: Mutex<Option<VsockAddr>>,
-    handle: AtomicU64,
     me: Weak<Self>,
-    recv_queue: Arc<Mutex<InnerRxStream>>,
-    rx_waiters: WaitSet,
-    // Low 32 bits are cumulative STATE_* flags; bits 32..48 retain the
-    // terminal ErrorCode. One word publishes terminal and cause atomically.
-    state: AtomicU64,
-    local_receive_shutdown: AtomicBool,
-    subchannel_mask: u64,
-    // Serializes byte acceptance with publication of SEND shutdown. It is
-    // held only during one nonblocking staging attempt, never across await.
-    write_admission: Mutex<()>,
 }
 
 impl VsockStream {
@@ -185,24 +176,23 @@ impl VsockStream {
     }
 
     fn new_pending(reservation: ChannelReservation, peer: Option<VsockAddr>) -> Arc<Self> {
-        let subchannel_mask = reservation.subchannel_mask();
         Arc::new_cyclic(|me| Self {
-            channel_reservation: Some(reservation),
+            core: StreamCore::new(
+                StreamKind::Vsock,
+                reservation,
+                0,
+                false,
+                InnerRxStream::new(),
+                None,
+            ),
             local_addr: Mutex::new(None),
             peer_addr: Mutex::new(peer),
-            handle: AtomicU64::new(0),
             me: me.clone(),
-            recv_queue: InnerRxStream::new(),
-            rx_waiters: WaitSet::new(),
-            state: AtomicU64::new(0),
-            local_receive_shutdown: AtomicBool::new(false),
-            subchannel_mask,
-            write_admission: Mutex::new(()),
         })
     }
 
     pub fn peer_addr(&self) -> Result<VsockAddr, ErrorCode> {
-        if self.handle.load(Ordering::Acquire) == 0 {
+        if self.core.handle_value() == 0 {
             Err(moto_rt::E_NOT_CONNECTED)
         } else {
             Ok(self.peer_addr.lock().unwrap())
@@ -214,65 +204,43 @@ impl VsockStream {
     }
 
     pub fn try_read(&self, bufs: &mut [&mut [u8]]) -> Result<usize, ErrorCode> {
-        if bufs.iter().all(|buf| buf.is_empty()) {
-            return self.zero_io_result();
-        }
-        self.poll_rx(bufs)
+        self.core.poll_rx(bufs, false)
     }
 
     pub fn read_future<'a, 'b, 'c>(
         &'a self,
         bufs: &'b mut [&'c mut [u8]],
     ) -> VsockReadFuture<'a, 'b, 'c> {
-        VsockReadFuture {
-            stream: self,
-            bufs,
-            waiter_id: None,
-        }
+        self.core.read_future(bufs, false)
     }
 
     pub fn readable(&self) -> Readable<'_> {
-        Readable {
-            stream: self,
-            waiter_id: None,
-        }
+        self.core.readable()
     }
 
     pub fn try_write(&self, bufs: &[&[u8]]) -> Result<usize, ErrorCode> {
         let total = bufs.iter().map(|buf| buf.len()).sum::<usize>();
-        if total == 0 {
-            return self.zero_io_result();
-        }
-        let _admission = self.write_admission.lock();
-        if !self.can_write() {
-            return Err(self.dead_write_error());
-        }
-        self.write_nonblocking(bufs, total)
+        let mut written = 0;
+        let result = self.core.stage_write(bufs, total, &mut written);
+        if written > 0 { Ok(written) } else { result }
     }
 
     pub fn write_future<'a, 'b, 'c>(
         &'a self,
         bufs: &'b [&'c [u8]],
     ) -> VsockWriteFuture<'a, 'b, 'c> {
-        VsockWriteFuture {
-            stream: self,
-            bufs,
-            waiter_id: None,
-        }
+        self.core.write_future(bufs)
     }
 
     pub fn writable(&self) -> Writable<'_> {
-        Writable {
-            stream: self,
-            waiter_id: None,
-        }
+        self.core.writable()
     }
 
     /// Queue shutdown before committing the corresponding local closure.
     /// Cancellation before queue ownership changes nothing; cancellation
     /// afterwards leaves sys-io responsible for completing the operation.
     pub async fn shutdown_async(&self, shutdown: Shutdown) -> Result<(), ErrorCode> {
-        if self.device_failed() {
+        if self.core.device_failed() {
             return Err(moto_rt::E_INTERNAL_ERROR);
         }
         let flags = match shutdown {
@@ -287,26 +255,20 @@ impl VsockStream {
             .rpc_with(
                 request,
                 |msg| {
-                    let _admission = self.write_admission.lock();
-                    if self.device_failed() {
+                    let _admission = self.core.write_admission().lock();
+                    if self.core.device_failed() {
                         return Err(moto_rt::E_INTERNAL_ERROR);
                     }
                     channel.stage_msg(msg)?;
                     if flags & api_vsock::SHUTDOWN_SEND != 0 {
-                        self.state
-                            .fetch_or(api_vsock::STATE_WRITE_CLOSED as u64, Ordering::AcqRel);
+                        self.core.mark_local_tx_shutdown();
                     }
                     Ok(())
                 },
                 || {
                     if flags & api_vsock::SHUTDOWN_RECEIVE != 0 {
-                        let mut queue = self.recv_queue.lock();
-                        self.local_receive_shutdown.store(true, Ordering::Release);
-                        self.state
-                            .fetch_or(api_vsock::STATE_READ_CLOSED as u64, Ordering::AcqRel);
-                        super::channel::clear_vsock_rx_queue_locked(&mut queue, channel);
-                        drop(queue);
-                        self.wake_rx_waiters();
+                        self.core.shutdown_rx_local(true);
+                        self.core.wake_rx_waiters();
                     }
                     if flags & api_vsock::SHUTDOWN_SEND != 0 {
                         channel.wake_tx_wakers();
@@ -314,15 +276,15 @@ impl VsockStream {
                 },
             )
             .await;
-        if self.device_failed() {
+        if self.core.device_failed() {
             return Err(moto_rt::E_INTERNAL_ERROR);
         }
         match response.status().map_err(ErrorCode::from) {
             // sys-io reclaims a stream once it has published its terminal
             // state, and that ordered notification precedes this reply: as
             // for TX, the stream's terminal result is authoritative.
-            Err(moto_rt::E_NOT_FOUND) if self.state() & api_vsock::STATE_TERMINAL != 0 => {
-                Err(self.dead_write_error())
+            Err(moto_rt::E_NOT_FOUND) if self.core.is_terminal() => {
+                Err(self.core.dead_write_error())
             }
             result => result,
         }
@@ -333,7 +295,7 @@ impl VsockStream {
     }
 
     pub(super) fn handle_value(&self) -> u64 {
-        self.handle.load(Ordering::Acquire)
+        self.core.handle_value()
     }
 
     pub(super) fn on_open_response(
@@ -359,7 +321,7 @@ impl VsockStream {
             Ok(decoded) => decoded,
             Err(error) => {
                 if response.handle != 0 {
-                    let credit = self.channel_reservation.as_ref().unwrap().driver_credit();
+                    let credit = self.core.reservation().driver_credit();
                     self.channel()
                         .enqueue_control(credit, api_vsock::close_request(response.handle));
                 }
@@ -375,19 +337,13 @@ impl VsockStream {
         debug_assert!(self.peer_addr.lock().is_some());
         self.channel().vsock_stream_created(self, handle);
         // Publish the usable handle only after endpoints and routing exist.
-        self.handle.store(handle, Ordering::Release);
+        self.core.set_handle(handle);
         self.channel().wake_tx_wakers();
         Ok(())
     }
 
     pub(super) fn on_channel_failed(&self) {
-        {
-            let _admission = self.write_admission.lock();
-            self.reservation().pending_tx().clear();
-            self.store_terminal(moto_rt::E_NOT_CONNECTED);
-        }
-        self.wake_rx_waiters();
-        self.channel().wake_tx_wakers();
+        self.core.on_channel_failed();
     }
 
     /// Called inline by the channel RX task and never awaits.
@@ -403,19 +359,20 @@ impl VsockStream {
                 // Serialize the local RECEIVE check with queue insertion.
                 // Shutdown commits its flag and clears under this same lock,
                 // so an in-flight page is rejected here or included in clear.
-                let mut queue = self.recv_queue.lock();
-                if self.local_receive_shutdown.load(Ordering::Acquire) || self.device_failed() {
+                let mut queue = self.core.recv_queue().lock();
+                if self.core.local_rx_shutdown() || self.core.device_failed() {
                     drop(queue);
-                    super::channel::claim_vsock_rx_page(
+                    claim_rx_page(
                         self.channel(),
                         &msg,
+                        StreamKind::Vsock.rx_cmd(),
                         &mut |_page, _len| {},
                     );
                 } else {
                     queue.push_back(msg);
                     drop(queue);
                 }
-                self.wake_rx_waiters();
+                self.core.wake_rx_waiters();
             }
             Some(api_net::NetCmd::EvtVsockStreamStateChanged) => {
                 match api_vsock::decode_state_changed(&msg) {
@@ -423,26 +380,22 @@ impl VsockStream {
                         if change.flags & api_vsock::STATE_TERMINAL != 0
                             && change.cause == Some(moto_rt::Error::InternalError) =>
                     {
-                        self.record_device_failure();
+                        self.core.record_device_failure();
                     }
                     Ok(change) if change.flags & api_vsock::STATE_READ_CLOSED != 0 => {
                         // Keep final read closure behind every preceding RX
                         // page. Early terminal/write closure is deliberately
                         // not queued: more validated RX may still follow.
-                        self.recv_queue.lock().push_back(msg);
-                        self.apply_state_change(change.flags, change.cause);
-                        self.wake_rx_waiters();
+                        self.core.recv_queue().lock().push_back(msg);
+                        self.core.apply_vsock_state(change.flags, change.cause);
+                        self.core.wake_rx_waiters();
                     }
-                    Ok(change) => self.apply_state_change(change.flags, change.cause),
-                    Err(_) => self.record_terminal(moto_rt::E_INTERNAL_ERROR),
+                    Ok(change) => self.core.apply_vsock_state(change.flags, change.cause),
+                    Err(_) => self.core.record_terminal(moto_rt::E_INTERNAL_ERROR),
                 }
             }
-            _ => self.record_terminal(moto_rt::E_INTERNAL_ERROR),
+            _ => self.core.record_terminal(moto_rt::E_INTERNAL_ERROR),
         }
-    }
-
-    fn reservation(&self) -> &ChannelReservation {
-        self.channel_reservation.as_ref().unwrap()
     }
 
     fn handle(&self) -> Result<u64, ErrorCode> {
@@ -455,376 +408,6 @@ impl VsockStream {
     }
 
     fn channel(&self) -> &NetChannel {
-        self.reservation().channel()
-    }
-
-    fn state(&self) -> u32 {
-        self.state.load(Ordering::Acquire) as u32
-    }
-
-    fn apply_state_change(&self, flags: u32, cause: Option<moto_rt::Error>) {
-        self.record_state(flags, cause.map(ErrorCode::from));
-        if flags & (api_vsock::STATE_WRITE_CLOSED | api_vsock::STATE_TERMINAL) != 0 {
-            self.channel().wake_tx_wakers();
-        }
-    }
-
-    fn record_terminal(&self, cause: ErrorCode) {
-        self.store_terminal(cause);
-        self.wake_rx_waiters();
-        self.channel().wake_tx_wakers();
-    }
-
-    fn record_device_failure(&self) {
-        let admission = self.write_admission.lock();
-        self.reservation().pending_tx().clear();
-        let mut queue = self.recv_queue.lock();
-        super::channel::clear_vsock_rx_queue_locked(&mut queue, self.channel());
-        let flags = api_vsock::STATE_READ_CLOSED
-            | api_vsock::STATE_WRITE_CLOSED
-            | api_vsock::STATE_TERMINAL;
-        self.state.store(
-            flags as u64 | (moto_rt::E_INTERNAL_ERROR as u64) << 32,
-            Ordering::Release,
-        );
-        drop(queue);
-        drop(admission);
-        self.wake_rx_waiters();
-        self.channel().wake_tx_wakers();
-    }
-
-    fn store_terminal(&self, cause: ErrorCode) {
-        let flags = api_vsock::STATE_READ_CLOSED
-            | api_vsock::STATE_WRITE_CLOSED
-            | api_vsock::STATE_TERMINAL;
-        self.record_state(flags, Some(cause));
-    }
-
-    fn record_state(&self, flags: u32, cause: Option<ErrorCode>) {
-        let mut previous = self.state.load(Ordering::Acquire);
-        loop {
-            let previous_flags = previous as u32;
-            let mut next = previous | flags as u64;
-            if previous_flags & api_vsock::STATE_TERMINAL == 0
-                && flags & api_vsock::STATE_TERMINAL != 0
-            {
-                next |= (cause.unwrap_or(moto_rt::E_OK) as u64) << 32;
-            }
-            match self.state.compare_exchange_weak(
-                previous,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(current) => previous = current,
-            }
-        }
-    }
-
-    fn terminal_cause(&self) -> ErrorCode {
-        (self.state.load(Ordering::Acquire) >> 32) as ErrorCode
-    }
-
-    fn device_failed(&self) -> bool {
-        self.state() & api_vsock::STATE_TERMINAL != 0
-            && self.terminal_cause() == moto_rt::E_INTERNAL_ERROR
-    }
-
-    fn zero_io_result(&self) -> Result<usize, ErrorCode> {
-        if self.device_failed() {
-            Err(moto_rt::E_INTERNAL_ERROR)
-        } else {
-            Ok(0)
-        }
-    }
-
-    fn can_write(&self) -> bool {
-        self.state() & (api_vsock::STATE_WRITE_CLOSED | api_vsock::STATE_TERMINAL) == 0
-            && !self.channel().is_failed()
-    }
-
-    fn dead_write_error(&self) -> ErrorCode {
-        let cause = self.terminal_cause();
-        if cause == moto_rt::E_OK {
-            moto_rt::E_NOT_CONNECTED
-        } else {
-            cause
-        }
-    }
-
-    fn dead_read_result(&self) -> Result<usize, ErrorCode> {
-        if self.device_failed() {
-            return Err(moto_rt::E_INTERNAL_ERROR);
-        }
-        if self.local_receive_shutdown.load(Ordering::Acquire) {
-            return Ok(0);
-        }
-        let cause = self.terminal_cause();
-        if self.state() & api_vsock::STATE_TERMINAL != 0 && cause != moto_rt::E_OK {
-            Err(cause)
-        } else {
-            Ok(0)
-        }
-    }
-
-    fn poll_rx(&self, bufs: &mut [&mut [u8]]) -> Result<usize, ErrorCode> {
-        let mut queue = self.recv_queue.lock();
-        if self.device_failed() {
-            return Err(moto_rt::E_INTERNAL_ERROR);
-        }
-        if self.local_receive_shutdown.load(Ordering::Acquire) {
-            return Ok(0);
-        }
-        loop {
-            while queue
-                .front()
-                .is_some_and(|msg| msg.command == api_net::NetCmd::VsockStreamRx as u16)
-            {
-                let msg = queue.pop_front().unwrap();
-                super::channel::claim_vsock_rx_page(self.channel(), &msg, &mut |page, len| {
-                    queue.push_bytes(page, len)
-                });
-            }
-
-            let copied = queue.copy_out(bufs, false);
-            if copied > 0 || queue.have_loose_bytes() {
-                return Ok(copied);
-            }
-
-            let Some(msg) = queue.pop_front() else {
-                if self.state() & api_vsock::STATE_READ_CLOSED != 0 {
-                    return self.dead_read_result();
-                }
-                return Err(moto_rt::E_NOT_READY);
-            };
-            let change =
-                api_vsock::decode_state_changed(&msg).map_err(|_| moto_rt::E_INTERNAL_ERROR)?;
-            self.apply_state_change(change.flags, change.cause);
-        }
-    }
-
-    fn have_write_buffer_space(&self) -> bool {
-        self.reservation().pending_tx().has_room()
-            || (!self.channel().send_queue_is_full()
-                && self.channel().may_alloc_page(self.subchannel_mask))
-    }
-
-    fn write_nonblocking(&self, bufs: &[&[u8]], total: usize) -> Result<usize, ErrorCode> {
-        let mut written = self.reservation().pending_tx().append(bufs, 0);
-        while written < total {
-            if self.channel().send_queue_is_full() {
-                break;
-            }
-            let Ok(page) = self.channel().alloc_page(self.subchannel_mask) else {
-                break;
-            };
-            match self.reservation().try_push_tx(
-                api_net::NetCmd::VsockStreamTx,
-                self.handle()?,
-                page,
-                bufs,
-                written,
-            ) {
-                Ok(n) => written += n,
-                Err(_) if written > 0 => break,
-                Err(err) => return Err(err),
-            }
-        }
-        if written == 0 {
-            Err(moto_rt::E_NOT_READY)
-        } else {
-            Ok(written)
-        }
-    }
-
-    fn read_ready(&self) -> bool {
-        !self.recv_queue.lock().is_empty() || self.state() & api_vsock::STATE_READ_CLOSED != 0
-    }
-
-    fn wake_rx_waiters(&self) {
-        self.rx_waiters.wake_all();
-    }
-}
-
-impl Drop for VsockStream {
-    fn drop(&mut self) {
-        let handle = self.handle_value();
-        if handle == 0 {
-            return;
-        }
-        let reservation = self.channel_reservation.take().unwrap();
-        let channel = reservation.channel().clone();
-        super::channel::clear_vsock_rx_queue(&self.recv_queue, &channel);
-        debug_assert!(self.recv_queue.lock().is_empty());
-        channel.vsock_stream_dropped(handle);
-        if !channel.is_failed() {
-            channel.enqueue_teardown(reservation, api_vsock::close_request(handle));
-        }
-    }
-}
-
-pub struct VsockReadFuture<'a, 'b, 'c> {
-    stream: &'a VsockStream,
-    bufs: &'b mut [&'c mut [u8]],
-    waiter_id: Option<WaiterId>,
-}
-
-impl Drop for VsockReadFuture<'_, '_, '_> {
-    fn drop(&mut self) {
-        self.stream.rx_waiters.unregister(&mut self.waiter_id);
-    }
-}
-
-impl core::future::Future for VsockReadFuture<'_, '_, '_> {
-    type Output = Result<usize, ErrorCode>;
-
-    fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        if this.bufs.iter().all(|buf| buf.is_empty()) {
-            return Poll::Ready(this.stream.zero_io_result());
-        }
-        match this.stream.poll_rx(this.bufs) {
-            Err(moto_rt::E_NOT_READY) => {}
-            result => {
-                this.stream.rx_waiters.unregister(&mut this.waiter_id);
-                return Poll::Ready(result);
-            }
-        }
-        this.stream
-            .rx_waiters
-            .register(&mut this.waiter_id, cx.waker());
-        match this.stream.poll_rx(this.bufs) {
-            Err(moto_rt::E_NOT_READY) => Poll::Pending,
-            result => {
-                this.stream.rx_waiters.unregister(&mut this.waiter_id);
-                Poll::Ready(result)
-            }
-        }
-    }
-}
-
-pub struct VsockWriteFuture<'a, 'b, 'c> {
-    stream: &'a VsockStream,
-    bufs: &'b [&'c [u8]],
-    waiter_id: Option<WaiterId>,
-}
-
-impl Drop for VsockWriteFuture<'_, '_, '_> {
-    fn drop(&mut self) {
-        self.stream.channel().remove_tx_waker(&mut self.waiter_id);
-    }
-}
-
-impl core::future::Future for VsockWriteFuture<'_, '_, '_> {
-    type Output = Result<usize, ErrorCode>;
-
-    fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        match this.stream.try_write(this.bufs) {
-            Err(moto_rt::E_NOT_READY) => {}
-            result => {
-                this.stream.channel().remove_tx_waker(&mut this.waiter_id);
-                return Poll::Ready(result);
-            }
-        }
-        this.stream
-            .channel()
-            .add_tx_waker(&mut this.waiter_id, cx.waker());
-        match this.stream.try_write(this.bufs) {
-            Err(moto_rt::E_NOT_READY) => Poll::Pending,
-            result => {
-                this.stream.channel().remove_tx_waker(&mut this.waiter_id);
-                Poll::Ready(result)
-            }
-        }
-    }
-}
-
-pub struct Readable<'a> {
-    stream: &'a VsockStream,
-    waiter_id: Option<WaiterId>,
-}
-
-impl Drop for Readable<'_> {
-    fn drop(&mut self) {
-        self.stream.rx_waiters.unregister(&mut self.waiter_id);
-    }
-}
-
-impl core::future::Future for Readable<'_> {
-    type Output = ();
-
-    fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let this = self.get_mut();
-        if this.stream.read_ready() {
-            this.stream.rx_waiters.unregister(&mut this.waiter_id);
-            return Poll::Ready(());
-        }
-        this.stream
-            .rx_waiters
-            .register(&mut this.waiter_id, cx.waker());
-        if this.stream.read_ready() {
-            this.stream.rx_waiters.unregister(&mut this.waiter_id);
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    }
-}
-
-pub struct Writable<'a> {
-    stream: &'a VsockStream,
-    waiter_id: Option<WaiterId>,
-}
-
-impl Drop for Writable<'_> {
-    fn drop(&mut self) {
-        self.stream.channel().remove_tx_waker(&mut self.waiter_id);
-    }
-}
-
-impl core::future::Future for Writable<'_> {
-    type Output = ();
-
-    fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let this = self.get_mut();
-        if !this.stream.can_write() || this.stream.have_write_buffer_space() {
-            this.stream.channel().remove_tx_waker(&mut this.waiter_id);
-            return Poll::Ready(());
-        }
-        this.stream
-            .channel()
-            .add_tx_waker(&mut this.waiter_id, cx.waker());
-        if !this.stream.can_write() || this.stream.have_write_buffer_space() {
-            this.stream.channel().remove_tx_waker(&mut this.waiter_id);
-            return Poll::Ready(());
-        }
-        if this.stream.channel().send_queue_is_full() {
-            return Poll::Pending;
-        }
-        match this
-            .stream
-            .channel()
-            .alloc_page(this.stream.subchannel_mask)
-        {
-            Ok(page) => {
-                drop(page);
-                if !this.stream.can_write() || this.stream.have_write_buffer_space() {
-                    this.stream.channel().remove_tx_waker(&mut this.waiter_id);
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            }
-            Err(_)
-                if !this.stream.can_write()
-                    || this.stream.reservation().pending_tx().has_room() =>
-            {
-                this.stream.channel().remove_tx_waker(&mut this.waiter_id);
-                Poll::Ready(())
-            }
-            Err(_) => Poll::Pending,
-        }
+        self.core.channel()
     }
 }

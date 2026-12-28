@@ -31,9 +31,14 @@ pub use super::Shutdown;
 use super::channel::ChannelReservation;
 use super::channel::NetChannel;
 use super::channel::RpcWaiter;
+use super::stream::{InnerRxStream, StreamCore, StreamKind, claim_rx_page, clear_rx_queue};
 use crate::io::net::readiness::NetEventListener;
 use crate::io::net::readiness::Readiness;
-use crate::io::net::wait::{WaitSet, WaiterId};
+
+pub type TcpReadFuture<'a, 'b, 'c> = super::stream::StreamReadFuture<'a, 'b, 'c>;
+pub type TcpWriteFuture<'a, 'b, 'c> = super::stream::StreamWriteFuture<'a, 'b, 'c>;
+pub type Readable<'a> = super::stream::StreamReadable<'a>;
+pub type Writable<'a> = super::stream::StreamWritable<'a>;
 
 /// An accepted-but-not-yet-claimed connection: the accept response plus
 /// the channel reservation made when the accept was posted. Dropping it
@@ -46,18 +51,13 @@ pub(super) struct PendingAccept {
 struct PendingAcceptCleanup {
     listener: Weak<TcpListener>,
     reservation: Option<ChannelReservation>,
-    recv_queue: Option<Arc<Mutex<crate::io::net::inner_rx_stream::InnerRxStream>>>,
+    recv_queue: Option<Arc<Mutex<InnerRxStream>>>,
     handle: u64,
     resp: crate::ipc::io_channel::Msg,
 }
 
 impl PendingAcceptCleanup {
-    fn commit(
-        mut self,
-    ) -> (
-        ChannelReservation,
-        Arc<Mutex<crate::io::net::inner_rx_stream::InnerRxStream>>,
-    ) {
+    fn commit(mut self) -> (ChannelReservation, Arc<Mutex<InnerRxStream>>) {
         (
             self.reservation.take().unwrap(),
             self.recv_queue.take().unwrap(),
@@ -104,7 +104,7 @@ impl Drop for PendingAcceptCleanup {
             );
         }
 
-        super::channel::clear_rx_queue(&recv_queue, &channel);
+        clear_rx_queue(&recv_queue, &channel, StreamKind::Tcp);
         if self.resp.status().is_ok() && !channel.is_failed() {
             channel.enqueue_teardown(
                 reservation,
@@ -154,8 +154,7 @@ pub struct TcpListener {
     // the user calls accept() asynchronously (vs the I/O thread), so
     // we need a place to store messages for not-yet-accepted TCP streams.
     // MIO test actually tests this scenario.
-    pending_accept_queues:
-        Mutex<BTreeMap<u64, Arc<Mutex<crate::io::net::inner_rx_stream::InnerRxStream>>>>,
+    pending_accept_queues: Mutex<BTreeMap<u64, Arc<Mutex<InnerRxStream>>>>,
 
     error: AtomicU16,
 
@@ -170,7 +169,7 @@ impl Drop for TcpListener {
 
         while let Some((_, stream)) = { self.pending_accept_queues.lock().pop_first() } {
             // Free up server-allocated pages.
-            super::channel::clear_rx_queue(&stream, self.channel());
+            clear_rx_queue(&stream, self.channel(), StreamKind::Tcp);
         }
 
         self.channel().tcp_listener_dropped(self.handle);
@@ -206,7 +205,7 @@ impl TcpListener {
 
         // First, create the pending_accept_queue; only then publish the
         // pending accept (a racing accept must not miss the queue).
-        let recv_queue = crate::io::net::inner_rx_stream::InnerRxStream::new();
+        let recv_queue = InnerRxStream::new();
         self.pending_accept_queues
             .lock()
             .insert(resp.handle, recv_queue.clone());
@@ -535,25 +534,19 @@ impl TcpListener {
 
         let remote_addr = api_net::get_socket_addr(&resp.payload);
         let (channel_reservation, recv_queue) = cleanup.commit();
-        let subchannel_mask = channel_reservation.subchannel_mask();
-
         let new_stream = Arc::new_cyclic(|me| TcpStream {
+            core: StreamCore::new(
+                StreamKind::Tcp,
+                channel_reservation,
+                resp.handle,
+                false,
+                recv_queue,
+                event_listener,
+            ),
             local_addr: Mutex::new(Some(self.socket_addr)),
             remote_addr,
-            handle: AtomicU64::new(resp.handle),
-            event_listener,
             me: me.clone(),
-            channel_reservation: Some(channel_reservation),
-            recv_queue,
-            rx_waiters: WaitSet::new(),
-            tcp_state_driver: AtomicU32::new(api_net::TcpState::ReadWrite.into()),
-            rx_closed: AtomicBool::new(false),
-            local_rx_shutdown: AtomicBool::new(false),
-            tx_closed: AtomicBool::new(false),
-            peer_reset: AtomicBool::new(false),
-            subchannel_mask,
             error: AtomicU16::new(moto_rt::E_OK),
-            write_admission: Mutex::new(()),
         });
 
         new_stream.channel().tcp_stream_created(&new_stream);
@@ -574,7 +567,7 @@ impl TcpListener {
             new_stream.local_addr.lock().unwrap(),
             new_stream.remote_addr,
             new_stream.handle(),
-            new_stream.subchannel_mask
+            new_stream.core.subchannel_mask()
         );
 
         Ok((new_stream, remote_addr))
@@ -761,85 +754,16 @@ async fn buffer_size_rpc(
 }
 
 pub struct TcpStream {
-    channel_reservation: Option<ChannelReservation>,
+    core: StreamCore,
     local_addr: Mutex<Option<SocketAddr>>,
     remote_addr: SocketAddr,
-    handle: AtomicU64,
-    // Where state-machine edges are emitted (raise_readiness), if a host
-    // asked for push delivery; None for a native owner. See TcpListener.
-    event_listener: Option<Arc<dyn NetEventListener>>,
     me: Weak<TcpStream>,
-
-    // This is, most of the time, a single-producer, single-consumer queue.
-    // MUST be locked before rx_buf is locked.
-    recv_queue: Arc<Mutex<crate::io::net::inner_rx_stream::InnerRxStream>>,
-
-    // Wakers of parked read futures, drained (wake-all-and-recheck) on
-    // every incoming message and read-closing state change. Multiple
-    // entries = concurrent readers on dup'd FDs, all correct candidates
-    // for the next byte.
-    rx_waiters: WaitSet,
-
-    // This reflects the state as reported by the driver (sys-io).
-    tcp_state_driver: AtomicU32, // rt_api::TcpState
-
-    // This reflects the local state, as could be different from
-    // the state in sys-io:
-    //
-    // When the user calls shutdown(write), the request
-    // is forwarded to sys-io, which may delay the state
-    // change if there are unsent bytes in local buffers
-    // (it is expected that all bytes written by the user
-    // before the shutdown are sent out).
-    //
-    // MIO test expects writes that follow shutdown(write)
-    // to fail, so the _local_ state should reflect the
-    // shutdown before the driver reports the new state.
-    rx_closed: AtomicBool,
-    /// The application committed `shutdown(Read)`. Unlike `rx_closed`, this
-    /// is not set by a remote FIN or RST and therefore selects clean EOF over
-    /// the peer-reset error.
-    local_rx_shutdown: AtomicBool,
-    tx_closed: AtomicBool,
-    /// The peer reset the connection (the state-change event carried the
-    /// reset cause). Sticky; selects `E_CONNECTION_RESET` over
-    /// `E_NOT_CONNECTED` for the dead write half.
-    peer_reset: AtomicBool,
-
-    subchannel_mask: u64, // Never changes.
-
-    error: AtomicU16, // Erorr during async ops.
-
-    // Serializes byte staging + TX marker posting with SHUT_WR publication.
-    // Held only across nonblocking staging / poll steps, never across await or
-    // external callbacks (wakers / NetEventListener).
-    write_admission: Mutex<()>,
-}
-
-impl Drop for TcpStream {
-    fn drop(&mut self) {
-        let handle = self.handle.load(Ordering::Acquire);
-        if handle == 0 {
-            return;
-        }
-
-        let reservation = self.channel_reservation.take().unwrap();
-        let channel = reservation.channel().clone();
-
-        // Clear RX queue: basically, free up server-allocated pages.
-        super::channel::clear_rx_queue(&self.recv_queue, &channel);
-        assert!(self.recv_queue.lock().is_empty());
-
-        channel.tcp_stream_dropped(handle);
-        if !channel.is_failed() {
-            channel.enqueue_teardown(reservation, super::channel::tcp_stream_close_msg(handle));
-        }
-    }
+    error: AtomicU16, // Error during async ops (SO_ERROR).
 }
 
 impl TcpStream {
     pub fn handle(&self) -> u64 {
-        let handle = self.handle.load(Ordering::Acquire);
+        let handle = self.core.handle_value();
         assert_ne!(0, handle);
         handle
     }
@@ -848,7 +772,7 @@ impl TcpStream {
         if self.tcp_state() == api_net::TcpState::Connecting {
             return Err(moto_rt::E_NOT_CONNECTED);
         }
-        let handle = self.handle.load(Ordering::Acquire);
+        let handle = self.core.handle_value();
         if handle == 0 {
             Err(moto_rt::E_NOT_CONNECTED)
         } else {
@@ -860,61 +784,32 @@ impl TcpStream {
         self.me.clone()
     }
 
-    fn reservation(&self) -> &ChannelReservation {
-        self.channel_reservation.as_ref().unwrap()
-    }
-
     fn channel(&self) -> &NetChannel {
-        self.reservation().channel()
+        self.core.channel()
     }
 
     /// Whether the receive queue holds anything (the veneer raises READABLE
     /// on interest registration only when it does).
     pub fn has_rx_bytes(&self) -> bool {
-        !self.recv_queue.lock().is_empty()
+        self.core.has_rx_bytes()
     }
 
     /// Tell sys-io this stream is ready to receive: sys-io's RX pump does
     /// not send anything until the first TcpStreamRxAck arrives, so this is
-    /// sent once per stream, on connect/accept. (The pre-2026-07 protocol
-    /// also acked every 8th Rx message; those acks gated nothing on the
-    /// sys-io side and were deleted.)
+    /// sent once per stream, on connect/accept.
     fn ack_rx(&self) {
         let mut req = io_channel::Msg::new();
         req.command = api_net::NetCmd::TcpStreamRxAck as u16;
         req.handle = self.handle();
-        let credit = self
-            .channel_reservation
-            .as_ref()
-            .expect("a live stream has its reservation")
-            .driver_credit();
+        let credit = self.core.reservation().driver_credit();
         self.channel().enqueue_control(credit, req);
     }
 
     pub fn tcp_state(&self) -> api_net::TcpState {
-        api_net::TcpState::try_from(self.tcp_state_driver.load(Ordering::Acquire)).unwrap()
+        self.core.tcp_state()
     }
 
-    /// Register a read future's waker. The caller must re-check for RX
-    /// progress after registering (register-then-recheck closes the race
-    /// with the rx task queueing in between).
-    fn add_rx_waker(&self, id: &mut Option<WaiterId>, waker: &core::task::Waker) {
-        self.rx_waiters.register(id, waker);
-    }
-
-    fn remove_rx_waker(&self, id: &mut Option<WaiterId>) {
-        self.rx_waiters.unregister(id);
-    }
-
-    /// Wake parked read futures, removing their registrations before invoking
-    /// arbitrary waker code.
-    fn wake_rx_waiters(&self) {
-        self.rx_waiters.wake_all();
-    }
-
-    // Note: this is called from the rx task, so must not sleep. Every
-    // path ends in wake_rx_waiters(): parked readers re-check after any
-    // RX progress or state change (wake-all-and-recheck).
+    // Called inline from the rx task; must not sleep.
     pub fn process_incoming_msg(&self, msg: io_channel::Msg) {
         #[cfg(debug_assertions)]
         log::trace!(
@@ -925,33 +820,28 @@ impl TcpStream {
 
         // sys-io returns the original id-zero TX message only when an
         // asynchronous write fails (normally because it raced a close). It
-        // carries no RX page and must never enter recv_queue: if unread data
-        // is present, poll_rx() and clear_rx_queue() both interpret queued
-        // messages as RX data or an ordered state change.
+        // carries no RX page and must never enter recv_queue.
         if msg.command == (api_net::NetCmd::TcpStreamTx as u16) {
             debug_assert_ne!(msg.status, moto_rt::E_OK);
             log::debug!("TX reply for stream 0x{:x}", msg.handle);
-            self.wake_rx_waiters();
+            self.core.wake_rx_waiters();
             return;
         }
 
-        // The main challenge/nuance here is that sometimes we need to raise
-        // poll events here, and sometimes we have to delay them. For example,
-        // while there are messages in RXQ, we should not raise POLL_READ_CLOSED.
-        let mut recv_q = self.recv_queue.lock();
+        let mut recv_q = self.core.recv_queue().lock();
 
-        // If the read half has been shut down locally (shutdown(SHUT_RD)), drop any
-        // RX bytes that were already in flight: the application has declared it will
-        // not read them, so we discard the data and return the server-allocated page
-        // to the channel instead of queueing it (which would spuriously raise
-        // POLL_READABLE after READ_CLOSED was already delivered). State-change events
-        // still flow through below.
+        // After local SHUT_RD (or read close), drop in-flight RX pages so we
+        // do not spuriously queue bytes or raise READABLE after READ_CLOSED.
         if msg.command == (api_net::NetCmd::TcpStreamRx as u16)
-            && self.rx_closed.load(Ordering::Acquire)
+            && self.core.is_read_closed_or_local_shutdown()
         {
-            // Claiming the page(s) and dropping them frees them.
-            super::channel::claim_rx_page(self.channel(), &msg, &mut |_page, _len| {});
-            self.wake_rx_waiters();
+            claim_rx_page(
+                self.channel(),
+                &msg,
+                StreamKind::Tcp.rx_cmd(),
+                &mut |_page, _len| {},
+            );
+            self.core.wake_rx_waiters();
             return;
         }
 
@@ -960,20 +850,17 @@ impl TcpStream {
             recv_q.push_back(msg);
             drop(recv_q);
 
-            // No need to raise POLL_READABLE, as this is not a state change
-            // (receive queue non-empty).
             if msg.command == (api_net::NetCmd::EvtTcpStreamStateChanged as u16) {
                 if msg.payload.args_32()[1] == api_net::TCP_STATE_CHANGE_CAUSE_RESET {
-                    self.peer_reset.store(true, Ordering::Release);
+                    self.core.mark_peer_reset();
                 }
                 let new_state = TcpState::try_from(msg.payload.args_32()[0]).unwrap();
                 if !new_state.can_write() {
-                    // We cannot close the socket yet as there are RX bytes (potentially).
-                    self.set_tcp_state(TcpState::ReadOnly);
+                    // Delay READ_CLOSED until queued RX bytes drain.
+                    self.core.apply_tcp_state(TcpState::ReadOnly);
                 }
-                // RX done event happens when the recv_q is drained.
             }
-            self.wake_rx_waiters();
+            self.core.wake_rx_waiters();
             return;
         }
 
@@ -981,15 +868,10 @@ impl TcpStream {
         if msg.command == (api_net::NetCmd::TcpStreamRx as u16) {
             recv_q.push_back(msg);
             drop(recv_q);
-            // The RXQ was empty, this is a new (edge) event.
-            self.raise_readiness(Readiness::READABLE);
+            self.core.raise_readiness(Readiness::READABLE);
         } else if msg.command == (api_net::NetCmd::EvtTcpStreamStateChanged as u16) {
             drop(recv_q);
-            if msg.payload.args_32()[1] == api_net::TCP_STATE_CHANGE_CAUSE_RESET {
-                self.peer_reset.store(true, Ordering::Release);
-            }
-            let new_state = TcpState::try_from(msg.payload.args_32()[0]).unwrap();
-            self.set_tcp_state(new_state);
+            self.core.apply_tcp_state_msg(&msg);
         } else {
             panic!(
                 "{}:{}: Unrecognized msg {} for stream 0x{:x}",
@@ -997,46 +879,31 @@ impl TcpStream {
                 line!(),
                 msg.command,
                 msg.handle
-            )
+            );
         }
 
-        self.wake_rx_waiters();
+        self.core.wake_rx_waiters();
     }
 
-    // The stream was just accepted; there can be messages in its recv_queue that
-    // should be processed in order to trigger poll events. The logic is the same
-    // as in process_incoming_msg above.
-    // TODO: refactor combine process_incoming_msg() and on_accepted(), as
-    // the logic is somewhat similar.
+    // Messages may have arrived while accept was in flight; trigger initial
+    // readiness / state transitions for the front message.
     fn on_accepted(&self) {
-        let mut recv_q = self.recv_queue.lock();
-        if recv_q.is_empty() {
-            return;
-        }
-
-        if recv_q.have_loose_bytes() {
-            // Already some queue processing has been done.
+        let mut recv_q = self.core.recv_queue().lock();
+        if recv_q.is_empty() || recv_q.have_loose_bytes() {
             return;
         }
 
         let msg = recv_q.pop_front().unwrap();
-
         if msg.command == (api_net::NetCmd::TcpStreamRx as u16) {
             let sz_read = msg.payload.args_64()[1] as usize;
             if sz_read > 0 {
-                // push_front: more Rx messages may have been queued behind
-                // this one while the accept was in flight.
                 recv_q.push_front(msg);
                 drop(recv_q);
-                self.raise_readiness(Readiness::READABLE);
+                self.core.raise_readiness(Readiness::READABLE);
             }
         } else if msg.command == (api_net::NetCmd::EvtTcpStreamStateChanged as u16) {
-            if msg.payload.args_32()[1] == api_net::TCP_STATE_CHANGE_CAUSE_RESET {
-                self.peer_reset.store(true, Ordering::Release);
-            }
-            let new_state = TcpState::try_from(msg.payload.args_32()[0]).unwrap();
             drop(recv_q);
-            self.set_tcp_state(new_state);
+            self.core.apply_tcp_state_msg(&msg);
         } else {
             panic!(
                 "{}:{}: Unrecognized msg {} for stream 0x{:x}",
@@ -1058,7 +925,6 @@ impl TcpStream {
         options: Option<&TcpSocketOptions>,
     ) -> (Arc<TcpStream>, io_channel::Msg) {
         channel_reservation.reserve_subchannel();
-        let subchannel_mask = channel_reservation.subchannel_mask();
 
         let mut req = if let Some(timo) = timeout {
             api_net::tcp_stream_connect_timeout_request(
@@ -1072,22 +938,18 @@ impl TcpStream {
         TcpSocketOptions::encode(options, &mut req);
 
         let new_stream = Arc::new_cyclic(|me| TcpStream {
-            channel_reservation: Some(channel_reservation),
+            core: StreamCore::new(
+                StreamKind::Tcp,
+                channel_reservation,
+                SysHandle::NONE.into(),
+                true,
+                InnerRxStream::new(),
+                event_listener,
+            ),
             local_addr: Mutex::new(None),
             remote_addr: *socket_addr,
-            handle: AtomicU64::new(SysHandle::NONE.into()),
-            event_listener,
             me: me.clone(),
-            recv_queue: crate::io::net::inner_rx_stream::InnerRxStream::new(),
-            rx_waiters: WaitSet::new(),
-            tcp_state_driver: AtomicU32::new(api_net::TcpState::Connecting.into()),
-            rx_closed: AtomicBool::new(false),
-            local_rx_shutdown: AtomicBool::new(false),
-            tx_closed: AtomicBool::new(false),
-            peer_reset: AtomicBool::new(false),
-            subchannel_mask,
             error: AtomicU16::new(moto_rt::E_OK),
-            write_admission: Mutex::new(()),
         });
 
         (new_stream, req)
@@ -1128,11 +990,7 @@ impl TcpStream {
             RpcWaiter::Connect {
                 stream: new_stream.me.clone(),
                 tx: None,
-                cleanup: new_stream
-                    .channel_reservation
-                    .as_ref()
-                    .unwrap()
-                    .driver_credit(),
+                cleanup: new_stream.core.reservation().driver_credit(),
             },
         )?;
         Ok(new_stream)
@@ -1173,21 +1031,12 @@ impl TcpStream {
             options,
         );
 
-        // The completion (stream-map registration, state, events) runs
-        // inline in rx dispatch, exactly like the nonblocking path: if it
-        // ran here, a state change dispatched right behind the connect
-        // response could miss the not-yet-registered stream and be lost.
-        // We only learn the outcome through the oneshot.
         let resp = new_stream
             .channel()
             .rpc_connect(
                 req,
                 new_stream.me.clone(),
-                new_stream
-                    .channel_reservation
-                    .as_ref()
-                    .unwrap()
-                    .driver_credit(),
+                new_stream.core.reservation().driver_credit(),
             )
             .await;
         if resp.status().is_err() {
@@ -1201,44 +1050,18 @@ impl TcpStream {
     // exist before the next message for the stream is dispatched.
     pub(super) fn on_connect_response(&self, resp: io_channel::Msg) -> Result<(), ErrorCode> {
         if resp.status().is_err() {
-            log::debug!("TcpStream::connect {:?} failed", self.remote_addr,);
-
-            let prev = self
-                .tcp_state_driver
-                .swap(TcpState::Closed.into(), Ordering::Release);
-            assert_eq!(prev, TcpState::Connecting.into());
-
+            log::debug!("TcpStream::connect {:?} failed", self.remote_addr);
             self.error.store(resp.status, Ordering::Release);
-
-            // READABLE|WRITABLE ride along like epoll's EPOLLOUT on a
-            // failed connect (mio's is_writable requires the OUT bit):
-            // the registration-time synthesis (maybe_raise_events,
-            // Closed) already reports them when the response beats the
-            // registration -- both orders must deliver the same bits.
-            self.raise_readiness(
-                Readiness::READABLE
-                    | Readiness::WRITABLE
-                    | Readiness::READ_CLOSED
-                    | Readiness::WRITE_CLOSED
-                    | Readiness::ERROR,
-            );
-            // A reader can park while the stream is still Connecting
-            // (another thread/FD); the failed connect is its EOF.
-            self.wake_rx_waiters();
+            self.core.finish_tcp_connect_err();
             return Err(resp.status);
         }
 
         assert_ne!(0, resp.handle);
-        self.handle.store(resp.handle, Ordering::Release);
         *self.local_addr.lock() = Some(api_net::get_socket_addr(&resp.payload));
-        let prev = self
-            .tcp_state_driver
-            .swap(TcpState::ReadWrite.into(), Ordering::AcqRel);
-        assert_eq!(prev, TcpState::Connecting.into());
+        self.core.finish_tcp_connect_ok(resp.handle);
         self.channel().tcp_stream_created(self);
 
-        self.raise_readiness(Readiness::WRITABLE);
-
+        self.core.raise_readiness(Readiness::WRITABLE);
         self.ack_rx();
 
         log::debug!(
@@ -1246,7 +1069,7 @@ impl TcpStream {
             self.local_addr.lock().unwrap(),
             self.remote_addr,
             self.handle(),
-            self.subchannel_mask
+            self.core.subchannel_mask()
         );
 
         Ok(())
@@ -1260,159 +1083,15 @@ impl TcpStream {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        {
-            let _admission = self.write_admission.lock();
-            self.rx_closed.store(true, Ordering::Release);
-            self.tx_closed.store(true, Ordering::Release);
-            self.reservation().pending_tx().clear();
-        }
-        self.tcp_state_driver
-            .store(TcpState::Closed.into(), Ordering::Release);
-        self.wake_rx_waiters();
-        self.channel().wake_tx_wakers();
-        self.raise_readiness(
-            Readiness::READABLE
-                | Readiness::WRITABLE
-                | Readiness::READ_CLOSED
-                | Readiness::WRITE_CLOSED
-                | Readiness::ERROR,
-        );
-    }
-
-    fn set_tcp_state(&self, new_state: TcpState) {
-        let mut prev_state = self.tcp_state();
-        let mut new_state = new_state;
-        // Assigned on the only loop-exit path (the successful CAS break).
-        let notify_rx_done;
-        let notify_tx_done;
-
-        if !new_state.can_read() {
-            self.rx_closed.store(true, Ordering::Release);
-        }
-        if !new_state.can_write() {
-            self.tx_closed.store(true, Ordering::Release);
-        }
-
-        loop {
-            let can_read = prev_state.can_read() && new_state.can_read();
-            let can_write = prev_state.can_write() && new_state.can_write();
-            if can_read {
-                new_state = TcpState::ReadOnly;
-            } else if can_write {
-                new_state = TcpState::WriteOnly;
-            } else {
-                assert!(!can_read && !can_write);
-                new_state = TcpState::Closed;
-            }
-
-            match self.tcp_state_driver.compare_exchange_weak(
-                prev_state.into(),
-                new_state.into(),
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    notify_rx_done = prev_state.can_read() && !new_state.can_read();
-                    notify_tx_done = prev_state.can_write() && !new_state.can_write();
-                    break;
-                }
-                Err(prev) => {
-                    prev_state = prev.try_into().unwrap();
-                    core::hint::spin_loop();
-                }
-            }
-        }
-
-        let mut edges = Readiness::EMPTY;
-        if notify_rx_done {
-            edges |= Readiness::READABLE | Readiness::READ_CLOSED;
-            // A parked reader must observe the closed read half (this
-            // path is also reached from a caller-thread shutdown, where
-            // no incoming message will wake it).
-            self.wake_rx_waiters();
-        }
-        if notify_tx_done {
-            edges |= Readiness::WRITABLE | Readiness::WRITE_CLOSED;
-            // Likewise parked writers: their close check ends the write.
-            self.channel().wake_tx_wakers();
-        }
-
-        if !edges.is_empty() {
-            self.raise_readiness(edges);
-        }
-    }
-
-    fn poll_rx(&self, bufs: &mut [&mut [u8]], peek: bool) -> Result<usize, ErrorCode> {
-        let mut recv_q = self.recv_queue.lock();
-
-        loop {
-            // Claim the pages of all leading Rx messages, so that a single
-            // read drains as much as fits in `bufs` instead of one page
-            // per call.
-            while recv_q
-                .front()
-                .is_some_and(|msg| msg.command == (api_net::NetCmd::TcpStreamRx as u16))
-            {
-                let msg = recv_q.pop_front().unwrap();
-                super::channel::claim_rx_page(self.channel(), &msg, &mut |page, len| {
-                    recv_q.push_bytes(page, len)
-                });
-            }
-
-            let copied = recv_q.copy_out(bufs, peek);
-            if copied > 0 || recv_q.have_loose_bytes() {
-                // copied == 0 with bytes still queued means `bufs` had no
-                // capacity; a zero-sized read returns 0.
-                return Ok(copied);
-            }
-
-            // No RX bytes; the front message, if any, is not an Rx.
-            let Some(msg) = recv_q.pop_front() else {
-                if self.rx_closed.load(Ordering::Acquire) {
-                    return self.dead_read_result();
-                }
-                match self.tcp_state() {
-                    TcpState::Closed | TcpState::WriteOnly => {
-                        return self.dead_read_result();
-                    }
-                    _ => return Err(moto_rt::E_NOT_READY),
-                }
-            };
-
-            if msg.command != (api_net::NetCmd::EvtTcpStreamStateChanged as u16) {
-                panic!("bad cmd: {} {}", msg.command, msg.status);
-            }
-
-            // Note: this message was preprocessed in process_incoming_msg,
-            // and the state was set to read-only.
-            if msg.payload.args_32()[1] == api_net::TCP_STATE_CHANGE_CAUSE_RESET {
-                self.peer_reset.store(true, Ordering::Release);
-            }
-            let new_state = TcpState::try_from(msg.payload.args_32()[0]).unwrap();
-            drop(recv_q);
-            self.set_tcp_state(new_state);
-            match self.tcp_state() {
-                TcpState::Closed | TcpState::WriteOnly => {
-                    return self.dead_read_result();
-                }
-                _ => {
-                    recv_q = self.recv_queue.lock();
-                }
-            }
-        }
+        self.core.on_channel_failed();
     }
 
     // ---------------------- async-first data-path API ---------------------- //
-    //
-    // The native surface (design 5.4): copies happen in the polling context
-    // (the caller thread for a vdso `block_on`, an app's executor thread for a
-    // native user), never on the channel runtime. The veneer layers blocking,
-    // `SO_*TIMEO` and `O_NONBLOCK` on top of these.
 
     /// Nonblocking read or peek: `Ok(n)` when bytes are copied, `Ok(0)` at
     /// EOF, `E_NOT_READY` when the socket would block.
     pub fn try_read(&self, bufs: &mut [&mut [u8]], peek: bool) -> Result<usize, ErrorCode> {
-        self.poll_rx(bufs, peek)
+        self.core.poll_rx(bufs, peek)
     }
 
     /// The read/peek future the veneer parks on and a native reactor awaits.
@@ -1422,21 +1101,13 @@ impl TcpStream {
         bufs: &'b mut [&'c mut [u8]],
         peek: bool,
     ) -> TcpReadFuture<'a, 'b, 'c> {
-        TcpReadFuture {
-            stream: self,
-            bufs,
-            peek,
-            waiter_id: None,
-        }
+        self.core.read_future(bufs, peek)
     }
 
     /// Resolves once a read would not block (data buffered or read half
     /// closed). A native reactor awaits this, then calls `try_read`.
     pub fn readable(&self) -> Readable<'_> {
-        Readable {
-            stream: self,
-            waiter_id: None,
-        }
+        self.core.readable()
     }
 
     /// Nonblocking write: writes what fits now (`Ok(n)`, at least one byte),
@@ -1445,7 +1116,7 @@ impl TcpStream {
     pub fn try_write(&self, bufs: &[&[u8]]) -> Result<usize, ErrorCode> {
         let total = bufs.iter().map(|b| b.len()).sum();
         let mut written = 0;
-        let result = self.stage_write(bufs, total, &mut written);
+        let result = self.core.stage_write(bufs, total, &mut written);
         // A partial write is also a backpressure edge. Tokio can clear
         // WRITABLE on a short write without ever seeing WouldBlock.
         if result == Err(moto_rt::E_NOT_READY) || (written > 0 && written < total) {
@@ -1458,138 +1129,69 @@ impl TcpStream {
     /// `written` field carries committed bytes, so a cancelled instance can
     /// surrender partial progress (design rule 7).
     pub fn write_future<'a, 'b, 'c>(&'a self, bufs: &'b [&'c [u8]]) -> TcpWriteFuture<'a, 'b, 'c> {
-        let total = bufs.iter().map(|b| b.len()).sum();
-        TcpWriteFuture {
-            stream: self,
-            bufs,
-            total,
-            written: 0,
-            waiter_id: None,
-        }
+        self.core.write_future(bufs)
     }
 
     /// Resolves once a write would not block (send-queue room or write half
     /// closed). A native reactor awaits this, then calls `try_write`.
     pub fn writable(&self) -> Writable<'_> {
-        Writable {
-            stream: self,
-            waiter_id: None,
-        }
+        self.core.writable()
     }
 
     pub fn maybe_can_write(&self) {
         if self.have_write_buffer_space() {
-            self.raise_readiness(Readiness::WRITABLE);
-        } else {
-            self.channel().add_write_waiter(self);
-            // Close the race with a channel pass draining write_waiters
-            // between the check above and the registration: on an
-            // otherwise idle channel no later pass would re-examine us,
-            // and the WRITABLE edge would be lost (observed as mio-test
-            // tcp::test_write hanging). Re-check and raise directly; a
-            // spurious WRITABLE is level-correct, a lost one is not.
-            if self.have_write_buffer_space() {
-                self.raise_readiness(Readiness::WRITABLE);
+            self.core.raise_readiness(Readiness::WRITABLE);
+            return;
+        }
+        self.channel().add_write_waiter(self);
+        // Re-check after registering to close the race with a channel pass
+        // draining write_waiters between the check and registration.
+        if self.have_write_buffer_space() {
+            self.core.raise_readiness(Readiness::WRITABLE);
+            return;
+        }
+        if !self.channel().may_alloc_page(self.core.subchannel_mask()) {
+            // A failed alloc arms the subchannel's page-wait bits that sys-io watches.
+            match self.channel().alloc_page(self.core.subchannel_mask()) {
+                Ok(page) => {
+                    let ready = !self.channel().send_queue_is_full();
+                    drop(page);
+                    if ready || self.have_write_buffer_space() {
+                        self.core.raise_readiness(Readiness::WRITABLE);
+                    }
+                }
+                Err(_) => {
+                    if self.have_write_buffer_space() {
+                        self.core.raise_readiness(Readiness::WRITABLE);
+                    }
+                }
             }
         }
     }
 
-    fn raise_readiness(&self, edges: Readiness) {
-        if let Some(listener) = &self.event_listener {
-            listener.on_readiness(edges);
-        }
-    }
-
     pub fn have_write_buffer_space(&self) -> bool {
-        if self.channel().may_alloc_page(self.subchannel_mask) {
-            return true;
-        }
-        // A partially-filled pending page also accepts bytes.
-        self.reservation().pending_tx().has_room()
+        self.core.have_write_buffer_space()
     }
 
     /// Whether the write half is open, ignoring backpressure.
     pub fn can_write_now(&self) -> bool {
-        // Channel failure precedes per-stream notifications. Appending to
-        // a pending page skips the failure check in channel staging.
-        self.tcp_state().can_write()
-            && !self.tx_closed.load(Ordering::Acquire)
-            && !self.channel().is_failed()
+        self.core.can_write_now()
     }
 
     /// Whether the peer reset this connection -- the recorded cause behind
     /// a dead stream, for native callers that want ECONNRESET fidelity.
     pub fn peer_reset(&self) -> bool {
-        self.peer_reset.load(Ordering::Acquire)
-    }
-
-    fn dead_read_result(&self) -> Result<usize, ErrorCode> {
-        if self.channel().is_failed() {
-            Err(moto_rt::E_NOT_CONNECTED)
-        } else if self.peer_reset() && !self.local_rx_shutdown.load(Ordering::Acquire) {
-            Err(moto_rt::E_CONNECTION_RESET)
-        } else {
-            Ok(0)
-        }
+        self.core.peer_reset()
     }
 
     /// The error a write on a dead write half reports: the recorded reset
     /// cause wins over the generic not-connected.
     pub fn dead_write_error(&self) -> ErrorCode {
-        if self.peer_reset() {
-            moto_rt::E_CONNECTION_RESET
-        } else {
-            moto_rt::E_NOT_CONNECTED
-        }
-    }
-
-    // Keep the accepted prefix across polls. Page exhaustion returns a
-    // short write, while a full staging queue lets a blocking writer park.
-    fn stage_write(
-        &self,
-        bufs: &[&[u8]],
-        total: usize,
-        written: &mut usize,
-    ) -> Result<usize, ErrorCode> {
-        while *written < total {
-            let _admission = self.write_admission.lock();
-            if !self.can_write_now() {
-                return if *written == 0 {
-                    Err(self.dead_write_error())
-                } else {
-                    Ok(*written)
-                };
-            }
-            let reservation = self.reservation();
-            *written += reservation.pending_tx().append(bufs, *written);
-            if *written == total {
-                break;
-            }
-            let Ok(page) = self.channel().alloc_page(self.subchannel_mask) else {
-                if *written == 0 {
-                    return Err(moto_rt::E_NOT_READY);
-                }
-                break;
-            };
-            match reservation.try_push_tx(
-                api_net::NetCmd::TcpStreamTx,
-                self.handle(),
-                page,
-                bufs,
-                *written,
-            ) {
-                Ok(n) => *written += n,
-                Err(moto_rt::E_NOT_CONNECTED) if *written > 0 => break,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(*written)
+        self.core.dead_write_error()
     }
 
     pub fn peer_addr(&self) -> Result<SocketAddr, ErrorCode> {
         core::sync::atomic::fence(Ordering::Acquire);
-        // https://docs.rs/mio/0.8.8/mio/net/struct.TcpStream.html#method.connect
-        // suggests that peer_addr() should return non-error only if connected.
         match self.tcp_state() {
             api_net::TcpState::Closed => Err(moto_rt::E_NOT_CONNECTED),
             api_net::TcpState::Listening => Err(moto_rt::E_INVALID_ARGUMENT),
@@ -1598,12 +1200,7 @@ impl TcpStream {
             api_net::TcpState::ReadWrite => Ok(self.remote_addr),
             api_net::TcpState::ReadOnly => Ok(self.remote_addr),
             api_net::TcpState::WriteOnly => Ok(self.remote_addr),
-            api_net::TcpState::_Max => {
-                panic!(
-                    "bad state {}",
-                    self.tcp_state_driver.load(Ordering::Relaxed)
-                )
-            }
+            api_net::TcpState::_Max => unreachable!(),
         }
     }
 
@@ -1636,20 +1233,18 @@ impl TcpStream {
                 req,
                 |msg| {
                     // No writer may publish a marker between SHUT_WR and tx_closed.
-                    let _admission = self.write_admission.lock();
+                    let _admission = self.core.write_admission().lock();
                     channel.stage_msg(msg)?;
                     if !target.can_write() {
-                        self.tx_closed.store(true, Ordering::Release);
+                        self.core.mark_local_tx_shutdown();
                     }
                     Ok(())
                 },
                 || {
                     if !target.can_read() {
-                        self.local_rx_shutdown.store(true, Ordering::Release);
-                        self.rx_closed.store(true, Ordering::Release);
-                        super::channel::clear_rx_queue(&self.recv_queue, channel);
+                        self.core.shutdown_rx_local(false);
                     }
-                    self.set_tcp_state(target);
+                    self.core.apply_tcp_state(target);
                 },
             )
             .await;
@@ -1781,219 +1376,5 @@ impl TcpStream {
     pub fn take_error(&self) -> ErrorCode {
         let err = self.error.swap(moto_rt::E_OK, Ordering::Relaxed);
         err as ErrorCode
-    }
-}
-
-// -------------------- data-path futures (design 5.3/5.4) ------------------- //
-//
-// The async cores of read/write. Copies happen in poll, i.e. on the polling
-// thread (a vdso caller via the veneer's block_on, or a native app's
-// executor), never the channel runtime. The blocking spin/park/timeout that
-// drives these for the vdso lives in the veneer (rt.vdso net::blocking).
-
-/// A blocking read expressed as a future. Cancel-safe (design rule 7):
-/// all RX state lives in the stream, and dropping an instance unregisters
-/// its waker immediately.
-pub struct TcpReadFuture<'a, 'b, 'c> {
-    pub stream: &'a TcpStream,
-    pub bufs: &'b mut [&'c mut [u8]],
-    pub peek: bool,
-    waiter_id: Option<WaiterId>,
-}
-
-impl Drop for TcpReadFuture<'_, '_, '_> {
-    fn drop(&mut self) {
-        self.stream.remove_rx_waker(&mut self.waiter_id);
-    }
-}
-
-impl core::future::Future for TcpReadFuture<'_, '_, '_> {
-    type Output = Result<usize, ErrorCode>;
-
-    fn poll(
-        self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Self::Output> {
-        use core::task::Poll;
-
-        let this = self.get_mut();
-        match this.stream.poll_rx(this.bufs, this.peek) {
-            Err(moto_rt::E_NOT_READY) => {}
-            res => {
-                this.stream.remove_rx_waker(&mut this.waiter_id);
-                return Poll::Ready(res);
-            }
-        }
-        // Register-then-recheck closes the race with the rx task
-        // queueing between the check above and the registration.
-        this.stream.add_rx_waker(&mut this.waiter_id, cx.waker());
-        match this.stream.poll_rx(this.bufs, this.peek) {
-            Err(moto_rt::E_NOT_READY) => Poll::Pending,
-            res => {
-                this.stream.remove_rx_waker(&mut this.waiter_id);
-                Poll::Ready(res)
-            }
-        }
-    }
-}
-
-/// A blocking write expressed as a future. Committed bytes ride in
-/// `written`, so a timed-out instance surrenders partial progress
-/// (design rule 7, the rt_tcp SO_SNDTIMEO contract: Ok(written)).
-///
-/// Wait/return policy mirrors the old blocking loop exactly: a closed
-/// write half returns its error when nothing was written, or the committed
-/// prefix otherwise; a missing io_page parks only while written == 0 (a
-/// partial write returns instead); a full send queue parks unconditionally
-/// (the marker must land).
-pub struct TcpWriteFuture<'a, 'b, 'c> {
-    pub stream: &'a TcpStream,
-    pub bufs: &'b [&'c [u8]],
-    pub total: usize,
-    pub written: usize,
-    waiter_id: Option<WaiterId>,
-}
-
-impl Drop for TcpWriteFuture<'_, '_, '_> {
-    fn drop(&mut self) {
-        self.stream.channel().remove_tx_waker(&mut self.waiter_id);
-    }
-}
-
-impl core::future::Future for TcpWriteFuture<'_, '_, '_> {
-    type Output = Result<usize, ErrorCode>;
-
-    fn poll(
-        self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Self::Output> {
-        use core::task::Poll;
-
-        let this = self.get_mut();
-        let stream = this.stream;
-        let mut result = stream.stage_write(this.bufs, this.total, &mut this.written);
-        if result == Err(moto_rt::E_NOT_READY) {
-            // A failed page allocation arms the channel's page-wait bits.
-            // Recheck after registering for page, queue, or closure progress.
-            stream
-                .channel()
-                .add_tx_waker(&mut this.waiter_id, cx.waker());
-            result = stream.stage_write(this.bufs, this.total, &mut this.written);
-            if result == Err(moto_rt::E_NOT_READY) {
-                return Poll::Pending;
-            }
-        }
-        stream.channel().remove_tx_waker(&mut this.waiter_id);
-        Poll::Ready(result)
-    }
-}
-
-impl TcpStream {
-    /// Whether a read would not block: buffered RX, or the read half is
-    /// closed (an EOF read returns immediately). Mirrors the veneer's
-    /// poll-registry READABLE synthesis.
-    fn read_ready(&self) -> bool {
-        !self.tcp_state().can_read()
-            || self.rx_closed.load(Ordering::Acquire)
-            || self.has_rx_bytes()
-    }
-}
-
-/// Read-readiness future (design 5.4): resolves once `try_read` would not
-/// block. A native reactor awaits this, then drains with `try_read`; the vdso
-/// veneer parks on the richer `read_future` instead. Cancel-safe.
-pub struct Readable<'a> {
-    stream: &'a TcpStream,
-    waiter_id: Option<WaiterId>,
-}
-
-impl Drop for Readable<'_> {
-    fn drop(&mut self) {
-        self.stream.remove_rx_waker(&mut self.waiter_id);
-    }
-}
-
-impl core::future::Future for Readable<'_> {
-    type Output = ();
-
-    fn poll(
-        self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<()> {
-        use core::task::Poll;
-
-        let this = self.get_mut();
-        let stream = this.stream;
-        if stream.read_ready() {
-            stream.remove_rx_waker(&mut this.waiter_id);
-            return Poll::Ready(());
-        }
-        // Register-then-recheck closes the race with the rx task queueing
-        // between the check above and the registration.
-        stream.add_rx_waker(&mut this.waiter_id, cx.waker());
-        if stream.read_ready() {
-            stream.remove_rx_waker(&mut this.waiter_id);
-            return Poll::Ready(());
-        }
-        Poll::Pending
-    }
-}
-
-/// Write-readiness future (design 5.4): resolves once `try_write` would not
-/// block. Arms the cross-process page-wait wake the same way the write
-/// future does — a failed probe alloc sets the subchannel's page-wait bits,
-/// so sys-io wakes the channel when it frees a page. Cancel-safe.
-pub struct Writable<'a> {
-    stream: &'a TcpStream,
-    waiter_id: Option<WaiterId>,
-}
-
-impl Drop for Writable<'_> {
-    fn drop(&mut self) {
-        self.stream.channel().remove_tx_waker(&mut self.waiter_id);
-    }
-}
-
-impl core::future::Future for Writable<'_> {
-    type Output = ();
-
-    fn poll(
-        self: core::pin::Pin<&mut Self>,
-        cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<()> {
-        use core::task::Poll;
-
-        let this = self.get_mut();
-        let stream = this.stream;
-        if !stream.can_write_now() {
-            // A closed write half never blocks; the write returns an error.
-            stream.channel().remove_tx_waker(&mut this.waiter_id);
-            return Poll::Ready(());
-        }
-        if stream.have_write_buffer_space() {
-            stream.channel().remove_tx_waker(&mut this.waiter_id);
-            return Poll::Ready(());
-        }
-        // Register, then arm: the failed alloc sets the page-wait bits sys-io
-        // watches. A page that frees in the window is caught by the re-check.
-        stream
-            .channel()
-            .add_tx_waker(&mut this.waiter_id, cx.waker());
-        match stream.channel().alloc_page(stream.subchannel_mask) {
-            Ok(page) => {
-                // Room appeared; drop the probe page to free it.
-                drop(page);
-                stream.channel().remove_tx_waker(&mut this.waiter_id);
-                Poll::Ready(())
-            }
-            Err(_) => {
-                if !stream.can_write_now() || stream.have_write_buffer_space() {
-                    stream.channel().remove_tx_waker(&mut this.waiter_id);
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            }
-        }
     }
 }
