@@ -34,11 +34,6 @@ const CHALLENGE_ACK_INTERVAL: Duration = Duration::from_secs(1);
 /// still queued for egress because ingress had no TX token.
 const RETRANSMIT_INITIAL_PENDING: u8 = u8::MAX;
 
-fn saturating_add(now: Instant, dur: Duration) -> Instant {
-    let delta = dur.total_micros().min(i64::MAX as u64) as i64;
-    Instant::from_micros(now.total_micros().saturating_add(delta))
-}
-
 /// Socket parameters applied when a listener promotes a completed handshake
 /// into an `Established` [`crate::socket::tcp::Socket`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +206,7 @@ impl SynRequest {
         if !can_reply || now < self.challenge_ack_at {
             return None;
         }
-        self.challenge_ack_at = saturating_add(now, CHALLENGE_ACK_INTERVAL);
+        self.challenge_ack_at = now.saturating_add(CHALLENGE_ACK_INTERVAL);
         Some(self.build_ack(tsval_generator))
     }
 }
@@ -254,6 +249,8 @@ pub(crate) struct ListenTable {
     listen_ports: HashMap<u16, u32>,
     listener_state: HashMap<u64, ListenerState>,
     requests: HashMap<(IpEndpoint, IpEndpoint), SynRequest>,
+    next_expires_at: Option<Instant>,
+    next_retransmit_at: Option<Instant>,
     accepted: VecDeque<TcpAccepted>,
 }
 
@@ -273,6 +270,8 @@ impl ListenTable {
             listen_ports: HashMap::new(),
             listener_state: HashMap::new(),
             requests: HashMap::with_capacity(max_global),
+            next_expires_at: None,
+            next_retransmit_at: None,
             accepted: VecDeque::new(),
         }
     }
@@ -331,13 +330,16 @@ impl ListenTable {
         };
         self.dec_listen_port(endpoint.port);
         let mut removed = 0usize;
-        self.requests.retain(|_, req| {
-            let keep = !(req.listener_id == entry.listener_id && req.listen_endpoint() == endpoint);
-            if !keep {
-                removed += 1;
-            }
-            keep
-        });
+        if !self.requests.is_empty() {
+            self.requests.retain(|_, req| {
+                let keep =
+                    !(req.listener_id == entry.listener_id && req.listen_endpoint() == endpoint);
+                if !keep {
+                    removed += 1;
+                }
+                keep
+            });
+        }
         if let Some(state) = self.listener_state.get_mut(&entry.listener_id) {
             state.endpoints = state.endpoints.saturating_sub(1);
             state.half_open = state.half_open.saturating_sub(removed);
@@ -345,6 +347,11 @@ impl ListenTable {
                 self.listener_state.remove(&entry.listener_id);
             }
         }
+        if removed > 0 {
+            self.recompute_deadlines();
+        }
+        #[cfg(debug_assertions)]
+        self.assert_deadlines_coherent();
         true
     }
 
@@ -364,9 +371,17 @@ impl ListenTable {
         for port in removed_ports {
             self.dec_listen_port(port);
         }
-        self.requests
-            .retain(|_, req| req.listener_id != listener_id);
+        let before = self.requests.len();
+        if before > 0 {
+            self.requests
+                .retain(|_, req| req.listener_id != listener_id);
+            if self.requests.len() != before {
+                self.recompute_deadlines();
+            }
+        }
         self.listener_state.remove(&listener_id);
+        #[cfg(debug_assertions)]
+        self.assert_deadlines_coherent();
         true
     }
 
@@ -428,17 +443,68 @@ impl ListenTable {
         !self.accepted.is_empty()
     }
 
+    fn req_retransmit_at(req: &SynRequest) -> Option<Instant> {
+        (req.next_retransmit_at < req.expires_at).then_some(req.next_retransmit_at)
+    }
+
+    fn recompute_deadlines(&mut self) {
+        if self.requests.is_empty() {
+            self.next_expires_at = None;
+            self.next_retransmit_at = None;
+            return;
+        }
+        let mut next_expires_at = None;
+        let mut next_retransmit_at = None;
+        for req in self.requests.values() {
+            next_expires_at = earlier_instant(next_expires_at, Some(req.expires_at));
+            next_retransmit_at = earlier_instant(next_retransmit_at, Self::req_retransmit_at(req));
+        }
+        self.next_expires_at = next_expires_at;
+        self.next_retransmit_at = next_retransmit_at;
+        #[cfg(debug_assertions)]
+        self.assert_deadlines_coherent();
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_deadlines_coherent(&self) {
+        if self.requests.is_empty() {
+            debug_assert_eq!(self.next_expires_at, None);
+            debug_assert_eq!(self.next_retransmit_at, None);
+            return;
+        }
+        let mut exp = None;
+        let mut rt = None;
+        for req in self.requests.values() {
+            exp = earlier_instant(exp, Some(req.expires_at));
+            rt = earlier_instant(rt, Self::req_retransmit_at(req));
+        }
+        debug_assert_eq!(self.next_expires_at, exp);
+        debug_assert_eq!(self.next_retransmit_at, rt);
+    }
+
     pub(crate) fn remove_syn_request(&mut self, local: IpEndpoint, remote: IpEndpoint) {
         if let Some(req) = self.requests.remove(&(local, remote)) {
             self.dec_listener_half_open(req.listener_id, 1);
+            if self.requests.is_empty() {
+                self.next_expires_at = None;
+                self.next_retransmit_at = None;
+            } else if self.next_expires_at == Some(req.expires_at)
+                || Self::req_retransmit_at(&req).is_some_and(|t| self.next_retransmit_at == Some(t))
+            {
+                self.recompute_deadlines();
+            }
         }
+        #[cfg(debug_assertions)]
+        self.assert_deadlines_coherent();
     }
 
     pub(crate) fn remove_expired(&mut self, now: Instant) -> bool {
-        if self.requests.is_empty() {
+        if !self.next_expires_at.is_some_and(|t| t <= now) {
             return false;
         }
         let mut changed = false;
+        let mut next_expires_at = None;
+        let mut next_retransmit_at = None;
         let listener_state = &mut self.listener_state;
         self.requests.retain(|_, req| {
             if req.expires_at <= now {
@@ -448,35 +514,47 @@ impl ListenTable {
                 changed = true;
                 false
             } else {
+                next_expires_at = earlier_instant(next_expires_at, Some(req.expires_at));
+                next_retransmit_at =
+                    earlier_instant(next_retransmit_at, Self::req_retransmit_at(req));
                 true
             }
         });
+        self.next_expires_at = next_expires_at;
+        self.next_retransmit_at = next_retransmit_at;
+        #[cfg(debug_assertions)]
+        self.assert_deadlines_coherent();
         changed
     }
 
     pub(crate) fn has_due_retransmit(&self, now: Instant) -> bool {
+        if !self.next_retransmit_at.is_some_and(|t| t <= now) {
+            return false;
+        }
         self.requests
             .values()
             .any(|req| req.next_retransmit_at <= now && req.expires_at > now)
     }
 
     pub(crate) fn next_expiry(&self) -> Option<Instant> {
-        self.requests.values().map(|req| req.expires_at).min()
+        #[cfg(debug_assertions)]
+        self.assert_deadlines_coherent();
+        self.next_expires_at
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        let mut earliest = None;
-        for req in self.requests.values() {
-            let wake = req.next_retransmit_at.min(req.expires_at);
-            earliest = earlier_instant(earliest, Some(wake));
-        }
-        earliest
+        #[cfg(debug_assertions)]
+        self.assert_deadlines_coherent();
+        earlier_instant(self.next_retransmit_at, self.next_expires_at)
     }
 
     pub(crate) fn peek_due_retransmit(
         &self,
         now: Instant,
     ) -> Option<((IpEndpoint, IpEndpoint), IpAddress)> {
+        if !self.next_retransmit_at.is_some_and(|t| t <= now) {
+            return None;
+        }
         self.requests
             .iter()
             .find(|(_, req)| req.next_retransmit_at <= now && req.expires_at > now)
@@ -498,15 +576,16 @@ impl ListenTable {
         if req.retransmits == RETRANSMIT_INITIAL_PENDING {
             req.retransmits = 0;
             req.first_sent_at = now;
-            req.next_retransmit_at = saturating_add(now, SYN_INITIAL_RTO).min(req.expires_at);
+            req.next_retransmit_at = now.saturating_add(SYN_INITIAL_RTO).min(req.expires_at);
         } else {
             req.retransmits = req
                 .retransmits
                 .saturating_add(1)
                 .min(RETRANSMIT_INITIAL_PENDING - 1);
             let delay = Duration::from_secs(1u64 << req.retransmits.min(4));
-            req.next_retransmit_at = saturating_add(now, delay).min(req.expires_at);
+            req.next_retransmit_at = now.saturating_add(delay).min(req.expires_at);
         }
+        self.recompute_deadlines();
         Some(packet)
     }
 
@@ -626,9 +705,9 @@ impl ListenTable {
                 let local_wscale =
                     remote_wscale.map(|_| win_shift_for_capacity(config.rx_capacity));
                 let ts_recent = tsval_generator.and_then(|_| repr.timestamp.map(|ts| ts.tsval));
-                let expires_at = saturating_add(now, SYN_REQUEST_TIMEOUT);
+                let expires_at = now.saturating_add(SYN_REQUEST_TIMEOUT);
                 let (retransmits, next_retransmit_at) = if can_reply {
-                    (0, saturating_add(now, SYN_INITIAL_RTO).min(expires_at))
+                    (0, now.saturating_add(SYN_INITIAL_RTO).min(expires_at))
                 } else {
                     (RETRANSMIT_INITIAL_PENDING, now)
                 };
@@ -655,16 +734,22 @@ impl ListenTable {
                     listen_wildcard: listen_key.addr.is_none(),
                 };
                 let reply = can_reply.then(|| req.build_syn_ack(tsval_generator));
-                self.requests.insert((local, remote), req);
+                self.next_expires_at = earlier_instant(self.next_expires_at, Some(req.expires_at));
+                self.next_retransmit_at =
+                    earlier_instant(self.next_retransmit_at, Self::req_retransmit_at(&req));
+                let evicted = self.requests.insert((local, remote), req);
+                debug_assert!(evicted.is_none());
                 if let Some(state) = self.listener_state.get_mut(&listener_id) {
                     state.half_open += 1;
                 }
                 *tcp_half_open_total = tcp_half_open_total.wrapping_add(1);
+                #[cfg(debug_assertions)]
+                self.assert_deadlines_coherent();
                 return ListenIngress::Handled(reply);
             }
 
             // Half-open cap reached: engage cookies and emit stateless SYN|ACK.
-            entry.cookies_valid_until = Some(saturating_add(now, DRAIN_WINDOW));
+            entry.cookies_valid_until = Some(now.saturating_add(DRAIN_WINDOW));
             return ListenIngress::SendCookie {
                 config: config.syn_cookie_config(),
                 hop_limit: config.hop_limit,
@@ -760,15 +845,21 @@ impl ListenTable {
                 if !can_reply || now < req.challenge_ack_at {
                     return ListenIngress::Handled(None);
                 }
-                req.challenge_ack_at = saturating_add(now, CHALLENGE_ACK_INTERVAL);
+                req.challenge_ack_at = now.saturating_add(CHALLENGE_ACK_INTERVAL);
+                let mut recompute = false;
                 if req.retransmits == RETRANSMIT_INITIAL_PENDING {
                     req.retransmits = 1;
                     req.next_retransmit_at =
-                        saturating_add(now, SYN_INITIAL_RTO).min(req.expires_at);
+                        now.saturating_add(SYN_INITIAL_RTO).min(req.expires_at);
+                    recompute = true;
                 } else if req.retransmits == 0 {
                     req.retransmits = 1;
                 }
-                return ListenIngress::Handled(Some(req.build_syn_ack(tsval_generator)));
+                let reply = req.build_syn_ack(tsval_generator);
+                if recompute {
+                    self.recompute_deadlines();
+                }
+                return ListenIngress::Handled(Some(reply));
             }
             return ListenIngress::Handled(req.challenge_ack(now, can_reply, tsval_generator));
         }

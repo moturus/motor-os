@@ -15,11 +15,6 @@ const CHALLENGE_ACK_INTERVAL: Duration = Duration::from_secs(1);
 
 const NONE_IDX: u32 = u32::MAX;
 
-fn saturating_add(now: Instant, dur: Duration) -> Instant {
-    let delta = dur.total_micros().min(i64::MAX as u64) as i64;
-    Instant::from_micros(now.total_micros().saturating_add(delta))
-}
-
 /// Read-only view of a retired TCP connection held in an interface's `TIME-WAIT` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeWaitInfo {
@@ -48,7 +43,7 @@ impl TimeWaitEntry {
     pub(crate) const INITIAL_CHALLENGE_ACK_AT: Instant = Instant::from_micros_const(i64::MIN);
 
     pub(crate) fn expires_from(now: Instant) -> Instant {
-        saturating_add(now, TIME_WAIT_DURATION)
+        now.saturating_add(TIME_WAIT_DURATION)
     }
 
     pub(crate) fn build_ack_with_tsecr(
@@ -96,7 +91,7 @@ impl TimeWaitEntry {
         if !can_reply || now < self.challenge_ack_at {
             return None;
         }
-        self.challenge_ack_at = saturating_add(now, CHALLENGE_ACK_INTERVAL);
+        self.challenge_ack_at = now.saturating_add(CHALLENGE_ACK_INTERVAL);
         Some(self.build_ack(repr))
     }
 }

@@ -3438,3 +3438,165 @@ fn passive_batch_floors_rings_until_admission_and_bounds_promotions() {
     let (_, rst99) = parse_tcp_ip(&rst_tx[0].bytes);
     assert_eq!((rst99.dst_port, rst99.control), (50_099, TcpControl::Rst));
 }
+
+#[test]
+fn listen_table_cached_deadlines_across_staggered_lifecycle() {
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |cfg| cfg.tcp_isn_key = [9; 16],
+    );
+    let mut sockets = SocketSet::new();
+    let cfg = TcpListenConfig::new(16_384, 16_384);
+    iface.tcp_listen(1, (LOCAL_V4, 8081), cfg).unwrap();
+    iface.tcp_listen(2, (LOCAL_V4, 8082), cfg).unwrap();
+    iface.tcp_listen(3, 8083, cfg).unwrap();
+    assert_eq!(iface.poll_at(secs(0), &sockets), None);
+    assert_eq!(iface.poll_maintenance_at(secs(0), &sockets), None);
+
+    let seg = |src_port, dst_port, control, seq, ack| {
+        build_tcp_ip(
+            PEER_V4.into(),
+            LOCAL_V4.into(),
+            TcpRepr {
+                src_port,
+                dst_port,
+                control,
+                seq_number: seq,
+                ack_number: ack,
+                window_len: 8192,
+                window_scale: None,
+                max_seg_size: (control == TcpControl::Syn).then_some(1460),
+                sack_permitted: false,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload: &[],
+            },
+        )
+    };
+
+    // Staggered insertions: #1 at 100ms (8081), #2 at 300ms (8082).
+    dev.push_rx(seg(41_001, 8081, TcpControl::Syn, TcpSeqNumber(1000), None));
+    iface.poll(millis(100), &mut dev, &mut sockets);
+    let iss1 = parse_tcp_ip(&dev.drain_tx()[0]).1.seq_number;
+    assert_eq!(iface.poll_at(millis(100), &sockets), Some(millis(1100)));
+    assert_eq!(
+        iface.poll_maintenance_at(millis(100), &sockets),
+        Some(millis(15_100))
+    );
+
+    dev.push_rx(seg(41_002, 8082, TcpControl::Syn, TcpSeqNumber(2000), None));
+    iface.poll(millis(300), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 1);
+    assert_eq!(iface.poll_at(millis(300), &sockets), Some(millis(1100)));
+    assert_eq!(
+        iface.poll_maintenance_at(millis(300), &sockets),
+        Some(millis(15_100))
+    );
+
+    // #3 at 500ms under TX exhaustion preempts next_retransmit_at (Now) while keeping #1's expiry.
+    dev.tx_capacity = Some(0);
+    dev.push_rx(seg(41_003, 8083, TcpControl::Syn, TcpSeqNumber(3000), None));
+    iface.poll(millis(500), &mut dev, &mut sockets);
+    assert_eq!(
+        iface.poll_at(millis(500), &sockets),
+        Some(Instant::from_millis(0))
+    );
+    assert_eq!(
+        iface.poll_maintenance_at(millis(500), &sockets),
+        Some(millis(15_100))
+    );
+    dev.tx_capacity = None;
+    iface.poll(millis(500), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 1);
+    assert_eq!(iface.poll_at(millis(500), &sockets), Some(millis(1100)));
+
+    // #4 inserted at 700ms, aborted via exact RST at 750ms (non-earliest removal), re-inserted at 800ms.
+    dev.push_rx(seg(41_004, 8083, TcpControl::Syn, TcpSeqNumber(4000), None));
+    iface.poll(millis(700), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 1);
+    dev.push_rx(seg(41_004, 8083, TcpControl::Rst, TcpSeqNumber(4001), None));
+    iface.poll(millis(750), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 3);
+    assert_eq!(iface.poll_at(millis(750), &sockets), Some(millis(1100)));
+    dev.push_rx(seg(41_004, 8083, TcpControl::Syn, TcpSeqNumber(4500), None));
+    iface.poll(millis(800), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 1);
+    assert_eq!(iface.tcp_half_open_len(), 4);
+
+    // Promote earliest (#1) at 850ms -> deadlines advance to #2 (1300ms / 15_300ms).
+    dev.push_rx(seg(
+        41_001,
+        8081,
+        TcpControl::None,
+        TcpSeqNumber(1001),
+        Some(iss1 + 1),
+    ));
+    iface.poll(millis(850), &mut dev, &mut sockets);
+    let promoted = iface.pop_tcp_accepted().unwrap().handle;
+    let _ = sockets.remove(promoted);
+    assert_eq!(iface.tcp_half_open_len(), 3);
+    assert_eq!(iface.poll_at(millis(850), &sockets), Some(millis(1300)));
+    assert_eq!(
+        iface.poll_maintenance_at(millis(850), &sockets),
+        Some(millis(15_300))
+    );
+
+    // Unlisten endpoint 8082 removes next earliest (#2) -> deadlines advance to #3 (1500ms / 15_500ms).
+    assert!(iface.tcp_unlisten_endpoint((LOCAL_V4, 8082)));
+    assert_eq!(iface.tcp_half_open_len(), 2);
+    assert_eq!(iface.poll_at(millis(850), &sockets), Some(millis(1500)));
+    assert_eq!(
+        iface.poll_maintenance_at(millis(850), &sockets),
+        Some(millis(15_500))
+    );
+
+    // Advance #3 and #4 retransmissions: #4 owns next_retransmit_at (1800ms) while #3 owns next_expires_at (15_500ms).
+    for (at, next_wake) in [
+        (millis(1500), millis(1800)),
+        (millis(1800), millis(3500)),
+        (millis(3500), millis(3800)),
+        (millis(3800), millis(7500)),
+        (millis(7500), millis(7800)),
+        (millis(7800), millis(15_500)),
+    ] {
+        iface.poll(at, &mut dev, &mut sockets);
+        assert_eq!(dev.drain_tx().len(), 1);
+        assert_eq!(iface.poll_at(at, &sockets), Some(next_wake));
+        assert_eq!(
+            iface.poll_maintenance_at(at, &sockets),
+            Some(millis(15_500))
+        );
+    }
+
+    // Staggered expiry: #3 expires at 15_500ms leaving #4 (15_800ms), then #4 expires to empty.
+    iface.poll(millis(15_500), &mut dev, &mut sockets);
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(iface.tcp_half_open_len(), 1);
+    assert_eq!(
+        iface.poll_at(millis(15_500), &sockets),
+        Some(millis(15_800))
+    );
+    assert_eq!(
+        iface.poll_maintenance_at(millis(15_500), &sockets),
+        Some(millis(15_800))
+    );
+
+    iface.poll(millis(15_800), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 0);
+    assert_eq!(iface.poll_at(millis(15_800), &sockets), None);
+    assert_eq!(iface.poll_maintenance_at(millis(15_800), &sockets), None);
+
+    // Unregistering listener purges active requests and clears cached deadlines.
+    dev.push_rx(seg(41_005, 8081, TcpControl::Syn, TcpSeqNumber(5000), None));
+    iface.poll(secs(16), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 1);
+    assert_eq!(iface.poll_at(secs(16), &sockets), Some(secs(17)));
+    assert!(iface.tcp_unlisten(1));
+    assert_eq!(iface.tcp_half_open_len(), 0);
+    assert_eq!(iface.poll_at(secs(16), &sockets), None);
+    assert_eq!(iface.poll_maintenance_at(secs(16), &sockets), None);
+}
