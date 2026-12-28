@@ -22,13 +22,14 @@ mod runtime;
 mod stdio;
 mod stdio_relay;
 
+#[warn(unused)]
 mod net {
     pub mod accept_pump;
-    pub mod blocking;
     pub mod pool;
     pub mod rt_net;
     pub mod rt_tcp;
     pub mod rt_udp;
+    mod socket;
 }
 
 #[macro_use]

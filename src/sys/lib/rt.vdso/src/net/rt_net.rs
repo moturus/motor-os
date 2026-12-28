@@ -1,51 +1,44 @@
-//! The vdso net veneer: the C-ABI shims std/mio call through (bind, listen,
-//! accept, connect, the socket options, DNS).
-//! Everything here is caller-thread glue over the moto-io net stack
-//! (`moto_sdk::io::net::{tcp, udp, channel}`); it installs the concrete
-//! `EventSourceManaged` listener and downcasts posix files from the FD table
-//! back to the `Rt*` wrapper that owns each descriptor.
+//! The vDSO net veneer: C-ABI shims (bind, listen, accept, connect, socket
+//! options, peek, UDP datagrams, DNS) over `moto_sdk::io::net`.
 
-use crate::posix;
-use crate::posix::PosixFile;
+use super::rt_tcp::{ListenerEvents, RtTcpListener, RtTcpStream};
+use super::rt_udp::RtUdpSocket;
+use super::socket;
+use crate::posix::{self, PosixFile};
 use crate::runtime::EventSourceManaged;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::time::Duration;
-use moto_rt::RtFd;
-use moto_rt::netc;
+use moto_rt::{RtFd, netc};
+use moto_sdk::io::net::tcp::TcpStream;
 use moto_sys::ErrorCode;
 
-use crate::net::rt_tcp::RtTcpListener;
-use crate::net::rt_tcp::RtTcpStream;
-use crate::net::rt_udp::RtUdpSocket;
-use moto_sdk::io::net::tcp::TcpStream;
-
-/// Build the poll-registry event source a socket emits its readiness through.
-/// The vdso owns this choice (the concrete `EventSourceManaged` is a vdso
-/// type); the socket state machine only ever sees it as an opaque
-/// `Arc<dyn NetEventListener>`, so it names no vdso type. A TCP listener
-/// never becomes writable, but a mio test expects a successful WRITABLE
-/// interest registration, so the mask includes WRITABLE for every socket:
-/// https://github.com/tokio-rs/mio/blob/9a9d691891d5f7d91c7493b65d0b80726699faa8/tests/poll.rs#L56
-///
-/// Returns the concrete source, not the trait object: a wrapper keeps it to
-/// register interests through, and passes a clone down as the listener.
+/// Build the poll-registry event source for a socket. Includes `POLL_WRITABLE`
+/// on every socket (including listeners, which mio tests register writable).
 fn new_event_source() -> Arc<EventSourceManaged> {
     Arc::new(EventSourceManaged::new(
         moto_rt::poll::POLL_READABLE | moto_rt::poll::POLL_WRITABLE,
     ))
 }
 
-/// Reserve one socket slot from the vDSO pool, blocking the caller thread
-/// (vdso streams, UDP sockets, and listeners all live on pool-owned
-/// channels). Blocking on provisioning matches the deleted compatibility
-/// pool -- it created channels under its global lock -- but the connect
-/// retries now sleep on the channel's
-/// own runtime thread instead of the caller's.
 fn reserve_slot() -> Result<moto_sdk::io::net::Reservation, ErrorCode> {
     moto_sdk::async_runtime::block_on_sync(crate::net::pool::NET_POOL.reserve())
         .map_err(ErrorCode::from)
+}
+
+fn downcast<T: 'static>(file: &Arc<dyn PosixFile>) -> Option<&T> {
+    (file.as_ref() as &dyn Any).downcast_ref::<T>()
+}
+
+fn with_socket<T: 'static, R>(rt_fd: RtFd, bad_handle: R, f: impl FnOnce(&T) -> R) -> R {
+    let Some(file) = posix::get_file(rt_fd) else {
+        return bad_handle;
+    };
+    let Some(sock) = downcast::<T>(&file) else {
+        return bad_handle;
+    };
+    f(sock)
 }
 
 pub unsafe extern "C" fn dns_lookup(
@@ -58,7 +51,6 @@ pub unsafe extern "C" fn dns_lookup(
     use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
     use core::str::FromStr;
     use moto_dns::{AddressFamily, ClientError, Status};
-    use moto_rt::netc;
 
     fn error_code(error: ClientError) -> ErrorCode {
         match error {
@@ -164,131 +156,101 @@ pub unsafe extern "C" fn dns_lookup(
 }
 
 pub extern "C" fn bind(proto: u8, addr: *const netc::sockaddr) -> RtFd {
-    if proto == moto_rt::net::PROTO_UDP {
-        let addr = unsafe { (*addr).into() };
-        let reservation = match reserve_slot() {
-            Ok(r) => r,
-            Err(err) => return -(err as RtFd),
-        };
-        let events = new_event_source();
-        let udp_socket = match moto_sdk::async_runtime::block_on_sync(
-            moto_sdk::io::net::udp::UdpSocket::bind_reserved(
-                reservation,
-                &addr,
-                Some(events.clone()),
-            ),
-        ) {
-            Ok(x) => x,
-            Err(err) => return -(err as RtFd),
-        };
-        posix::push_file(RtUdpSocket::new(udp_socket, events))
-    } else if proto == moto_rt::net::PROTO_UDP_FOR_REMOTE {
-        let addr = unsafe { (*addr).into() };
-        let reservation = match reserve_slot() {
-            Ok(r) => r,
-            Err(err) => return -(err as RtFd),
-        };
-        let events = new_event_source();
-        let udp_socket = match moto_sdk::async_runtime::block_on_sync(
-            moto_sdk::io::net::udp::UdpSocket::bind_for_remote_reserved(
-                reservation,
-                &addr,
-                Some(events.clone()),
-            ),
-        ) {
-            Ok(socket) => socket,
-            Err(err) => return -(err as RtFd),
-        };
-        posix::push_file(RtUdpSocket::new(udp_socket, events))
-    } else if proto == moto_rt::net::PROTO_TCP {
-        let addr = unsafe { (*addr).into() };
-        let reservation = match reserve_slot() {
-            Ok(r) => r,
-            Err(err) => return -(err as RtFd),
-        };
-        let events = new_event_source();
-        let observer = crate::net::rt_tcp::ListenerEvents::new(events.clone());
-        let listener = match moto_sdk::async_runtime::block_on_sync(
-            moto_sdk::io::net::tcp::TcpListener::bind_reserved(
-                reservation,
-                &addr,
-                Some(observer.clone()),
-                None,
-            ),
-        ) {
-            Ok(x) => x,
-            Err(err) => return -(err as RtFd),
-        };
-        // The pump needs the bound listener; the observer needed to exist
-        // first. No completion can beat `set_pump`: completions follow
-        // donations, and donations follow the pump.
-        let pump = crate::net::accept_pump::AcceptPump::new(
-            &crate::net::pool::NET_POOL,
-            Arc::downgrade(&listener),
-        );
-        observer.set_pump(pump.clone());
-        {
-            let pump = pump.clone();
-            crate::io_runtime::spawn(move || pump.run());
+    match proto {
+        moto_rt::net::PROTO_UDP | moto_rt::net::PROTO_UDP_FOR_REMOTE => {
+            let addr = unsafe { (*addr).into() };
+            let reservation = match reserve_slot() {
+                Ok(r) => r,
+                Err(err) => return -(err as RtFd),
+            };
+            let events = new_event_source();
+            let bound = if proto == moto_rt::net::PROTO_UDP {
+                moto_sdk::async_runtime::block_on_sync(
+                    moto_sdk::io::net::udp::UdpSocket::bind_reserved(
+                        reservation,
+                        &addr,
+                        Some(events.clone()),
+                    ),
+                )
+            } else {
+                moto_sdk::async_runtime::block_on_sync(
+                    moto_sdk::io::net::udp::UdpSocket::bind_for_remote_reserved(
+                        reservation,
+                        &addr,
+                        Some(events.clone()),
+                    ),
+                )
+            };
+            match bound {
+                Ok(socket) => posix::push_file(RtUdpSocket::new(socket, events)),
+                Err(err) => -(err as RtFd),
+            }
         }
-        posix::push_file(RtTcpListener::new(listener, events, pump))
-    } else {
-        -(moto_rt::E_NOT_IMPLEMENTED as RtFd)
+        moto_rt::net::PROTO_TCP => {
+            let addr = unsafe { (*addr).into() };
+            let reservation = match reserve_slot() {
+                Ok(r) => r,
+                Err(err) => return -(err as RtFd),
+            };
+            let events = new_event_source();
+            let observer = ListenerEvents::new(events.clone());
+            let listener = match moto_sdk::async_runtime::block_on_sync(
+                moto_sdk::io::net::tcp::TcpListener::bind_reserved(
+                    reservation,
+                    &addr,
+                    Some(observer.clone()),
+                    None,
+                ),
+            ) {
+                Ok(x) => x,
+                Err(err) => return -(err as RtFd),
+            };
+            let pump = crate::net::accept_pump::AcceptPump::new(
+                &crate::net::pool::NET_POOL,
+                Arc::downgrade(&listener),
+            );
+            observer.set_pump(pump.clone());
+            {
+                let pump = pump.clone();
+                crate::io_runtime::spawn(move || pump.run());
+            }
+            posix::push_file(RtTcpListener::new(listener, events, pump))
+        }
+        _ => -(moto_rt::E_NOT_IMPLEMENTED as RtFd),
     }
 }
 
 pub extern "C" fn listen(rt_fd: RtFd, max_backlog: u32) -> ErrorCode {
-    let Some(posix_file) = posix::get_file(rt_fd) else {
-        return moto_rt::E_BAD_HANDLE;
-    };
-    let Some(listener) = (posix_file.as_ref() as &dyn Any).downcast_ref::<RtTcpListener>() else {
-        return moto_rt::E_BAD_HANDLE;
-    };
-
-    listener.listen(max_backlog)
+    with_socket::<RtTcpListener, _>(rt_fd, moto_rt::E_BAD_HANDLE, |listener| {
+        listener.listen(max_backlog)
+    })
 }
 
 pub extern "C" fn accept(rt_fd: RtFd, peer_addr: *mut netc::sockaddr) -> RtFd {
-    let Some(posix_file) = posix::get_file(rt_fd) else {
-        return -(moto_rt::E_BAD_HANDLE as RtFd);
-    };
-    let Some(listener) = (posix_file.as_ref() as &dyn Any).downcast_ref::<RtTcpListener>() else {
-        return -(moto_rt::E_BAD_HANDLE as RtFd);
-    };
-
-    // Blocking is the vdso's job: a native user awaits `accept()` on its
-    // own executor. O_NONBLOCK takes the try path, and the accepted stream
-    // inherits the flag -- a deliberate, decided divergence from
-    // std-on-Linux (where an accepted socket starts blocking regardless of
-    // the listener): Motor has no accept4(SOCK_NONBLOCK), so mio marks only
-    // the listener and relies on inheritance to get nonblocking streams
-    // back. Both descriptors' flags are the wrappers', so this whole copy
-    // is a veneer concern.
-    let nonblocking = listener.is_nonblocking();
-    let accepted = if nonblocking {
-        listener.inner().try_accept_observed(&new_event_source)
-    } else {
-        // A blocking accept donates its own slot -- the pool path posted a
-        // request per parked caller, and a host-owned listener with no
-        // donation outstanding parks its callers forever (decision 2).
-        match reserve_slot() {
-            Ok(reservation) => listener.inner().post_accept(reservation),
+    with_socket::<RtTcpListener, _>(rt_fd, -(moto_rt::E_BAD_HANDLE as RtFd), |listener| {
+        // Accepted streams inherit O_NONBLOCK from the listener (Motor has no
+        // accept4(SOCK_NONBLOCK), so mio relies on flag inheritance).
+        let nonblocking = listener.is_nonblocking();
+        let accepted = if nonblocking {
+            listener.inner().try_accept_observed(&new_event_source)
+        } else {
+            match reserve_slot() {
+                Ok(reservation) => listener.inner().post_accept(reservation),
+                Err(err) => return -(err as RtFd),
+            }
+            moto_sdk::async_runtime::block_on_sync(
+                listener.inner().accept_observed(&new_event_source),
+            )
+        };
+        listener.pump().poke();
+        let (stream, events, addr) = match accepted {
+            Ok(x) => x,
             Err(err) => return -(err as RtFd),
-        }
-        moto_sdk::async_runtime::block_on_sync(listener.inner().accept_observed(&new_event_source))
-    };
-    // A returned accept -- either variant, either outcome -- may have
-    // consumed a queued connection or a donation; let the pump recompute.
-    listener.pump().poke();
-    let (stream, events, addr) = match accepted {
-        Ok(x) => x,
-        Err(err) => return -(err as RtFd),
-    };
-    let stream = posix::push_file(RtTcpStream::new(stream, events, nonblocking));
-    unsafe {
-        *peer_addr = addr.into();
-    }
-    stream
+        };
+        let fd = posix::push_file(RtTcpStream::new(stream, events, nonblocking));
+        unsafe { *peer_addr = addr.into() };
+        fd
+    })
 }
 
 pub extern "C" fn tcp_connect(
@@ -297,14 +259,7 @@ pub extern "C" fn tcp_connect(
     nonblocking: bool,
 ) -> RtFd {
     let addr = unsafe { (*addr).into() };
-    let timeout = if timeout_ns == u64::MAX {
-        None
-    } else {
-        Some(Duration::from_nanos(timeout_ns))
-    };
-    // The blocking wait is the vdso's; a native user awaits `connect()`.
-    // Both variants reserve first: a nonblocking connect defers the TCP
-    // handshake, not the channel slot the stream lives on.
+    let timeout = (timeout_ns != u64::MAX).then(|| Duration::from_nanos(timeout_ns));
     let reservation = match reserve_slot() {
         Ok(r) => r,
         Err(err) => return -(err as RtFd),
@@ -321,40 +276,30 @@ pub extern "C" fn tcp_connect(
             None,
         ))
     };
-    let stream = match connected {
-        Ok(x) => x,
-        Err(err) => return -(err as RtFd),
-    };
-    posix::push_file(RtTcpStream::new(stream, events, nonblocking))
+    match connected {
+        Ok(stream) => posix::push_file(RtTcpStream::new(stream, events, nonblocking)),
+        Err(err) => -(err as RtFd),
+    }
 }
 
 pub unsafe extern "C" fn setsockopt(rt_fd: RtFd, option: u64, ptr: usize, len: usize) -> ErrorCode {
-    let Some(posix_file) = posix::get_file(rt_fd) else {
+    let Some(file) = posix::get_file(rt_fd) else {
         return moto_rt::E_BAD_HANDLE;
     };
 
     unsafe {
-        // The native option calls are futures; `ptr` outlives them because
-        // this bridge drives each one to completion before returning.
-        if let Some(tcp_stream) = (posix_file.as_ref() as &dyn Any).downcast_ref::<RtTcpStream>() {
-            tcp_stream.setsockopt(option, ptr, len)
-        } else if let Some(tcp_listener) =
-            (posix_file.as_ref() as &dyn Any).downcast_ref::<RtTcpListener>()
-        {
-            tcp_listener.setsockopt(option, ptr, len)
-        } else if let Some(udp_socket) =
-            (posix_file.as_ref() as &dyn Any).downcast_ref::<RtUdpSocket>()
-        {
-            udp_socket.setsockopt(option, ptr, len)
+        if let Some(s) = downcast::<RtTcpStream>(&file) {
+            s.setsockopt(option, ptr, len)
+        } else if let Some(l) = downcast::<RtTcpListener>(&file) {
+            l.setsockopt(option, ptr, len)
+        } else if let Some(u) = downcast::<RtUdpSocket>(&file) {
+            u.setsockopt(option, ptr, len)
         } else if option == moto_rt::net::SO_NONBLOCKING {
-            assert_eq!(len, 1);
-            let nonblocking = *(ptr as *const u8);
-            if nonblocking > 1 {
-                return moto_rt::E_INVALID_ARGUMENT;
-            }
-
-            match posix_file.set_nonblocking(nonblocking == 1) {
-                Ok(_) => moto_rt::E_OK,
+            match socket::read_bool_opt(ptr, len) {
+                Ok(nonblocking) => match file.set_nonblocking(nonblocking) {
+                    Ok(_) => moto_rt::E_OK,
+                    Err(err) => err,
+                },
                 Err(err) => err,
             }
         } else {
@@ -364,21 +309,17 @@ pub unsafe extern "C" fn setsockopt(rt_fd: RtFd, option: u64, ptr: usize, len: u
 }
 
 pub unsafe extern "C" fn getsockopt(rt_fd: RtFd, option: u64, ptr: usize, len: usize) -> ErrorCode {
-    let Some(posix_file) = posix::get_file(rt_fd) else {
+    let Some(file) = posix::get_file(rt_fd) else {
         return moto_rt::E_BAD_HANDLE;
     };
 
     unsafe {
-        if let Some(tcp_stream) = (posix_file.as_ref() as &dyn Any).downcast_ref::<RtTcpStream>() {
-            tcp_stream.getsockopt(option, ptr, len)
-        } else if let Some(tcp_listener) =
-            (posix_file.as_ref() as &dyn Any).downcast_ref::<RtTcpListener>()
-        {
-            tcp_listener.getsockopt(option, ptr, len)
-        } else if let Some(udp_socket) =
-            (posix_file.as_ref() as &dyn Any).downcast_ref::<RtUdpSocket>()
-        {
-            udp_socket.getsockopt(option, ptr, len)
+        if let Some(s) = downcast::<RtTcpStream>(&file) {
+            s.getsockopt(option, ptr, len)
+        } else if let Some(l) = downcast::<RtTcpListener>(&file) {
+            l.getsockopt(option, ptr, len)
+        } else if let Some(u) = downcast::<RtUdpSocket>(&file) {
+            u.getsockopt(option, ptr, len)
         } else {
             moto_rt::E_BAD_HANDLE
         }
@@ -386,88 +327,63 @@ pub unsafe extern "C" fn getsockopt(rt_fd: RtFd, option: u64, ptr: usize, len: u
 }
 
 pub extern "C" fn peek(rt_fd: i32, buf: *mut u8, buf_sz: usize) -> i64 {
-    let Some(posix_file) = posix::get_file(rt_fd) else {
+    let Some(file) = posix::get_file(rt_fd) else {
         return -(moto_rt::E_BAD_HANDLE as i64);
     };
-
     let buf = unsafe { core::slice::from_raw_parts_mut(buf, buf_sz) };
 
-    if let Some(tcp_stream) = (posix_file.as_ref() as &dyn Any).downcast_ref::<RtTcpStream>() {
-        match crate::net::blocking::tcp_peek(tcp_stream, buf) {
-            Ok(sz) => return sz as i64,
-            Err(err) => return -(err as i64),
-        }
-    }
-
-    if let Some(udp_socket) = (posix_file.as_ref() as &dyn Any).downcast_ref::<RtUdpSocket>() {
-        match crate::net::blocking::udp_recv(udp_socket, buf, true) {
-            Ok((sz, _)) => return sz as i64,
-            Err(err) => return -(err as i64),
-        }
-    }
-
-    // Not a socket: the descriptor's own peek, if its kind has one (stdio).
-    match posix_file.peek(buf) {
+    let res = if let Some(s) = downcast::<RtTcpStream>(&file) {
+        s.peek(buf)
+    } else if let Some(u) = downcast::<RtUdpSocket>(&file) {
+        u.recv_from(buf, true).map(|(sz, _)| sz)
+    } else {
+        file.peek(buf)
+    };
+    match res {
         Ok(sz) => sz as i64,
         Err(err) => -(err as i64),
     }
 }
 
 pub unsafe extern "C" fn socket_addr(rt_fd: RtFd, addr: *mut netc::sockaddr) -> ErrorCode {
-    let Some(posix_file) = posix::get_file(rt_fd) else {
+    let Some(file) = posix::get_file(rt_fd) else {
         return moto_rt::E_BAD_HANDLE;
     };
-
-    unsafe {
-        if let Some(tcp_stream) = (posix_file.as_ref() as &dyn Any).downcast_ref::<RtTcpStream>() {
-            if let Some(socket_addr) = tcp_stream.inner().socket_addr() {
-                *addr = (socket_addr).into();
-                return moto_rt::E_OK;
-            }
+    let sock_addr = if let Some(s) = downcast::<RtTcpStream>(&file) {
+        let Some(a) = s.inner().socket_addr() else {
             return moto_rt::E_INVALID_ARGUMENT;
         };
-        if let Some(udp_socket) = (posix_file.as_ref() as &dyn Any).downcast_ref::<RtUdpSocket>() {
-            *addr = (*udp_socket.inner().local_addr()).into();
-            return moto_rt::E_OK;
-        };
-        if let Some(tcp_listener) =
-            (posix_file.as_ref() as &dyn Any).downcast_ref::<RtTcpListener>()
-        {
-            *addr = (*tcp_listener.inner().socket_addr()).into();
-            return moto_rt::E_OK;
-        };
-    }
-
-    moto_rt::E_BAD_HANDLE
+        a
+    } else if let Some(u) = downcast::<RtUdpSocket>(&file) {
+        *u.inner().local_addr()
+    } else if let Some(l) = downcast::<RtTcpListener>(&file) {
+        *l.inner().socket_addr()
+    } else {
+        return moto_rt::E_BAD_HANDLE;
+    };
+    unsafe { *addr = sock_addr.into() };
+    moto_rt::E_OK
 }
 
 pub unsafe extern "C" fn peer_addr(rt_fd: RtFd, addr: *mut netc::sockaddr) -> ErrorCode {
-    let Some(posix_file) = posix::get_file(rt_fd) else {
+    let Some(file) = posix::get_file(rt_fd) else {
         return moto_rt::E_BAD_HANDLE;
     };
-
-    unsafe {
-        if let Some(tcp_stream) = (posix_file.as_ref() as &dyn Any).downcast_ref::<RtTcpStream>() {
-            match tcp_stream.inner().peer_addr() {
-                Ok(peer_addr) => {
-                    *addr = peer_addr.into();
-                    return moto_rt::E_OK;
-                }
-                Err(err) => return err,
-            }
+    let peer = if let Some(s) = downcast::<RtTcpStream>(&file) {
+        match s.inner().peer_addr() {
+            Ok(a) => a,
+            Err(err) => return err,
         }
-        if let Some(udp_socket) = (posix_file.as_ref() as &dyn Any).downcast_ref::<RtUdpSocket>() {
-            match udp_socket.inner().peer_addr() {
-                Some(peer_addr) => {
-                    *addr = peer_addr.into();
-                    return moto_rt::E_OK;
-                }
-                None => return moto_rt::E_NOT_CONNECTED,
-            }
-        };
-    }
-
-    moto_rt::E_BAD_HANDLE
+    } else if let Some(u) = downcast::<RtUdpSocket>(&file) {
+        match u.inner().peer_addr() {
+            Some(a) => a,
+            None => return moto_rt::E_NOT_CONNECTED,
+        }
+    } else {
+        return moto_rt::E_BAD_HANDLE;
+    };
+    unsafe { *addr = peer.into() };
+    moto_rt::E_OK
 }
 
 pub unsafe extern "C" fn udp_recv_from(
@@ -495,21 +411,16 @@ unsafe fn udp_recv_or_peek_from(
     addr: *mut netc::sockaddr,
     peek: bool,
 ) -> i64 {
-    let Some(posix_file) = posix::get_file(rt_fd) else {
-        return -(moto_rt::E_BAD_HANDLE as i64);
-    };
-    let Some(udp_socket) = (posix_file.as_ref() as &dyn Any).downcast_ref::<RtUdpSocket>() else {
-        return -(moto_rt::E_BAD_HANDLE as i64);
-    };
-
-    let buf = unsafe { core::slice::from_raw_parts_mut(buf, buf_sz) };
-    match crate::net::blocking::udp_recv(udp_socket, buf, peek) {
-        Ok((sz, from)) => {
-            unsafe { *addr = from.into() };
-            sz as i64
+    with_socket::<RtUdpSocket, _>(rt_fd, -(moto_rt::E_BAD_HANDLE as i64), |udp| {
+        let buf = unsafe { core::slice::from_raw_parts_mut(buf, buf_sz) };
+        match udp.recv_from(buf, peek) {
+            Ok((sz, from)) => {
+                unsafe { *addr = from.into() };
+                sz as i64
+            }
+            Err(err) => -(err as i64),
         }
-        Err(err) => -(err as i64),
-    }
+    })
 }
 
 pub unsafe extern "C" fn udp_send_to(
@@ -519,31 +430,21 @@ pub unsafe extern "C" fn udp_send_to(
     addr: *const netc::sockaddr,
 ) -> i64 {
     let addr = unsafe { (*addr).into() };
-    let Some(posix_file) = posix::get_file(rt_fd) else {
-        return -(moto_rt::E_BAD_HANDLE as i64);
-    };
-    let Some(udp_socket) = (posix_file.as_ref() as &dyn Any).downcast_ref::<RtUdpSocket>() else {
-        return -(moto_rt::E_BAD_HANDLE as i64);
-    };
-
-    let buf = unsafe { core::slice::from_raw_parts(buf, buf_sz) };
-    match crate::net::blocking::udp_send(udp_socket, buf, &addr) {
-        Ok(sz) => sz as i64,
-        Err(err) => -(err as i64),
-    }
+    with_socket::<RtUdpSocket, _>(rt_fd, -(moto_rt::E_BAD_HANDLE as i64), |udp| {
+        let buf = unsafe { core::slice::from_raw_parts(buf, buf_sz) };
+        match udp.send_to(buf, &addr) {
+            Ok(sz) => sz as i64,
+            Err(err) => -(err as i64),
+        }
+    })
 }
 
 pub unsafe extern "C" fn udp_connect(rt_fd: RtFd, addr: *const netc::sockaddr) -> ErrorCode {
     let addr = unsafe { (*addr).into() };
-    let Some(posix_file) = posix::get_file(rt_fd) else {
-        return moto_rt::E_BAD_HANDLE;
-    };
-    let Some(udp_socket) = (posix_file.as_ref() as &dyn Any).downcast_ref::<RtUdpSocket>() else {
-        return moto_rt::E_BAD_HANDLE;
-    };
-
-    udp_socket.inner().connect(&addr);
-    moto_rt::E_OK
+    with_socket::<RtUdpSocket, _>(rt_fd, moto_rt::E_BAD_HANDLE, |udp| {
+        udp.inner().connect(&addr);
+        moto_rt::E_OK
+    })
 }
 
 pub extern "C" fn udp_multicast_op_v4(
