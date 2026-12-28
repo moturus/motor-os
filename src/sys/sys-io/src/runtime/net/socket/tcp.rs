@@ -1166,7 +1166,11 @@ impl MotoSocket {
     /// Synchronously close a TCP socket: either drop/abort immediately or hand
     /// its remaining TX bytes and close deadline to `moto-netstack` and enroll
     /// it in `runtime.orphans` (zero tasks spawned).
-    fn close_tcp_socket_sync(moto_socket: Rc<RefCell<MotoSocket>>, dead_client: bool) {
+    fn close_tcp_socket_sync(
+        moto_socket: Rc<RefCell<MotoSocket>>,
+        consumed_rx: Option<u64>,
+        dead_client: bool,
+    ) {
         enum Decision {
             Abort,
             DropTimeWait,
@@ -1201,7 +1205,9 @@ impl MotoSocket {
                     state.tx_queue.clear();
                     return Decision::DropTimeWait;
                 }
-                if netstack_socket.recv_queue() > 0 || state.stat_tx_bytes == 0 {
+                let unread_rx = netstack_socket.recv_queue() > 0
+                    || consumed_rx.is_some_and(|read| read < state.stat_rx_bytes);
+                if unread_rx || state.stat_tx_bytes == 0 {
                     return Decision::Abort;
                 }
                 if dead_client && !runtime.orphans.can_admit_dead_client() {
@@ -1331,7 +1337,7 @@ impl MotoSocket {
         if moto_socket.borrow().base.lingering {
             return;
         }
-        Self::close_tcp_socket_sync(moto_socket, true);
+        Self::close_tcp_socket_sync(moto_socket, None, true);
     }
 
     /* ----------------------------------- API calls ------------------------------------ */
@@ -1762,7 +1768,8 @@ impl MotoSocket {
         sender: &moto_sdk::ipc::io_channel::Sender,
     ) {
         if let Ok(moto_socket) = Self::lookup_client_tcp_socket(runtime, msg, sender) {
-            Self::close_tcp_socket_sync(moto_socket, false);
+            let consumed_rx = msg.payload.args_64()[0];
+            Self::close_tcp_socket_sync(moto_socket, Some(consumed_rx), false);
         }
     }
 }

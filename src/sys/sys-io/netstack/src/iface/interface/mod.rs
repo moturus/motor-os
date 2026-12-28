@@ -813,7 +813,13 @@ impl Interface {
     /// Iterate all active entries in the interface's `TIME-WAIT` table (FIFO order).
     #[cfg(feature = "socket-tcp")]
     pub fn time_wait_entries(&self) -> impl Iterator<Item = TimeWaitInfo> + '_ {
-        self.inner.time_wait.iter()
+        self.time_wait_entries_at(self.inner.now)
+    }
+
+    /// Iterate entries in the interface's `TIME-WAIT` table not yet expired at `now` (FIFO order).
+    #[cfg(feature = "socket-tcp")]
+    pub fn time_wait_entries_at(&self, now: Instant) -> impl Iterator<Item = TimeWaitInfo> + '_ {
+        self.inner.time_wait.iter_at(now)
     }
 
     /// Evict the `TIME-WAIT` entry originating from socket `id`, if present,

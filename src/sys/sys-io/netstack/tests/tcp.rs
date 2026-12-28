@@ -2212,6 +2212,19 @@ fn time_wait_table_fifo_eviction_and_remove_by_id() {
     // Remaining entries [3, 4] expire on schedule even under TX exhaustion.
     da.tx_capacity = Some(0);
     assert_eq!(ia.poll_maintenance_at(secs(4), &sa), Some(secs(13)));
+    assert_eq!(
+        ia.time_wait_entries_at(secs(12))
+            .map(|e| e.id)
+            .collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+    assert_eq!(
+        ia.time_wait_entries_at(secs(13))
+            .map(|e| e.id)
+            .collect::<Vec<_>>(),
+        vec![4]
+    );
+    assert_eq!(ia.time_wait_entries_at(secs(14)).count(), 0);
     ia.poll(secs(13), &mut da, &mut sa);
     assert_eq!(
         ia.time_wait_entries().map(|e| e.id).collect::<Vec<_>>(),

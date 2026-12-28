@@ -164,11 +164,12 @@ fn not_connected_response(mut req: io_channel::Msg) -> io_channel::Msg {
     req
 }
 
-pub(super) fn tcp_stream_close_msg(handle: u64) -> io_channel::Msg {
+pub(super) fn tcp_stream_close_msg(handle: u64, consumed_rx_bytes: u64) -> io_channel::Msg {
     debug_assert_ne!(0, handle);
     let mut msg = io_channel::Msg::new();
     msg.command = api_net::NetCmd::TcpStreamClose as u16;
     msg.handle = handle;
+    msg.payload.args_64_mut()[0] = consumed_rx_bytes;
     msg
 }
 
@@ -780,7 +781,7 @@ impl NetChannel {
                     let _ = stream.on_connect_response(msg);
                     None
                 } else if msg.status().is_ok() {
-                    Some(tcp_stream_close_msg(msg.handle))
+                    Some(tcp_stream_close_msg(msg.handle, 0))
                 } else {
                     None
                 };
@@ -810,7 +811,7 @@ impl NetChannel {
                     listener.on_accept_response(msg);
                     None
                 } else if msg.status().is_ok() {
-                    Some(tcp_stream_close_msg(msg.handle))
+                    Some(tcp_stream_close_msg(msg.handle, 0))
                 } else {
                     None
                 };

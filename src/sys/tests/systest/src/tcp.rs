@@ -2737,6 +2737,113 @@ fn test_read_after_peer_reset_reports_error() {
     println!("test_read_after_peer_reset_reports_error() PASS");
 }
 
+fn test_unread_prefetched_rx_resets_on_close() {
+    const PAYLOAD: &[u8] = b"hello-world";
+    const REPLY: &[u8] = b"reply";
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Return `(local, peer)` once `PAYLOAD` has been prefetched out of sys-io's
+    // netstack socket into moto-sdk (`peek()` observes all `PAYLOAD.len()` bytes).
+    let setup = || -> (std::net::TcpStream, std::net::TcpStream) {
+        let local = std::net::TcpStream::connect(addr).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        local
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.write_all(PAYLOAD).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut buf = [0_u8; PAYLOAD.len()];
+        loop {
+            let n = local.peek(&mut buf).unwrap();
+            if n == PAYLOAD.len() {
+                assert_eq!(&buf, PAYLOAD);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for full peek ({n}/{})",
+                PAYLOAD.len()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (local, peer)
+    };
+
+    let assert_peer_reset = |mut peer: std::net::TcpStream, context: &str| {
+        let mut seen = 0_usize;
+        let mut buf = [0_u8; REPLY.len() + 1];
+        loop {
+            match peer.read(&mut buf) {
+                Ok(0) => panic!("{context}: expected ConnectionReset, got clean EOF"),
+                Ok(n) => {
+                    seen += n;
+                    assert!(
+                        seen <= REPLY.len(),
+                        "{context}: read {seen} bytes past expected reply"
+                    );
+                }
+                Err(err) => {
+                    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{context}");
+                    assert_eq!(
+                        err.raw_os_error(),
+                        Some(i32::from(moto_rt::E_CONNECTION_RESET)),
+                        "{context}"
+                    );
+                    return;
+                }
+            }
+        }
+    };
+
+    // Case A: 0 bytes consumed (only peeked), writes response, closes -> RST.
+    let (mut local, peer) = setup();
+    local.write_all(REPLY).unwrap();
+    drop(local);
+    assert_peer_reset(peer, "peek-only unread RX");
+
+    // Case B: partial read leaving trailing prefetched bytes unread -> RST.
+    let (mut local, peer) = setup();
+    let mut head = [0_u8; 5];
+    local.read_exact(&mut head).unwrap();
+    assert_eq!(&head, &PAYLOAD[..5]);
+    local.write_all(REPLY).unwrap();
+    drop(local);
+    assert_peer_reset(peer, "partially-read prefetched RX");
+
+    // Case C: shutdown(Read) discarding unread prefetched bytes -> RST.
+    let (mut local, peer) = setup();
+    local.shutdown(std::net::Shutdown::Read).unwrap();
+    local.write_all(REPLY).unwrap();
+    drop(local);
+    assert_peer_reset(peer, "SHUT_RD with unread prefetched RX");
+
+    // Case D: all bytes consumed (with and without shutdown(Read)) -> graceful FIN.
+    for shut_rd in [false, true] {
+        let (mut local, mut peer) = setup();
+        let mut full = [0_u8; PAYLOAD.len()];
+        local.read_exact(&mut full).unwrap();
+        assert_eq!(&full, PAYLOAD);
+        if shut_rd {
+            local.shutdown(std::net::Shutdown::Read).unwrap();
+        }
+        local.write_all(REPLY).unwrap();
+        drop(local);
+
+        let mut reply = [0_u8; REPLY.len()];
+        peer.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, REPLY);
+        assert_eq!(peer.read(&mut [0_u8; 1]).unwrap(), 0);
+    }
+
+    drop(listener);
+    wait_for_sockets_released(addr);
+    println!("test_unread_prefetched_rx_resets_on_close() PASS");
+}
+
 /// Backlog saturation, staying within the API's guarantees: fill the ready
 /// queue exactly to the backlog (the pump stops donating), drain part of
 /// it, and prove donations resume -- later connects complete and every
@@ -2875,6 +2982,7 @@ pub fn run_all_tests() {
     test_write_to_dropped_peer_fails_fast();
     test_write_after_peer_graceful_close_resets();
     test_read_after_peer_reset_reports_error();
+    test_unread_prefetched_rx_resets_on_close();
     test_tcp_listener_ttl();
     test_tcp_wildcards_are_family_scoped();
     test_unsupported_tcp_options_return_errors();

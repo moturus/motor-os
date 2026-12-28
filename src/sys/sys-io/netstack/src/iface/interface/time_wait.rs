@@ -284,19 +284,21 @@ impl TimeWaitTable {
         None
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = TimeWaitInfo> + '_ {
+    pub(crate) fn iter_at(&self, now: Instant) -> impl Iterator<Item = TimeWaitInfo> + '_ {
         let mut cur = self.head;
         core::iter::from_fn(move || {
-            if cur == NONE_IDX {
-                return None;
+            while cur != NONE_IDX {
+                let slot = self.slots[cur as usize].as_ref().unwrap();
+                cur = slot.next;
+                if slot.entry.expires_at > now {
+                    return Some(TimeWaitInfo {
+                        id: slot.entry.id,
+                        local: slot.entry.local,
+                        remote: slot.entry.remote,
+                    });
+                }
             }
-            let slot = self.slots[cur as usize].as_ref().unwrap();
-            cur = slot.next;
-            Some(TimeWaitInfo {
-                id: slot.entry.id,
-                local: slot.entry.local,
-                remote: slot.entry.remote,
-            })
+            None
         })
     }
 

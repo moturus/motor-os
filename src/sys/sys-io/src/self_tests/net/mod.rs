@@ -65,6 +65,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             "net::passive_backlog_keeps_floor_rings_until_accept",
             passive_backlog_keeps_floor_rings_until_accept,
         ),
+        (
+            "net::time_wait_stats_do_not_outlive_table_entry",
+            time_wait_stats_do_not_outlive_table_entry,
+        ),
     ],
 ];
 
@@ -1375,6 +1379,198 @@ fn passive_backlog_keeps_floor_rings_until_accept() -> Result<(), String> {
         drop((client, replies, sender));
         runtime.remove_device(device).await;
         st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 0);
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn time_wait_stats_do_not_outlive_table_entry() -> Result<(), String> {
+    use moto_netstack::socket::tcp::{Socket as NetstackTcpSocket, State as TcpProtoState};
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now};
+    use moto_sdk::sys_io::stats::TcpProtocolState;
+
+    const PAYLOAD: &[u8] = b"tail-before-fin";
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let device = add_device(&runtime, "lo", "127.0.0.1/8");
+        let (sender, client, mut replies, _requests) = channel(&runtime).await;
+
+        let mut bind_req =
+            api_net::bind_tcp_listener_request(&"127.0.0.1:0".parse().unwrap(), Some(1));
+        bind_req.id = 1;
+        tcp_listener::TcpListener::bind(&runtime, bind_req, &sender)
+            .await
+            .unwrap();
+        let bound = replies.recv().await.unwrap();
+        st_assert_eq!(bound.status, moto_rt::E_OK);
+        let (listener_id, listen_addr) = (bound.handle, api_net::get_socket_addr(&bound.payload));
+
+        let mut accept_req =
+            api_net::accept_tcp_listener_request(listener_id, api_net::io_subchannel_mask(1));
+        accept_req.id = 2;
+        tcp_listener::TcpListener::accept(&runtime, accept_req, &sender)
+            .await
+            .unwrap();
+
+        let mut connect_req = api_net::tcp_stream_connect_request(&listen_addr, 0);
+        connect_req.id = 3;
+        MotoSocket::tcp_connect(&runtime, connect_req, &sender)
+            .await
+            .unwrap();
+
+        let (mut client_id, mut server_id) = (None, None);
+        for _ in 0..2 {
+            let reply = replies.recv().await.unwrap();
+            st_assert_eq!(reply.status, moto_rt::E_OK);
+            match reply.id {
+                2 => server_id = Some(reply.handle),
+                3 => client_id = Some(reply.handle),
+                _ => unreachable!(),
+            }
+        }
+        let (client_id, server_id) = (client_id.unwrap(), server_id.unwrap());
+
+        // Omit TcpStreamRxAck on client_id so incoming bytes stay buffered on
+        // the attached TIME-WAIT socket while we inspect stats.
+        let mut shut_wr = Msg::new();
+        shut_wr.command = NetCmd::TcpStreamSetOption as u16;
+        shut_wr.handle = client_id;
+        shut_wr.payload.args_64_mut()[0] = api_net::TCP_OPTION_SHUT_WR;
+        MotoSocket::tcp_setsockopt(&runtime, &mut shut_wr, &sender).unwrap();
+
+        loop {
+            let in_close_wait = runtime.inner.borrow().devices[device]
+                .sockets
+                .get::<NetstackTcpSocket>(server_id.into())
+                .state()
+                == TcpProtoState::CloseWait;
+            if in_close_wait {
+                break;
+            }
+            yield_now().await;
+        }
+        let shut_msg = replies.recv().await.unwrap();
+        st_assert_eq!(shut_msg.command, NetCmd::EvtTcpStreamStateChanged as u16);
+        st_assert_eq!(shut_msg.handle, client_id);
+        st_assert_eq!(
+            shut_msg.payload.args_32()[0],
+            api_net::TcpState::ReadOnly as u32
+        );
+
+        let page = client
+            .alloc_page(api_net::io_subchannel_mask(1))
+            .await
+            .unwrap();
+        page.bytes_mut()[..PAYLOAD.len()].copy_from_slice(PAYLOAD);
+        MotoSocket::tcp_tx(
+            &runtime,
+            api_net::tcp_stream_tx_msg(server_id, page, PAYLOAD.len(), 0),
+            &sender,
+        )
+        .unwrap();
+
+        let mut server_close = Msg::new();
+        server_close.command = NetCmd::TcpStreamClose as u16;
+        server_close.handle = server_id;
+        MotoSocket::tcp_close(&runtime, &server_close, &sender);
+
+        loop {
+            let ready = {
+                let inner = runtime.inner.borrow();
+                let sock = inner.devices[device]
+                    .sockets
+                    .get::<NetstackTcpSocket>(client_id.into());
+                sock.state() == TcpProtoState::TimeWait
+                    && sock.recv_queue() == PAYLOAD.len()
+                    && !inner.sockets.contains_key(&server_id)
+            };
+            if ready {
+                break;
+            }
+            yield_now().await;
+        }
+
+        // While the TimeWaitTable entry is live, the attached socket reports
+        // TimeWait exactly once (deduplicated against TimeWaitTable).
+        let live = stats::collect_tcp_socket_stats(&runtime, 0);
+        let tw_count = live
+            .iter()
+            .filter(|s| s.protocol_state == TcpProtocolState::TimeWait)
+            .count();
+        st_assert_eq!(tw_count, 1);
+        let client_live: Vec<_> = live.iter().filter(|s| s.id == client_id).collect();
+        st_assert_eq!(client_live.len(), 1);
+        st_assert_eq!(client_live[0].tcp_state, api_net::TcpState::ReadOnly);
+        st_assert_eq!(client_live[0].protocol_state, TcpProtocolState::TimeWait);
+
+        // An Instant at/after the 10 s deadline filters the entry before poll().
+        let after_expiry = moto_netstack::time::Instant::from_micros(i64::MAX);
+        st_assert_eq!(
+            runtime.inner.borrow().devices[device]
+                .iface
+                .time_wait_entries_at(after_expiry)
+                .count(),
+            0
+        );
+
+        // Once the TimeWaitTable entry is evicted/expired while client_id stays
+        // open, protocol_state drops to Closed while unread RX bytes stay intact.
+        st_assert!(
+            runtime.inner.borrow_mut().devices[device]
+                .iface
+                .remove_time_wait_by_id(client_id)
+        );
+        let after = stats::collect_tcp_socket_stats(&runtime, 0);
+        st_assert!(
+            after
+                .iter()
+                .all(|s| s.protocol_state != TcpProtocolState::TimeWait)
+        );
+        let client_after: Vec<_> = after.iter().filter(|s| s.id == client_id).collect();
+        st_assert_eq!(client_after.len(), 1);
+        st_assert_eq!(client_after[0].tcp_state, api_net::TcpState::ReadOnly);
+        st_assert_eq!(client_after[0].protocol_state, TcpProtocolState::Closed);
+
+        let mut rx_ack = Msg::new();
+        rx_ack.command = NetCmd::TcpStreamRxAck as u16;
+        rx_ack.handle = client_id;
+        MotoSocket::tcp_rx_ack_received(&runtime, &rx_ack, &sender);
+
+        let rx_msg = replies.recv().await.unwrap();
+        st_assert_eq!(rx_msg.command, NetCmd::TcpStreamRx as u16);
+        st_assert_eq!(rx_msg.handle, client_id);
+        let sz = rx_msg.payload.args_64()[1] as usize;
+        let rx_page = client
+            .get_remote_page(rx_msg.payload.shared_pages()[0])
+            .unwrap();
+        st_assert_eq!(&rx_page.bytes()[..sz], PAYLOAD);
+        drop(rx_page);
+
+        let eof_msg = replies.recv().await.unwrap();
+        st_assert_eq!(eof_msg.command, NetCmd::EvtTcpStreamStateChanged as u16);
+        st_assert_eq!(eof_msg.handle, client_id);
+        st_assert_eq!(
+            eof_msg.payload.args_32()[0],
+            api_net::TcpState::WriteOnly as u32
+        );
+
+        let mut client_close = Msg::new();
+        client_close.command = NetCmd::TcpStreamClose as u16;
+        client_close.handle = client_id;
+        client_close.payload.args_64_mut()[0] = PAYLOAD.len() as u64;
+        MotoSocket::tcp_close(&runtime, &client_close, &sender);
+        st_assert!(
+            stats::collect_tcp_socket_stats(&runtime, 0)
+                .iter()
+                .all(|s| s.id != client_id)
+        );
+
+        runtime.on_connection_done(sender.remote_handle()).await;
+        drop((client, replies, sender));
+        runtime.remove_device(device).await;
         st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
         st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
         st_assert!(runtime.inner.borrow().sockets.is_empty());

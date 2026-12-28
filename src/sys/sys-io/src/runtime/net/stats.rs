@@ -795,18 +795,34 @@ fn query_external_net_device_pids() -> Result<Vec<u64>, moto_rt::ErrorCode> {
 
 /// Build a page of TCP socket stats: sockets with id >= `start_id`, ordered by
 /// id, capped at [`MAX_TCP_SOCKET_STATS`]. Runs in the net runtime.
-fn collect_tcp_socket_stats(runtime: &super::NetRuntime, start_id: u64) -> Vec<TcpSocketStatsV1> {
+pub(crate) fn collect_tcp_socket_stats(
+    runtime: &super::NetRuntime,
+    start_id: u64,
+) -> Vec<TcpSocketStatsV1> {
     use super::socket::MotoSocket;
     use moto_sdk::sys_io::api_net::TcpState;
     use moto_sdk::sys_io::stats::TcpProtocolState;
 
-    // Snapshot handles and listeners, then drop the borrow: building stats and
-    // resolving connection PIDs re-borrow the runtime inner.
-    let (sockets, listeners): (Vec<_>, Vec<_>) = {
+    // Snapshot handles, listeners, and live TIME-WAIT entries first, then drop
+    // the borrow: building stats and resolving PIDs re-borrow runtime.inner.
+    let now = super::device::netstack_now();
+    let (sockets, listeners, time_wait_entries, live_time_wait_ids) = {
         let inner = runtime.inner.borrow();
+        let mut time_wait_entries = Vec::new();
+        let mut live_time_wait_ids = std::collections::HashSet::new();
+        for (device_idx, device) in inner.devices.iter() {
+            for entry in device.iface.time_wait_entries_at(now) {
+                if entry.id >= start_id {
+                    live_time_wait_ids.insert(entry.id);
+                    time_wait_entries.push((device_idx, entry));
+                }
+            }
+        }
         (
-            inner.sockets.values().cloned().collect(),
-            inner.tcp_listeners.values().cloned().collect(),
+            inner.sockets.values().cloned().collect::<Vec<_>>(),
+            inner.tcp_listeners.values().cloned().collect::<Vec<_>>(),
+            time_wait_entries,
+            live_time_wait_ids,
         )
     };
 
@@ -815,6 +831,14 @@ fn collect_tcp_socket_stats(runtime: &super::NetRuntime, start_id: u64) -> Vec<T
         .filter(|socket| socket.borrow().is_tcp())
         .map(MotoSocket::collect_tcp_stats)
         .filter(|stat| stat.id >= start_id)
+        .map(|mut stat| {
+            if stat.protocol_state == TcpProtocolState::TimeWait
+                && !live_time_wait_ids.contains(&stat.id)
+            {
+                stat.protocol_state = TcpProtocolState::Closed;
+            }
+            stat
+        })
         .collect();
     let attached_ids: std::collections::HashSet<u64> = stats.iter().map(|s| s.id).collect();
 
@@ -868,27 +892,27 @@ fn collect_tcp_socket_stats(runtime: &super::NetRuntime, start_id: u64) -> Vec<T
                     protocol_state: TcpProtocolState::SynReceived,
                 });
             }
-            for entry in device.iface.time_wait_entries() {
-                if entry.id < start_id || attached_ids.contains(&entry.id) {
-                    continue;
-                }
-                let local = super::config::socket_addr_from_endpoint(entry.local);
-                let remote = super::config::socket_addr_from_endpoint(entry.remote);
-                let (local_addr, local_port) = super::socket::tcp::addr_to_octets(&local);
-                let (remote_addr, remote_port) = super::socket::tcp::addr_to_octets(&remote);
-                stats.push(TcpSocketStatsV1 {
-                    id: entry.id,
-                    device_id: device_idx as u64,
-                    pid: 0,
-                    local_addr,
-                    local_port,
-                    remote_addr,
-                    remote_port,
-                    tcp_state: TcpState::Closed,
-                    protocol_state: TcpProtocolState::TimeWait,
-                });
-            }
         }
+    }
+    for (device_idx, entry) in time_wait_entries {
+        if attached_ids.contains(&entry.id) {
+            continue;
+        }
+        let local = super::config::socket_addr_from_endpoint(entry.local);
+        let remote = super::config::socket_addr_from_endpoint(entry.remote);
+        let (local_addr, local_port) = super::socket::tcp::addr_to_octets(&local);
+        let (remote_addr, remote_port) = super::socket::tcp::addr_to_octets(&remote);
+        stats.push(TcpSocketStatsV1 {
+            id: entry.id,
+            device_id: device_idx as u64,
+            pid: 0,
+            local_addr,
+            local_port,
+            remote_addr,
+            remote_port,
+            tcp_state: TcpState::Closed,
+            protocol_state: TcpProtocolState::TimeWait,
+        });
     }
 
     // Ordered by id so clients can page through via start_id.

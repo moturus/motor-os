@@ -45,6 +45,7 @@ pub(super) struct InnerRxStream {
     // Pages claimed out of stream RX messages but not yet consumed by the
     // application, in stream order. Each page is freed when dropped.
     rx_bufs: VecDeque<RxBuf>,
+    consumed_bytes: u64,
 }
 
 impl InnerRxStream {
@@ -52,6 +53,7 @@ impl InnerRxStream {
         Arc::new(Mutex::new(Self {
             recv_queue: VecDeque::new(),
             rx_bufs: VecDeque::new(),
+            consumed_bytes: 0,
         }))
     }
 
@@ -129,6 +131,9 @@ impl InnerRxStream {
                 }
             }
         }
+        if !peek {
+            self.consumed_bytes += copied as u64;
+        }
         copied
     }
 }
@@ -162,9 +167,10 @@ pub(super) fn clear_rx_queue(
     rx_queue: &Arc<Mutex<InnerRxStream>>,
     channel: &NetChannel,
     kind: StreamKind,
-) {
+) -> u64 {
     let mut rxq = rx_queue.lock();
     clear_rx_queue_locked(&mut rxq, channel, kind);
+    rxq.consumed_bytes
 }
 
 pub(super) fn clear_rx_queue_locked(
@@ -765,11 +771,11 @@ impl Drop for StreamCore {
         }
         let reservation = self.channel_reservation.take().unwrap();
         let channel = reservation.channel().clone();
-        clear_rx_queue(&self.recv_queue, &channel, self.kind);
+        let consumed_rx_bytes = clear_rx_queue(&self.recv_queue, &channel, self.kind);
         assert!(self.recv_queue.lock().is_empty());
 
         let close_msg = match self.kind {
-            StreamKind::Tcp => super::channel::tcp_stream_close_msg(handle),
+            StreamKind::Tcp => super::channel::tcp_stream_close_msg(handle, consumed_rx_bytes),
             StreamKind::Vsock => api_vsock::close_request(handle),
         };
         channel.close_stream(reservation, close_msg);
