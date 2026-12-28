@@ -326,6 +326,24 @@ fn icmpv6_and_ndisc_roundtrip_and_option_validation() {
             }
             .is_valid_prefix_info()
         );
+        assert!(
+            !NdiscPrefixInformation {
+                prefix: Ipv6Address::new(0xfe80, 1, 0, 0, 0, 0, 0, 0),
+                ..pio
+            }
+            .is_valid_prefix_info()
+        );
+
+        let pio2 = NdiscPrefixInformation {
+            prefix_len: 64,
+            flags: NdiscPrefixInfoFlags::ON_LINK,
+            valid_lifetime: Duration::from_secs(1200),
+            preferred_lifetime: Duration::from_secs(0),
+            prefix: Ipv6Address::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0),
+        };
+        let mut prefix_info = [None; moto_netstack::config::IFACE_MAX_PREFIX_COUNT];
+        prefix_info[0] = Some(pio);
+        prefix_info[1] = Some(pio2);
 
         cases.extend([
             Icmpv6Repr::Ndisc(NdiscRepr::RouterSolicit {
@@ -339,7 +357,7 @@ fn icmpv6_and_ndisc_roundtrip_and_option_validation() {
                 retrans_time: Duration::from_millis(1_000),
                 lladdr: Some(mac.into()),
                 mtu: Some(1500),
-                prefix_info: Some(pio),
+                prefix_info,
             }),
             Icmpv6Repr::Ndisc(NdiscRepr::NeighborSolicit {
                 target_addr: dst,
@@ -381,7 +399,41 @@ fn icmpv6_and_ndisc_roundtrip_and_option_validation() {
     }
 
     // Zero-length NDISC option must be rejected (guards against infinite parse loop).
-    assert!(NdiscOption::new_checked(&[0x01, 0x00, 0, 0, 0, 0, 0, 0]).is_err());
+    #[cfg(feature = "medium-ethernet")]
+    {
+        assert!(NdiscOption::new_checked(&[0x01, 0x00, 0, 0, 0, 0, 0, 0]).is_err());
+
+        // Surplus PrefixInformation options beyond IFACE_MAX_PREFIX_COUNT are ignored cleanly.
+        let cap = moto_netstack::config::IFACE_MAX_PREFIX_COUNT;
+        let mk_pio = |i: u16| NdiscPrefixInformation {
+            prefix_len: 64,
+            flags: NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF,
+            valid_lifetime: Duration::from_secs(600),
+            preferred_lifetime: Duration::from_secs(300),
+            prefix: Ipv6Address::new(0x2001, 0xdb8, i, 0, 0, 0, 0, 0),
+        };
+        let mut raw = vec![0u8; 16 + (cap + 2) * 32];
+        raw[0] = 134; // Router Advertisement
+        for i in 0..(cap + 2) {
+            let mut opt = NdiscOption::new_unchecked(&mut raw[16 + i * 32..16 + (i + 1) * 32]);
+            NdiscOptionRepr::PrefixInformation(mk_pio(i as u16)).emit(&mut opt);
+        }
+        let mut pkt = Icmpv6Packet::new_unchecked(&mut raw);
+        pkt.fill_checksum(&src, &dst);
+        let parsed = Icmpv6Repr::parse(
+            &src,
+            &dst,
+            &Icmpv6Packet::new_checked(pkt.as_ref()).unwrap(),
+            &ChecksumCapabilities::default(),
+        )
+        .unwrap();
+        let Icmpv6Repr::Ndisc(NdiscRepr::RouterAdvert { prefix_info, .. }) = parsed else {
+            panic!("expected RouterAdvert");
+        };
+        for (i, slot) in prefix_info.iter().enumerate() {
+            assert_eq!(*slot, Some(mk_pio(i as u16)));
+        }
+    }
 }
 
 #[cfg(feature = "socket-udp")]
@@ -690,4 +742,201 @@ fn dhcpv4_roundtrip_and_malformed_rejection() {
     bad_cookie[236] ^= 0xff;
     assert!(DhcpRepr::parse(&DhcpPacket::new_checked(&bad_cookie).unwrap()).is_err());
     assert!(DhcpPacket::new_checked(&buf[..100]).is_err());
+}
+
+#[cfg(feature = "proto-dhcpv6")]
+#[test]
+fn dhcpv6_roundtrip_and_malformed_rejection() {
+    let client_id =
+        Dhcpv6Duid::from_slice(&[0, 3, 0, 1, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02]).unwrap();
+    #[cfg(feature = "medium-ethernet")]
+    assert_eq!(
+        Dhcpv6Duid::ll_ethernet(EthernetAddress([0x02; 6])),
+        client_id
+    );
+    let server_id = Dhcpv6Duid::from_slice(&[0, 1, 0, 1, 0xaa, 0xbb, 0xcc, 0xdd]).unwrap();
+    let dns1 = Ipv6Address::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888);
+    let dns2 = Ipv6Address::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+    let lease_ip = Ipv6Address::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0x42);
+
+    // 1. Roundtrip Solicit, Reply (full options + nested statuses), and InformationRequest.
+    let mut solicit = Dhcpv6Repr::new(Dhcpv6MessageType::Solicit, 0x12_3456);
+    solicit.client_id = Some(client_id);
+    solicit.ia_na = Some(Dhcpv6IaNa {
+        iaid: 1,
+        t1: 0,
+        t2: 0,
+        addr: None,
+        status: Dhcpv6StatusCode::Success,
+    });
+    solicit.set_oro(&[DHCPV6_OPT_DNS_SERVERS, DHCPV6_OPT_SOL_MAX_RT]);
+    solicit.elapsed_time = Some(25);
+
+    let mut reply = Dhcpv6Repr::new(Dhcpv6MessageType::Reply, 0xab_cdef);
+    reply.client_id = Some(client_id);
+    reply.server_id = Some(server_id);
+    reply.ia_na = Some(Dhcpv6IaNa {
+        iaid: 7,
+        t1: 1800,
+        t2: 2880,
+        addr: Some(Dhcpv6IaAddr {
+            addr: lease_ip,
+            preferred_lifetime: 3600,
+            valid_lifetime: 7200,
+            status: Dhcpv6StatusCode::NotOnLink,
+        }),
+        status: Dhcpv6StatusCode::NoAddrsAvail,
+    });
+    reply.preference = Some(255);
+    reply.status = Some(Dhcpv6StatusCode::Success);
+    reply.set_dns_servers(&[dns1, dns2]);
+    reply.sol_max_rt = Some(3600);
+    reply.inf_max_rt = Some(86400);
+
+    let mut info_req = Dhcpv6Repr::new(Dhcpv6MessageType::InformationRequest, 0x00_0001);
+    info_req.client_id = Some(client_id);
+    info_req.set_oro(&[DHCPV6_OPT_DNS_SERVERS, DHCPV6_OPT_INF_MAX_RT]);
+    info_req.elapsed_time = Some(0);
+
+    for repr in [solicit, reply, info_req] {
+        let mut buf = vec![0u8; repr.buffer_len()];
+        repr.emit(&mut Dhcpv6Packet::new_unchecked(&mut buf));
+        let parsed = Dhcpv6Repr::parse(&Dhcpv6Packet::new_checked(&buf).unwrap()).unwrap();
+        assert_eq!(parsed, repr);
+    }
+
+    // 2. Unknown options, status text, and DNS filtering (skip multicast/::, cap at 4).
+    let mut raw = vec![7, 0x01, 0x02, 0x03]; // Reply, xid=0x010203
+    let push_tlv = |buf: &mut Vec<u8>, code: u16, val: &[u8]| {
+        buf.extend_from_slice(&code.to_be_bytes());
+        buf.extend_from_slice(&(val.len() as u16).to_be_bytes());
+        buf.extend_from_slice(val);
+    };
+    push_tlv(&mut raw, 9999, &[1, 2, 3]); // unknown option ignored
+    push_tlv(&mut raw, DHCPV6_OPT_STATUS_CODE, b"\x00\x02no addrs"); // status + UTF-8 msg
+    let mut dns_payload = Vec::new();
+    for ip in [
+        IPV6_LINK_LOCAL_ALL_NODES,
+        Ipv6Address::LOCALHOST,
+        dns1,
+        Ipv6Address::UNSPECIFIED,
+        dns2,
+        Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 3),
+        Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 4),
+        Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 5), // 5th valid -> capped at 4
+    ] {
+        dns_payload.extend_from_slice(&ip.octets());
+    }
+    push_tlv(&mut raw, DHCPV6_OPT_DNS_SERVERS, &dns_payload);
+
+    // Multi-IAADDR IA_NA: leading valid_lifetime=0 withdrawal followed by usable lease.
+    let old_ip = Ipv6Address::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0x01);
+    let mut ia_val = vec![0, 0, 0, 7, 0, 0, 7, 8, 0, 0, 11, 64]; // iaid=7, t1=1800, t2=2880
+    let mut old_iaaddr = old_ip.octets().to_vec();
+    old_iaaddr.extend_from_slice(&[0; 8]); // preferred=0, valid=0
+    push_tlv(&mut ia_val, DHCPV6_OPT_IAADDR, &old_iaaddr);
+    let mut new_iaaddr = lease_ip.octets().to_vec();
+    new_iaaddr.extend_from_slice(&1800u32.to_be_bytes());
+    new_iaaddr.extend_from_slice(&3600u32.to_be_bytes());
+    push_tlv(&mut ia_val, DHCPV6_OPT_IAADDR, &new_iaaddr);
+    push_tlv(&mut raw, DHCPV6_OPT_IA_NA, &ia_val);
+
+    let parsed = Dhcpv6Repr::parse(&Dhcpv6Packet::new_checked(&raw).unwrap()).unwrap();
+    assert_eq!(parsed.status, Some(Dhcpv6StatusCode::NoAddrsAvail));
+    assert_eq!(
+        parsed.ia_na.and_then(|ia| ia.addr),
+        Some(Dhcpv6IaAddr {
+            addr: lease_ip,
+            preferred_lifetime: 1800,
+            valid_lifetime: 3600,
+            status: Dhcpv6StatusCode::Success,
+        })
+    );
+    assert_eq!(
+        parsed.dns_servers_slice(),
+        &[
+            dns1,
+            dns2,
+            Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 3),
+            Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 4),
+        ]
+    );
+
+    // Sole valid_lifetime=0 IAADDR withdrawal is preserved when no usable IAADDR follows.
+    let mut withdraw = vec![7, 0x01, 0x02, 0x04];
+    let mut w_ia = vec![0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0];
+    push_tlv(&mut w_ia, DHCPV6_OPT_IAADDR, &old_iaaddr);
+    push_tlv(&mut withdraw, DHCPV6_OPT_IA_NA, &w_ia);
+    let parsed_w = Dhcpv6Repr::parse(&Dhcpv6Packet::new_checked(&withdraw).unwrap()).unwrap();
+    assert_eq!(
+        parsed_w.ia_na.and_then(|ia| ia.addr),
+        Some(Dhcpv6IaAddr {
+            addr: old_ip,
+            preferred_lifetime: 0,
+            valid_lifetime: 0,
+            status: Dhcpv6StatusCode::Success,
+        })
+    );
+
+    // 3. Strict validation rejections.
+    assert!(Dhcpv6Packet::new_checked(&[1, 0, 0]).is_err());
+    assert!(Dhcpv6Duid::from_slice(&[0, 3]).is_err());
+    assert!(Dhcpv6Duid::from_slice(&[0u8; DHCPV6_MAX_DUID_LEN + 1]).is_err());
+
+    let mk = |msg_type: u8, opts: &[(u16, &[u8])]| {
+        let mut b = vec![msg_type, 0, 0, 1];
+        for &(c, v) in opts {
+            push_tlv(&mut b, c, v);
+        }
+        b
+    };
+    let cid = client_id.as_bytes();
+    let sid = server_id.as_bytes();
+    let bad_packets = [
+        vec![0, 0, 0, 1],                    // unknown msg type 0
+        vec![12, 0, 0, 1],                   // Relay-Forw (not client/server)
+        vec![7, 0, 0, 1, 0, 1],              // truncated TLV header
+        vec![7, 0, 0, 1, 0, 1, 0, 10, 1, 2], // truncated TLV payload
+        mk(7, &[(DHCPV6_OPT_CLIENTID, cid), (DHCPV6_OPT_CLIENTID, cid)]), // duplicate CLIENTID
+        mk(7, &[(DHCPV6_OPT_SERVERID, sid), (DHCPV6_OPT_SERVERID, sid)]), // duplicate SERVERID
+        mk(7, &[(DHCPV6_OPT_CLIENTID, &[0, 3])]), // DUID < 3 bytes
+        mk(7, &[(DHCPV6_OPT_CLIENTID, &[0; DHCPV6_MAX_DUID_LEN + 1])]), // DUID > 130 bytes
+        mk(7, &[(DHCPV6_OPT_IA_NA, &[0; 11])]), // IA_NA < 12 bytes
+        mk(
+            7,
+            &[(
+                DHCPV6_OPT_IA_NA,
+                &[0; 12]
+                    .into_iter()
+                    .chain([0, 5, 0, 20])
+                    .chain([0; 20])
+                    .collect::<Vec<_>>(),
+            )],
+        ), // IAADDR < 24
+        mk(
+            7,
+            &[(
+                DHCPV6_OPT_IA_NA,
+                &[0; 12]
+                    .into_iter()
+                    .chain([0, 5, 0, 30])
+                    .chain([0; 24])
+                    .collect::<Vec<_>>(),
+            )],
+        ), // IAADDR overrun
+        mk(7, &[(DHCPV6_OPT_STATUS_CODE, &[0])]), // STATUS_CODE < 2 bytes
+        mk(7, &[(DHCPV6_OPT_PREFERENCE, &[1, 2])]), // PREFERENCE != 1 byte
+        mk(7, &[(DHCPV6_OPT_ELAPSED_TIME, &[1])]), // ELAPSED_TIME != 2 bytes
+        mk(7, &[(DHCPV6_OPT_ORO, &[0, 23, 0])]), // odd ORO length
+        mk(7, &[(DHCPV6_OPT_DNS_SERVERS, &[])]), // empty DNS_SERVERS
+        mk(7, &[(DHCPV6_OPT_DNS_SERVERS, &[0; 18])]), // non-multiple-of-16 DNS
+        mk(7, &[(DHCPV6_OPT_SOL_MAX_RT, &[0; 2])]), // SOL_MAX_RT != 4 bytes
+        mk(7, &[(DHCPV6_OPT_INF_MAX_RT, &[0; 3])]), // INF_MAX_RT != 4 bytes
+    ];
+    for pkt in bad_packets {
+        assert!(
+            Dhcpv6Repr::parse(&Dhcpv6Packet::new_checked(&pkt).unwrap()).is_err(),
+            "expected malformed DHCPv6 packet to fail: {pkt:?}"
+        );
+    }
 }

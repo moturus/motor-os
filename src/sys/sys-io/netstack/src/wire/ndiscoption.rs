@@ -4,7 +4,7 @@ use core::fmt;
 
 use super::{Error, Result};
 use crate::time::Duration;
-use crate::wire::{Ipv6Address, Ipv6AddressExt, Ipv6Packet, Ipv6Repr, MAX_HARDWARE_ADDRESS_LEN};
+use crate::wire::{Ipv6Address, Ipv6Packet, Ipv6Repr, MAX_HARDWARE_ADDRESS_LEN};
 
 use crate::wire::RawHardwareAddress;
 
@@ -404,7 +404,7 @@ impl PrefixInformation {
     /// <https://www.rfc-editor.org/rfc/rfc4862#section-5.5.3>
     pub fn is_valid_prefix_info(&self) -> bool {
         self.flags.contains(PrefixInfoFlags::ADDRCONF)
-            && !self.prefix.is_link_local()
+            && !self.prefix.is_unicast_link_local()
             && self.preferred_lifetime <= self.valid_lifetime
     }
 }

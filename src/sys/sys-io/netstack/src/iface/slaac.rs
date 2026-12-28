@@ -5,8 +5,10 @@ use core::num::NonZeroU8;
 
 use crate::config::IFACE_MAX_PREFIX_COUNT;
 use crate::time::{Duration, Instant, earlier_instant};
-use crate::wire::NdiscPrefixInfoFlags;
-use crate::wire::{Ipv6Address, Ipv6Cidr, NdiscPrefixInformation, ipv6::AddressExt};
+use crate::wire::{
+    HardwareAddress, Ipv6Address, Ipv6Cidr, NdiscPrefixInfoFlags, NdiscPrefixInformation,
+    NdiscRouterFlags, ipv6::AddressExt,
+};
 
 /// RA-learned routes are network-driven state -- any router on the segment
 /// mints them -- so unlike the interface's operator-written route table this
@@ -52,22 +54,42 @@ pub(crate) struct Route {
 pub(crate) struct PrefixInfo {
     /// Expiry instant, or `None` for an RFC 4861 § 4.6.2 infinite valid lifetime.
     valid_until: Option<Instant>,
+    /// Deprecation instant, or `None` for an infinite preferred lifetime.
+    preferred_until: Option<Instant>,
+}
+
+fn lifetime_deadline(lifetime: Duration, now: Instant) -> Option<Instant> {
+    if lifetime >= INFINITE_PREFIX_LIFETIME {
+        None
+    } else {
+        Some(now.saturating_add(lifetime))
+    }
+}
+
+fn is_valid_prefix_addr(masked: Ipv6Address) -> bool {
+    !masked.is_unicast_link_local()
+        && !masked.is_multicast()
+        && !masked.is_unspecified()
+        && !masked.is_loopback()
 }
 
 impl PrefixInfo {
     /// Derive the prefix information from the neighbor discovery option.
     pub(crate) fn from_prefix(prefix: &NdiscPrefixInformation, now: Instant) -> Self {
-        let valid_until = if prefix.valid_lifetime >= INFINITE_PREFIX_LIFETIME {
-            None
-        } else {
-            Some(now.saturating_add(prefix.valid_lifetime))
-        };
-        Self { valid_until }
+        Self {
+            valid_until: lifetime_deadline(prefix.valid_lifetime, now),
+            preferred_until: lifetime_deadline(prefix.preferred_lifetime, now),
+        }
     }
 
     /// Get whether the prefix is still valid.
     pub(crate) fn is_valid(&self, now: Instant) -> bool {
         self.valid_until.is_none_or(|until| until > now)
+    }
+
+    /// Get whether the prefix's preferred lifetime has elapsed (RFC 4862 deprecated state).
+    pub(crate) fn is_deprecated(&self, now: Instant) -> bool {
+        self.preferred_until.is_some_and(|until| until <= now)
     }
 }
 
@@ -91,23 +113,32 @@ impl Route {
 /// State must be synchronized with the IP addresses and routes in the `Interface`.
 #[derive(Debug)]
 pub struct Slaac {
-    /// Set of prefixes received, bounded by `IFACE_MAX_PREFIX_COUNT`.
+    /// Set of `A=1` SLAAC prefixes received, bounded by `IFACE_MAX_PREFIX_COUNT`.
     prefix: BTreeMap<Ipv6Cidr, PrefixInfo>,
+    /// Set of `L=1` on-link prefixes received, bounded by `IFACE_MAX_PREFIX_COUNT`.
+    on_link: BTreeMap<Ipv6Cidr, Option<Instant>>,
     /// Set of routes received, bounded by `SLAAC_MAX_ROUTE_COUNT`.
     routes: Vec<Route>,
+    /// Latest Router Advertisement `M`/`O` flags.
+    router_flags: NdiscRouterFlags,
     /// Router solicitation progress, orthogonal to learned prefix/route maintenance.
     solicitation: SolicitationState,
     /// Signal for address and route updates.
     sync_required: bool,
+    /// Signal that RA `M`/`O` flags or `L=1` on-link prefixes changed since last sync.
+    meta_changed: bool,
 }
 
 impl Slaac {
     pub(super) fn new() -> Self {
         Self {
             prefix: BTreeMap::new(),
+            on_link: BTreeMap::new(),
             routes: Vec::new(),
+            router_flags: NdiscRouterFlags::empty(),
             solicitation: SolicitationState::Initial,
             sync_required: false,
+            meta_changed: false,
         }
     }
 
@@ -119,7 +150,7 @@ impl Slaac {
         self.sync_required
     }
 
-    /// Get a reference to the map of prefixes stored.
+    /// Get a reference to the map of `A=1` prefixes stored.
     pub(crate) fn prefix(&self) -> &BTreeMap<Ipv6Cidr, PrefixInfo> {
         &self.prefix
     }
@@ -129,9 +160,58 @@ impl Slaac {
         &self.routes
     }
 
+    /// Get the latest RA `M`/`O` flags observed on the interface.
+    pub(crate) fn router_flags(&self) -> NdiscRouterFlags {
+        self.router_flags
+    }
+
+    /// Iterate currently valid `L=1` on-link prefixes.
+    pub(crate) fn on_link_prefixes(&self, now: Instant) -> impl Iterator<Item = Ipv6Cidr> + '_ {
+        self.on_link
+            .iter()
+            .filter(move |(_, until)| until.is_none_or(|t| t > now))
+            .map(|(cidr, _)| *cidr)
+    }
+
+    /// Query whether `addr` falls inside a currently valid `L=1` on-link prefix.
+    pub(crate) fn is_on_link(&self, addr: Ipv6Address, now: Instant) -> bool {
+        self.on_link_prefixes(now)
+            .any(|cidr| cidr.contains_addr(&addr))
+    }
+
+    /// Query whether `prefix` is currently an active `L=1` on-link prefix.
+    pub(crate) fn has_on_link_prefix(&self, prefix: &Ipv6Cidr, now: Instant) -> bool {
+        self.on_link
+            .get(prefix)
+            .is_some_and(|until| until.is_none_or(|t| t > now))
+    }
+
+    /// Query whether `addr` matches a valid but deprecated SLAAC `A=1` prefix.
+    pub(crate) fn is_addr_deprecated(
+        &self,
+        addr: Ipv6Address,
+        hw_addr: HardwareAddress,
+        now: Instant,
+    ) -> bool {
+        self.prefix.iter().any(|(prefix, info)| {
+            info.is_valid(now)
+                && info.is_deprecated(now)
+                && Ipv6Address::from_link_prefix(prefix, hw_addr) == Some(addr)
+        })
+    }
+
+    /// Get whether RA flags or on-link prefixes changed (or expired) since last sync.
+    pub(crate) fn has_meta_change(&self, now: Instant) -> bool {
+        self.meta_changed || self.on_link_expire_sync_required(now)
+    }
+
     fn add_prefix(&mut self, cidr: &Ipv6Cidr, prefix: &NdiscPrefixInformation, now: Instant) {
         let prefix_info = PrefixInfo::from_prefix(prefix, now);
         if let Some(slot) = self.prefix.get_mut(cidr) {
+            if slot.is_deprecated(now) != prefix_info.is_deprecated(now) {
+                self.sync_required = true;
+                self.meta_changed = true;
+            }
             *slot = prefix_info;
         } else if self.prefix.len() < IFACE_MAX_PREFIX_COUNT {
             self.prefix.insert(*cidr, prefix_info);
@@ -168,14 +248,43 @@ impl Slaac {
         }
     }
 
+    fn process_on_link(&mut self, prefix: NdiscPrefixInformation, now: Instant) {
+        // RFC 4861 § 6.3.4: L=1 on-link prefix processing accepts 1..=128 unicast prefixes.
+        if !prefix.flags.contains(NdiscPrefixInfoFlags::ON_LINK)
+            || prefix.prefix_len == 0
+            || prefix.prefix_len > 128
+        {
+            return;
+        }
+        let masked = Ipv6Address::from_octets(prefix.prefix.mask(prefix.prefix_len));
+        if !is_valid_prefix_addr(masked) {
+            return;
+        }
+        let cidr = Ipv6Cidr::new(masked, prefix.prefix_len);
+        if prefix.valid_lifetime > Duration::ZERO {
+            let valid_until = lifetime_deadline(prefix.valid_lifetime, now);
+            if let Some(slot) = self.on_link.get_mut(&cidr) {
+                *slot = valid_until;
+            } else if self.on_link.len() < IFACE_MAX_PREFIX_COUNT {
+                self.on_link.insert(cidr, valid_until);
+                self.sync_required = true;
+                self.meta_changed = true;
+            }
+        } else if let Some(slot) = self.on_link.get_mut(&cidr) {
+            *slot = Some(now);
+            self.sync_required = true;
+            self.meta_changed = true;
+        }
+    }
+
     fn process_prefix(&mut self, prefix: NdiscPrefixInformation, now: Instant) {
-        // RFC 4862 § 5.5.3: EUI-64 autoconfiguration requires a /64 unicast prefix.
-        if !prefix.flags.contains(NdiscPrefixInfoFlags::ADDRCONF) || prefix.prefix_len != 64 {
+        // RFC 4862 § 5.5.3: EUI-64 autoconfiguration requires A=1, /64, preferred <= valid.
+        if !prefix.is_valid_prefix_info() || prefix.prefix_len != 64 {
             return;
         }
 
         let masked = Ipv6Address::from_octets(prefix.prefix.mask(prefix.prefix_len));
-        if masked.is_link_local() || masked.is_multicast() || masked.is_unspecified() {
+        if !is_valid_prefix_addr(masked) {
             return;
         }
 
@@ -192,13 +301,20 @@ impl Slaac {
     pub(super) fn process_advertisement(
         &mut self,
         source: &Ipv6Address,
-        router_lifetime: Duration,              // default route lifetime
-        prefix: Option<NdiscPrefixInformation>, // prefix info
+        flags: NdiscRouterFlags,
+        router_lifetime: Duration, // default route lifetime
+        prefixes: &[Option<NdiscPrefixInformation>], // prefix info options
         now: Instant,
     ) {
-        if let Some(prefix) = prefix
-            && prefix.is_valid_prefix_info()
-        {
+        let next_flags = flags & (NdiscRouterFlags::MANAGED | NdiscRouterFlags::OTHER);
+        if self.router_flags != next_flags {
+            self.router_flags = next_flags;
+            self.sync_required = true;
+            self.meta_changed = true;
+        }
+
+        for prefix in prefixes.iter().flatten().copied() {
+            self.process_on_link(prefix, now);
             self.process_prefix(prefix, now);
         }
 
@@ -218,6 +334,10 @@ impl Slaac {
         self.prefix.values().any(|info| !info.is_valid(now))
     }
 
+    fn on_link_expire_sync_required(&self, now: Instant) -> bool {
+        self.on_link.values().any(|u| u.is_some_and(|t| t <= now))
+    }
+
     fn route_expire_sync_required(&self, now: Instant) -> bool {
         self.routes.iter().any(|r| !r.is_valid(now))
     }
@@ -226,14 +346,17 @@ impl Slaac {
     pub(crate) fn sync_required(&self, now: Instant) -> bool {
         self.has_ra_update()
             || self.prefix_expire_sync_required(now)
+            || self.on_link_expire_sync_required(now)
             || self.route_expire_sync_required(now)
     }
 
     /// Remove expired routes and prefixes.
     pub(crate) fn update_slaac_state(&mut self, now: Instant) {
         self.prefix.retain(|_, info| info.is_valid(now));
+        self.on_link.retain(|_, u| u.is_none_or(|t| t > now));
         self.routes.retain(|r| r.is_valid(now));
         self.sync_required = false;
+        self.meta_changed = false;
     }
 
     /// Get whether a router solicitation must be emitted.
@@ -276,6 +399,7 @@ impl Slaac {
         self.prefix
             .values()
             .filter_map(|info| info.valid_until)
+            .chain(self.on_link.values().filter_map(|&u| u))
             .chain(self.routes.iter().map(|r| r.valid_until))
             .min()
     }

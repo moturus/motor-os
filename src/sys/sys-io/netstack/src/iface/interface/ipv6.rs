@@ -87,18 +87,34 @@ impl Ipv6Dad {
             .any(|e| e.is_tentative() && addr == e.cidr.address().solicited_node())
     }
 
-    pub(super) fn add(&mut self, cidr: Ipv6Cidr) -> bool {
-        if let Some(state) = self.state(cidr.address()) {
-            return state != Ipv6DadState::Duplicate;
+    /// Queue `cidr` for DAD or update the prefix length of an existing non-duplicate entry.
+    /// Returns `(ok, assigned_cidr_changed)`.
+    pub(super) fn add(&mut self, cidr: Ipv6Cidr, ip_addrs: &mut [IpCidr]) -> (bool, bool) {
+        if let Some(entry) = self.find_mut(cidr.address()) {
+            if entry.state == DadEntryState::Duplicate {
+                return (false, false);
+            }
+            if entry.cidr != cidr {
+                entry.cidr = cidr;
+                if entry.state == DadEntryState::Assigned {
+                    for slot in ip_addrs.iter_mut() {
+                        if matches!(slot, IpCidr::Ipv6(c) if c.address() == cidr.address()) {
+                            *slot = IpCidr::Ipv6(cidr);
+                        }
+                    }
+                    return (true, true);
+                }
+            }
+            return (true, false);
         }
         if self.entries.len() >= crate::config::IFACE_MAX_AUTOCONF_IPV6_ADDRS {
-            return false;
+            return (false, false);
         }
         self.entries.push(DadEntry {
             cidr,
             state: DadEntryState::ProbePending,
         });
-        true
+        (true, false)
     }
 
     pub(super) fn remove(&mut self, addr: Ipv6Address) -> Option<Ipv6DadState> {
@@ -325,8 +341,35 @@ impl Default for HopByHopResponse<'_> {
 }
 
 impl InterfaceInner {
+    /// Query whether `addr` is a deprecated autoconfigured IPv6 address.
+    pub(crate) fn is_ipv6_addr_deprecated(&self, addr: Ipv6Address) -> bool {
+        #[cfg(feature = "proto-ipv6-slaac")]
+        {
+            self.slaac_enabled
+                && self
+                    .slaac
+                    .is_addr_deprecated(addr, self.hardware_addr, self.now)
+        }
+        #[cfg(not(feature = "proto-ipv6-slaac"))]
+        {
+            let _ = addr;
+            false
+        }
+    }
+
+    /// Latest RA `M`/`O` flags observed on this interface.
+    #[cfg(feature = "proto-ipv6-slaac")]
+    #[allow(dead_code)]
+    pub(crate) fn slaac_router_flags(&self) -> NdiscRouterFlags {
+        if self.slaac_enabled {
+            self.slaac.router_flags()
+        } else {
+            NdiscRouterFlags::empty()
+        }
+    }
+
     /// Return the IPv6 address that is a candidate source address for the given destination
-    /// address, based on RFC 6724.
+    /// address, based on RFC 6724 § 5 (Rules 1 -> 2 -> 3 -> 8, lexicographically).
     ///
     /// # Panics
     /// This function panics if the destination address is unspecified.
@@ -334,37 +377,15 @@ impl InterfaceInner {
     pub(crate) fn get_source_address_ipv6(&self, dst_addr: &Ipv6Address) -> Ipv6Address {
         assert!(!dst_addr.is_unspecified());
 
-        // See RFC 6724 Section 4: Candidate source address
-        fn is_candidate_source_address(dst_addr: &Ipv6Address, src_addr: &Ipv6Address) -> bool {
-            // For all multicast and link-local destination addresses, the candidate address MUST
-            // only be an address from the same link.
-            if dst_addr.is_link_local() && !src_addr.is_link_local() {
-                return false;
-            }
-
-            if dst_addr.is_multicast()
-                && matches!(dst_addr.x_multicast_scope(), Ipv6MulticastScope::LinkLocal)
-                && src_addr.is_multicast()
-                && !matches!(src_addr.x_multicast_scope(), Ipv6MulticastScope::LinkLocal)
+        // RFC 6724 § 2.2: Common Prefix Length, bounded by the candidate's prefix length.
+        fn common_prefix_length(src_cidr: &Ipv6Cidr, dst_addr: &Ipv6Address) -> usize {
+            let mut bits = 0u32;
+            for (l, r) in src_cidr
+                .address()
+                .octets()
+                .iter()
+                .zip(dst_addr.octets().iter())
             {
-                return false;
-            }
-
-            // Unspecified addresses and multicast address can not be in the candidate source address
-            // list. Except when the destination multicast address has a link-local scope, then the
-            // source address can also be link-local multicast.
-            if src_addr.is_unspecified() || src_addr.is_multicast() {
-                return false;
-            }
-
-            true
-        }
-
-        // See RFC 6724 Section 2.2: Common Prefix Length
-        fn common_prefix_length(dst_addr: &Ipv6Cidr, src_addr: &Ipv6Address) -> usize {
-            let addr = dst_addr.address();
-            let mut bits = 0;
-            for (l, r) in addr.octets().iter().zip(src_addr.octets().iter()) {
                 if l == r {
                     bits += 8;
                 } else {
@@ -372,78 +393,47 @@ impl InterfaceInner {
                     break;
                 }
             }
-
-            bits = bits.min(dst_addr.prefix_len() as u32);
-
-            bits as usize
+            bits.min(src_cidr.prefix_len() as u32) as usize
         }
 
-        // If the destination address is a loopback address, or when there are no IPv6 addresses in
-        // the interface, then the loopback address is the only candidate source address.
-        if dst_addr.is_loopback()
-            || self
-                .ip_addrs
-                .iter()
-                .filter(|a| matches!(a, IpCidr::Ipv6(_)))
-                .count()
-                == 0
-        {
+        if dst_addr.is_loopback() {
             return Ipv6Address::LOCALHOST;
         }
 
-        let mut candidate = self
-            .ip_addrs
-            .iter()
-            .find_map(|a| match a {
-                #[cfg(feature = "proto-ipv4")]
-                IpCidr::Ipv4(_) => None,
-                IpCidr::Ipv6(a) => Some(a),
-            })
-            .unwrap(); // NOTE: we check above that there is at least one IPv6 address.
+        let dst_scope = dst_addr.x_multicast_scope() as u8;
+        let mut best = None;
 
-        for addr in self.ip_addrs.iter().filter_map(|a| match a {
-            #[cfg(feature = "proto-ipv4")]
-            IpCidr::Ipv4(_) => None,
-            #[cfg(feature = "proto-ipv6")]
-            IpCidr::Ipv6(a) => Some(a),
+        for cidr in self.ip_addrs.iter().filter_map(|a| match a {
+            IpCidr::Ipv6(cidr) => Some(cidr),
+            #[allow(unreachable_patterns)]
+            _ => None,
         }) {
-            if !is_candidate_source_address(dst_addr, &addr.address()) {
+            let src = cidr.address();
+            if !src.x_is_unicast() || src.is_loopback() {
                 continue;
             }
 
-            // Rule 1: prefer the address that is the same as the output destination address.
-            if candidate.address() != *dst_addr && addr.address() == *dst_addr {
-                candidate = addr;
-            }
+            let src_scope = src.x_multicast_scope() as u8;
+            let reaches_dst = src_scope >= dst_scope;
+            let scope_rank = if reaches_dst {
+                u8::MAX - src_scope
+            } else {
+                src_scope
+            };
 
-            // Rule 2: prefer appropriate scope.
-            if (candidate.address().x_multicast_scope() as u8)
-                < (addr.address().x_multicast_scope() as u8)
-            {
-                if (candidate.address().x_multicast_scope() as u8)
-                    < (dst_addr.x_multicast_scope() as u8)
-                {
-                    candidate = addr;
-                }
-            } else if (addr.address().x_multicast_scope() as u8)
-                > (dst_addr.x_multicast_scope() as u8)
-            {
-                candidate = addr;
-            }
-
-            // Rule 3: avoid deprecated addresses (TODO)
-            // Rule 4: prefer home addresses (TODO)
-            // Rule 5: prefer outgoing interfaces (TODO)
-            // Rule 5.5: prefer addresses in a prefix advertises by the next-hop (TODO).
-            // Rule 6: prefer matching label (TODO)
-            // Rule 7: prefer temporary addresses (TODO)
-            // Rule 8: use longest matching prefix
-            if common_prefix_length(candidate, dst_addr) < common_prefix_length(addr, dst_addr) {
-                candidate = addr;
+            let rank = (
+                src == *dst_addr,
+                reaches_dst,
+                scope_rank,
+                !self.is_ipv6_addr_deprecated(src),
+                common_prefix_length(cidr, dst_addr),
+            );
+            if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+                best = Some((src, rank));
             }
         }
 
-        candidate.address()
+        best.map_or(Ipv6Address::LOCALHOST, |(addr, _)| addr)
     }
 
     /// Determine if the given `Ipv6Address` is the solicited node
@@ -501,7 +491,7 @@ impl InterfaceInner {
             #[cfg(feature = "proto-ipv6")]
             IpCidr::Ipv6(cidr) => {
                 let addr = cidr.address();
-                if addr.is_link_local() {
+                if addr.is_unicast_link_local() {
                     Some(addr)
                 } else {
                     None
@@ -1074,7 +1064,7 @@ impl InterfaceInner {
             #[cfg(feature = "proto-ipv6-slaac")]
             NdiscRepr::RouterAdvert {
                 hop_limit: _,
-                flags: _,
+                flags,
                 router_lifetime,
                 reachable_time: _,
                 retrans_time: _,
@@ -1082,15 +1072,16 @@ impl InterfaceInner {
                 mtu: _,
                 prefix_info,
             } if self.slaac_enabled => {
-                if ip_repr.src_addr.is_link_local()
+                if ip_repr.src_addr.is_unicast_link_local()
                     && (ip_repr.dst_addr == IPV6_LINK_LOCAL_ALL_NODES
-                        || ip_repr.dst_addr.is_link_local())
+                        || ip_repr.dst_addr.is_unicast_link_local())
                     && ip_repr.hop_limit == 255
                 {
                     self.slaac.process_advertisement(
                         &ip_repr.src_addr,
+                        flags,
                         router_lifetime,
-                        prefix_info,
+                        &prefix_info,
                         self.now,
                     )
                 }
@@ -1172,7 +1163,11 @@ impl Interface {
         if self.inner.ipv6_dad.state(addr).is_none() && self.inner.has_assigned_ipv6_addr(addr) {
             return true;
         }
-        self.inner.ipv6_dad.add(cidr)
+        let (ok, changed) = self.inner.ipv6_dad.add(cidr, &mut self.inner.ip_addrs);
+        if changed {
+            self.inner.mark_neighbor_learned();
+        }
+        ok
     }
 
     /// Withdraw an autoconfigured IPv6 address from DAD tracking and, if
@@ -1266,6 +1261,28 @@ impl Interface {
         }
     }
 
+    /// Query whether `addr` is a deprecated autoconfigured IPv6 address.
+    pub fn is_ipv6_addr_deprecated(&self, addr: Ipv6Address) -> bool {
+        self.inner.is_ipv6_addr_deprecated(addr)
+    }
+
+    /// Return the latest Router Advertisement `M`/`O` flags observed on this interface.
+    #[cfg(feature = "proto-ipv6-slaac")]
+    pub fn slaac_router_flags(&self) -> NdiscRouterFlags {
+        self.inner.slaac_router_flags()
+    }
+
+    /// Iterate currently active `L=1` on-link IPv6 prefixes learned from Router Advertisements.
+    #[cfg(feature = "proto-ipv6-slaac")]
+    pub fn slaac_on_link_prefixes(&self) -> impl Iterator<Item = Ipv6Cidr> + '_ {
+        let now = self.inner.now;
+        let enabled = self.inner.slaac_enabled;
+        self.inner
+            .slaac
+            .on_link_prefixes(now)
+            .filter(move |_| enabled)
+    }
+
     /// Synchronize the slaac address and router state with the interface state.
     #[cfg(feature = "proto-ipv6-slaac")]
     pub(super) fn sync_slaac_state(&mut self, timestamp: Instant) {
@@ -1276,7 +1293,14 @@ impl Interface {
             .iter()
             .filter_map(|(prefix, prefixinfo)| {
                 if prefixinfo.is_valid(timestamp) {
-                    Ipv6Cidr::from_link_prefix(prefix, self.inner.hardware_addr())
+                    let addr = Ipv6Address::from_link_prefix(prefix, self.inner.hardware_addr())?;
+                    // RFC 5942 § 4: L=1 installs /64; L=0 installs /128 so peers are not assumed on-link.
+                    let prefix_len = if self.inner.slaac.has_on_link_prefix(prefix, timestamp) {
+                        64
+                    } else {
+                        128
+                    };
+                    Some(Ipv6Cidr::new(addr, prefix_len))
                 } else {
                     None
                 }
@@ -1305,7 +1329,13 @@ impl Interface {
         }
 
         for cidr in required_addresses {
-            let _ = self.add_autoconf_ipv6_cidr(cidr);
+            let had_exact = self.inner.ip_addrs.contains(&IpCidr::Ipv6(cidr));
+            if self.add_autoconf_ipv6_cidr(cidr)
+                && !had_exact
+                && self.inner.ip_addrs.contains(&IpCidr::Ipv6(cidr))
+            {
+                addrs_changed = true;
+            }
         }
 
         let matches_route = |entry: &Route, slaac_route: &crate::iface::slaac::Route| match (
@@ -1356,7 +1386,8 @@ impl Interface {
             });
         }
 
-        if addrs_changed || routes_changed {
+        let meta_changed = self.inner.slaac.has_meta_change(timestamp);
+        if addrs_changed || routes_changed || meta_changed {
             self.inner.slaac_updated = timestamp;
             self.inner.mark_neighbor_learned();
         }

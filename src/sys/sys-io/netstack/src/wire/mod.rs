@@ -81,6 +81,8 @@ pub mod pretty_print;
 mod arp;
 #[cfg(feature = "proto-dhcpv4")]
 pub(crate) mod dhcpv4;
+#[cfg(feature = "proto-dhcpv6")]
+pub(crate) mod dhcpv6;
 #[cfg(feature = "medium-ethernet")]
 mod ethernet;
 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
@@ -143,14 +145,14 @@ pub use self::ipv4::{
 pub(crate) use self::ipv4::AddressExt as Ipv4AddressExt;
 
 #[cfg(feature = "proto-ipv6")]
+pub(crate) use self::ipv6::AddressExt as Ipv6AddressExt;
+#[cfg(feature = "proto-ipv6")]
 pub use self::ipv6::{
     Address as Ipv6Address, Cidr as Ipv6Cidr, HEADER_LEN as IPV6_HEADER_LEN,
     LINK_LOCAL_ALL_NODES as IPV6_LINK_LOCAL_ALL_NODES,
     LINK_LOCAL_ALL_ROUTERS as IPV6_LINK_LOCAL_ALL_ROUTERS, MIN_MTU as IPV6_MIN_MTU,
     Packet as Ipv6Packet, Repr as Ipv6Repr,
 };
-#[cfg(feature = "proto-ipv6")]
-pub(crate) use self::ipv6::{AddressExt as Ipv6AddressExt, MulticastScope as Ipv6MulticastScope};
 
 #[cfg(feature = "proto-ipv6")]
 pub use self::ipv6option::{
@@ -207,6 +209,22 @@ pub use self::dhcpv4::{
     CLIENT_PORT as DHCP_CLIENT_PORT, DhcpOption, DhcpOptionWriter, Flags as DhcpFlags,
     MAX_DNS_SERVER_COUNT as DHCP_MAX_DNS_SERVER_COUNT, MessageType as DhcpMessageType,
     OpCode as DhcpOpCode, Packet as DhcpPacket, Repr as DhcpRepr, SERVER_PORT as DHCP_SERVER_PORT,
+};
+
+#[cfg(feature = "proto-dhcpv6")]
+pub use self::dhcpv6::{
+    ALL_DHCP_RELAY_AGENTS_AND_SERVERS as IPV6_ALL_DHCP_RELAY_AGENTS_AND_SERVERS,
+    CLIENT_PORT as DHCPV6_CLIENT_PORT, Duid as Dhcpv6Duid, IaAddr as Dhcpv6IaAddr,
+    IaNa as Dhcpv6IaNa, MAX_DNS_SERVER_COUNT as DHCPV6_MAX_DNS_SERVER_COUNT,
+    MAX_DUID_LEN as DHCPV6_MAX_DUID_LEN, MAX_ORO_COUNT as DHCPV6_MAX_ORO_COUNT,
+    MessageType as Dhcpv6MessageType, OPT_CLIENTID as DHCPV6_OPT_CLIENTID,
+    OPT_DNS_SERVERS as DHCPV6_OPT_DNS_SERVERS, OPT_ELAPSED_TIME as DHCPV6_OPT_ELAPSED_TIME,
+    OPT_IA_NA as DHCPV6_OPT_IA_NA, OPT_IAADDR as DHCPV6_OPT_IAADDR,
+    OPT_INF_MAX_RT as DHCPV6_OPT_INF_MAX_RT, OPT_ORO as DHCPV6_OPT_ORO,
+    OPT_PREFERENCE as DHCPV6_OPT_PREFERENCE, OPT_SERVERID as DHCPV6_OPT_SERVERID,
+    OPT_SOL_MAX_RT as DHCPV6_OPT_SOL_MAX_RT, OPT_STATUS_CODE as DHCPV6_OPT_STATUS_CODE,
+    Packet as Dhcpv6Packet, Repr as Dhcpv6Repr, SERVER_PORT as DHCPV6_SERVER_PORT,
+    StatusCode as Dhcpv6StatusCode,
 };
 
 /// Parsing a packet failed.

@@ -46,17 +46,22 @@ fn ra_raw(
     src_ip: Ipv6Address,
     dst_ip: Ipv6Address,
     hop_limit: u8,
+    flags: NdiscRouterFlags,
     router_lt_s: u64,
-    prefix_info: Option<NdiscPrefixInformation>,
+    prefixes: &[NdiscPrefixInformation],
 ) -> Vec<u8> {
     let dst_mac = if dst_ip == IPV6_LINK_LOCAL_ALL_NODES {
         EthernetAddress([0x33, 0x33, 0x00, 0x00, 0x00, 0x01])
     } else {
         LOCAL_MAC
     };
+    let mut prefix_info = [None; moto_netstack::config::IFACE_MAX_PREFIX_COUNT];
+    for (slot, &pio) in prefix_info.iter_mut().zip(prefixes.iter()) {
+        *slot = Some(pio);
+    }
     let ra = Icmpv6Repr::Ndisc(NdiscRepr::RouterAdvert {
         hop_limit: 64,
-        flags: NdiscRouterFlags::empty(),
+        flags,
         router_lifetime: Duration::from_secs(router_lt_s),
         reachable_time: Duration::ZERO,
         retrans_time: Duration::ZERO,
@@ -73,19 +78,21 @@ fn ra_raw(
 }
 
 fn ra(router_lt_s: u64, prefix_info: Option<NdiscPrefixInformation>) -> Vec<u8> {
+    let slice: Vec<_> = prefix_info.into_iter().collect();
     ra_raw(
         ROUTER_LL,
         IPV6_LINK_LOCAL_ALL_NODES,
         255,
+        NdiscRouterFlags::empty(),
         router_lt_s,
-        prefix_info,
+        &slice,
     )
 }
 
 fn pio(prefix: Ipv6Address, prefix_len: u8, valid_s: u64) -> NdiscPrefixInformation {
     NdiscPrefixInformation {
         prefix_len,
-        flags: NdiscPrefixInfoFlags::ADDRCONF,
+        flags: NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF,
         valid_lifetime: Duration::from_secs(valid_s),
         preferred_lifetime: Duration::from_secs(valid_s / 2),
         prefix,
@@ -265,8 +272,9 @@ fn solicited_ra_applies_immediately_in_poll_and_expires_on_schedule() {
         ROUTER_LL,
         LOCAL_LL,
         255,
+        NdiscRouterFlags::empty(),
         600,
-        Some(pio(PREFIX_A, 64, 700)),
+        &[pio(PREFIX_A, 64, 700)],
     ));
     iface.poll(secs(1), &mut dev, &mut sockets);
     let tx = dev.drain_tx();
@@ -589,15 +597,17 @@ fn missing_link_local_malformed_ras_and_ip_medium_do_not_panic() {
             ROUTER_LL,
             IPV6_LINK_LOCAL_ALL_NODES,
             64,
+            NdiscRouterFlags::empty(),
             600,
-            Some(pio(PREFIX_A, 64, 60)),
+            &[pio(PREFIX_A, 64, 60)],
         ),
         ra_raw(
             Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
             IPV6_LINK_LOCAL_ALL_NODES,
             255,
+            NdiscRouterFlags::empty(),
             600,
-            Some(pio(PREFIX_A, 64, 60)),
+            &[pio(PREFIX_A, 64, 60)],
         ),
     ] {
         dev.push_rx(frame);
@@ -708,4 +718,304 @@ fn slaac_tentative_link_local_rs_and_duplicate_prefix_not_reprobed() {
     // When PREFIX_A expires at t=70s, its Duplicate slot is reclaimed.
     iface.poll(secs(70), &mut dev, &mut sockets);
     assert_eq!(iface.ipv6_dad_state(LOCAL_A), Ipv6DadState::Unconfigured);
+}
+
+#[cfg(feature = "socket-udp")]
+#[test]
+fn ra_flags_multi_pio_on_link_and_off_link_prefixes() {
+    use moto_netstack::socket::udp;
+
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = slaac_iface(&mut dev, true, false);
+    let mut sockets = SocketSet::new();
+
+    // 1. RA with router_lifetime == 0 still updates M/O flags and slaac_updated_at without
+    //    installing a default route or stopping RS retries.
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    assert_eq!(drain_rs_count(&mut dev), 1);
+    dev.push_rx(ra_raw(
+        ROUTER_LL,
+        IPV6_LINK_LOCAL_ALL_NODES,
+        255,
+        NdiscRouterFlags::MANAGED | NdiscRouterFlags::OTHER,
+        0,
+        &[],
+    ));
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert_eq!(
+        iface.slaac_router_flags(),
+        NdiscRouterFlags::MANAGED | NdiscRouterFlags::OTHER
+    );
+    assert_eq!(iface.slaac_updated_at(), secs(1));
+    assert!(iface.routes().get_default_ipv6_route().is_none());
+    assert_eq!(iface.poll_at(secs(1), &sockets), Some(secs(4)));
+
+    // 2. Multi-PIO RA:
+    //    - PREFIX_A: L=1, A=0 (on-link only, no SLAAC address)
+    //    - PREFIX_B: L=0, A=1 (SLAAC /128 off-link per RFC 5942 §4)
+    //    - PREFIX_C: L=1, A=1 with preferred > valid (L=1 kept, A=1 rejected per RFC 4862 §5.5.3)
+    let prefix_c = Ipv6Address::new(0x2001, 0xdb8, 5, 0, 0, 0, 0, 0);
+    let local_c = Ipv6Address::new(0x2001, 0xdb8, 5, 0, 0x0002, 0x02ff, 0xfe02, 0x0202);
+    let dhcp_ip = Ipv6Address::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0x42);
+    iface.update_ip_addrs(|a| a.push(IpCidr::Ipv6(Ipv6Cidr::new(dhcp_ip, 128))));
+
+    let pios = [
+        NdiscPrefixInformation {
+            prefix_len: 64,
+            flags: NdiscPrefixInfoFlags::ON_LINK,
+            valid_lifetime: Duration::from_secs(60),
+            preferred_lifetime: Duration::ZERO,
+            prefix: PREFIX_A,
+        },
+        NdiscPrefixInformation {
+            prefix_len: 64,
+            flags: NdiscPrefixInfoFlags::ADDRCONF,
+            valid_lifetime: Duration::from_secs(60),
+            preferred_lifetime: Duration::from_secs(30),
+            prefix: PREFIX_B,
+        },
+        NdiscPrefixInformation {
+            prefix_len: 64,
+            flags: NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF,
+            valid_lifetime: Duration::from_secs(60),
+            preferred_lifetime: Duration::from_secs(90),
+            prefix: prefix_c,
+        },
+    ];
+    dev.push_rx(ra_raw(
+        ROUTER_LL,
+        IPV6_LINK_LOCAL_ALL_NODES,
+        255,
+        NdiscRouterFlags::MANAGED,
+        600,
+        &pios,
+    ));
+    iface.poll(secs(2), &mut dev, &mut sockets);
+    assert_eq!(parse_dad_ns_targets(&dev.drain_tx()), vec![LOCAL_B]);
+    assert_eq!(iface.slaac_router_flags(), NdiscRouterFlags::MANAGED);
+    assert_eq!(
+        iface.slaac_on_link_prefixes().collect::<Vec<_>>(),
+        vec![Ipv6Cidr::new(PREFIX_A, 64), Ipv6Cidr::new(prefix_c, 64)]
+    );
+
+    // Promote LOCAL_B after 1s DAD; verify /128 CIDR and absence of LOCAL_A / local_c.
+    iface.poll(secs(3), &mut dev, &mut sockets);
+    assert!(!iface.has_ip_addr(LOCAL_A) && !iface.has_ip_addr(local_c));
+    assert!(
+        iface
+            .ip_addrs()
+            .contains(&IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_B, 128)))
+    );
+
+    // Verify routing: peer in L=1 PREFIX_A resolves directly (NS target == peer);
+    // peer in L=0 PREFIX_B resolves via default router (NS target == ROUTER_LL).
+    let ns_target = |frames: &[Vec<u8>]| -> Option<Ipv6Address> {
+        frames.iter().find_map(|f| {
+            let eth = EthernetFrame::new_checked(f.as_slice()).ok()?;
+            let ip_pkt = Ipv6Packet::new_checked(eth.payload()).ok()?;
+            let ip = Ipv6Repr::parse(&ip_pkt).ok()?;
+            let icmp_pkt = Icmpv6Packet::new_checked(ip_pkt.payload()).ok()?;
+            match Icmpv6Repr::parse(
+                &ip.src_addr,
+                &ip.dst_addr,
+                &icmp_pkt,
+                &ChecksumCapabilities::default(),
+            )
+            .ok()?
+            {
+                Icmpv6Repr::Ndisc(NdiscRepr::NeighborSolicit { target_addr, .. }) => {
+                    Some(target_addr)
+                }
+                _ => None,
+            }
+        })
+    };
+    let h = sockets.add(
+        1,
+        udp::Socket::new(
+            udp::PacketBuffer::new(vec![], vec![]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 128]),
+        ),
+    );
+    sockets.udp_bind(h, 5000).unwrap();
+
+    let peer_a = Ipv6Address::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0x99);
+    sockets
+        .get_mut::<udp::Socket>(h)
+        .send_slice(b"onlink", (peer_a, 6000))
+        .unwrap();
+    iface.poll(secs(4), &mut dev, &mut sockets);
+    assert_eq!(ns_target(&dev.drain_tx()), Some(peer_a));
+
+    // Drop queued datagram by switching to a fresh socket for off-link PREFIX_B peer.
+    let h2 = sockets.add(
+        2,
+        udp::Socket::new(
+            udp::PacketBuffer::new(vec![], vec![]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 64]),
+        ),
+    );
+    sockets.udp_bind(h2, 5001).unwrap();
+    let peer_b = Ipv6Address::new(0x2001, 0xdb8, 4, 0, 0, 0, 0, 0x99);
+    sockets
+        .get_mut::<udp::Socket>(h2)
+        .send_slice(b"offlink", (peer_b, 6000))
+        .unwrap();
+    iface.poll(secs(5), &mut dev, &mut sockets);
+    assert_eq!(ns_target(&dev.drain_tx()), Some(ROUTER_LL));
+
+    // Expire L=1 PREFIX_A explicitly (valid_lifetime = 0) -> no longer on-link.
+    dev.push_rx(ra_raw(
+        ROUTER_LL,
+        IPV6_LINK_LOCAL_ALL_NODES,
+        255,
+        NdiscRouterFlags::MANAGED,
+        600,
+        &[NdiscPrefixInformation {
+            prefix_len: 64,
+            flags: NdiscPrefixInfoFlags::ON_LINK,
+            valid_lifetime: Duration::ZERO,
+            preferred_lifetime: Duration::ZERO,
+            prefix: PREFIX_A,
+        }],
+    ));
+    iface.poll(secs(6), &mut dev, &mut sockets);
+    assert_eq!(
+        iface.slaac_on_link_prefixes().collect::<Vec<_>>(),
+        vec![Ipv6Cidr::new(prefix_c, 64)]
+    );
+
+    // Toggling L=1 on an active A=1 prefix upgrades LOCAL_B /128 -> /64 and downgrades /64 -> /128.
+    dev.push_rx(ra_raw(
+        ROUTER_LL,
+        IPV6_LINK_LOCAL_ALL_NODES,
+        255,
+        NdiscRouterFlags::MANAGED,
+        600,
+        &[NdiscPrefixInformation {
+            prefix_len: 64,
+            flags: NdiscPrefixInfoFlags::ON_LINK,
+            valid_lifetime: Duration::from_secs(60),
+            preferred_lifetime: Duration::ZERO,
+            prefix: PREFIX_B,
+        }],
+    ));
+    iface.poll(secs(7), &mut dev, &mut sockets);
+    assert!(
+        iface
+            .ip_addrs()
+            .contains(&IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_B, 64)))
+    );
+    assert_eq!(iface.slaac_updated_at(), secs(7));
+
+    dev.push_rx(ra_raw(
+        ROUTER_LL,
+        IPV6_LINK_LOCAL_ALL_NODES,
+        255,
+        NdiscRouterFlags::MANAGED,
+        600,
+        &[NdiscPrefixInformation {
+            prefix_len: 64,
+            flags: NdiscPrefixInfoFlags::ON_LINK,
+            valid_lifetime: Duration::ZERO,
+            preferred_lifetime: Duration::ZERO,
+            prefix: PREFIX_B,
+        }],
+    ));
+    iface.poll(secs(8), &mut dev, &mut sockets);
+    assert!(
+        iface
+            .ip_addrs()
+            .contains(&IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_B, 128)))
+    );
+    assert!(
+        !iface
+            .ip_addrs()
+            .contains(&IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_B, 64)))
+    );
+    assert_eq!(iface.slaac_updated_at(), secs(8));
+}
+
+#[test]
+fn rfc6724_source_selection_avoids_deprecated_and_orders_rules_lexicographically() {
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = slaac_iface(&mut dev, false, false);
+    let mut sockets = SocketSet::new();
+
+    // Put a static global address BEFORE link-local to verify Rule 2 is order-independent.
+    let static_global = Ipv6Address::new(0x2001, 0xdb8, 9, 0, 0, 0, 0, 1);
+    iface.update_ip_addrs(|a| {
+        a.push(IpCidr::Ipv6(Ipv6Cidr::new(static_global, 64)));
+        a.push(IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_LL, 64)));
+    });
+    assert_eq!(iface.get_source_address_ipv6(&ROUTER_LL), LOCAL_LL);
+    assert_eq!(
+        iface.get_source_address_ipv6(&Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 1, 2)),
+        LOCAL_LL
+    );
+
+    // Replace static global with two SLAAC prefixes: PREFIX_A deprecates at t=11s, PREFIX_B at t=61s.
+    iface.update_ip_addrs(|a| *a = vec![IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_LL, 64))]);
+    let pio_a = NdiscPrefixInformation {
+        prefix_len: 64,
+        flags: NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF,
+        valid_lifetime: Duration::from_secs(60),
+        preferred_lifetime: Duration::from_secs(10),
+        prefix: PREFIX_A,
+    };
+    let pio_b = NdiscPrefixInformation {
+        prefix_len: 64,
+        flags: NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF,
+        valid_lifetime: Duration::from_secs(60),
+        preferred_lifetime: Duration::from_secs(60),
+        prefix: PREFIX_B,
+    };
+    dev.push_rx(ra_raw(
+        ROUTER_LL,
+        IPV6_LINK_LOCAL_ALL_NODES,
+        255,
+        NdiscRouterFlags::empty(),
+        600,
+        &[pio_a, pio_b],
+    ));
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    dev.drain_tx();
+    iface.poll(secs(2), &mut dev, &mut sockets);
+    assert!(iface.has_ip_addr(LOCAL_A) && iface.has_ip_addr(LOCAL_B));
+    assert!(!iface.is_ipv6_addr_deprecated(LOCAL_A) && !iface.is_ipv6_addr_deprecated(LOCAL_B));
+
+    let dst_a = Ipv6Address::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0x99);
+    let dst_b = Ipv6Address::new(0x2001, 0xdb8, 4, 0, 0, 0, 0, 0x99);
+    assert_eq!(iface.get_source_address_ipv6(&dst_a), LOCAL_A);
+    assert_eq!(iface.get_source_address_ipv6(&dst_b), LOCAL_B);
+
+    // At t=11s, LOCAL_A is deprecated while LOCAL_B is preferred:
+    // - Rule 3 beats Rule 8: dst_a prefers non-deprecated LOCAL_B over longer-prefix LOCAL_A.
+    // - Rule 1 beats Rule 3: exact destination LOCAL_A still selects LOCAL_A.
+    iface.poll(secs(11), &mut dev, &mut sockets);
+    assert!(iface.is_ipv6_addr_deprecated(LOCAL_A) && !iface.is_ipv6_addr_deprecated(LOCAL_B));
+    assert_eq!(iface.get_source_address_ipv6(&dst_a), LOCAL_B);
+    assert_eq!(iface.get_source_address_ipv6(&LOCAL_A), LOCAL_A);
+
+    // Deprecate LOCAL_B immediately (preferred_lifetime = 0):
+    // - Immediate deprecation bumps slaac_updated_at.
+    // - Rule 2 beats Rule 3: global dst_b and NAT64 64:ff9b::1 select deprecated global over LOCAL_LL.
+    dev.push_rx(ra_raw(
+        ROUTER_LL,
+        IPV6_LINK_LOCAL_ALL_NODES,
+        255,
+        NdiscRouterFlags::empty(),
+        600,
+        &[NdiscPrefixInformation {
+            preferred_lifetime: Duration::ZERO,
+            ..pio_b
+        }],
+    ));
+    iface.poll(secs(12), &mut dev, &mut sockets);
+    assert!(iface.is_ipv6_addr_deprecated(LOCAL_B));
+    assert_eq!(iface.slaac_updated_at(), secs(12));
+    assert_eq!(iface.get_source_address_ipv6(&dst_b), LOCAL_B);
+    let nat64 = Ipv6Address::new(0x0064, 0xff9b, 0, 0, 0, 0, 0xc000, 0x0201);
+    assert_ne!(iface.get_source_address_ipv6(&nat64), LOCAL_LL);
+    assert_eq!(iface.get_source_address_ipv6(&ROUTER_LL), LOCAL_LL);
 }

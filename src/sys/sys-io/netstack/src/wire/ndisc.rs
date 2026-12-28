@@ -2,6 +2,7 @@ use bitflags::bitflags;
 use byteorder::{ByteOrder, NetworkEndian};
 
 use super::{Error, Result};
+use crate::config::IFACE_MAX_PREFIX_COUNT;
 use crate::time::Duration;
 use crate::wire::Ipv6Address;
 use crate::wire::RawHardwareAddress;
@@ -200,7 +201,7 @@ pub enum Repr<'a> {
         retrans_time: Duration,
         lladdr: Option<RawHardwareAddress>,
         mtu: Option<u32>,
-        prefix_info: Option<NdiscPrefixInformation>,
+        prefix_info: [Option<NdiscPrefixInformation>; IFACE_MAX_PREFIX_COUNT],
     },
     NeighborSolicit {
         target_addr: Ipv6Address,
@@ -229,8 +230,10 @@ impl<'a> Repr<'a> {
     {
         packet.check_len()?;
 
-        let (mut src_ll_addr, mut mtu, mut prefix_info, mut target_ll_addr, mut redirected_hdr) =
-            (None, None, None, None, None);
+        let (mut src_ll_addr, mut mtu, mut target_ll_addr, mut redirected_hdr) =
+            (None, None, None, None);
+        let mut prefix_info = [None; IFACE_MAX_PREFIX_COUNT];
+        let mut prefix_count = 0;
 
         let mut offset = 0;
         while packet.payload().len() > offset {
@@ -241,7 +244,12 @@ impl<'a> Repr<'a> {
                 match opt {
                     NdiscOptionRepr::SourceLinkLayerAddr(addr) => src_ll_addr = Some(addr),
                     NdiscOptionRepr::TargetLinkLayerAddr(addr) => target_ll_addr = Some(addr),
-                    NdiscOptionRepr::PrefixInformation(prefix) => prefix_info = Some(prefix),
+                    NdiscOptionRepr::PrefixInformation(prefix) => {
+                        if prefix_count < prefix_info.len() {
+                            prefix_info[prefix_count] = Some(prefix);
+                            prefix_count += 1;
+                        }
+                    }
                     NdiscOptionRepr::RedirectedHeader(redirect) => redirected_hdr = Some(redirect),
                     NdiscOptionRepr::Mtu(m) => mtu = Some(m),
                     _ => {}
@@ -289,14 +297,14 @@ impl<'a> Repr<'a> {
     }
 
     pub const fn buffer_len(&self) -> usize {
-        match self {
-            &Repr::RouterSolicit { lladdr } => match lladdr {
+        match *self {
+            Repr::RouterSolicit { lladdr } => match lladdr {
                 Some(addr) => {
                     field::UNUSED.end + { NdiscOptionRepr::SourceLinkLayerAddr(addr).buffer_len() }
                 }
                 None => field::UNUSED.end,
             },
-            &Repr::RouterAdvert {
+            Repr::RouterAdvert {
                 lladdr,
                 mtu,
                 prefix_info,
@@ -304,24 +312,35 @@ impl<'a> Repr<'a> {
             } => {
                 let mut offset = 0;
                 if let Some(lladdr) = lladdr {
-                    offset += NdiscOptionRepr::TargetLinkLayerAddr(lladdr).buffer_len();
+                    offset += NdiscOptionRepr::SourceLinkLayerAddr(lladdr).buffer_len();
                 }
                 if let Some(mtu) = mtu {
                     offset += NdiscOptionRepr::Mtu(mtu).buffer_len();
                 }
-                if let Some(prefix_info) = prefix_info {
-                    offset += NdiscOptionRepr::PrefixInformation(prefix_info).buffer_len();
+                let mut i = 0;
+                while i < prefix_info.len() {
+                    if let Some(pio) = prefix_info[i] {
+                        offset += NdiscOptionRepr::PrefixInformation(pio).buffer_len();
+                    }
+                    i += 1;
                 }
                 field::RETRANS_TM.end + offset
             }
-            &Repr::NeighborSolicit { lladdr, .. } | &Repr::NeighborAdvert { lladdr, .. } => {
+            Repr::NeighborSolicit { lladdr, .. } => {
                 let mut offset = field::TARGET_ADDR.end;
                 if let Some(lladdr) = lladdr {
                     offset += NdiscOptionRepr::SourceLinkLayerAddr(lladdr).buffer_len();
                 }
                 offset
             }
-            &Repr::Redirect {
+            Repr::NeighborAdvert { lladdr, .. } => {
+                let mut offset = field::TARGET_ADDR.end;
+                if let Some(lladdr) = lladdr {
+                    offset += NdiscOptionRepr::TargetLinkLayerAddr(lladdr).buffer_len();
+                }
+                offset
+            }
+            Repr::Redirect {
                 lladdr,
                 redirected_hdr,
                 ..
@@ -385,10 +404,12 @@ impl<'a> Repr<'a> {
                     NdiscOptionRepr::Mtu(mtu).emit(&mut opt_pkt);
                     offset += NdiscOptionRepr::Mtu(mtu).buffer_len();
                 }
-                if let Some(prefix_info) = prefix_info {
+                for pio in prefix_info.into_iter().flatten() {
                     let mut opt_pkt =
                         NdiscOption::new_unchecked(&mut packet.payload_mut()[offset..]);
-                    NdiscOptionRepr::PrefixInformation(prefix_info).emit(&mut opt_pkt)
+                    let opt = NdiscOptionRepr::PrefixInformation(pio);
+                    opt.emit(&mut opt_pkt);
+                    offset += opt.buffer_len();
                 }
             }
 

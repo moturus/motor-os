@@ -2331,7 +2331,17 @@ impl InterfaceInner {
     }
 
     fn in_same_network(&self, addr: &IpAddress) -> bool {
-        self.ip_addrs.iter().any(|cidr| cidr.contains_addr(addr))
+        if self.ip_addrs.iter().any(|cidr| cidr.contains_addr(addr)) {
+            return true;
+        }
+        #[cfg(feature = "proto-ipv6-slaac")]
+        if self.slaac_enabled
+            && let IpAddress::Ipv6(v6) = *addr
+            && self.slaac.is_on_link(v6, self.now)
+        {
+            return true;
+        }
+        false
     }
 
     fn route(&self, addr: &IpAddress, timestamp: Instant) -> Option<IpAddress> {

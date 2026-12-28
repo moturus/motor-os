@@ -81,16 +81,6 @@ pub(crate) trait AddressExt {
     /// `x_` prefix is to avoid a collision with the still-unstable method in `core::ip`.
     fn x_is_unicast(&self) -> bool;
 
-    /// Query whether the IPv6 address is a [global unicast address].
-    ///
-    /// [global unicast address]: https://datatracker.ietf.org/doc/html/rfc3587
-    fn is_global_unicast(&self) -> bool;
-
-    /// Query whether the IPv6 address is in the [link-local] scope.
-    ///
-    /// [link-local]: https://tools.ietf.org/html/rfc4291#section-2.5.6
-    fn is_link_local(&self) -> bool;
-
     /// Helper function used to mask an address given a prefix.
     ///
     /// # Panics
@@ -139,14 +129,6 @@ impl AddressExt for Address {
         !(self.is_multicast() || self.is_unspecified())
     }
 
-    fn is_global_unicast(&self) -> bool {
-        (self.octets()[0] >> 5) == 0b001
-    }
-
-    fn is_link_local(&self) -> bool {
-        self.octets()[0..8] == [0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-    }
-
     fn mask(&self, mask: u8) -> [u8; ADDR_SIZE] {
         assert!(mask <= 128);
         let mut bytes = [0u8; ADDR_SIZE];
@@ -183,14 +165,16 @@ impl AddressExt for Address {
             return MulticastScope::from(self.octets()[1] & 0b1111);
         }
 
-        if self.is_link_local() {
+        // RFC 6724 § 3.1: fe80::/10 and ::1 have link-local scope; deprecated
+        // fec0::/10 has site-local scope; all other unicast prefixes (including
+        // ULA and 64:ff9b::/96 NAT64) have global scope.
+        let o = self.octets();
+        if self.is_unicast_link_local() || self.is_loopback() {
             MulticastScope::LinkLocal
-        } else if self.is_unique_local() || self.is_global_unicast() {
-            // ULA are considered global scope
-            // https://www.rfc-editor.org/rfc/rfc6724#section-3.1
-            MulticastScope::Global
+        } else if o[0] == 0xfe && (o[1] & 0xc0) == 0xc0 {
+            MulticastScope::SiteLocal
         } else {
-            MulticastScope::Unknown
+            MulticastScope::Global
         }
     }
 
