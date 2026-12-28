@@ -1,0 +1,248 @@
+#![cfg(target_os = "motor")]
+
+use core::future::Future;
+use core::net::SocketAddr;
+use core::task::Poll;
+use core::time::Duration;
+use std::sync::Arc;
+
+use moto_sdk::async_runtime::{LocalRuntime, sleep, yield_now};
+use moto_sdk::io::net::tcp::{TcpListener, TcpStream};
+use moto_sdk::io::net::{NetClient, ReserveError, Shutdown, connect};
+use moto_sdk::ipc::io_channel::PAGE_SIZE;
+
+async fn read_all_until_eof(stream: &TcpStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let mut bufs = [&mut chunk[..]];
+        let n = stream.read_future(&mut bufs, false).await.unwrap();
+        if n == 0 {
+            return out;
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn write_all(stream: &TcpStream, mut data: &[u8]) {
+    while !data.is_empty() {
+        let bufs = [data];
+        let n = stream.write_future(&bufs).await.unwrap();
+        assert!(n > 0);
+        data = &data[n..];
+    }
+}
+
+async fn reserve_with_retry(client: &NetClient) -> moto_sdk::io::net::Reservation {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match client.try_reserve() {
+            Ok(res) => return res,
+            Err(ReserveError::AtCapacity) if std::time::Instant::now() < deadline => {
+                sleep(Duration::from_millis(1)).await;
+            }
+            Err(err) => panic!("try_reserve failed unexpectedly: {err:?}"),
+        }
+    }
+}
+
+#[test]
+fn four_slot_stream_write_shut_wr_close_and_slot_reuse() {
+    LocalRuntime::new().block_on(async {
+        let (client, driver) = connect().await.unwrap();
+        let driver_task = LocalRuntime::spawn(driver.run());
+
+        // Pin slot 0 with a loopback listener on this channel.
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listener = TcpListener::bind_reserved(client.try_reserve().unwrap(), &addr, None, None)
+            .await
+            .unwrap();
+        let bound_addr = *listener.socket_addr();
+
+        // Fill all remaining 3 slots (slot 1: accept, slot 2: connect, slot 3: held).
+        listener.post_accept(client.try_reserve().unwrap());
+        let client_res = client.try_reserve().unwrap();
+        let held_res = client.try_reserve().unwrap();
+        assert_eq!(client.reservations(), client.capacity());
+        assert_eq!(client.try_reserve().err(), Some(ReserveError::AtCapacity));
+
+        let (stream_res, accept_res) = futures_join(
+            TcpStream::connect_reserved(client_res, &bound_addr, None, None, None),
+            listener.accept(),
+        )
+        .await;
+        let writer = stream_res.unwrap();
+        let (reader, _) = accept_res.unwrap();
+
+        // Stage multi-page TX into the inline 16-page slot ring, stage a
+        // SHUT_WR RPC onto the same slot, cancel the shutdown future, and
+        // immediately drop the writer. Strict slot drain order
+        // (tx_pages -> pending_shut_wr -> close -> slot release) must deliver
+        // every byte + clean EOF and free the slot for reuse.
+        let payload: Vec<u8> = (0..(3 * PAGE_SIZE + 123))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let mut off = 0;
+        while off < payload.len() {
+            let bufs = [&payload[off..]];
+            let n = writer.write_future(&bufs).await.unwrap();
+            assert!(n > 0);
+            off += n;
+        }
+
+        let mut shut = Box::pin(writer.shutdown_async(Shutdown::Write));
+        core::future::poll_fn(|cx| {
+            let _ = shut.as_mut().poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+        drop(shut);
+        drop(writer);
+
+        let received = read_all_until_eof(&reader).await;
+        assert_eq!(received, payload);
+
+        // Wait for the writer's close to drain and free its subchannel slot,
+        // then reuse that freed slot on the same NetClient for a fresh stream.
+        drop(reader);
+        drop(held_res);
+        let reused_accept = reserve_with_retry(&client).await;
+        let reused_connect = reserve_with_retry(&client).await;
+        listener.post_accept(reused_accept);
+        let (c2, a2) = futures_join(
+            TcpStream::connect_reserved(reused_connect, &bound_addr, None, None, None),
+            listener.accept(),
+        )
+        .await;
+        let c2 = c2.unwrap();
+        let (s2, _) = a2.unwrap();
+
+        write_all(&c2, b"slot-reused").await;
+        c2.shutdown_async(Shutdown::Write).await.unwrap();
+        assert_eq!(read_all_until_eof(&s2).await, b"slot-reused");
+
+        drop(c2);
+        drop(s2);
+        drop(listener);
+        driver_task.await;
+    });
+}
+
+#[test]
+fn late_canceled_open_cleanup_and_slot_reuse() {
+    // Host the peer channel on its own LocalRuntime thread (one NetDriver per
+    // LocalRuntime until set_wake_on_sleep supports multiple handles).
+    let (peer_tx, peer_rx) = std::sync::mpsc::sync_channel(1);
+    let peer_thread = std::thread::spawn(move || {
+        LocalRuntime::new().block_on(async move {
+            let (peer_client, peer_driver) = connect().await.unwrap();
+            peer_tx.send(peer_client).unwrap();
+            peer_driver.run().await;
+        });
+    });
+    let peer_client = peer_rx.recv().unwrap();
+
+    LocalRuntime::new().block_on(async {
+        let (client, driver) = connect().await.unwrap();
+        let driver_task = LocalRuntime::spawn(driver.run());
+
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let keepalive =
+            TcpListener::bind_reserved(client.try_reserve().unwrap(), &addr, None, None)
+                .await
+                .unwrap();
+
+        let peer_listener =
+            TcpListener::bind_reserved(peer_client.try_reserve().unwrap(), &addr, None, None)
+                .await
+                .unwrap();
+        let peer_addr = *peer_listener.socket_addr();
+
+        let cancel_listener =
+            TcpListener::bind_reserved(peer_client.try_reserve().unwrap(), &addr, None, None)
+                .await
+                .unwrap();
+        let cancel_addr = *cancel_listener.socket_addr();
+
+        // Repeatedly stage and cancel connects on `client` (more than 4 times
+        // to force slot reuse while late replies trigger orphan close cleanup).
+        for _ in 0..8 {
+            let res = reserve_with_retry(&client).await;
+            let mut fut = Box::pin(TcpStream::connect_reserved(
+                res,
+                &cancel_addr,
+                None,
+                None,
+                None,
+            ));
+            let mut done = false;
+            core::future::poll_fn(|cx| {
+                done = fut.as_mut().poll(cx).is_ready();
+                Poll::Ready(())
+            })
+            .await;
+            drop(fut);
+            if !done {
+                yield_now().await;
+            }
+        }
+        drop(cancel_listener);
+
+        // Also donate an accept from `client` to a listener that is dropped
+        // immediately so the late canceled Accept cleans up cleanly.
+        let doomed_listener =
+            TcpListener::bind_reserved(reserve_with_retry(&peer_client).await, &addr, None, None)
+                .await
+                .unwrap();
+        doomed_listener.post_accept(reserve_with_retry(&client).await);
+        yield_now().await;
+        drop(doomed_listener);
+
+        // Reuse `client` after all canceled opens for a normal live connection.
+        peer_listener.post_accept(reserve_with_retry(&peer_client).await);
+        let c_res = reserve_with_retry(&client).await;
+        let (c_stream, p_accept) = futures_join(
+            TcpStream::connect_reserved(c_res, &peer_addr, None, None, None),
+            peer_listener.accept(),
+        )
+        .await;
+        let c_stream: Arc<TcpStream> = c_stream.unwrap();
+        let (p_stream, _) = p_accept.unwrap();
+
+        write_all(&c_stream, b"after-cancels").await;
+        c_stream.shutdown_async(Shutdown::Write).await.unwrap();
+        assert_eq!(read_all_until_eof(&p_stream).await, b"after-cancels");
+
+        drop(c_stream);
+        drop(p_stream);
+        drop(peer_listener);
+        drop(keepalive);
+        driver_task.await;
+    });
+    peer_thread.join().unwrap();
+}
+
+async fn futures_join<F1: Future, F2: Future>(f1: F1, f2: F2) -> (F1::Output, F2::Output) {
+    let mut f1 = core::pin::pin!(f1);
+    let mut f2 = core::pin::pin!(f2);
+    let mut r1 = None;
+    let mut r2 = None;
+    core::future::poll_fn(|cx| {
+        if r1.is_none()
+            && let Poll::Ready(v) = f1.as_mut().poll(cx)
+        {
+            r1 = Some(v);
+        }
+        if r2.is_none()
+            && let Poll::Ready(v) = f2.as_mut().poll(cx)
+        {
+            r2 = Some(v);
+        }
+        if r1.is_some() && r2.is_some() {
+            Poll::Ready((r1.take().unwrap(), r2.take().unwrap()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}

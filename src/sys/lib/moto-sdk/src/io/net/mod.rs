@@ -9,7 +9,6 @@
 //! keeps a thin veneer (poll-registry synthesis, the FD table, ABI shims).
 
 pub mod channel;
-mod pending_stream_tx;
 pub mod readiness;
 pub mod stream;
 pub mod tcp;

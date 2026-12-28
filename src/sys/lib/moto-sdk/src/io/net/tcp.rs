@@ -95,14 +95,7 @@ impl Drop for PendingAcceptCleanup {
         }
 
         let channel = reservation.channel().clone();
-        if let Some(listener) = self.listener.upgrade() {
-            let removed = listener.pending_accept_queues.lock().remove(&self.handle);
-            debug_assert!(
-                removed
-                    .as_ref()
-                    .is_none_or(|queue| Arc::ptr_eq(queue, &recv_queue))
-            );
-        }
+        channel.unregister_pending_accept(reservation.slot_idx(), self.handle);
 
         clear_rx_queue(&recv_queue, &channel, StreamKind::Tcp);
         if self.resp.status().is_ok() && !channel.is_failed() {
@@ -149,13 +142,6 @@ pub struct TcpListener {
     // [`AcceptDispatch`] for why they share one lock.
     accept_dispatch: Mutex<AcceptDispatch>,
 
-    // In sys-io, connected sockets may generate tcp stream messages such as
-    // rx, rx_done, close, etc. Here (vdso), the stream is not created until
-    // the user calls accept() asynchronously (vs the I/O thread), so
-    // we need a place to store messages for not-yet-accepted TCP streams.
-    // MIO test actually tests this scenario.
-    pending_accept_queues: Mutex<BTreeMap<u64, Arc<Mutex<InnerRxStream>>>>,
-
     error: AtomicU16,
 
     me: Weak<TcpListener>,
@@ -167,18 +153,13 @@ impl Drop for TcpListener {
         msg.command = api_net::NetCmd::TcpListenerDrop as u16;
         msg.handle = self.handle;
 
-        while let Some((_, stream)) = { self.pending_accept_queues.lock().pop_first() } {
-            // Free up server-allocated pages.
-            clear_rx_queue(&stream, self.channel(), StreamKind::Tcp);
-        }
-
-        self.channel().tcp_listener_dropped(self.handle);
+        let reservation = self.channel_reservation.take().unwrap();
+        let channel = reservation.channel().clone();
+        channel.unregister_socket(reservation.slot_idx(), self.handle);
 
         // Transfer both the close and the reservation to the driver. Drop
         // never waits for staging/ring room, and the reservation keeps this
         // channel alive until sys-io accepts the close.
-        let reservation = self.channel_reservation.take().unwrap();
-        let channel = reservation.channel().clone();
         if channel.is_failed() {
             drop(reservation);
         } else {
@@ -203,12 +184,14 @@ impl TcpListener {
             return;
         }
 
-        // First, create the pending_accept_queue; only then publish the
-        // pending accept (a racing accept must not miss the queue).
+        // Register the pending RX queue on the donated reservation's channel
+        // slot before publishing the accept so early RX messages never orphan.
         let recv_queue = InnerRxStream::new();
-        self.pending_accept_queues
-            .lock()
-            .insert(resp.handle, recv_queue.clone());
+        reservation.channel().register_pending_accept(
+            reservation.slot_idx(),
+            resp.handle,
+            recv_queue.clone(),
+        );
 
         let cleanup = PendingAcceptCleanup {
             listener: self.me.clone(),
@@ -372,6 +355,7 @@ impl TcpListener {
             socket_addr.set_port(actual_addr.port());
         }
 
+        let slot_idx = channel_reservation.slot_idx();
         let tcp_listener = Arc::new_cyclic(|me| TcpListener {
             socket_addr,
             channel_reservation: Some(channel_reservation),
@@ -379,27 +363,16 @@ impl TcpListener {
             event_listener,
             accept_requests: Mutex::new(BTreeMap::new()),
             accept_dispatch: Mutex::new(AcceptDispatch::default()),
-            pending_accept_queues: Mutex::new(BTreeMap::new()),
             error: AtomicU16::new(moto_rt::E_OK),
             me: me.clone(),
         });
-        tcp_listener.channel().tcp_listener_created(&tcp_listener);
+        tcp_listener
+            .channel()
+            .register_tcp_listener(slot_idx, &tcp_listener);
 
         log::debug!("new TcpListener {:?}", tcp_listener.socket_addr);
 
         Ok(tcp_listener)
-    }
-
-    pub fn add_to_pending_queue(&self, msg: io_channel::Msg) -> bool {
-        let queues = self.pending_accept_queues.lock();
-        for (id, queue) in &*queues {
-            if *id == msg.handle {
-                queue.lock().push_back(msg);
-                return true;
-            }
-        }
-
-        false
     }
 
     pub fn socket_addr(&self) -> &SocketAddr {
@@ -534,6 +507,7 @@ impl TcpListener {
 
         let remote_addr = api_net::get_socket_addr(&resp.payload);
         let (channel_reservation, recv_queue) = cleanup.commit();
+        let slot_idx = channel_reservation.slot_idx();
         let new_stream = Arc::new_cyclic(|me| TcpStream {
             core: StreamCore::new(
                 StreamKind::Tcp,
@@ -549,14 +523,9 @@ impl TcpListener {
             error: AtomicU16::new(moto_rt::E_OK),
         });
 
-        new_stream.channel().tcp_stream_created(&new_stream);
-        // Now we can remove the queue.
-        assert!(
-            self.pending_accept_queues
-                .lock()
-                .remove(&resp.handle)
-                .is_some()
-        );
+        new_stream
+            .channel()
+            .register_tcp_stream(slot_idx, &new_stream);
 
         new_stream.ack_rx();
         new_stream.on_accepted();
@@ -587,17 +556,13 @@ impl TcpListener {
     /// channel driver. The listener owns the reservation until a response
     /// arrives; dropping it closes the listener, and sys-io answers each
     /// canceled pending accept with `NotConnected`.
-    fn post_accept_reservation(&self, mut channel_reservation: ChannelReservation) {
+    fn post_accept_reservation(&self, channel_reservation: ChannelReservation) {
         let channel = channel_reservation.channel().clone();
-
-        channel_reservation.reserve_subchannel();
         let subchannel_mask = channel_reservation.subchannel_mask();
 
         let mut req = api_net::accept_tcp_listener_request(self.handle, subchannel_mask);
         req.id = channel.new_req_id();
 
-        let request_credit = channel_reservation.driver_credit();
-        let cleanup = channel_reservation.driver_credit();
         assert!(
             self.accept_requests
                 .lock()
@@ -605,11 +570,7 @@ impl TcpListener {
                 .is_none()
         );
 
-        let waiter = RpcWaiter::Accept {
-            listener: self.me.clone(),
-            cleanup,
-        };
-        channel.enqueue_rpc(req, waiter, request_credit);
+        channel.enqueue_accept_rpc(req, self.me.clone());
     }
 
     /// Set the listener TTL without blocking the polling thread.
@@ -798,11 +759,8 @@ impl TcpStream {
     /// not send anything until the first TcpStreamRxAck arrives, so this is
     /// sent once per stream, on connect/accept.
     fn ack_rx(&self) {
-        let mut req = io_channel::Msg::new();
-        req.command = api_net::NetCmd::TcpStreamRxAck as u16;
-        req.handle = self.handle();
-        let credit = self.core.reservation().driver_credit();
-        self.channel().enqueue_control(credit, req);
+        self.channel()
+            .request_rx_ack(self.core.reservation().slot_idx());
     }
 
     pub fn tcp_state(&self) -> api_net::TcpState {
@@ -918,22 +876,20 @@ impl TcpStream {
     /// Build the Connecting stream + connect request on the given channel
     /// slot; shared by the blocking and nonblocking connect paths.
     fn connect_setup(
-        mut channel_reservation: super::channel::ChannelReservation,
+        channel_reservation: super::channel::ChannelReservation,
         socket_addr: &SocketAddr,
         timeout: Option<Duration>,
         event_listener: Option<Arc<dyn NetEventListener>>,
         options: Option<&TcpSocketOptions>,
     ) -> (Arc<TcpStream>, io_channel::Msg) {
-        channel_reservation.reserve_subchannel();
-
         let mut req = if let Some(timo) = timeout {
             api_net::tcp_stream_connect_timeout_request(
                 socket_addr,
-                channel_reservation.subchannel_idx(),
+                channel_reservation.slot_idx(),
                 Instant::now() + timo,
             )
         } else {
-            api_net::tcp_stream_connect_request(socket_addr, channel_reservation.subchannel_idx())
+            api_net::tcp_stream_connect_request(socket_addr, channel_reservation.slot_idx())
         };
         TcpSocketOptions::encode(options, &mut req);
 
@@ -990,7 +946,6 @@ impl TcpStream {
             RpcWaiter::Connect {
                 stream: new_stream.me.clone(),
                 tx: None,
-                cleanup: new_stream.core.reservation().driver_credit(),
             },
         )?;
         Ok(new_stream)
@@ -1033,11 +988,7 @@ impl TcpStream {
 
         let resp = new_stream
             .channel()
-            .rpc_connect(
-                req,
-                new_stream.me.clone(),
-                new_stream.core.reservation().driver_credit(),
-            )
+            .rpc_connect(req, new_stream.me.clone())
             .await;
         if resp.status().is_err() {
             return Err(resp.status);
@@ -1059,7 +1010,8 @@ impl TcpStream {
         assert_ne!(0, resp.handle);
         *self.local_addr.lock() = Some(api_net::get_socket_addr(&resp.payload));
         self.core.finish_tcp_connect_ok(resp.handle);
-        self.channel().tcp_stream_created(self);
+        self.channel()
+            .register_tcp_stream(self.core.reservation().slot_idx(), self);
 
         self.core.raise_readiness(Readiness::WRITABLE);
         self.ack_rx();
@@ -1143,27 +1095,21 @@ impl TcpStream {
             self.core.raise_readiness(Readiness::WRITABLE);
             return;
         }
-        self.channel().add_write_waiter(self);
-        // Re-check after registering to close the race with a channel pass
-        // draining write_waiters between the check and registration.
+        self.channel()
+            .add_write_waiter(self.core.reservation().slot_idx());
         if self.have_write_buffer_space() {
             self.core.raise_readiness(Readiness::WRITABLE);
             return;
         }
-        if !self.channel().may_alloc_page(self.core.subchannel_mask()) {
-            // A failed alloc arms the subchannel's page-wait bits that sys-io watches.
-            match self.channel().alloc_page(self.core.subchannel_mask()) {
-                Ok(page) => {
-                    let ready = !self.channel().send_queue_is_full();
-                    drop(page);
-                    if ready || self.have_write_buffer_space() {
-                        self.core.raise_readiness(Readiness::WRITABLE);
-                    }
-                }
-                Err(_) => {
-                    if self.have_write_buffer_space() {
-                        self.core.raise_readiness(Readiness::WRITABLE);
-                    }
+        // A failed alloc arms the subchannel's page-wait bits that sys-io watches.
+        match self.channel().alloc_page(self.core.subchannel_mask()) {
+            Ok(page) => {
+                drop(page);
+                self.core.raise_readiness(Readiness::WRITABLE);
+            }
+            Err(_) => {
+                if self.have_write_buffer_space() {
+                    self.core.raise_readiness(Readiness::WRITABLE);
                 }
             }
         }
@@ -1232,11 +1178,13 @@ impl TcpStream {
             .rpc_with(
                 req,
                 |msg| {
-                    // No writer may publish a marker between SHUT_WR and tx_closed.
+                    // No writer may stage bytes after SHUT_WR commits.
                     let _admission = self.core.write_admission().lock();
-                    channel.stage_msg(msg)?;
                     if !target.can_write() {
+                        self.core.reservation().stage_shut_wr(msg)?;
                         self.core.mark_local_tx_shutdown();
+                    } else {
+                        channel.stage_msg(msg)?;
                     }
                     Ok(())
                 },

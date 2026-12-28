@@ -110,15 +110,9 @@ impl UdpSocket {
         req.command = api_net::NetCmd::UdpSocketDrop as u16;
         req.handle = self.handle();
 
-        self.channel.udp_socket_dropped(self.handle());
-
-        // Hand the release to the driver: a destructor cannot wait for
-        // staging room, and the record's reservation keeps the channel alive
-        // until sys-io has the message. Queuing it here, before this call
-        // returns, is what stops the caller's next bind from overtaking it;
-        // the record itself waits for the datagrams this socket had already
-        // handed to the channel, which must reach a socket sys-io still has.
         let reservation = self.channel_reservation.lock().take().unwrap();
+        self.channel
+            .unregister_socket(reservation.slot_idx(), self.handle());
         if remote_closed || self.channel.is_failed() {
             drop(reservation);
         } else {
@@ -223,19 +217,18 @@ impl UdpSocket {
     }
 
     async fn bind_inner(
-        mut channel_reservation: super::channel::ChannelReservation,
+        channel_reservation: super::channel::ChannelReservation,
         requested_addr: &SocketAddr,
         binding: Binding,
         event_listener: Option<Arc<dyn NetEventListener>>,
     ) -> Result<Arc<UdpSocket>, ErrorCode> {
-        channel_reservation.reserve_subchannel();
         let mut req = if matches!(binding, Binding::ForRemote) {
             api_net::bind_udp_socket_for_remote_request(
                 requested_addr,
-                channel_reservation.subchannel_idx(),
+                channel_reservation.slot_idx(),
             )
         } else {
-            api_net::bind_udp_socket_request(requested_addr, channel_reservation.subchannel_idx())
+            api_net::bind_udp_socket_request(requested_addr, channel_reservation.slot_idx())
         };
         if matches!(binding, Binding::PhysicalTransport) {
             req.flags = api_net::UDP_BIND_PHYSICAL_TRANSPORT;
@@ -274,6 +267,7 @@ impl UdpSocket {
             }
         }
 
+        let slot_idx = channel_reservation.slot_idx();
         let udp_socket = Arc::new_cyclic(|me| UdpSocket {
             local_addr: socket_addr,
             channel: channel_reservation.channel().clone(),
@@ -289,7 +283,9 @@ impl UdpSocket {
             closed: AtomicBool::new(false),
             me: me.clone(),
         });
-        udp_socket.channel().udp_socket_created(&udp_socket);
+        udp_socket
+            .channel()
+            .register_udp_socket(slot_idx, &udp_socket);
 
         log::debug!(
             "new UdpSocket 0x{:x} addr {:?}",

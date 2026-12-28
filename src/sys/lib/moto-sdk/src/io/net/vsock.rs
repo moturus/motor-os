@@ -109,15 +109,13 @@ impl VsockListener {
         &self,
         reservation: Reservation,
     ) -> Result<Arc<VsockStream>, ErrorCode> {
-        let mut reservation = reservation.into_channel_reservation();
-        reservation.reserve_subchannel();
-        let request = api_vsock::listener_accept_request(self.handle, reservation.subchannel_idx())
+        let reservation = reservation.into_channel_reservation();
+        let request = api_vsock::listener_accept_request(self.handle, reservation.slot_idx())
             .map_err(ErrorCode::from)?;
-        let cleanup = reservation.driver_credit();
         let stream = VsockStream::new_pending(reservation, None);
         let response = stream
             .channel()
-            .rpc_vsock_open(request, stream.me.clone(), cleanup)
+            .rpc_vsock_open(request, stream.me.clone())
             .await;
         response.status()?;
         Ok(stream)
@@ -160,16 +158,14 @@ impl VsockStream {
         reservation: Reservation,
         peer: VsockAddr,
     ) -> Result<Arc<Self>, ErrorCode> {
-        let mut reservation = reservation.into_channel_reservation();
-        reservation.reserve_subchannel();
-        let request = api_vsock::connect_request(peer, reservation.subchannel_idx())
-            .map_err(ErrorCode::from)?;
-        let cleanup = reservation.driver_credit();
+        let reservation = reservation.into_channel_reservation();
+        let request =
+            api_vsock::connect_request(peer, reservation.slot_idx()).map_err(ErrorCode::from)?;
         let stream = Self::new_pending(reservation, Some(peer));
 
         let response = stream
             .channel()
-            .rpc_vsock_open(request, stream.me.clone(), cleanup)
+            .rpc_vsock_open(request, stream.me.clone())
             .await;
         response.status()?;
         Ok(stream)
@@ -259,9 +255,11 @@ impl VsockStream {
                     if self.core.device_failed() {
                         return Err(moto_rt::E_INTERNAL_ERROR);
                     }
-                    channel.stage_msg(msg)?;
                     if flags & api_vsock::SHUTDOWN_SEND != 0 {
+                        self.core.reservation().stage_shut_wr(msg)?;
                         self.core.mark_local_tx_shutdown();
+                    } else {
+                        channel.stage_msg(msg)?;
                     }
                     Ok(())
                 },
@@ -298,13 +296,15 @@ impl VsockStream {
         self.core.handle_value()
     }
 
+    /// Returns an orphan close request to queue if a malformed response carried
+    /// a nonzero server handle that must be rolled back.
     pub(super) fn on_open_response(
         &self,
         response: &mut io_channel::Msg,
         expected_command: u16,
-    ) -> Result<(), ErrorCode> {
+    ) -> Option<io_channel::Msg> {
         if response.status().is_err() {
-            return Err(response.status);
+            return None;
         }
         let decoded = match api_net::NetCmd::try_from(expected_command) {
             Ok(api_net::NetCmd::VsockStreamConnect) if response.command == expected_command => {
@@ -320,13 +320,8 @@ impl VsockStream {
         let (handle, local, peer) = match decoded {
             Ok(decoded) => decoded,
             Err(error) => {
-                if response.handle != 0 {
-                    let credit = self.core.reservation().driver_credit();
-                    self.channel()
-                        .enqueue_control(credit, api_vsock::close_request(response.handle));
-                }
                 response.status = error.into();
-                return Err(response.status);
+                return (response.handle != 0).then(|| api_vsock::close_request(response.handle));
             }
         };
 
@@ -335,11 +330,12 @@ impl VsockStream {
             *self.peer_addr.lock() = Some(peer);
         }
         debug_assert!(self.peer_addr.lock().is_some());
-        self.channel().vsock_stream_created(self, handle);
+        self.channel()
+            .register_vsock_stream(self.core.reservation().slot_idx(), self, handle);
         // Publish the usable handle only after endpoints and routing exist.
         self.core.set_handle(handle);
         self.channel().wake_tx_wakers();
-        Ok(())
+        None
     }
 
     pub(super) fn on_channel_failed(&self) {

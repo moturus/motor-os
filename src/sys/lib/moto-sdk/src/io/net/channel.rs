@@ -1,22 +1,15 @@
-//! The net channel runtime (design section 5.2).
-//!
-//! A `NetChannel` per sys-io connection, each hosting rx/tx tasks on a
-//! dedicated runtime thread, plus the channel pool (`NetRuntime`), the
-//! per-socket reservations, and the in-flight RPC map. The socket state
-//! machines whose `Weak` references this layer dispatches to live in
-//! tcp/udp; the two halves form one mutually-recursive cluster and
-//! move to moto-io together in Stage F.
+//! The net channel runtime: one `NetChannel` per sys-io connection hosting
+//! fixed 4-slot subchannel state (`[SubchannelSlot; 4]`), a pre-allocated
+//! control/UDP TX ring, and a pre-allocated RPC waiter table.
 
 use crate::async_runtime::AsFuture;
 use crate::io::connect_backoff::retry_not_ready;
 use crate::ipc::io_channel;
-use crate::sys_io::api_net;
-use crate::sys_io::api_net::IO_SUBCHANNELS;
+use crate::sys_io::api_net::{self, IO_SUBCHANNELS};
 use crate::sys_io::api_vsock;
-use alloc::collections::BTreeMap;
-use alloc::collections::VecDeque;
-use alloc::sync::Arc;
-use alloc::sync::Weak;
+use alloc::boxed::Box;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::future::Future;
 use core::sync::atomic::*;
 use core::task::Poll;
@@ -24,26 +17,40 @@ use crossbeam::utils::CachePadded;
 use moto_rt::mutex::Mutex;
 use moto_sys::ErrorCode;
 
-use super::pending_stream_tx::PendingStreamTx;
-use super::tcp::TcpListener;
-use super::tcp::TcpStream;
+use super::stream::{InnerRxStream, StreamKind};
+use super::tcp::{TcpListener, TcpStream};
 use super::udp::UdpSocket;
 use super::vsock::VsockStream;
 use super::wait::{WaitSet, WaiterId};
 
-/// Connect one new channel to sys-io (design section 4).
+const NUM_SLOTS: usize = IO_SUBCHANNELS as usize;
+const PAGES_PER_SUBCHANNEL: usize = io_channel::CHANNEL_PAGE_COUNT / NUM_SLOTS;
+const _: () = assert!(NUM_SLOTS == 4 && PAGES_PER_SUBCHANNEL == 16);
+
+const RPC_TABLE_CAP: usize = 32;
+const MAX_OPEN_RPCS: usize = 16;
+const MAX_ORDINARY_RPCS: usize = RPC_TABLE_CAP - MAX_OPEN_RPCS;
+
+const ORDINARY_TX_CAP: usize = io_channel::CHANNEL_PAGE_COUNT;
+const CONTROL_TX_CAP: usize = ORDINARY_TX_CAP + MAX_OPEN_RPCS + NUM_SLOTS;
+
+/// `client_state` bit layout:
+/// - bits 0..4:   active `SubchannelSlot` occupancy mask (`0..=4` bits set)
+/// - bits 8..16:  in-flight open-capable RPCs + queued orphan-close messages (`0..=16`)
+/// - bit 16:      `CLIENT_EVER` (set on first reserve)
+/// - bit 17:      `CLIENT_CLOSED` (set when last slot releases or on shutdown/failure)
+const SLOT_MASK: u32 = (1 << NUM_SLOTS) - 1;
+const OPEN_CLAIMS_SHIFT: u32 = 8;
+const OPEN_CLAIMS_MASK: u32 = 0xFF;
+const CLIENT_EVER: u32 = 1 << 16;
+const CLIENT_CLOSED: u32 = 1 << 17;
+
+/// Connect one new channel to sys-io.
 ///
-/// Returns the host-facing pair: the `NetClient` handle and the `NetDriver`
-/// the host must drive on its `crate::async_runtime::LocalRuntime` for the channel to
-/// make progress. No thread is spawned, no global state is touched, and no
-/// caller thread sleeps: while sys-io has no listener free this waits as
-/// [`ConnectBackoff`](crate::io::ConnectBackoff) says, through
-/// `crate::async_runtime::sleep_until`. A refusal that outlasts those waits,
-/// or any other error, is returned rather than panicked -- the host decides
-/// what sys-io being unavailable means for it.
+/// Returns the host-facing `NetClient` handle and `NetDriver` to be driven on
+/// a `LocalRuntime`. No thread is spawned and no global state is touched.
 pub async fn connect() -> Result<(NetClient, NetDriver), moto_rt::Error> {
     let conn = retry_not_ready(|| io_channel::ClientConnection::connect("sys-io")).await?;
-
     let channel = NetChannel::with_conn(conn)?;
     Ok((
         NetClient {
@@ -53,53 +60,31 @@ pub async fn connect() -> Result<(NetClient, NetDriver), moto_rt::Error> {
     ))
 }
 
-/// `client_state` layout: reservation count below `CLIENT_EVER`.
-const CLIENT_COUNT_MASK: u32 = 0xFFFF;
-/// Set by the first reserve; a count that returns to zero with it set is
-/// what closes the channel (a new client may sit at zero while its host
-/// publishes it).
-const CLIENT_EVER: u32 = 1 << 16;
-/// No new reservations; the driver is draining (or will be told to).
-const CLIENT_CLOSED: u32 = 1 << 17;
-
 /// Why [`NetClient::try_reserve`] refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReserveError {
-    /// All `capacity()` slots are reserved. Try another channel, or retry
-    /// after a release.
+    /// All `capacity()` slots are reserved (or in-flight orphan opens saturate
+    /// the channel's pre-allocated RPC/cleanup budget).
     AtCapacity,
-    /// The channel could not reserve the driver's teardown storage before
-    /// admitting another socket.
+    /// Allocation failure during reservation.
     OutOfMemory,
-    /// The channel is shutting down -- its last reservation was released or
-    /// the host requested shutdown -- and takes no new reservations.
+    /// The channel is shutting down and takes no new reservations.
     ShuttingDown,
 }
 
-/// One reserved socket slot on a host-owned channel (design section 4).
+/// One reserved socket slot on a host-owned channel.
 ///
 /// Dropping it releases the slot; releasing the last one closes the channel
-/// to new reservations and asks its driver to drain and exit. The socket
-/// constructors' explicit-reservation variants consume one, and the socket
-/// then carries it for its whole life, so a socket keeps its channel alive.
+/// to new reservations and asks its driver to drain and exit.
 pub struct Reservation(ChannelReservation);
 
 impl Reservation {
-    /// Unwrap for the socket constructors. The inner reservation keeps the
-    /// `Client` owner tag, so its eventual drop still releases through the
-    /// host protocol wherever it ends up (a socket, an RPC waiter, a
-    /// teardown record).
     pub(super) fn into_channel_reservation(self) -> ChannelReservation {
         self.0
     }
 }
 
-/// The host-facing handle to one sys-io channel (design section 4).
-///
-/// Sockets on a host-owned channel are created against a [`Reservation`]
-/// from `try_reserve` (the explicit-reservation socket constructors are the
-/// next patch); the global pool keeps its own accounting and never uses one.
-/// This handle does not keep a completed driver or its IPC connection alive.
+/// The host-facing handle to one sys-io channel.
 pub struct NetClient {
     channel: Weak<NetChannel>,
 }
@@ -112,9 +97,7 @@ impl NetClient {
         channel.rpc(req).await
     }
 
-    /// Reserve one socket slot, unless the channel is full or shutting
-    /// down. The last [`Reservation`] to drop closes the channel, so a
-    /// host that wants it back must connect a new one.
+    /// Reserve one socket slot, unless the channel is full or shutting down.
     pub fn try_reserve(&self) -> Result<Reservation, ReserveError> {
         self.channel
             .upgrade()
@@ -124,20 +107,17 @@ impl NetClient {
 
     /// Socket slots per channel.
     pub fn capacity(&self) -> usize {
-        IO_SUBCHANNELS as usize
+        NUM_SLOTS
     }
 
     /// Currently reserved slots; primarily diagnostics.
     pub fn reservations(&self) -> usize {
         self.channel.upgrade().map_or(0, |channel| {
-            (channel.client_state.load(Ordering::Acquire) & CLIENT_COUNT_MASK) as usize
+            (channel.client_state.load(Ordering::Acquire) & SLOT_MASK).count_ones() as usize
         })
     }
 
-    /// Ask the channel's driver to drain and exit. The host calls this once,
-    /// with no reservations outstanding -- ordinarily only for a channel it
-    /// never reserved on, since the last release shuts the channel down by
-    /// itself. (The pool path never calls it.)
+    /// Ask the channel's driver to drain and exit.
     pub fn request_shutdown(&self) {
         if let Some(channel) = self.channel.upgrade() {
             channel
@@ -148,20 +128,13 @@ impl NetClient {
     }
 }
 
-/// One channel's progress driver (design section 5.2): the rx and tx tasks
-/// of the old IO thread, hosted by whoever owns the LocalRuntime -- a native
-/// host directly, or the temporary compatibility thread `NetChannel::new`
-/// still spawns for the vDSO path.
+/// One channel's progress driver: hosts the rx and tx tasks on a `LocalRuntime`.
 pub struct NetDriver {
     channel: Arc<NetChannel>,
 }
 
 impl NetDriver {
-    /// Drive the channel until teardown completes. Must be polled on a
-    /// `crate::async_runtime::LocalRuntime`; returns after `request_shutdown` (or the
-    /// last reservation release) once both tasks drain their queues. A reply
-    /// that loses the closing race with RX exit is failed as `NotConnected`;
-    /// its remote operation may already have happened.
+    /// Drive the channel until teardown completes.
     pub async fn run(self) {
         let rx = {
             let channel = self.channel.clone();
@@ -173,18 +146,12 @@ impl NetDriver {
         };
         rx.await;
         tx.await;
-        // No new work is admitted after closing. Resolve any RPC whose
-        // response lost the race with RX exit, then let normal Arc teardown
-        // disconnect the IPC peer. Edge work may be discarded here.
         self.channel.fail();
     }
 }
 
 impl Drop for NetDriver {
     fn drop(&mut self) {
-        // This covers an immediate construction failure before work is
-        // staged. It is not a substitute for driving an active channel.
-        // Do not call fail(): destructors must not take its allocation paths.
         self.channel
             .client_state
             .fetch_or(CLIENT_CLOSED, Ordering::AcqRel);
@@ -197,90 +164,249 @@ fn not_connected_response(mut req: io_channel::Msg) -> io_channel::Msg {
     req
 }
 
-// -------------------------------- implementation details ------------------------------ //
-
-// Note: we have an IO thread per net channel instead of a single IO thread:
-// - simpler/easier to code here: no need to "schedule" between channels
-// - will scale better in the future when the driver side is also multithreaded
-// - the usually assumed negatives are not necessarily as bad in Motor OS
-//   as in e.g. Linux:
-//   - threads are "lighter", i.e. they consume less memory
-//   - thread scheduling is potentially better, as Motor OS is designed
-//     for the cloud use case vs a general purpose thingy, whatever that is,
-//     that Linux targets.
-//
-// Note: there are several fence(SeqCst) below that appear unneeded. However,
-//       without them (at least some of them; all permutations haven't been tested)
-//       weird things happens that are not happening with them, related to
-//       memory on stack. Maybe there is a bug in _this_ code that these fences
-//       hide, or maybe the compiler is too aggressive (the compiler is not
-//       aware of cross-process shared memory, for example). The design calls
-//       for removing them (the wake edges now carry their own ordering), but
-//       that is its own independently-tested, perf-measured step; until that
-//       audit runs, the fences stay so a hang cannot be blamed on two
-//       changes at once.
-
-#[derive(Clone)]
-enum WeakStream {
-    Tcp(Weak<TcpStream>),
-    Vsock(Weak<VsockStream>),
+pub(super) fn tcp_stream_close_msg(handle: u64) -> io_channel::Msg {
+    debug_assert_ne!(0, handle);
+    let mut msg = io_channel::Msg::new();
+    msg.command = api_net::NetCmd::TcpStreamClose as u16;
+    msg.handle = handle;
+    msg
 }
 
-impl WeakStream {
-    fn strong_count(&self) -> usize {
-        match self {
-            Self::Tcp(stream) => stream.strong_count(),
-            Self::Vsock(stream) => stream.strong_count(),
+// --------------------------- Inline SubchannelSlot ------------------------- //
+
+struct PendingTxPage {
+    page: io_channel::IoPage,
+    filled: usize,
+}
+
+/// Fixed 16-page inline ring for one subchannel's staged stream TX pages.
+/// Since each subchannel owns 16 pages in the 64-page bitmap, `push` never
+/// overflows and needs no heap allocation or staging-queue markers.
+struct StreamTxRing {
+    pages: [Option<PendingTxPage>; PAGES_PER_SUBCHANNEL],
+    head: usize,
+    len: usize,
+}
+
+impl StreamTxRing {
+    const fn new() -> Self {
+        Self {
+            pages: [const { None }; PAGES_PER_SUBCHANNEL],
+            head: 0,
+            len: 0,
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn has_room(&self) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let back = (self.head + self.len - 1) % PAGES_PER_SUBCHANNEL;
+        self.pages[back].as_ref().unwrap().filled < io_channel::PAGE_SIZE
+    }
+
+    fn append(&mut self, bufs: &[&[u8]], offset: usize) -> usize {
+        if self.len == 0 {
+            return 0;
+        }
+        let back = (self.head + self.len - 1) % PAGES_PER_SUBCHANNEL;
+        let entry = self.pages[back].as_mut().unwrap();
+        if entry.filled == io_channel::PAGE_SIZE {
+            return 0;
+        }
+        let copied = copy_at(bufs, offset, &mut entry.page.bytes_mut()[entry.filled..]);
+        entry.filled += copied;
+        copied
+    }
+
+    fn push(&mut self, page: io_channel::IoPage, bufs: &[&[u8]], offset: usize) -> usize {
+        assert!(self.len < PAGES_PER_SUBCHANNEL);
+        let filled = copy_at(bufs, offset, page.bytes_mut());
+        debug_assert!(filled > 0);
+        let tail = (self.head + self.len) % PAGES_PER_SUBCHANNEL;
+        self.pages[tail] = Some(PendingTxPage { page, filled });
+        self.len += 1;
+        filled
+    }
+
+    fn pop_front(&mut self) -> Option<PendingTxPage> {
+        if self.len == 0 {
+            return None;
+        }
+        let entry = self.pages[self.head].take();
+        self.head = (self.head + 1) % PAGES_PER_SUBCHANNEL;
+        self.len -= 1;
+        entry
+    }
+
+    fn claim(&mut self, command: api_net::NetCmd, handle: u64) -> Option<io_channel::Msg> {
+        let first = self.pop_front()?;
+        let timestamp = moto_rt::time::Instant::now().as_u64();
+        if first.filled < io_channel::PAGE_SIZE || self.len == 0 {
+            return Some(api_net::stream_page_msg(
+                command,
+                handle,
+                first.page,
+                first.filled,
+                timestamp,
+            ));
+        }
+        let mut ids = [0; api_net::TCP_TX_MAX_PAGES];
+        ids[0] = io_channel::IoPage::into_u16(first.page);
+        let mut count = 1;
+        let mut total = first.filled;
+        while count < ids.len()
+            && let Some(entry) = self.pop_front()
+        {
+            ids[count] = io_channel::IoPage::into_u16(entry.page);
+            count += 1;
+            total += entry.filled;
+            if entry.filled < io_channel::PAGE_SIZE {
+                break;
+            }
+        }
+        Some(api_net::stream_tx_multi_msg(
+            command,
+            handle,
+            &ids[..count],
+            total as u32,
+            timestamp,
+        ))
+    }
+
+    fn clear(&mut self) {
+        while self.pop_front().is_some() {}
     }
 }
 
+fn copy_at(src: &[&[u8]], mut offset: usize, dst: &mut [u8]) -> usize {
+    let mut written = 0;
+    for buf in src {
+        if offset >= buf.len() {
+            offset -= buf.len();
+            continue;
+        }
+        let src_bytes = &buf[offset..];
+        offset = 0;
+
+        let to_write = src_bytes.len().min(dst.len() - written);
+        dst[written..(written + to_write)].copy_from_slice(&src_bytes[..to_write]);
+        written += to_write;
+        if written == dst.len() {
+            break;
+        }
+    }
+    written
+}
+
+enum WeakSocket {
+    None,
+    TcpStream(Weak<TcpStream>),
+    VsockStream(Weak<VsockStream>),
+    PendingAccept(Arc<Mutex<InnerRxStream>>),
+    TcpListener(Weak<TcpListener>),
+    UdpSocket(Weak<UdpSocket>),
+}
+
+/// Per-subchannel routing, stream TX ring, and ordered control/teardown state.
+struct SubchannelSlot {
+    handle: u64,
+    tx_kind: Option<StreamKind>,
+    socket: WeakSocket,
+    tx_pages: StreamTxRing,
+    pending_rx_ack: bool,
+    pending_shut_wr: Option<io_channel::Msg>,
+    close: Option<(io_channel::Msg, ChannelReservation)>,
+}
+
+impl SubchannelSlot {
+    const fn new() -> Self {
+        Self {
+            handle: 0,
+            tx_kind: None,
+            socket: WeakSocket::None,
+            tx_pages: StreamTxRing::new(),
+            pending_rx_ack: false,
+            pending_shut_wr: None,
+            close: None,
+        }
+    }
+
+    fn has_tx_work(&self) -> bool {
+        self.pending_rx_ack
+            || !self.tx_pages.is_empty()
+            || self.pending_shut_wr.is_some()
+            || self.close.is_some()
+    }
+
+    fn take_ready_close(&mut self) -> Option<PendingSend> {
+        if !self.pending_rx_ack
+            && self.tx_pages.is_empty()
+            && self.pending_shut_wr.is_none()
+            && let Some((msg, reservation)) = self.close.take()
+        {
+            return Some(PendingSend {
+                msg,
+                reservation: Some(reservation),
+                release_open_claim: false,
+            });
+        }
+        None
+    }
+
+    fn next_tx(&mut self) -> Option<PendingSend> {
+        if self.pending_rx_ack {
+            self.pending_rx_ack = false;
+            let mut msg = io_channel::Msg::new();
+            msg.command = api_net::NetCmd::TcpStreamRxAck as u16;
+            msg.handle = self.handle;
+            return Some(PendingSend::msg(msg));
+        }
+        if let Some(kind) = self.tx_kind
+            && let Some(msg) = self.tx_pages.claim(kind.tx_cmd(), self.handle)
+        {
+            return Some(PendingSend::msg(msg));
+        }
+        if let Some(msg) = self.pending_shut_wr.take() {
+            return Some(PendingSend::msg(msg));
+        }
+        if let Some((msg, reservation)) = self.close.take() {
+            return Some(PendingSend {
+                msg,
+                reservation: Some(reservation),
+                release_open_claim: false,
+            });
+        }
+        None
+    }
+}
+
+// ------------------------ Pre-allocated RPC & TX rings --------------------- //
+
 /// How the rx task completes an in-flight RPC (`msg.id != 0`).
-///
-/// Plain responses resolve a oneshot whose receiver a blocked caller
-/// thread polls. Connect and accept completions run inline in rx
-/// dispatch — not in a control task as design 5.3 sketches — because
-/// they create message-routing state (the stream's `streams` entry,
-/// the listener's pending-accept queue) that must exist before the next
-/// message for the same stream handle is dispatched; a task hop would
-/// race that and lose early state changes.
 pub(super) enum RpcWaiter {
-    /// Resolved by send(); the receiver side is a caller thread.
     Response(crate::async_runtime::oneshot::Sender<io_channel::Msg>),
-    /// TcpStream::connect completion. A blocking connect's caller
-    /// additionally learns the outcome through the sender; the
-    /// registration itself always runs inline here, so a message
-    /// arriving right behind the response finds the stream.
     Connect {
         stream: Weak<TcpStream>,
         tx: Option<crate::async_runtime::oneshot::Sender<io_channel::Msg>>,
-        cleanup: DriverCredit,
     },
-    /// VsockStream connect/accept completion. Registration and canceled
-    /// success rollback run inline for the same ordering reason as TCP.
     VsockOpen {
         stream: Weak<VsockStream>,
         expected_command: u16,
         tx: crate::async_runtime::oneshot::Sender<io_channel::Msg>,
-        cleanup: DriverCredit,
     },
-    /// TcpListener accept completion. The listener owns the dispatch: an
-    /// awaiting `accept()` caller is served from its waiter queue, because
-    /// the response sys-io sends first need not belong to that caller's own
-    /// request.
     Accept {
         listener: Weak<TcpListener>,
-        cleanup: DriverCredit,
     },
-    /// TcpListener bind completion. The reservation rides in the
-    /// waiter so a bind future cancelled after its request was queued still
-    /// has the channel slot needed to roll the new handle back.
     Bind {
         reservation: ChannelReservation,
         drop_command: u16,
         tx: crate::async_runtime::oneshot::Sender<PendingBind>,
     },
-    /// UDP registration must precede a terminal event following the bind reply.
     UdpBind {
         reservation: ChannelReservation,
         request: io_channel::Msg,
@@ -289,12 +415,93 @@ pub(super) enum RpcWaiter {
     },
 }
 
+impl RpcWaiter {
+    fn is_open_claim(&self) -> bool {
+        !matches!(self, Self::Response(_))
+    }
+}
+
+struct RpcEntry {
+    id: u64,
+    waiter: RpcWaiter,
+}
+
+/// Fixed-capacity table of in-flight RPC waiters (16 open-capable slots +
+/// 16 ordinary RPC slots). Zero heap allocations after `NetChannel::with_conn`.
+struct RpcTable {
+    entries: Box<[Option<RpcEntry>]>,
+    ordinary_count: usize,
+}
+
+impl RpcTable {
+    fn try_new() -> moto_rt::Result<Self> {
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(RPC_TABLE_CAP)
+            .map_err(|_| moto_rt::Error::OutOfMemory)?;
+        entries.resize_with(RPC_TABLE_CAP, || None);
+        Ok(Self {
+            entries: entries.into_boxed_slice(),
+            ordinary_count: 0,
+        })
+    }
+
+    fn insert_open(&mut self, id: u64, waiter: RpcWaiter) {
+        debug_assert!(waiter.is_open_claim());
+        debug_assert!(!self.contains(id));
+        let slot = self
+            .entries
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .expect("open RPC table capacity exhausted");
+        *slot = Some(RpcEntry { id, waiter });
+    }
+
+    fn try_insert_ordinary(&mut self, id: u64, waiter: RpcWaiter) -> Result<(), RpcWaiter> {
+        debug_assert!(!waiter.is_open_claim());
+        debug_assert!(!self.contains(id));
+        if self.ordinary_count == MAX_ORDINARY_RPCS {
+            return Err(waiter);
+        }
+        let slot = self
+            .entries
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .expect("RPC table slot missing");
+        *slot = Some(RpcEntry { id, waiter });
+        self.ordinary_count += 1;
+        Ok(())
+    }
+
+    fn remove(&mut self, id: u64) -> Option<RpcWaiter> {
+        for slot in self.entries.iter_mut() {
+            if slot.as_ref().is_some_and(|e| e.id == id) {
+                let entry = slot.take().unwrap();
+                if !entry.waiter.is_open_claim() {
+                    self.ordinary_count -= 1;
+                }
+                return Some(entry.waiter);
+            }
+        }
+        None
+    }
+
+    fn drain_into(&mut self, out: &mut [Option<RpcEntry>; RPC_TABLE_CAP]) {
+        self.ordinary_count = 0;
+        for (dst, src) in out.iter_mut().zip(self.entries.iter_mut()) {
+            *dst = src.take();
+        }
+    }
+
+    fn contains(&self, id: u64) -> bool {
+        self.entries
+            .iter()
+            .any(|slot| slot.as_ref().is_some_and(|e| e.id == id))
+    }
+}
+
 /// A bind response whose handle is not owned by a socket object yet.
-///
-/// Holding it keeps the rollback armed: unless the awaiting bind commits it
-/// with [`PendingBind::into_result`], dropping it closes the handle sys-io
-/// created. This covers both a receiver that went away before delivery and a
-/// bind future cancelled after the response landed (design 5.5).
+/// Dropping it uncommitted rolls back the server handle.
 pub(super) struct PendingBind {
     reservation: Option<ChannelReservation>,
     drop_command: u16,
@@ -302,15 +509,10 @@ pub(super) struct PendingBind {
 }
 
 impl PendingBind {
-    /// Inspect a delivered response while rollback remains armed. Constructors
-    /// validate their protocol-specific success payload before taking ownership.
     pub(super) fn response(&self) -> &io_channel::Msg {
         &self.resp
     }
 
-    /// Commit a successful bind: the caller takes over the handle and the
-    /// reservation, disarming the rollback. On a failed bind nothing was
-    /// created, so dropping the error case is enough.
     pub(super) fn into_result(
         mut self,
     ) -> Result<(ChannelReservation, io_channel::Msg), ErrorCode> {
@@ -325,16 +527,11 @@ impl PendingBind {
 impl Drop for PendingBind {
     fn drop(&mut self) {
         let Some(reservation) = self.reservation.take() else {
-            return; // Committed by into_result().
+            return;
         };
-        if self.resp.status().is_err() {
-            return; // sys-io created nothing to roll back.
-        }
-
-        if reservation.channel().is_failed() {
+        if self.resp.status().is_err() || reservation.channel().is_failed() {
             return;
         }
-
         let mut msg = io_channel::Msg::new();
         msg.command = self.drop_command;
         msg.handle = self.resp.handle;
@@ -343,178 +540,116 @@ impl Drop for PendingBind {
     }
 }
 
-/// An accept can need a request, orphan cleanup, initial RX ACK and close.
-/// TX pages already have queue entries and need no teardown storage.
-const DRIVER_CREDITS_PER_RESERVATION: usize = 4;
-
-pub(super) fn tcp_stream_close_msg(handle: u64) -> io_channel::Msg {
-    debug_assert_ne!(0, handle);
-    let mut msg = io_channel::Msg::new();
-    msg.command = api_net::NetCmd::TcpStreamClose as u16;
-    msg.handle = handle;
-    msg
-}
-
-/// How a TX send batch ended; each outcome needs a different reaction
-/// (park / await ring space / yield), so the batch reports it instead
-/// of acting on it.
-enum TxBatch {
-    /// Both the carry and the FIFO are empty.
-    Drained { sent_any: bool },
-    /// `conn.send` returned NotReady; the unsent head is back in `carry`.
-    RingFull,
-    /// 32 messages sent with more still queued.
-    BatchLimit,
-}
-
-enum TxEntry {
-    Message(io_channel::Msg),
-    Stream {
-        command: api_net::NetCmd,
-        handle: u64,
-        subchannel: u8,
+enum ControlTxEntry {
+    Ordinary(io_channel::Msg),
+    Driver {
+        msg: io_channel::Msg,
+        reservation: Option<ChannelReservation>,
     },
-    // Teardown holds the subchannel until the close reaches the IPC ring.
-    Driver(io_channel::Msg, Option<ChannelReservation>),
+    OrphanClose(io_channel::Msg),
 }
 
-/// One FIFO orders writes, shutdown, close and subsequent binds. Ordinary
-/// sends have a fixed limit. Driver entries consume separately reserved
-/// space so destructors never have to wait for room or allocate.
-struct TxQueue {
-    entries: VecDeque<TxEntry>,
-    staged: usize,
-    reserved: usize,
+/// Pre-allocated FIFO ring for control RPCs, UDP datagrams, listener/UDP
+/// teardowns, `post_accept` requests, and late-canceled-open orphan closes.
+struct ControlTxRing {
+    entries: Box<[Option<ControlTxEntry>]>,
+    head: usize,
+    len: usize,
+    ordinary: usize,
 }
 
-impl TxQueue {
-    fn stage(&mut self, entry: TxEntry) -> Result<(), ()> {
-        if self.staged == io_channel::CHANNEL_PAGE_COUNT {
+impl ControlTxRing {
+    fn try_new() -> moto_rt::Result<Self> {
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(CONTROL_TX_CAP)
+            .map_err(|_| moto_rt::Error::OutOfMemory)?;
+        entries.resize_with(CONTROL_TX_CAP, || None);
+        Ok(Self {
+            entries: entries.into_boxed_slice(),
+            head: 0,
+            len: 0,
+            ordinary: 0,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn is_ordinary_full(&self) -> bool {
+        self.ordinary == ORDINARY_TX_CAP
+    }
+
+    fn push_ordinary(&mut self, msg: io_channel::Msg) -> Result<(), ()> {
+        if self.ordinary == ORDINARY_TX_CAP {
             return Err(());
         }
-        self.staged += 1;
-        self.entries.push_back(entry);
+        debug_assert!(self.len < CONTROL_TX_CAP);
+        let tail = (self.head + self.len) % CONTROL_TX_CAP;
+        self.entries[tail] = Some(ControlTxEntry::Ordinary(msg));
+        self.len += 1;
+        self.ordinary += 1;
         Ok(())
     }
 
-    fn pop(&mut self) -> Option<TxEntry> {
-        let entry = self.entries.pop_front()?;
-        if !matches!(entry, TxEntry::Driver(..)) {
-            self.staged -= 1;
+    fn push_reserved(&mut self, entry: ControlTxEntry) {
+        assert!(self.len < CONTROL_TX_CAP, "control TX ring overflow");
+        let tail = (self.head + self.len) % CONTROL_TX_CAP;
+        self.entries[tail] = Some(entry);
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<ControlTxEntry> {
+        if self.len == 0 {
+            return None;
+        }
+        let entry = self.entries[self.head].take().unwrap();
+        self.head = (self.head + 1) % CONTROL_TX_CAP;
+        self.len -= 1;
+        if matches!(entry, ControlTxEntry::Ordinary(_)) {
+            self.ordinary -= 1;
         }
         Some(entry)
     }
 }
 
-struct DriverCredits {
-    channel: Weak<NetChannel>,
-    remaining: AtomicU8,
+struct PendingSend {
+    msg: io_channel::Msg,
+    reservation: Option<ChannelReservation>,
+    release_open_claim: bool,
 }
 
-impl DriverCredits {
-    fn take(&self) -> DriverCredit {
-        let remaining = self
-            .remaining
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_sub(1)
-            })
-            .expect("driver credits exhausted");
-        debug_assert!(remaining > 0);
-        DriverCredit {
-            channel: Some(self.channel.clone()),
+impl PendingSend {
+    fn msg(msg: io_channel::Msg) -> Self {
+        Self {
+            msg,
+            reservation: None,
+            release_open_claim: false,
         }
     }
 }
 
-impl Drop for DriverCredits {
-    fn drop(&mut self) {
-        let remaining = self.remaining.swap(0, Ordering::AcqRel) as usize;
-        if remaining != 0
-            && let Some(channel) = self.channel.upgrade()
-        {
-            channel.release_driver_credits(remaining);
-        }
-    }
+enum TxBatch {
+    Drained { sent_any: bool },
+    RingFull,
+    BatchLimit,
 }
 
-pub(super) struct DriverCredit {
-    channel: Option<Weak<NetChannel>>,
-}
-
-impl DriverCredit {
-    fn consume(&mut self) {
-        self.channel = None;
-    }
-}
-
-impl Drop for DriverCredit {
-    fn drop(&mut self) {
-        if let Some(channel) = self.channel.take().and_then(|channel| channel.upgrade()) {
-            channel.release_driver_credits(1);
-        }
-    }
-}
+// -------------------------------- NetChannel ------------------------------- //
 
 /// A communication channel between the current process and sys-io.
-///
-/// Each channel has a dedicated runtime thread hosting its rx and tx
-/// tasks (design 5.2); thread-per-channel is kept per the scaling
-/// rationale at the top of this section.
-///
-/// Each ~socket~ has a dedicated "subchannel", so that sockets don't interfere
-/// with each other.
 pub(crate) struct NetChannel {
-    // Markers must remain usable while the last stream reference is being
-    // dropped. Each slot belongs to its reservation through the queued close.
-    // Drop any remaining pages before unmapping the connection on failure.
-    pending_tx: [PendingStreamTx; IO_SUBCHANNELS as usize],
     conn: io_channel::ClientConnection,
-    reservations: AtomicU8,
-
-    // The host-side reservation protocol (design section 4): count in the
-    // low bits, plus CLIENT_EVER once anything reserved and CLIENT_CLOSED
-    // when the count returns to zero afterwards. One atomic word, because
-    // unlike `reservations` -- whose transitions all run under `NET.lock()`
-    // -- nothing serializes a host's threads: closing must land in the same
-    // CAS as the final decrement so a `try_reserve` cannot race the channel
-    // from idle into teardown. Only host-owned channels use it; a pooled
-    // channel's word stays zero.
     client_state: AtomicU32,
-
-    subchannels_in_use: [AtomicBool; IO_SUBCHANNELS as usize],
-
-    // TODO: we will only have at most IO_SUBCHANNELS streams per connection. Maybe
-    //       we should get rid of spinlocks below and have simple vectors?
-    //
-    // Users own streams; the common sys-io handle is the sole routing key.
-    streams: Mutex<BTreeMap<u64, WeakStream>>,
-    tcp_listeners: Mutex<BTreeMap<u64, Weak<TcpListener>>>,
-    udp_sockets: Mutex<BTreeMap<u64, Weak<UdpSocket>>>,
-
-    tx_queue: Mutex<TxQueue>,
-
-    // Streams waiting for "can write" notification.
-    write_waiters: Mutex<VecDeque<Weak<TcpStream>>>,
-
-    // Cancellation-aware registrations of parked async sends and TCP write
-    // futures. Drained on every channel pass (broad wake-and-recheck:
-    // progress may be a freed io_page or send-queue room).
+    slots: [Mutex<SubchannelSlot>; NUM_SLOTS],
+    control_tx: Mutex<ControlTxRing>,
+    rpc_table: Mutex<RpcTable>,
+    /// Bitmask of `SubchannelSlot` indices waiting for a `TcpStream` WRITABLE edge.
+    write_waiters: AtomicU8,
     tx_waiters: WaitSet,
-
-    // In-flight RPCs: req_id => the waiter the rx task resolves with the
-    // response. Insert-before-queue is the ordering rule: the response
-    // must never beat its waiter into the map.
-    rpc_map: Mutex<BTreeMap<u64, RpcWaiter>>,
-
-    // The tx task's cross-thread waker, published by `park_until_send_work`;
-    // waking it is cheap while the runtime is polling (A5 wake elision).
     tx_task_waker: Mutex<Option<core::task::Waker>>,
-
-    // The rx task's cross-thread waker, published by `rx_park`. The rx task
-    // otherwise parks on the connection handle, which teardown cannot signal
-    // (it is sys-io's); this lets `begin_exit` wake it to observe `exiting`.
     rx_task_waker: Mutex<Option<core::task::Waker>>,
-
     exiting: CachePadded<AtomicBool>,
     failed: CachePadded<AtomicBool>,
 }
@@ -530,290 +665,262 @@ impl Drop for TxWaiter<'_> {
     }
 }
 
-struct RpcRegistration<'a> {
+struct OpenRpcRegistration<'a> {
     channel: &'a NetChannel,
     id: u64,
     sent: bool,
 }
 
-impl Drop for RpcRegistration<'_> {
+impl Drop for OpenRpcRegistration<'_> {
     fn drop(&mut self) {
-        if !self.sent {
-            let removed = self.channel.rpc_map.lock().remove(&self.id);
-            debug_assert!(
-                matches!(
-                    removed,
-                    Some(
-                        RpcWaiter::Response(_)
-                            | RpcWaiter::Connect { .. }
-                            | RpcWaiter::VsockOpen { .. }
-                            | RpcWaiter::Bind { .. }
-                            | RpcWaiter::UdpBind { .. }
-                    )
-                ) || self.channel.is_failed()
-            );
+        if !self.sent
+            && let Some(waiter) = self.channel.rpc_table.lock().remove(self.id)
+        {
+            debug_assert!(waiter.is_open_claim());
+            self.channel.release_open_claim();
         }
     }
 }
 
 impl Drop for NetChannel {
     fn drop(&mut self) {
-        // Active tasks and reservations hold Arc<Self>, so final Drop cannot
-        // run while they borrow the channel. The driver has either drained
-        // its tasks or been dropped before staging work. The connection,
-        // maps, and queues now follow ordinary ownership teardown.
         debug_assert!(self.exiting.load(Ordering::Acquire));
-        debug_assert_eq!(0, self.reservations.load(Ordering::Relaxed));
-        debug_assert_eq!(
-            0,
-            self.client_state.load(Ordering::Relaxed) & CLIENT_COUNT_MASK
-        );
+        debug_assert_eq!(0, self.client_state.load(Ordering::Relaxed) & SLOT_MASK);
     }
 }
 
 impl NetChannel {
-    // Per-channel invariant check. Unreachable since stage-E teardown drops a
-    // channel from the pool the moment its last reservation is released, so a
-    // quiescent runtime holds none to check; kept as a debugging aid.
-    #[allow(dead_code)]
-    fn assert_empty(&self) {
-        assert_eq!(0, self.reservations.load(Ordering::Relaxed));
-        self.conn.assert_empty();
-
-        for sub in &self.subchannels_in_use {
-            assert!(!sub.load(Ordering::Relaxed));
-        }
+    fn with_conn(conn: io_channel::ClientConnection) -> moto_rt::Result<Arc<Self>> {
+        let control_tx = ControlTxRing::try_new()?;
+        let rpc_table = RpcTable::try_new()?;
+        Arc::try_new(NetChannel {
+            conn,
+            client_state: AtomicU32::new(0),
+            slots: [const { Mutex::new(SubchannelSlot::new()) }; NUM_SLOTS],
+            control_tx: Mutex::new(control_tx),
+            rpc_table: Mutex::new(rpc_table),
+            write_waiters: AtomicU8::new(0),
+            tx_waiters: WaitSet::new(),
+            tx_task_waker: Mutex::new(None),
+            rx_task_waker: Mutex::new(None),
+            exiting: CachePadded::new(AtomicBool::new(false)),
+            failed: CachePadded::new(AtomicBool::new(false)),
+        })
+        .map_err(|_| moto_rt::Error::OutOfMemory)
     }
 
-    /// Dispatch one incoming message to its stream/socket/listener
-    /// (`msg.id == 0`) or its RPC waiter (`msg.id != 0`); all reader/
-    /// waiter wakes happen inside the handlers.
+    /// Dispatch one incoming message to its slot (`msg.id == 0`) or its RPC
+    /// waiter (`msg.id != 0`).
     fn dispatch_incoming(&self, msg: io_channel::Msg) {
         fence(Ordering::SeqCst);
 
         #[cfg(debug_assertions)]
         {
             if let Ok(cmd) = api_net::NetCmd::try_from(msg.command) {
-                log::trace!("got msg {}:0x{:x}:{cmd:?}", msg.id, msg.handle,);
+                log::trace!("got msg {}:0x{:x}:{cmd:?}", msg.id, msg.handle);
             } else {
                 log::trace!("got msg {}:0x{:x}:{}", msg.id, msg.handle, msg.command);
             }
         }
 
-        let cmd = api_net::NetCmd::try_from(msg.command).unwrap();
-
         if msg.id == 0 {
-            if cmd.is_udp() {
-                self.on_udp_msg(msg);
-                return;
+            enum Target {
+                Tcp(Arc<TcpStream>),
+                Vsock(Arc<VsockStream>),
+                Udp(Arc<UdpSocket>),
+                Queued,
+                Orphan,
             }
-            if matches!(
-                cmd,
-                api_net::NetCmd::VsockStreamTx
-                    | api_net::NetCmd::VsockStreamRx
-                    | api_net::NetCmd::EvtVsockStreamStateChanged
-            ) {
-                let stream = match self.streams.lock().get(&msg.handle) {
-                    Some(WeakStream::Vsock(stream)) => stream.upgrade(),
-                    _ => None,
-                };
-                if let Some(stream) = stream {
-                    stream.process_incoming_msg(msg);
-                } else {
-                    self.on_orphan_message(msg);
-                }
-                return;
-            }
-
-            // This is an incoming packet, or similar, without a dedicated waiter.
-            let stream_handle = msg.handle;
-            // Upgraded listener Arcs are held here and dropped only after the
-            // streams/tcp_listeners locks below are released: if such a
-            // temporary is a listener's last strong ref (the owner dropped it
-            // concurrently), its Drop runs tcp_listener_dropped(), which
-            // re-locks tcp_listeners -- self-deadlocking this rx task if the
-            // drop happened while we still held that lock (the channel wedges
-            // mid-dispatch and every socket on it hangs).
-            let mut queued_to_listener = false;
-            let mut upgraded_listeners: [Option<Arc<TcpListener>>; IO_SUBCHANNELS as usize] =
-                core::array::from_fn(|_| None);
-            let stream = {
-                let streams = self.streams.lock();
-                if let Some(WeakStream::Tcp(stream)) = streams.get(&stream_handle) {
-                    stream.upgrade()
-                } else {
-                    // No stream for the packet. But it is possible that there is a pending
-                    // accept for the stream, so we must not just drop the packet in
-                    // on_orphan_message() below. And we should check the pending accept queues
-                    // while holding the streams lock, otherwise we could race with
-                    // the accept converting into a stream...
-                    let tcp_listeners = self.tcp_listeners.lock();
-                    for (num_upgraded, listener) in
-                        tcp_listeners.values().filter_map(Weak::upgrade).enumerate()
-                    {
-                        let did_queue = listener.add_to_pending_queue(msg);
-                        debug_assert!(num_upgraded < upgraded_listeners.len());
-                        upgraded_listeners[num_upgraded] = Some(listener);
-                        if did_queue {
-                            queued_to_listener = true;
-                            break;
+            let mut target = Target::Orphan;
+            if msg.handle != 0 {
+                for slot in &self.slots {
+                    let guard = slot.lock();
+                    if guard.handle != msg.handle {
+                        continue;
+                    }
+                    target = match &guard.socket {
+                        WeakSocket::TcpStream(w) => w.upgrade().map_or(Target::Orphan, Target::Tcp),
+                        WeakSocket::VsockStream(w) => {
+                            w.upgrade().map_or(Target::Orphan, Target::Vsock)
                         }
-                    }
-                    None
-                }
-            };
-            // Both locks are released; dropping the upgraded listener Arcs
-            // (and a possible last-ref tcp_listener_dropped()) is now safe.
-            drop(upgraded_listeners);
-            if queued_to_listener {
-                return;
-            }
-            if let Some(stream) = stream {
-                stream.process_incoming_msg(msg);
-            } else {
-                self.on_orphan_message(msg);
-            }
-        } else {
-            // An RPC response: resolve through the RPC map. The binding
-            // drops the map lock before the match: accept completions
-            // re-post accepts, which re-enters the map.
-            let waiter = self.rpc_map.lock().remove(&msg.id);
-            match waiter {
-                Some(RpcWaiter::Response(tx)) => {
-                    // An async caller may cancel after the request was sent.
-                    // The response still completes protocol ownership; only
-                    // delivery to the dropped receiver is skipped.
-                    let _ = tx.send(msg);
-                }
-                Some(RpcWaiter::Connect {
-                    stream,
-                    tx,
-                    cleanup,
-                }) => {
-                    if let Some(stream) = stream.upgrade() {
-                        let _ = stream.on_connect_response(msg);
-                    } else if msg.status().is_ok() {
-                        // The caller cancelled after sending the request. The
-                        // reserved credit guarantees this close can be queued
-                        // even if cancellation released the socket reservation.
-                        self.enqueue_control(cleanup, tcp_stream_close_msg(msg.handle));
-                    }
-                    if let Some(tx) = tx {
-                        let _ = tx.send(msg);
-                    }
-                }
-                Some(RpcWaiter::VsockOpen {
-                    stream,
-                    expected_command,
-                    tx,
-                    cleanup,
-                }) => {
-                    let mut msg = msg;
-                    if let Some(stream) = stream.upgrade() {
-                        let _ = stream.on_open_response(&mut msg, expected_command);
-                    } else if msg.status().is_ok() && msg.handle != 0 {
-                        self.enqueue_control(cleanup, api_vsock::close_request(msg.handle));
-                    }
-                    let _ = tx.send(msg);
-                }
-                Some(RpcWaiter::Accept { listener, cleanup }) => {
-                    if let Some(listener) = listener.upgrade() {
-                        listener.on_accept_response(msg);
-                    } else if msg.status().is_ok() {
-                        // The listener went away after posting this accept but
-                        // before sys-io returned the accepted stream.
-                        self.enqueue_control(cleanup, tcp_stream_close_msg(msg.handle));
-                    }
-                }
-                Some(RpcWaiter::Bind {
-                    reservation,
-                    drop_command,
-                    tx,
-                }) => {
-                    let pending = PendingBind {
-                        reservation: Some(reservation),
-                        drop_command,
-                        resp: msg,
+                        WeakSocket::UdpSocket(w) => w.upgrade().map_or(Target::Orphan, Target::Udp),
+                        WeakSocket::PendingAccept(queue) => {
+                            // Push under the slot lock so PendingAcceptCleanup::drop
+                            // cannot clear `queue` before this push completes.
+                            queue.lock().push_back(msg);
+                            Target::Queued
+                        }
+                        WeakSocket::None | WeakSocket::TcpListener(_) => Target::Orphan,
                     };
-                    // A cancelled bind leaves no receiver; dropping the
-                    // undelivered PendingBind rolls the new handle back.
-                    let _ = tx.send(pending);
+                    break;
                 }
-                Some(RpcWaiter::UdpBind {
+            }
+            match target {
+                Target::Tcp(stream) => stream.process_incoming_msg(msg),
+                Target::Vsock(stream) => stream.process_incoming_msg(msg),
+                Target::Udp(socket) => socket.process_incoming_msg(msg),
+                Target::Queued => {}
+                Target::Orphan => self.on_orphan_message(msg),
+            }
+            return;
+        }
+
+        let waiter = self.rpc_table.lock().remove(msg.id);
+        match waiter {
+            Some(RpcWaiter::Response(tx)) => {
+                let _ = tx.send(msg);
+            }
+            Some(RpcWaiter::Connect { stream, tx }) => {
+                let orphan = if let Some(stream) = stream.upgrade() {
+                    let _ = stream.on_connect_response(msg);
+                    None
+                } else if msg.status().is_ok() {
+                    Some(tcp_stream_close_msg(msg.handle))
+                } else {
+                    None
+                };
+                self.finish_open_claim(orphan);
+                if let Some(tx) = tx {
+                    let _ = tx.send(msg);
+                }
+            }
+            Some(RpcWaiter::VsockOpen {
+                stream,
+                expected_command,
+                tx,
+            }) => {
+                let mut msg = msg;
+                let orphan = if let Some(stream) = stream.upgrade() {
+                    stream.on_open_response(&mut msg, expected_command)
+                } else if msg.status().is_ok() && msg.handle != 0 {
+                    Some(api_vsock::close_request(msg.handle))
+                } else {
+                    None
+                };
+                self.finish_open_claim(orphan);
+                let _ = tx.send(msg);
+            }
+            Some(RpcWaiter::Accept { listener }) => {
+                let orphan = if let Some(listener) = listener.upgrade() {
+                    listener.on_accept_response(msg);
+                    None
+                } else if msg.status().is_ok() {
+                    Some(tcp_stream_close_msg(msg.handle))
+                } else {
+                    None
+                };
+                self.finish_open_claim(orphan);
+            }
+            Some(RpcWaiter::Bind {
+                reservation,
+                drop_command,
+                tx,
+            }) => {
+                self.release_open_claim();
+                let pending = PendingBind {
+                    reservation: Some(reservation),
+                    drop_command,
+                    resp: msg,
+                };
+                let _ = tx.send(pending);
+            }
+            Some(RpcWaiter::UdpBind {
+                reservation,
+                request,
+                event_listener,
+                tx,
+            }) => {
+                self.release_open_claim();
+                let _ = tx.send(UdpSocket::on_bind_response(
                     reservation,
                     request,
+                    msg,
                     event_listener,
-                    tx,
-                }) => {
-                    // A canceled caller drops the new socket, releasing its
-                    // server handle through the ordinary close path.
-                    let _ = tx.send(UdpSocket::on_bind_response(
-                        reservation,
-                        request,
-                        msg,
-                        event_listener,
-                    ));
-                }
-                None if self.is_failed() => {
-                    // The TX task can observe the dead handle while the RX
-                    // task still owns a final ring response. Failure already
-                    // resolved its waiter, so this late response is stale.
-                }
-                None => panic!("unexpected msg"),
+                ));
+            }
+            None if self.is_failed() => {}
+            None => panic!("unexpected msg"),
+        }
+    }
+
+    fn finish_open_claim(&self, orphan_close: Option<io_channel::Msg>) {
+        let Some(msg) = orphan_close else {
+            self.release_open_claim();
+            return;
+        };
+        let mut queue = self.control_tx.lock();
+        if self.is_failed() {
+            drop(queue);
+            self.release_open_claim();
+            return;
+        }
+        queue.push_reserved(ControlTxEntry::OrphanClose(msg));
+        drop(queue);
+        if self.is_failed() {
+            self.discard_queued_work();
+        }
+        self.maybe_wake_io_thread();
+    }
+
+    fn next_control_tx(&self) -> Option<PendingSend> {
+        let entry = self.control_tx.lock().pop()?;
+        Some(match entry {
+            ControlTxEntry::Ordinary(msg) => PendingSend::msg(msg),
+            ControlTxEntry::Driver { msg, reservation } => PendingSend {
+                msg,
+                reservation,
+                release_open_claim: false,
+            },
+            ControlTxEntry::OrphanClose(msg) => PendingSend {
+                msg,
+                reservation: None,
+                release_open_claim: true,
+            },
+        })
+    }
+
+    fn next_tx(&self, turn: &mut usize) -> Option<PendingSend> {
+        // Emit ready stream closes before `control_tx` so a subsequent bind or
+        // connect on the same channel never overtakes a prior `drop(stream)`.
+        for slot in &self.slots {
+            if let Some(pending) = slot.lock().take_ready_close() {
+                return Some(pending);
             }
         }
-    }
-
-    fn on_udp_msg(&self, msg: io_channel::Msg) {
-        assert_eq!(0, msg.id); // UDP is now always async.
-
-        let socket: Option<Arc<UdpSocket>> = self
-            .udp_sockets
-            .lock()
-            .get_mut(&msg.handle)
-            .and_then(|s| s.upgrade());
-
-        if let Some(udp_socket) = socket {
-            udp_socket.process_incoming_msg(msg);
-        } else {
-            self.on_orphan_message(msg);
-        }
-    }
-
-    // Release the FIFO lock before claiming pages or dropping a reservation.
-    // Producers can hold the page lock and reservation Drop returns credits.
-    fn next_tx(&self) -> Option<(io_channel::Msg, Option<ChannelReservation>)> {
-        loop {
-            let entry = self.tx_queue.lock().pop()?;
-            match entry {
-                TxEntry::Message(msg) => return Some((msg, None)),
-                TxEntry::Driver(msg, reservation) => return Some((msg, reservation)),
-                TxEntry::Stream {
-                    command,
-                    handle,
-                    subchannel,
-                } => {
-                    // A preceding marker may already have batched these pages.
-                    if let Some(msg) = self.pending_tx[subchannel as usize].claim(command, handle) {
-                        return Some((msg, None));
-                    }
+        for _ in 0..=NUM_SLOTS {
+            let cur = *turn;
+            *turn = (cur + 1) % (NUM_SLOTS + 1);
+            if cur < NUM_SLOTS {
+                if let Some(pending) = self.slots[cur].lock().next_tx() {
+                    return Some(pending);
                 }
+            } else if let Some(pending) = self.next_control_tx() {
+                return Some(pending);
             }
         }
+        None
     }
 
-    fn tx_send_batch(
-        &self,
-        carry: &mut Option<(io_channel::Msg, Option<ChannelReservation>)>,
-    ) -> TxBatch {
+    fn has_send_work(&self) -> bool {
+        if !self.control_tx.lock().is_empty() {
+            return true;
+        }
+        self.slots.iter().any(|slot| slot.lock().has_tx_work())
+    }
+
+    fn tx_send_batch(&self, carry: &mut Option<PendingSend>, turn: &mut usize) -> TxBatch {
         let mut sent_messages = 0;
-        while let Some((msg, reservation)) = carry.take().or_else(|| self.next_tx()) {
+        while let Some(pending) = carry.take().or_else(|| self.next_tx(turn)) {
             fence(Ordering::SeqCst);
-            if let Err(err) = self.conn.send(msg) {
+            if let Err(err) = self.conn.send(pending.msg) {
                 assert_eq!(err, moto_rt::Error::NotReady);
-                *carry = Some((msg, reservation));
+                *carry = Some(pending);
                 return TxBatch::RingFull;
             }
+            if pending.release_open_claim {
+                self.release_open_claim();
+            }
+            drop(pending.reservation);
 
             sent_messages += 1;
             if sent_messages == 32 {
@@ -826,76 +933,46 @@ impl NetChannel {
         }
     }
 
-    fn stage_entry(&self, entry: TxEntry) -> Result<(), ErrorCode> {
-        let mut queue = self.tx_queue.lock();
-        if self.is_failed() {
-            return Err(moto_rt::E_NOT_CONNECTED);
-        }
-        queue.stage(entry).map_err(|()| moto_rt::E_NOT_READY)
-    }
-
-    pub(super) fn stage_msg(&self, msg: io_channel::Msg) -> Result<(), ErrorCode> {
-        self.stage_entry(TxEntry::Message(msg))
-    }
-
-    fn socket_snapshot<T>(
-        map: &Mutex<BTreeMap<u64, Weak<T>>>,
-    ) -> [Option<Arc<T>>; IO_SUBCHANNELS as usize] {
-        let map = map.lock();
-        debug_assert!(map.len() <= IO_SUBCHANNELS as usize);
-        let mut snapshot = core::array::from_fn(|_| None);
-        for (idx, value) in map.values().filter_map(Weak::upgrade).enumerate() {
-            snapshot[idx] = Some(value);
-        }
-        snapshot
-    }
-
     fn progress_udp_tx(&self) {
-        // Invoke socket code after releasing the map lock.
-        for socket in Self::socket_snapshot(&self.udp_sockets)
-            .into_iter()
-            .flatten()
-        {
+        let mut sockets: [Option<Arc<UdpSocket>>; NUM_SLOTS] = core::array::from_fn(|_| None);
+        for (dst, slot) in sockets.iter_mut().zip(&self.slots) {
+            if let WeakSocket::UdpSocket(w) = &slot.lock().socket {
+                *dst = w.upgrade();
+            }
+        }
+        for socket in sockets.into_iter().flatten() {
             socket.on_channel_tx_progress();
         }
     }
 
-    /// Wake the channel's registered waiters. Runs after every pass of
-    /// the IO thread (and, after the C2 flip, at every rx/tx task edge),
-    /// so waiters registered against any progress event get re-checked.
     fn wake_waiters(&self) {
-        if !self.send_queue_is_full() {
-            // Take waiters because maybe_can_write() may push into write_waiters.
-            let mut waiters = VecDeque::new();
-            core::mem::swap(&mut waiters, &mut *self.write_waiters.lock());
-            for waiter in waiters {
-                if let Some(waiter) = waiter.upgrade() {
-                    waiter.maybe_can_write();
+        let mask = self.write_waiters.swap(0, Ordering::AcqRel);
+        if mask != 0 {
+            for (idx, slot) in self.slots.iter().enumerate() {
+                if mask & (1 << idx) != 0 {
+                    let stream = match &slot.lock().socket {
+                        WeakSocket::TcpStream(w) => w.upgrade(),
+                        _ => None,
+                    };
+                    if let Some(stream) = stream {
+                        stream.maybe_can_write();
+                    }
                 }
             }
-        } else {
+        }
+        if self.control_tx.lock().is_ordinary_full() {
             self.wake_driver();
         }
-
-        // Wake writers blocked on io_page exhaustion or send-queue room;
-        // they re-check and re-register if still stuck. This pass runs
-        // after every wake of this thread, including sys-io's page-freed
-        // wake.
         self.wake_tx_wakers();
         self.progress_udp_tx();
     }
 
-    /// Wake parked write futures, removing registrations before invoking
-    /// arbitrary waker code.
     pub(super) fn wake_tx_wakers(&self) {
         self.tx_waiters.wake_all();
     }
 
-    /// Only RX consumes the ring and arms WaitingToRecv. If sys-io has
-    /// already published state changes, let RX wake writers after dispatch.
     fn finish_tx_batch(&self) {
         if self.conn.has_incoming() && !self.exiting.load(Ordering::Acquire) && !self.is_failed() {
-            // Before its first park the RX task is already runnable.
             if let Some(waker) = &*self.rx_task_waker.lock() {
                 waker.wake_by_ref();
             }
@@ -906,7 +983,6 @@ impl NetChannel {
 
     async fn rx_task(&self) {
         loop {
-            // A complete ring covers every notice queued at the batch edge.
             let mut received_messages = 0;
             while received_messages < io_channel::QUEUE_SIZE
                 && let Ok(msg) = self.conn.recv()
@@ -916,20 +992,13 @@ impl NetChannel {
             }
             self.wake_waiters();
             if received_messages > 0 {
-                // Ring entries were consumed: sys-io gets the wake the old
-                // loop folded into its sleep syscall (design 3.3) — either
-                // folded into the executor's park or issued at the next
-                // poll edge.
                 crate::async_runtime::LocalRuntime::set_wake_on_sleep(self.conn.server_handle());
             }
             if received_messages == io_channel::QUEUE_SIZE {
                 crate::async_runtime::yield_now().await;
-                continue; // Only a failed recv arms the next wait.
+                continue;
             }
             if self.exiting.load(Ordering::Acquire) {
-                // Teardown (design 5.5): incoming is drained above, so every
-                // in-flight response has been dispatched. Exit; the tx task
-                // still delivers the pending closes.
                 return;
             }
             if !self.rx_park().await {
@@ -939,19 +1008,10 @@ impl NetChannel {
         }
     }
 
-    /// Park the rx task until sys-io signals the connection handle or
-    /// teardown requests exit. sys-io's handle is not something teardown can
-    /// signal, so the wrapper also publishes the task's cross-thread waker
-    /// (`begin_exit`'s target) and completes as soon as `exiting` is set.
-    ///
-    /// A signal arriving between the failed recv above and the executor's
-    /// wait stays latched on the handle; the wait returns immediately.
     async fn rx_park(&self) -> bool {
         let mut conn_fut = core::pin::pin!(self.conn.server_handle().as_future());
         let mut parked = false;
         core::future::poll_fn(|cx| {
-            // Only a subsequent poll can be a TX wake. Always park once
-            // between short batches, even if the server keeps refilling.
             if !parked {
                 *self.rx_task_waker.lock() = Some(cx.waker().clone());
             }
@@ -964,53 +1024,36 @@ impl NetChannel {
         .await
     }
 
-    /// The tx task: the send half of the old IO thread loop as a resident
-    /// of the channel runtime. Drains the send queue; on ring-full
-    /// awaits the connection handle (sys-io signals as it consumes); at batch
-    /// boundaries yields to the rx task; when drained, parks until a caller
-    /// queues work (see `park_until_send_work`).
     async fn tx_task(&self) {
-        // One message was removed from its queue but rejected by a full
-        // ring. It must be sent before any later work.
-        let mut carry = None;
+        let mut carry: Option<PendingSend> = None;
+        let mut turn = 0;
 
         loop {
             if self.failed.load(Ordering::Acquire) {
+                if let Some(pending) = carry.take() {
+                    if pending.release_open_claim {
+                        self.release_open_claim();
+                    }
+                    drop(pending.reservation);
+                }
                 self.discard_queued_work();
                 return;
             }
-            let batch = self.tx_send_batch(&mut carry);
+            let batch = self.tx_send_batch(&mut carry, &mut turn);
 
             match batch {
                 TxBatch::Drained { sent_any } => {
+                    turn = 0;
                     if sent_any {
-                        // The batch-boundary driver wake stays explicit, as
-                        // in the old loop (design 5.2): sys-io must start on
-                        // this batch while we head to park. Folding it into
-                        // the park alone (A6) cost ~9% of default-buffer
-                        // bulk TX at the stage-C gate: the driver idled
-                        // until the park committed — a bubble per
-                        // pending-page marker on the single-writer path.
                         self.wake_driver();
-                        // The old sleep-edge fold, kept in addition (the
-                        // second wake coalesces on the latched handle).
                         crate::async_runtime::LocalRuntime::set_wake_on_sleep(
                             self.conn.server_handle(),
                         );
                         self.finish_tx_batch();
 
-                        // Linger before parking, standing in for the old
-                        // loop's wake_requested hysteresis: the single-
-                        // writer TX path posts its next pending-page marker
-                        // within a few microseconds, and catching it while
-                        // still polling keeps the caller's wake syscall-
-                        // free (A5 elision) and skips a park/unpark round-
-                        // trip per marker. The driver wake already went
-                        // out, so a lone send (RR) loses no latency; each
-                        // empty pass is a sub-microsecond re-poll.
                         for _ in 0..16 {
                             crate::async_runtime::yield_now().await;
-                            if !self.tx_queue.lock().entries.is_empty() {
+                            if self.has_send_work() {
                                 break;
                             }
                         }
@@ -1018,7 +1061,7 @@ impl NetChannel {
                     }
                     self.finish_tx_batch();
                     if self.exiting.load(Ordering::Acquire) {
-                        if self.tx_queue.lock().entries.is_empty() {
+                        if !self.has_send_work() {
                             return;
                         }
                         crate::async_runtime::yield_now().await;
@@ -1027,8 +1070,6 @@ impl NetChannel {
                     self.park_until_send_work().await;
                 }
                 TxBatch::RingFull => {
-                    // Wait for sys-io to consume ring entries; it signals
-                    // the connection handle as it processes messages.
                     self.wake_driver();
                     self.finish_tx_batch();
                     if self.conn.server_handle().as_future().await.is_err() {
@@ -1044,30 +1085,20 @@ impl NetChannel {
         }
     }
 
-    /// Park the tx task until a caller queues send work. Publishes the
-    /// task's waker in `tx_task_waker`, then re-checks for work: a push that
-    /// raced the publish
-    /// either lands before the check or wakes the published waker.
-    ///
     fn park_until_send_work(&self) -> impl Future<Output = ()> + '_ {
         core::future::poll_fn(move |cx| {
             *self.tx_task_waker.lock() = Some(cx.waker().clone());
-            // Teardown wakes this waker after setting `exiting`; return so the
-            // tx loop re-checks its exit condition instead of re-parking.
-            if !self.tx_queue.lock().entries.is_empty() || self.exiting.load(Ordering::Acquire) {
+            if self.has_send_work() || self.exiting.load(Ordering::Acquire) {
                 return Poll::Ready(());
             }
             Poll::Pending
         })
     }
 
-    pub fn add_write_waiter(&self, stream: &TcpStream) {
-        self.write_waiters.lock().push_back(stream.weak());
+    pub(super) fn add_write_waiter(&self, slot_idx: u8) {
+        self.write_waiters.fetch_or(1 << slot_idx, Ordering::AcqRel);
     }
 
-    /// Register an async sender's waker for the next channel pass. The caller
-    /// must re-check its condition after registering (the pass that made room
-    /// may already have drained the list).
     pub(super) fn add_tx_waker(&self, id: &mut Option<WaiterId>, waker: &core::task::Waker) {
         self.tx_waiters.register(id, waker);
     }
@@ -1076,84 +1107,53 @@ impl NetChannel {
         self.tx_waiters.unregister(id);
     }
 
-    pub(super) fn send_queue_is_full(&self) -> bool {
-        self.tx_queue.lock().staged == io_channel::CHANNEL_PAGE_COUNT
-    }
-
-    /// Wake the tx task: callers do this after queuing send work. The
-    /// wake is a runqueue push plus, only when the runtime is parked or
-    /// committing to park, a wake syscall (A5 wake elision). A None waker
-    /// means the tx task has not been polled yet; its first poll sees the
-    /// queued work.
     pub fn maybe_wake_io_thread(&self) {
-        // Waking under the lock is fine: a wake never blocks (a runqueue
-        // push and at most one wake syscall).
         if let Some(waker) = &*self.tx_task_waker.lock() {
             waker.wake_by_ref();
         }
     }
 
-    fn reserve_driver_credits(
-        self: &Arc<Self>,
-        count: usize,
-    ) -> Result<DriverCredits, ReserveError> {
-        let mut queue = self.tx_queue.lock();
-        // Keep every unused ordinary slot available as well as all credits.
-        let additional = queue
-            .reserved
-            .checked_add(count + io_channel::CHANNEL_PAGE_COUNT - queue.staged)
-            .ok_or(ReserveError::OutOfMemory)?;
-        queue
-            .entries
-            .try_reserve(additional)
-            .map_err(|_| ReserveError::OutOfMemory)?;
-        queue.reserved += count;
-        drop(queue);
-        Ok(DriverCredits {
-            channel: Arc::downgrade(self),
-            remaining: AtomicU8::new(count.try_into().unwrap()),
-        })
+    fn acquire_open_claim(&self) {
+        let prev = self
+            .client_state
+            .fetch_add(1 << OPEN_CLAIMS_SHIFT, Ordering::AcqRel);
+        debug_assert!(((prev >> OPEN_CLAIMS_SHIFT) & OPEN_CLAIMS_MASK) < MAX_OPEN_RPCS as u32);
     }
 
-    fn release_driver_credits(&self, count: usize) {
-        let mut queue = self.tx_queue.lock();
-        debug_assert!(queue.reserved >= count);
-        queue.reserved -= count;
+    fn release_open_claim(&self) {
+        let prev = self
+            .client_state
+            .fetch_sub(1 << OPEN_CLAIMS_SHIFT, Ordering::AcqRel);
+        debug_assert!(((prev >> OPEN_CLAIMS_SHIFT) & OPEN_CLAIMS_MASK) > 0);
     }
 
-    /// Reserve one host-side slot (see `client_state`). The count and the
-    /// closed bit travel in one CAS, so a reserve and the closing release
-    /// serialize: whichever lands first decides whether the channel stays
-    /// open with the new reservation or refuses it.
+    /// Reserve one of the 4 `SubchannelSlot`s atomically alongside the open
+    /// RPC/cleanup budget and closing bit.
     fn client_try_reserve(self: &Arc<Self>) -> Result<Reservation, ReserveError> {
-        let state = self.client_state.load(Ordering::Acquire);
-        if state & CLIENT_CLOSED != 0 {
-            return Err(ReserveError::ShuttingDown);
-        }
-        if state & CLIENT_COUNT_MASK >= IO_SUBCHANNELS as u32 {
-            return Err(ReserveError::AtCapacity);
-        }
-
-        let driver_credits = self.reserve_driver_credits(DRIVER_CREDITS_PER_RESERVATION)?;
         let mut state = self.client_state.load(Ordering::Acquire);
         loop {
             if state & CLIENT_CLOSED != 0 {
                 return Err(ReserveError::ShuttingDown);
             }
-            if state & CLIENT_COUNT_MASK >= IO_SUBCHANNELS as u32 {
+            let mask = state & SLOT_MASK;
+            let active = mask.count_ones();
+            let open = (state >> OPEN_CLAIMS_SHIFT) & OPEN_CLAIMS_MASK;
+            if active >= NUM_SLOTS as u32 || active + open >= MAX_OPEN_RPCS as u32 {
                 return Err(ReserveError::AtCapacity);
             }
+            let slot_idx = (!mask).trailing_zeros() as u8;
+            debug_assert!((slot_idx as usize) < NUM_SLOTS);
+            let next = state | (1 << slot_idx) | CLIENT_EVER;
             match self.client_state.compare_exchange_weak(
                 state,
-                (state + 1) | CLIENT_EVER,
+                next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
                     return Ok(Reservation(ChannelReservation {
                         channel: self.clone(),
-                        subchannel_idx: None,
-                        driver_credits,
+                        slot_idx,
                     }));
                 }
                 Err(current) => state = current,
@@ -1161,42 +1161,28 @@ impl NetChannel {
         }
     }
 
-    /// Release one host-side slot. The final decrement sets `CLIENT_CLOSED`
-    /// in the same CAS (`CLIENT_EVER` is necessarily set here), then begins
-    /// driver teardown -- the design section 4 one-to-zero transition.
-    fn client_release_reservation(&self) {
+    fn client_release_reservation(&self, slot_idx: u8) {
+        let bit = 1_u32 << slot_idx;
         let mut state = self.client_state.load(Ordering::Acquire);
-        let prev = loop {
-            let count = state & CLIENT_COUNT_MASK;
-            debug_assert!(count > 0, "released a reservation the channel did not have");
-            let next = state - 1;
-            let next = if count == 1 {
-                next | CLIENT_CLOSED
-            } else {
-                next
-            };
+        let closed_now = loop {
+            debug_assert_ne!(state & bit, 0, "released an unreserved slot");
+            let next_mask = (state & SLOT_MASK) & !bit;
+            let next = (state & !bit) | if next_mask == 0 { CLIENT_CLOSED } else { 0 };
             match self.client_state.compare_exchange_weak(
                 state,
                 next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(prev) => break prev,
+                Ok(_) => break next_mask == 0,
                 Err(current) => state = current,
             }
         };
-        if prev & CLIENT_COUNT_MASK == 1 {
+        if closed_now {
             self.begin_exit();
         }
     }
 
-    /// Begin channel teardown (design 5.5): mark `exiting` then wake both
-    /// tasks so they observe it. Called under NET.lock() when the last
-    /// reservation is released, or lock-free by
-    /// [`NetClient::request_shutdown`] (a host-owned channel is not in the
-    /// pool). The Release store pairs with the tasks' Acquire loads; the
-    /// wakes must follow it so a task that re-checks after waking always
-    /// sees `exiting`.
     fn begin_exit(&self) {
         self.exiting.store(true, Ordering::Release);
         if let Some(waker) = &*self.tx_task_waker.lock() {
@@ -1211,45 +1197,40 @@ impl NetChannel {
         if self.failed.swap(true, Ordering::AcqRel) {
             return;
         }
-
         self.client_state.fetch_or(CLIENT_CLOSED, Ordering::AcqRel);
 
-        let streams: [Option<WeakStream>; IO_SUBCHANNELS as usize] = {
-            let streams = self.streams.lock();
-            debug_assert!(streams.len() <= IO_SUBCHANNELS as usize);
-            let mut snapshot = core::array::from_fn(|_| None);
-            for (idx, stream) in streams.values().enumerate() {
-                snapshot[idx] = Some(stream.clone());
-            }
-            snapshot
-        };
-        let listeners = Self::socket_snapshot(&self.tcp_listeners);
-        let sockets = Self::socket_snapshot(&self.udp_sockets);
-
-        for stream in streams.into_iter().flatten() {
-            match stream {
-                WeakStream::Tcp(stream) => {
-                    if let Some(stream) = stream.upgrade() {
-                        stream.on_channel_failed();
-                    }
-                }
-                WeakStream::Vsock(stream) => {
-                    if let Some(stream) = stream.upgrade() {
-                        stream.on_channel_failed();
-                    }
-                }
+        enum FailedTarget {
+            TcpStream(Arc<TcpStream>),
+            VsockStream(Arc<VsockStream>),
+            TcpListener(Arc<TcpListener>),
+            UdpSocket(Arc<UdpSocket>),
+        }
+        let mut targets: [Option<FailedTarget>; NUM_SLOTS] = core::array::from_fn(|_| None);
+        for (dst, slot) in targets.iter_mut().zip(&self.slots) {
+            *dst = match &slot.lock().socket {
+                WeakSocket::TcpStream(w) => w.upgrade().map(FailedTarget::TcpStream),
+                WeakSocket::VsockStream(w) => w.upgrade().map(FailedTarget::VsockStream),
+                WeakSocket::TcpListener(w) => w.upgrade().map(FailedTarget::TcpListener),
+                WeakSocket::UdpSocket(w) => w.upgrade().map(FailedTarget::UdpSocket),
+                WeakSocket::None | WeakSocket::PendingAccept(_) => None,
+            };
+        }
+        for target in targets.into_iter().flatten() {
+            match target {
+                FailedTarget::TcpStream(s) => s.on_channel_failed(),
+                FailedTarget::VsockStream(s) => s.on_channel_failed(),
+                FailedTarget::TcpListener(l) => l.on_channel_failed(),
+                FailedTarget::UdpSocket(u) => u.on_channel_failed(),
             }
         }
-        for listener in listeners.into_iter().flatten() {
-            listener.on_channel_failed();
-        }
-        for socket in sockets.into_iter().flatten() {
-            socket.on_channel_failed();
-        }
 
-        let waiters = core::mem::take(&mut *self.rpc_map.lock());
-        for (id, waiter) in waiters {
-            self.fail_rpc_waiter(id, waiter);
+        let mut drained: [Option<RpcEntry>; RPC_TABLE_CAP] = core::array::from_fn(|_| None);
+        self.rpc_table.lock().drain_into(&mut drained);
+        for entry in drained.into_iter().flatten() {
+            if entry.waiter.is_open_claim() {
+                self.release_open_claim();
+            }
+            self.fail_rpc_waiter(entry.id, entry.waiter);
         }
 
         self.discard_queued_work();
@@ -1265,11 +1246,7 @@ impl NetChannel {
             RpcWaiter::Response(tx) => {
                 let _ = tx.send(resp);
             }
-            RpcWaiter::Connect {
-                stream,
-                tx,
-                cleanup: _,
-            } => {
+            RpcWaiter::Connect { stream, tx } => {
                 if let Some(stream) = stream.upgrade() {
                     let _ = stream.on_connect_response(resp);
                 }
@@ -1281,17 +1258,13 @@ impl NetChannel {
                 stream,
                 expected_command,
                 tx,
-                cleanup: _,
             } => {
                 if let Some(stream) = stream.upgrade() {
                     let _ = stream.on_open_response(&mut resp, expected_command);
                 }
                 let _ = tx.send(resp);
             }
-            RpcWaiter::Accept {
-                listener,
-                cleanup: _,
-            } => {
+            RpcWaiter::Accept { listener } => {
                 if let Some(listener) = listener.upgrade() {
                     listener.on_accept_response(resp);
                 }
@@ -1315,13 +1288,23 @@ impl NetChannel {
 
     fn discard_queued_work(&self) {
         loop {
-            let entry = self.tx_queue.lock().pop();
-            if entry.is_none() {
-                break;
+            let entry = self.control_tx.lock().pop();
+            let Some(entry) = entry else { break };
+            match entry {
+                ControlTxEntry::Ordinary(_) => {}
+                ControlTxEntry::Driver { reservation, .. } => drop(reservation),
+                ControlTxEntry::OrphanClose(_) => self.release_open_claim(),
             }
         }
-        for pending in &self.pending_tx {
-            pending.clear();
+        for slot in &self.slots {
+            let close = {
+                let mut guard = slot.lock();
+                guard.tx_pages.clear();
+                guard.pending_rx_ack = false;
+                guard.pending_shut_wr = None;
+                guard.close.take()
+            };
+            drop(close);
         }
     }
 
@@ -1329,138 +1312,163 @@ impl NetChannel {
         self.failed.load(Ordering::Acquire)
     }
 
-    /// Build a channel over an established sys-io connection. No thread is
-    /// spawned and no global state is touched: the caller decides who hosts
-    /// the channel's [`NetDriver`].
-    fn with_conn(conn: io_channel::ClientConnection) -> moto_rt::Result<Arc<Self>> {
-        let mut entries = VecDeque::new();
-        entries
-            .try_reserve_exact(
-                io_channel::CHANNEL_PAGE_COUNT
-                    + DRIVER_CREDITS_PER_RESERVATION * IO_SUBCHANNELS as usize,
-            )
-            .map_err(|_| moto_rt::Error::OutOfMemory)?;
+    // ------------------------- Slot registration --------------------------- //
 
-        Arc::try_new(NetChannel {
-            pending_tx: core::array::from_fn(|_| PendingStreamTx::new()),
-            conn,
-            client_state: AtomicU32::new(0),
-            subchannels_in_use: [const { AtomicBool::new(false) }; IO_SUBCHANNELS as usize],
-            streams: Mutex::new(BTreeMap::new()),
-            tcp_listeners: Mutex::new(BTreeMap::new()),
-            udp_sockets: Mutex::new(BTreeMap::new()),
-            reservations: AtomicU8::new(0),
-            tx_queue: Mutex::new(TxQueue {
-                entries,
-                staged: 0,
-                reserved: 0,
-            }),
-            write_waiters: Mutex::new(VecDeque::new()),
-            tx_waiters: WaitSet::new(),
-            rpc_map: Mutex::new(BTreeMap::new()),
-            tx_task_waker: Mutex::new(None),
-            rx_task_waker: Mutex::new(None),
-            exiting: CachePadded::new(AtomicBool::new(false)),
-            failed: CachePadded::new(AtomicBool::new(false)),
-        })
-        .map_err(|_| moto_rt::Error::OutOfMemory)
-    }
-
-    /// Returns the index of the subchannel in [0..IO_SUBCHANNELS).
-    fn reserve_subchannel_impl(&self) -> u8 {
-        for idx in 0..IO_SUBCHANNELS {
-            if self.subchannels_in_use[idx as usize].swap(true, Ordering::AcqRel) {
-                continue; // Was already reserved.
-            }
-            return idx;
-        }
-        panic!("Failed to reserve IO subchannel.")
-    }
-
-    fn release_subchannel(&self, idx: u8) {
-        assert!(idx < IO_SUBCHANNELS);
-        assert!(self.subchannels_in_use[idx as usize].swap(false, Ordering::AcqRel));
-    }
-
-    pub fn tcp_stream_created(&self, stream: &TcpStream) {
-        assert!(
-            self.streams
-                .lock()
-                .insert(stream.handle(), WeakStream::Tcp(stream.weak()))
-                .is_none()
-        );
-        if self.is_failed() {
-            stream.on_channel_failed();
-        }
-    }
-
-    pub(super) fn vsock_stream_created(&self, stream: &VsockStream, handle: u64) {
+    fn register_slot(
+        &self,
+        slot_idx: u8,
+        handle: u64,
+        tx_kind: Option<StreamKind>,
+        socket: WeakSocket,
+    ) {
         assert_ne!(handle, 0);
-        assert!(
-            self.streams
-                .lock()
-                .insert(handle, WeakStream::Vsock(stream.weak()))
-                .is_none()
+        let old = {
+            let mut slot = self.slots[slot_idx as usize].lock();
+            slot.handle = handle;
+            slot.tx_kind = tx_kind;
+            core::mem::replace(&mut slot.socket, socket)
+        };
+        debug_assert!(matches!(
+            old,
+            WeakSocket::None | WeakSocket::PendingAccept(_)
+        ));
+        drop(old);
+    }
+
+    pub(super) fn register_pending_accept(
+        &self,
+        slot_idx: u8,
+        handle: u64,
+        recv_queue: Arc<Mutex<InnerRxStream>>,
+    ) {
+        self.register_slot(
+            slot_idx,
+            handle,
+            None,
+            WeakSocket::PendingAccept(recv_queue),
+        );
+    }
+
+    pub(super) fn unregister_pending_accept(&self, slot_idx: u8, handle: u64) {
+        let old = {
+            let mut slot = self.slots[slot_idx as usize].lock();
+            if slot.handle == handle && matches!(slot.socket, WeakSocket::PendingAccept(_)) {
+                core::mem::replace(&mut slot.socket, WeakSocket::None)
+            } else {
+                WeakSocket::None
+            }
+        };
+        drop(old);
+    }
+
+    pub(super) fn register_tcp_stream(&self, slot_idx: u8, stream: &TcpStream) {
+        self.register_slot(
+            slot_idx,
+            stream.handle(),
+            Some(StreamKind::Tcp),
+            WeakSocket::TcpStream(stream.weak()),
         );
         if self.is_failed() {
             stream.on_channel_failed();
         }
     }
 
-    pub fn udp_socket_created(&self, socket: &UdpSocket) {
-        assert!(
-            self.udp_sockets
-                .lock()
-                .insert(socket.handle(), socket.weak())
-                .is_none()
+    pub(super) fn register_vsock_stream(&self, slot_idx: u8, stream: &VsockStream, handle: u64) {
+        self.register_slot(
+            slot_idx,
+            handle,
+            Some(StreamKind::Vsock),
+            WeakSocket::VsockStream(stream.weak()),
+        );
+        if self.is_failed() {
+            stream.on_channel_failed();
+        }
+    }
+
+    pub(super) fn register_tcp_listener(&self, slot_idx: u8, listener: &Arc<TcpListener>) {
+        self.register_slot(
+            slot_idx,
+            listener.handle(),
+            None,
+            WeakSocket::TcpListener(Arc::downgrade(listener)),
+        );
+        if self.is_failed() {
+            listener.on_channel_failed();
+        }
+    }
+
+    pub(super) fn register_udp_socket(&self, slot_idx: u8, socket: &UdpSocket) {
+        self.register_slot(
+            slot_idx,
+            socket.handle(),
+            None,
+            WeakSocket::UdpSocket(socket.weak()),
         );
         if self.is_failed() {
             socket.on_channel_failed();
         }
     }
 
-    /// Stop routing for a socket. Called from `UdpSocket::close`, which runs
-    /// while the caller still holds a reference, so unlike the TCP entries
-    /// below this one cannot assert that the socket is already gone.
-    pub fn udp_socket_dropped(&self, handle: u64) {
-        assert!(self.udp_sockets.lock().remove(&handle).is_some());
+    pub(super) fn unregister_socket(&self, slot_idx: u8, handle: u64) {
+        let old = {
+            let mut slot = self.slots[slot_idx as usize].lock();
+            debug_assert_eq!(slot.handle, handle);
+            core::mem::replace(&mut slot.socket, WeakSocket::None)
+        };
+        debug_assert!(!matches!(old, WeakSocket::None));
+        drop(old);
     }
 
-    pub fn tcp_stream_dropped(&self, handle: u64) {
-        let stream = self.streams.lock().remove(&handle).unwrap();
-        assert!(matches!(&stream, WeakStream::Tcp(_)));
-        assert_eq!(0, stream.strong_count());
+    pub(super) fn request_rx_ack(&self, slot_idx: u8) {
+        self.slots[slot_idx as usize].lock().pending_rx_ack = true;
+        self.maybe_wake_io_thread();
     }
 
-    pub(super) fn vsock_stream_dropped(&self, handle: u64) {
-        let stream = self.streams.lock().remove(&handle).unwrap();
-        assert!(matches!(&stream, WeakStream::Vsock(_)));
-        assert_eq!(0, stream.strong_count());
-    }
-
-    pub fn tcp_listener_created(&self, listener: &Arc<super::tcp::TcpListener>) {
-        self.tcp_listeners
-            .lock()
-            .insert(listener.handle(), Arc::downgrade(listener));
-        if self.is_failed() {
-            listener.on_channel_failed();
+    /// Close a live stream on `reservation`'s slot without heap allocation.
+    /// `tx_task` drains remaining TX pages and `pending_shut_wr` before
+    /// sending `close_msg` and dropping `reservation`.
+    pub(super) fn close_stream(&self, reservation: ChannelReservation, close_msg: io_channel::Msg) {
+        debug_assert!(core::ptr::eq(self, reservation.channel().as_ref()));
+        let slot_idx = reservation.slot_idx as usize;
+        let (old_socket, drop_res) = {
+            let mut slot = self.slots[slot_idx].lock();
+            let old = core::mem::replace(&mut slot.socket, WeakSocket::None);
+            slot.pending_rx_ack = false;
+            if self.is_failed() {
+                slot.tx_pages.clear();
+                slot.pending_shut_wr = None;
+                (old, Some(reservation))
+            } else {
+                debug_assert!(slot.close.is_none());
+                slot.close = Some((close_msg, reservation));
+                (old, None)
+            }
+        };
+        drop(old_socket);
+        if let Some(res) = drop_res {
+            drop(res);
+            return;
         }
+        if self.is_failed() {
+            self.discard_queued_work();
+        }
+        self.maybe_wake_io_thread();
     }
 
-    pub fn tcp_listener_dropped(&self, handle: u64) {
-        assert_eq!(
-            0,
-            self.tcp_listeners
-                .lock()
-                .remove(&handle)
-                .unwrap()
-                .strong_count()
-        );
+    // -------------------------- Control & RPC API -------------------------- //
+
+    pub(super) fn stage_msg(&self, msg: io_channel::Msg) -> Result<(), ErrorCode> {
+        let mut queue = self.control_tx.lock();
+        if self.is_failed() {
+            return Err(moto_rt::E_NOT_CONNECTED);
+        }
+        queue.push_ordinary(msg).map_err(|()| moto_rt::E_NOT_READY)
     }
 
-    /// Only the nonblocking staging attempt may hold a stream's write lock.
-    /// Registering, replacing or dropping a waker can run caller code.
-    async fn send_with(&self, stage: impl Fn() -> Result<(), ErrorCode>) -> Result<(), ErrorCode> {
+    async fn send_with(
+        &self,
+        mut stage: impl FnMut() -> Result<(), ErrorCode>,
+    ) -> Result<(), ErrorCode> {
         let mut waiter = TxWaiter {
             channel: self,
             id: None,
@@ -1469,7 +1477,6 @@ impl NetChannel {
             let mut result = stage();
             if result == Err(moto_rt::E_NOT_READY) {
                 self.add_tx_waker(&mut waiter.id, cx.waker());
-                // Recheck both queue space and any stream-specific failure.
                 result = stage();
                 if result == Err(moto_rt::E_NOT_READY) {
                     return Poll::Pending;
@@ -1483,7 +1490,7 @@ impl NetChannel {
         .await
     }
 
-    async fn send(&self, msg: io_channel::Msg) {
+    async fn send_control(&self, msg: io_channel::Msg) {
         let _ = self.send_with(|| self.stage_msg(msg)).await;
     }
 
@@ -1491,8 +1498,9 @@ impl NetChannel {
         self.rpc_with(req, |msg| self.stage_msg(msg), || {}).await
     }
 
-    /// Cancellation before staging removes the RPC waiter. Successful staging
-    /// commits the operation and runs `after_send` before waiting for a reply.
+    /// Register an ordinary RPC waiter and stage `req` atomically with respect
+    /// to cancellation. If the 16 ordinary RPC slots or staging target are
+    /// temporarily full, parks on `tx_waiters` until space frees.
     pub(super) async fn rpc_with(
         &self,
         mut req: io_channel::Msg,
@@ -1501,175 +1509,130 @@ impl NetChannel {
     ) -> io_channel::Msg {
         let (tx, rx) = crate::async_runtime::oneshot();
         req.id = self.new_req_id();
-        {
-            let mut rpc_map = self.rpc_map.lock();
-            if self.is_failed() || self.client_state.load(Ordering::Acquire) & CLIENT_CLOSED != 0 {
-                let mut resp = io_channel::Msg::new();
-                resp.id = req.id;
-                resp.status = moto_rt::E_NOT_CONNECTED;
-                return resp;
-            }
-            assert!(rpc_map.insert(req.id, RpcWaiter::Response(tx)).is_none());
-        }
+        let mut tx = Some(tx);
 
-        let mut registration = RpcRegistration {
+        let staged = self
+            .send_with(|| {
+                {
+                    let mut rpc_table = self.rpc_table.lock();
+                    if self.is_failed()
+                        || self.client_state.load(Ordering::Acquire) & CLIENT_CLOSED != 0
+                    {
+                        return Err(moto_rt::E_NOT_CONNECTED);
+                    }
+                    let sender = tx.take().expect("rpc sender missing");
+                    if let Err(RpcWaiter::Response(returned)) =
+                        rpc_table.try_insert_ordinary(req.id, RpcWaiter::Response(sender))
+                    {
+                        tx = Some(returned);
+                        return Err(moto_rt::E_NOT_READY);
+                    }
+                }
+                match stage(req) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        if let Some(RpcWaiter::Response(returned)) =
+                            self.rpc_table.lock().remove(req.id)
+                        {
+                            tx = Some(returned);
+                        }
+                        Err(err)
+                    }
+                }
+            })
+            .await;
+
+        if let Err(err) = staged {
+            req.status = err;
+            return req;
+        }
+        after_send();
+        rx.await.expect("RPC sender dropped")
+    }
+
+    async fn send_open_rpc(&self, mut req: io_channel::Msg, waiter: RpcWaiter) {
+        req.id = self.new_req_id();
+        {
+            let mut rpc_table = self.rpc_table.lock();
+            if self.is_failed() {
+                drop(rpc_table);
+                self.fail_rpc_waiter(req.id, waiter);
+                return;
+            }
+            self.acquire_open_claim();
+            rpc_table.insert_open(req.id, waiter);
+        }
+        let mut registration = OpenRpcRegistration {
             channel: self,
             id: req.id,
             sent: false,
         };
-        if let Err(err) = self.send_with(|| stage(req)).await {
-            req.status = err;
-            return req;
-        }
+        self.send_control(req).await;
         registration.sent = true;
-        after_send();
-
-        rx.await.expect("RPC sender dropped")
     }
 
-    /// Create a listener/socket handle without blocking the polling thread.
-    ///
-    /// `reservation` moves into the RPC map, so cancellation before the send
-    /// releases it with nothing created, and cancellation after the send still
-    /// leaves the response dispatch a channel slot to close the new handle on.
     pub(super) async fn rpc_bind(
         &self,
-        mut req: io_channel::Msg,
+        req: io_channel::Msg,
         reservation: ChannelReservation,
         drop_command: u16,
     ) -> PendingBind {
         debug_assert!(core::ptr::eq(self, reservation.channel().as_ref()));
         let (tx, rx) = crate::async_runtime::oneshot();
-        req.id = self.new_req_id();
-        {
-            let mut rpc_map = self.rpc_map.lock();
-            if self.is_failed() {
-                let mut resp = io_channel::Msg::new();
-                resp.id = req.id;
-                resp.status = moto_rt::E_NOT_CONNECTED;
-                return PendingBind {
-                    reservation: Some(reservation),
-                    drop_command,
-                    resp,
-                };
-            }
-            assert!(
-                rpc_map
-                    .insert(
-                        req.id,
-                        RpcWaiter::Bind {
-                            reservation,
-                            drop_command,
-                            tx,
-                        },
-                    )
-                    .is_none()
-            );
-        }
-
-        let mut registration = RpcRegistration {
-            channel: self,
-            id: req.id,
-            sent: false,
-        };
-        self.send(req).await;
-        registration.sent = true;
-
+        self.send_open_rpc(
+            req,
+            RpcWaiter::Bind {
+                reservation,
+                drop_command,
+                tx,
+            },
+        )
+        .await;
         rx.await.expect("bind RPC sender dropped")
     }
 
     pub(super) async fn rpc_bind_udp(
         &self,
-        mut request: io_channel::Msg,
+        request: io_channel::Msg,
         reservation: ChannelReservation,
         event_listener: Option<Arc<dyn super::readiness::NetEventListener>>,
     ) -> Result<Arc<UdpSocket>, ErrorCode> {
         debug_assert!(core::ptr::eq(self, reservation.channel().as_ref()));
         let (tx, rx) = crate::async_runtime::oneshot();
-        request.id = self.new_req_id();
-        {
-            let mut rpc_map = self.rpc_map.lock();
-            if self.is_failed() {
-                return Err(moto_rt::E_NOT_CONNECTED);
-            }
-            assert!(
-                rpc_map
-                    .insert(
-                        request.id,
-                        RpcWaiter::UdpBind {
-                            reservation,
-                            request,
-                            event_listener,
-                            tx,
-                        }
-                    )
-                    .is_none()
-            );
-        }
-        let mut registration = RpcRegistration {
-            channel: self,
-            id: request.id,
-            sent: false,
-        };
-        self.send(request).await;
-        registration.sent = true;
+        self.send_open_rpc(
+            request,
+            RpcWaiter::UdpBind {
+                reservation,
+                request,
+                event_listener,
+                tx,
+            },
+        )
+        .await;
         rx.await.expect("UDP bind RPC sender dropped")
     }
 
-    /// Send a connect request without blocking the polling thread.
-    ///
-    /// A cancelled caller releases its reservation, while the weak RPC waiter
-    /// remains to close a successful late response if the channel has other
-    /// users. If it does not, sys-io reclaims the request on disconnect.
     pub(super) async fn rpc_connect(
         &self,
-        mut req: io_channel::Msg,
+        req: io_channel::Msg,
         stream: Weak<TcpStream>,
-        cleanup: DriverCredit,
     ) -> io_channel::Msg {
         let (tx, rx) = crate::async_runtime::oneshot();
-        req.id = self.new_req_id();
-        {
-            let mut rpc_map = self.rpc_map.lock();
-            if self.is_failed() {
-                let mut resp = io_channel::Msg::new();
-                resp.id = req.id;
-                resp.status = moto_rt::E_NOT_CONNECTED;
-                if let Some(stream) = stream.upgrade() {
-                    let _ = stream.on_connect_response(resp);
-                }
-                return resp;
-            }
-            assert!(
-                rpc_map
-                    .insert(
-                        req.id,
-                        RpcWaiter::Connect {
-                            stream,
-                            tx: Some(tx),
-                            cleanup,
-                        },
-                    )
-                    .is_none()
-            );
-        }
-
-        let mut registration = RpcRegistration {
-            channel: self,
-            id: req.id,
-            sent: false,
-        };
-        self.send(req).await;
-        registration.sent = true;
-
+        self.send_open_rpc(
+            req,
+            RpcWaiter::Connect {
+                stream,
+                tx: Some(tx),
+            },
+        )
+        .await;
         rx.await.expect("connect RPC sender dropped")
     }
 
     pub(super) async fn rpc_vsock_open(
         &self,
-        mut req: io_channel::Msg,
+        req: io_channel::Msg,
         stream: Weak<VsockStream>,
-        cleanup: DriverCredit,
     ) -> io_channel::Msg {
         let expected_command = req.command;
         debug_assert!(matches!(
@@ -1677,93 +1640,78 @@ impl NetChannel {
             Ok(api_net::NetCmd::VsockStreamConnect | api_net::NetCmd::VsockListenerAccept)
         ));
         let (tx, rx) = crate::async_runtime::oneshot();
-        req.id = self.new_req_id();
-        {
-            let mut rpc_map = self.rpc_map.lock();
-            if self.is_failed() {
-                let mut resp = io_channel::Msg::new();
-                resp.id = req.id;
-                resp.status = moto_rt::E_NOT_CONNECTED;
-                if let Some(stream) = stream.upgrade() {
-                    let _ = stream.on_open_response(&mut resp, expected_command);
-                }
-                return resp;
-            }
-            assert!(
-                rpc_map
-                    .insert(
-                        req.id,
-                        RpcWaiter::VsockOpen {
-                            stream,
-                            expected_command,
-                            tx,
-                            cleanup,
-                        },
-                    )
-                    .is_none()
-            );
-        }
-
-        let mut registration = RpcRegistration {
-            channel: self,
-            id: req.id,
-            sent: false,
-        };
-        self.send(req).await;
-        registration.sent = true;
-
-        rx.await.expect("vsock connect RPC sender dropped")
+        self.send_open_rpc(
+            req,
+            RpcWaiter::VsockOpen {
+                stream,
+                expected_command,
+                tx,
+            },
+        )
+        .await;
+        rx.await.expect("vsock open RPC sender dropped")
     }
 
-    /// Queue an RPC from inline driver dispatch. The caller reserved both
-    /// this request's queue entry and any later orphan cleanup before admission.
-    pub(super) fn enqueue_rpc(
-        &self,
-        req: io_channel::Msg,
-        waiter: RpcWaiter,
-        credit: DriverCredit,
-    ) {
+    /// Synchronously queue an accept RPC using the reservation's guaranteed
+    /// open-RPC + driver-TX budget.
+    pub(super) fn enqueue_accept_rpc(&self, req: io_channel::Msg, listener: Weak<TcpListener>) {
         assert_ne!(0, req.id);
-        let mut rpc_map = self.rpc_map.lock();
+        let waiter = RpcWaiter::Accept { listener };
+        {
+            let mut rpc_table = self.rpc_table.lock();
+            if self.is_failed() {
+                drop(rpc_table);
+                self.fail_rpc_waiter(req.id, waiter);
+                return;
+            }
+            self.acquire_open_claim();
+            rpc_table.insert_open(req.id, waiter);
+        }
+        let mut queue = self.control_tx.lock();
         if self.is_failed() {
-            drop(rpc_map);
-            self.fail_rpc_waiter(req.id, waiter);
+            drop(queue);
             return;
         }
-        assert!(rpc_map.insert(req.id, waiter).is_none());
-        drop(rpc_map);
-        self.enqueue_driver_message(credit, req, None);
+        queue.push_reserved(ControlTxEntry::Driver {
+            msg: req,
+            reservation: None,
+        });
+        drop(queue);
+        if self.is_failed() {
+            self.discard_queued_work();
+        }
+        self.maybe_wake_io_thread();
     }
 
-    /// Queue an RPC only if staging has immediate room. On backpressure the
-    /// waiter is removed again and the caller gets `E_NOT_READY`.
+    /// Nonblocking connect RPC: stages immediately or removes the waiter and
+    /// returns `E_NOT_READY`.
     pub(super) fn post_rpc(
         &self,
         req: io_channel::Msg,
         waiter: RpcWaiter,
     ) -> Result<(), ErrorCode> {
         assert_ne!(0, req.id);
-        let mut rpc_map = self.rpc_map.lock();
-        if self.is_failed() {
-            return Err(moto_rt::E_NOT_CONNECTED);
+        debug_assert!(waiter.is_open_claim());
+        {
+            let mut rpc_table = self.rpc_table.lock();
+            if self.is_failed() {
+                return Err(moto_rt::E_NOT_CONNECTED);
+            }
+            self.acquire_open_claim();
+            rpc_table.insert_open(req.id, waiter);
         }
-        assert!(rpc_map.insert(req.id, waiter).is_none());
-        drop(rpc_map);
         if let Err(err) = self.stage_msg(req) {
-            self.rpc_map.lock().remove(&req.id);
+            if self.rpc_table.lock().remove(req.id).is_some() {
+                self.release_open_claim();
+            }
             return Err(err);
         }
         self.maybe_wake_io_thread();
         Ok(())
     }
 
-    /// Allocate a request id. Process-global rather than per-channel: a
-    /// listener's accept requests ride donated reservations from any pool
-    /// channel, and its in-flight map is keyed by bare id -- per-channel
-    /// counters, each starting at 1, collide there (observed as the
-    /// tcp.rs post_accept_reservation assert). Ids only need to be unique
-    /// and nonzero (id 0 marks no-response messages), so one allocator
-    /// serves every channel.
+    /// Process-global nonzero RPC request ID (accept requests can span
+    /// channels while sharing one listener's `accept_requests` table).
     pub fn new_req_id(&self) -> u64 {
         static NEXT_MSG_ID: AtomicU64 = AtomicU64::new(1);
         NEXT_MSG_ID.fetch_add(1, Ordering::Relaxed)
@@ -1775,27 +1723,21 @@ impl NetChannel {
         Ok(())
     }
 
+    /// Enqueue listener/UDP/PendingBind/PendingAccept teardown in the control
+    /// FIFO so it stays ordered behind prior UDP datagrams and ahead of
+    /// subsequent binds.
     pub(super) fn enqueue_teardown(&self, reservation: ChannelReservation, msg: io_channel::Msg) {
         debug_assert!(core::ptr::eq(self, reservation.channel().as_ref()));
-        self.enqueue_driver_message(reservation.driver_credit(), msg, Some(reservation));
-    }
-
-    /// Queue driver-owned control work using storage reserved before the
-    /// operation which can require it.
-    pub(super) fn enqueue_control(&self, credit: DriverCredit, msg: io_channel::Msg) {
-        self.enqueue_driver_message(credit, msg, None);
-    }
-
-    fn enqueue_driver_message(
-        &self,
-        mut credit: DriverCredit,
-        msg: io_channel::Msg,
-        reservation: Option<ChannelReservation>,
-    ) {
-        let mut queue = self.tx_queue.lock();
-        queue.reserved -= 1;
-        credit.consume();
-        queue.entries.push_back(TxEntry::Driver(msg, reservation));
+        let mut queue = self.control_tx.lock();
+        if self.is_failed() {
+            drop(queue);
+            drop(reservation);
+            return;
+        }
+        queue.push_reserved(ControlTxEntry::Driver {
+            msg,
+            reservation: Some(reservation),
+        });
         drop(queue);
         if self.is_failed() {
             self.discard_queued_work();
@@ -1803,21 +1745,8 @@ impl NetChannel {
         self.maybe_wake_io_thread();
     }
 
-    // Note: this is called from the IO thread, so must not sleep/block.
     fn on_orphan_message(&self, msg: io_channel::Msg) {
-        /*
-        #[cfg(debug_assertions)]
-        moto_log!(
-            "{}:{} orphan incoming message {:?} for 0x{:x}",
-            file!(),
-            line!(),
-            api_net::NetCmd::try_from(msg.command).unwrap(),
-            msg.handle
-        );
-        */
         let Ok(cmd) = api_net::NetCmd::try_from(msg.command) else {
-            // This is logged always because if a new incoming message is added that
-            // has to be handled but is not, we may have a problem.
             log::warn!(
                 "orphan incoming message {} for 0x{:x}; release i/o page?",
                 msg.command,
@@ -1828,12 +1757,9 @@ impl NetChannel {
 
         match cmd {
             api_net::NetCmd::TcpStreamTx => {
-                // TX didn't complete. The driver cleared the page.
                 log::debug!("Orphan TX reply for socket 0x{:x}", msg.handle);
             }
             api_net::NetCmd::TcpStreamRx => {
-                // RX raced with the client dropping the stream. Claim the
-                // page(s) so that they are properly dropped (freed).
                 log::debug!("Orphan RX for socket 0x{:x}", msg.handle);
                 super::stream::claim_rx_page(
                     self,
@@ -1842,11 +1768,13 @@ impl NetChannel {
                     &mut |_page, _len| {},
                 );
             }
-            api_net::NetCmd::EvtTcpStreamStateChanged => {}
-            api_net::NetCmd::TcpStreamClose => {}
-            api_net::NetCmd::VsockStreamTx => {
-                // sys-io recovered the client-owned page(s) before replying.
-            }
+            api_net::NetCmd::EvtTcpStreamStateChanged
+            | api_net::NetCmd::TcpStreamClose
+            | api_net::NetCmd::VsockStreamTx
+            | api_net::NetCmd::EvtVsockStreamStateChanged
+            | api_net::NetCmd::VsockStreamClose
+            | api_net::NetCmd::UdpSocketTxRxAck
+            | api_net::NetCmd::EvtUdpSocketInvalidated => {}
             api_net::NetCmd::VsockStreamRx => {
                 super::stream::claim_rx_page(
                     self,
@@ -1855,19 +1783,13 @@ impl NetChannel {
                     &mut |_page, _len| {},
                 );
             }
-            api_net::NetCmd::EvtVsockStreamStateChanged | api_net::NetCmd::VsockStreamClose => {}
             api_net::NetCmd::UdpSocketTxRx => {
-                // RX raced with the client dropping the sream. Need to get page to free it.
-                // Get the page so that it is properly dropped.
                 let sz = msg.payload.args_16()[10];
                 if sz != 0 {
                     let _ = self.conn.get_remote_page(msg.payload.shared_pages()[11]);
                 }
             }
-            api_net::NetCmd::UdpSocketTxRxAck | api_net::NetCmd::EvtUdpSocketInvalidated => {}
             _ => {
-                // This is logged always because if a new incoming message is added that
-                // has to be handled but is not, we may have a problem.
                 log::warn!(
                     "orphan incoming message {:?} for 0x{:x}; release i/o page?",
                     cmd,
@@ -1903,20 +1825,31 @@ impl NetChannel {
     }
 }
 
+// --------------------------- ChannelReservation ---------------------------- //
+
 pub(crate) struct ChannelReservation {
     channel: Arc<NetChannel>,
-    subchannel_idx: Option<u8>,
-    driver_credits: DriverCredits,
+    slot_idx: u8,
 }
 
 impl Drop for ChannelReservation {
     fn drop(&mut self) {
-        if let Some(idx) = self.subchannel_idx {
-            self.channel.pending_tx[idx as usize].clear();
-            self.channel.release_subchannel(idx);
-        }
-
-        self.channel.client_release_reservation();
+        let idx = self.slot_idx as usize;
+        self.channel
+            .write_waiters
+            .fetch_and(!(1 << self.slot_idx), Ordering::AcqRel);
+        let old_socket = {
+            let mut slot = self.channel.slots[idx].lock();
+            slot.tx_pages.clear();
+            slot.pending_rx_ack = false;
+            slot.pending_shut_wr = None;
+            debug_assert!(slot.close.is_none());
+            slot.handle = 0;
+            slot.tx_kind = None;
+            core::mem::replace(&mut slot.socket, WeakSocket::None)
+        };
+        drop(old_socket);
+        self.channel.client_release_reservation(self.slot_idx);
     }
 }
 
@@ -1925,43 +1858,53 @@ impl ChannelReservation {
         &self.channel
     }
 
-    pub(super) fn driver_credit(&self) -> DriverCredit {
-        self.driver_credits.take()
-    }
-
-    pub(super) fn pending_tx(&self) -> &PendingStreamTx {
-        &self.channel.pending_tx[self.subchannel_idx() as usize]
-    }
-
-    pub(super) fn try_push_tx(
-        &self,
-        command: api_net::NetCmd,
-        handle: u64,
-        page: io_channel::IoPage,
-        bufs: &[&[u8]],
-        offset: usize,
-    ) -> Result<usize, ErrorCode> {
-        let filled = self.pending_tx().try_push(page, bufs, offset, || {
-            self.channel.stage_entry(TxEntry::Stream {
-                command,
-                handle,
-                subchannel: self.subchannel_idx(),
-            })
-        })?;
-        self.channel.maybe_wake_io_thread();
-        Ok(filled)
-    }
-
-    pub fn reserve_subchannel(&mut self) {
-        assert!(self.subchannel_idx.is_none());
-        self.subchannel_idx = Some(self.channel.reserve_subchannel_impl());
+    pub fn slot_idx(&self) -> u8 {
+        self.slot_idx
     }
 
     pub fn subchannel_mask(&self) -> u64 {
-        api_net::io_subchannel_mask(self.subchannel_idx.unwrap())
+        api_net::io_subchannel_mask(self.slot_idx)
     }
 
-    pub fn subchannel_idx(&self) -> u8 {
-        self.subchannel_idx.unwrap()
+    pub(super) fn has_tx_room(&self) -> bool {
+        self.channel.slots[self.slot_idx as usize]
+            .lock()
+            .tx_pages
+            .has_room()
+    }
+
+    pub(super) fn append_tx(&self, bufs: &[&[u8]], offset: usize) -> usize {
+        self.channel.slots[self.slot_idx as usize]
+            .lock()
+            .tx_pages
+            .append(bufs, offset)
+    }
+
+    pub(super) fn push_tx(&self, page: io_channel::IoPage, bufs: &[&[u8]], offset: usize) -> usize {
+        let filled = self.channel.slots[self.slot_idx as usize]
+            .lock()
+            .tx_pages
+            .push(page, bufs, offset);
+        self.channel.maybe_wake_io_thread();
+        filled
+    }
+
+    pub(super) fn clear_tx_pages(&self) {
+        self.channel.slots[self.slot_idx as usize]
+            .lock()
+            .tx_pages
+            .clear();
+    }
+
+    pub(super) fn stage_shut_wr(&self, msg: io_channel::Msg) -> Result<(), ErrorCode> {
+        let mut slot = self.channel.slots[self.slot_idx as usize].lock();
+        if self.channel.is_failed() {
+            return Err(moto_rt::E_NOT_CONNECTED);
+        }
+        if slot.pending_shut_wr.is_some() {
+            return Err(moto_rt::E_NOT_READY);
+        }
+        slot.pending_shut_wr = Some(msg);
+        Ok(())
     }
 }

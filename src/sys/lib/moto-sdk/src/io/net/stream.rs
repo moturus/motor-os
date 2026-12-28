@@ -479,7 +479,7 @@ impl StreamCore {
 
     pub(super) fn record_device_failure(&self) {
         let admission = self.write_admission.lock();
-        self.reservation().pending_tx().clear();
+        self.reservation().clear_tx_pages();
         let mut queue = self.recv_queue.lock();
         clear_rx_queue_locked(&mut queue, self.channel(), self.kind);
         let add = FLAG_READ_CLOSED | FLAG_WRITE_CLOSED | FLAG_TERMINAL | FLAG_DEVICE_FAILED;
@@ -498,7 +498,7 @@ impl StreamCore {
     pub(super) fn on_channel_failed(&self) {
         {
             let _admission = self.write_admission.lock();
-            self.reservation().pending_tx().clear();
+            self.reservation().clear_tx_pages();
             let add = FLAG_READ_CLOSED | FLAG_WRITE_CLOSED | FLAG_TERMINAL;
             let _ = self
                 .state
@@ -555,9 +555,7 @@ impl StreamCore {
     }
 
     pub(super) fn have_write_buffer_space(&self) -> bool {
-        self.reservation().pending_tx().has_room()
-            || (!self.channel().send_queue_is_full()
-                && self.channel().may_alloc_page(self.subchannel_mask))
+        self.reservation().has_tx_room() || self.channel().may_alloc_page(self.subchannel_mask)
     }
 
     pub(super) fn read_ready(&self) -> bool {
@@ -701,27 +699,18 @@ impl StreamCore {
                 };
             }
             let reservation = self.reservation();
-            *written += reservation.pending_tx().append(bufs, *written);
+            *written += reservation.append_tx(bufs, *written);
             if *written == total {
                 break;
             }
-            let page = if self.channel().send_queue_is_full() {
-                None
-            } else {
-                self.channel().alloc_page(self.subchannel_mask).ok()
-            };
-            let Some(page) = page else {
+            let Ok(page) = self.channel().alloc_page(self.subchannel_mask) else {
                 return if *written == 0 {
                     Err(moto_rt::E_NOT_READY)
                 } else {
                     Ok(*written)
                 };
             };
-            match reservation.try_push_tx(self.kind.tx_cmd(), handle, page, bufs, *written) {
-                Ok(n) => *written += n,
-                Err(_) if *written > 0 => break,
-                Err(err) => return Err(err),
-            }
+            *written += reservation.push_tx(page, bufs, *written);
         }
         Ok(*written)
     }
@@ -780,18 +769,10 @@ impl Drop for StreamCore {
         assert!(self.recv_queue.lock().is_empty());
 
         let close_msg = match self.kind {
-            StreamKind::Tcp => {
-                channel.tcp_stream_dropped(handle);
-                super::channel::tcp_stream_close_msg(handle)
-            }
-            StreamKind::Vsock => {
-                channel.vsock_stream_dropped(handle);
-                api_vsock::close_request(handle)
-            }
+            StreamKind::Tcp => super::channel::tcp_stream_close_msg(handle),
+            StreamKind::Vsock => api_vsock::close_request(handle),
         };
-        if !channel.is_failed() {
-            channel.enqueue_teardown(reservation, close_msg);
-        }
+        channel.close_stream(reservation, close_msg);
     }
 }
 
@@ -936,9 +917,6 @@ impl core::future::Future for StreamWritable<'_> {
         if !core.can_write_now() || core.have_write_buffer_space() {
             core.channel().remove_tx_waker(&mut this.waiter_id);
             return Poll::Ready(());
-        }
-        if core.channel().send_queue_is_full() {
-            return Poll::Pending;
         }
         // A failed alloc arms the subchannel's page-wait bits that sys-io watches.
         match core.channel().alloc_page(core.subchannel_mask) {
