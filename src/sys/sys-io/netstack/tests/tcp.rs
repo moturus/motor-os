@@ -3600,3 +3600,217 @@ fn listen_table_cached_deadlines_across_staggered_lifecycle() {
     assert_eq!(iface.poll_at(secs(16), &sockets), None);
     assert_eq!(iface.poll_maintenance_at(secs(16), &sockets), None);
 }
+
+#[test]
+fn passive_close_last_ack_cumulative_data_and_fin_orphan_and_attached() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    ib.tcp_listen(1, 8080, TcpListenConfig::new(4096, 4096))
+        .unwrap();
+
+    // 1. Orphaned passive close: peer half-closes -> local drains RX and calls
+    // tcp_close_orphaned with reply tail -> cumulative ACK of tail + FIN in LAST-ACK.
+    let c1 = sa.add(1, tcp_sock(4096, 4096));
+    sa.tcp_connect(c1, ia.context(), (PEER_V4, 8080), 47_001)
+        .unwrap();
+    let s1 = accept_one(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sa.get_mut::<tcp::Socket>(c1).send_slice(b"GET /").unwrap();
+    sa.tcp_close(c1);
+    for t in [millis(10), millis(20)] {
+        settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    }
+    assert_eq!(sa.get::<tcp::Socket>(c1).state(), tcp::State::FinWait2);
+    assert_eq!(sb.get::<tcp::Socket>(s1).state(), tcp::State::CloseWait);
+
+    let mut buf = [0u8; 32];
+    let n = sb.get_mut::<tcp::Socket>(s1).recv_slice(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"GET /");
+    assert!(ib.tcp_close_orphaned(&mut sb, s1, b"200 OK", secs(30)));
+    assert_eq!(sb.get::<tcp::Socket>(s1).state(), tcp::State::LastAck);
+    assert_eq!(sb.get::<tcp::Socket>(s1).send_queue(), 6);
+
+    settle(
+        millis(30),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sb.get::<tcp::Socket>(s1).state(), tcp::State::Closed);
+    assert!(!sb.get::<tcp::Socket>(s1).reset_received());
+    assert_eq!(sb.get::<tcp::Socket>(s1).recv_capacity(), 0);
+    assert_eq!(sb.get::<tcp::Socket>(s1).send_capacity(), 0);
+    assert_eq!(ib.poll_at(millis(30), &sb), None);
+    assert_eq!(ib.poll_maintenance_at(millis(30), &sb), None);
+
+    assert_eq!(sa.get::<tcp::Socket>(c1).state(), tcp::State::TimeWait);
+    let n = sa.get_mut::<tcp::Socket>(c1).recv_slice(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"200 OK");
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(c1).recv_slice(&mut buf),
+        Err(tcp::RecvError::Finished)
+    );
+    let _ = sa.remove(c1);
+    let _ = sb.remove(s1);
+
+    // 2. Attached passive close with keep_alive enabled and unread RX bytes:
+    // cumulative ACK of reply + FIN enters Closed with no timers and preserves RX to EOF.
+    let c2 = sa.add(2, tcp_sock(4096, 4096));
+    sa.tcp_connect(c2, ia.context(), (PEER_V4, 8080), 47_002)
+        .unwrap();
+    let s2 = accept_one(
+        millis(40),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert!(sb.get_mut::<tcp::Socket>(s2).admit_accepted_rings());
+    sb.get_mut::<tcp::Socket>(s2)
+        .set_keep_alive(Some(Duration::from_secs(5)));
+
+    sa.get_mut::<tcp::Socket>(c2)
+        .send_slice(b"unread request")
+        .unwrap();
+    sa.tcp_close(c2);
+    for t in [millis(50), millis(60)] {
+        settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    }
+    assert_eq!(sb.get::<tcp::Socket>(s2).state(), tcp::State::CloseWait);
+    assert_eq!(sb.get::<tcp::Socket>(s2).recv_queue(), 14);
+
+    sb.get_mut::<tcp::Socket>(s2).send_slice(b"reply").unwrap();
+    sb.tcp_close(s2);
+    assert_eq!(sb.get::<tcp::Socket>(s2).state(), tcp::State::LastAck);
+    settle(
+        millis(70),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sb.get::<tcp::Socket>(s2).state(), tcp::State::Closed);
+    assert!(!sb.get::<tcp::Socket>(s2).reset_received());
+    assert_eq!(ib.poll_at(millis(70), &sb), None);
+    assert_eq!(ib.poll_maintenance_at(millis(70), &sb), None);
+
+    let n = sb.get_mut::<tcp::Socket>(s2).recv_slice(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"unread request");
+    assert_eq!(
+        sb.get_mut::<tcp::Socket>(s2).recv_slice(&mut buf),
+        Err(tcp::RecvError::Finished)
+    );
+}
+
+#[test]
+fn close_orphaned_tail_probes_zero_window_after_idle_without_spurious_timeout() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    ib.tcp_listen(1, 8080, TcpListenConfig::new(256, 1024))
+        .unwrap();
+
+    let mut client_sock = tcp_sock(1024, 1024);
+    client_sock.set_timeout(Some(Duration::from_secs(5)));
+    let client = sa.add(1, client_sock);
+    sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), 47_010)
+        .unwrap();
+    let server = accept_one(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    // Fill peer's 256-byte receive window and wait for all 256 bytes to be ACKed (win == 0).
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(client).send_slice(&[b'x'; 256]),
+        Ok(256)
+    );
+    for t in [millis(10), millis(30)] {
+        settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    }
+    assert_eq!(sb.get::<tcp::Socket>(server).recv_queue(), 256);
+    assert_eq!(sa.get::<tcp::Socket>(client).send_queue(), 0);
+
+    // After a 10s idle pause (> 5s socket timeout), close_orphaned with a 4-byte tail.
+    assert!(ia.tcp_close_orphaned(&mut sa, client, b"tail", secs(40)));
+    assert_eq!(
+        ia.poll_at(secs(10), &sa),
+        Some(Instant::ZERO),
+        "idle timestamp reset + initial zero-window probe must wake immediately"
+    );
+
+    // Polling at t=10s must anchor timeout without aborting and schedule the next ZWP << 40s.
+    settle(
+        secs(10),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::FinWait1);
+    let next_probe = ia.poll_at(secs(10), &sa).unwrap();
+    assert!(
+        next_probe > secs(10) && next_probe < secs(12),
+        "expected ZWP wake well before 40s orphan deadline, got {next_probe:?}"
+    );
+
+    // Drain server RX buffer and drop its window-update ACK on the wire.
+    let mut drained = [0u8; 256];
+    assert_eq!(
+        sb.get_mut::<tcp::Socket>(server).recv_slice(&mut drained),
+        Ok(256)
+    );
+    ib.poll(millis(10_010), &mut db, &mut sb);
+    assert!(!db.drain_tx().is_empty());
+    assert_eq!(ia.poll_at(millis(10_010), &sa), Some(next_probe));
+
+    // Scheduled ZWP recovers from the lost window update and delivers tail + FIN.
+    for dt in [0, 20, 40] {
+        settle(
+            next_probe + Duration::from_millis(dt),
+            &mut ia,
+            &mut sa,
+            &mut da,
+            &mut ib,
+            &mut sb,
+            &mut db,
+        );
+    }
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::FinWait2);
+    assert_eq!(sa.get::<tcp::Socket>(client).send_capacity(), 0);
+    assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::CloseWait);
+    let mut got = [0u8; 16];
+    let n = sb
+        .get_mut::<tcp::Socket>(server)
+        .recv_slice(&mut got)
+        .unwrap();
+    assert_eq!(&got[..n], b"tail");
+    assert_eq!(
+        sb.get_mut::<tcp::Socket>(server).recv_slice(&mut got),
+        Err(tcp::RecvError::Finished)
+    );
+}

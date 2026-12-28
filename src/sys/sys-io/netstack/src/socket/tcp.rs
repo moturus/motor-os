@@ -1544,10 +1544,12 @@ impl Socket {
         }
 
         if !tail.is_empty() && self.may_send() {
+            let old_length = self.tx_buffer.len();
             if !self.tx_buffer.try_append_slice(tail) {
                 return false;
             }
             self.pending_tx_capacity = None;
+            self.on_tx_enqueued(old_length, tail.len());
         }
 
         self.passive_unadmitted = false;
@@ -1929,6 +1931,31 @@ impl Socket {
         !self.rx_buffer.is_empty()
     }
 
+    fn on_tx_enqueued(&mut self, old_length: usize, added: usize) {
+        // An idle connection's remote_last_ts may be far in the past; clear it
+        // so prepare_transmit() anchors timeout tracking at the new send.
+        if old_length == 0 {
+            self.remote_last_ts = None;
+        }
+
+        // Start zero-window probing when pending data appears against a closed
+        // peer window. Instant::ZERO makes the initial probe due immediately.
+        if self.remote_win_len == 0 && self.timer.is_idle() {
+            let delay = self.rtte.retransmission_timeout();
+            tcp_trace!("starting zero-window-probe timer for t+{}", delay);
+            self.timer.set_for_zero_window_probe(Instant::ZERO, delay);
+        }
+
+        #[cfg(not(feature = "verbose"))]
+        let _ = added;
+        #[cfg(feature = "verbose")]
+        tcp_trace!(
+            "tx buffer: enqueueing {} octets (now {})",
+            added,
+            old_length + added
+        );
+    }
+
     fn send_impl<F, R>(&mut self, f: F) -> Result<R, SendError>
     where
         F: FnOnce(&mut SocketBuffer) -> (usize, R),
@@ -1944,30 +1971,7 @@ impl Socket {
         let old_length = self.tx_buffer.len();
         let (size, result) = f(&mut self.tx_buffer);
         if size > 0 {
-            // The connection might have been idle for a long time, and so remote_last_ts
-            // would be far in the past. Unless we clear it here, we'll abort the connection
-            // down over in dispatch() by erroneously detecting it as timed out.
-            if old_length == 0 {
-                self.remote_last_ts = None
-            }
-
-            // if remote win is zero and we go from having no data to some data pending to
-            // send, start the zero window probe timer.
-            if self.remote_win_len == 0 && self.timer.is_idle() {
-                let delay = self.rtte.retransmission_timeout();
-                tcp_trace!("starting zero-window-probe timer for t+{}", delay);
-
-                // We don't have access to the current time here, so use Instant::ZERO instead.
-                // this will cause the first ZWP to be sent immediately, but that's okay.
-                self.timer.set_for_zero_window_probe(Instant::ZERO, delay);
-            }
-
-            #[cfg(feature = "verbose")]
-            tcp_trace!(
-                "tx buffer: enqueueing {} octets (now {})",
-                size,
-                old_length + size
-            );
+            self.on_tx_enqueued(old_length, size);
         }
         Ok(result)
     }
@@ -3021,15 +3025,10 @@ impl Socket {
                 // flight. Only an ACK reaching SND.MAX drains the flight.
                 ack_all = self.local_seq_max <= ack_number;
             }
-
-            self.rtte.on_ack(cx.now(), ack_number);
-            self.congestion_controller
-                .on_ack(cx.now(), ack_len, &self.rtte);
         }
 
         // Disregard control flags we don't care about or shouldn't act on yet.
-        let mut control = repr.control;
-        control = control.quash_psh();
+        let mut control = repr.control.quash_psh();
 
         // A FIN is valid only after every preceding payload octet is inside
         // the receive window and contiguous. Defer it if there is a hole on
@@ -3046,7 +3045,60 @@ impl Socket {
             control = TcpControl::None;
         }
 
-        // Validate and update the state.
+        // Validate (state, control) and handle non-transitioning rejections
+        // before mutating transmit accounting or protocol state.
+        match (self.state, control) {
+            (State::SynSent, TcpControl::Syn) if repr.max_seg_size == Some(0) => {
+                tcp_trace!("received SYNACK with zero MSS, ignoring");
+                return None;
+            }
+            (State::LastAck, TcpControl::None) if !ack_of_fin && ack_len == 0 => {
+                // Duplicate ACK; our FIN has not been acknowledged.
+                // Per RFC 9293 (3.10.7.4), send a challenge ACK.
+                return self.challenge_ack_reply(cx, ip_repr, repr);
+            }
+            (State::SynReceived, TcpControl::None | TcpControl::Fin)
+            | (State::SynSent, TcpControl::Syn)
+            | (State::Established, TcpControl::None | TcpControl::Fin)
+            | (State::FinWait1, TcpControl::None | TcpControl::Fin)
+            | (State::FinWait2, TcpControl::None | TcpControl::Fin)
+            | (State::Closing, TcpControl::None)
+            | (State::CloseWait, TcpControl::None)
+            | (State::LastAck, TcpControl::None) => {}
+            _ => {
+                net_debug!("unexpected packet {}", repr);
+                return None;
+            }
+        }
+
+        if let Some(ack_number) = repr.ack_number {
+            self.rtte.on_ack(cx.now(), ack_number);
+            self.congestion_controller
+                .on_ack(cx.now(), ack_len, &self.rtte);
+        }
+
+        // Drain acknowledged octets before state transitions so ring-release
+        // and growth hooks inside set_state() see the post-ACK buffer length.
+        if ack_len > 0 {
+            debug_assert!(self.tx_buffer.len() >= ack_len);
+            tcp_trace!(
+                "tx buffer: dequeueing {} octets (now {})",
+                ack_len,
+                self.tx_buffer.len() - ack_len
+            );
+            self.tx_buffer.dequeue_allocated(ack_len);
+
+            // A data-only ACK in FinWait1/Closing/LastAck can empty the ring
+            // without changing state.
+            self.release_orphan_rings();
+            self.apply_pending_tx_growth();
+
+            // There's new room available in tx_buffer, wake the waiting task if any.
+            #[cfg(feature = "async")]
+            self.tx_waker.wake();
+        }
+
+        // Apply state transitions.
         match (self.state, control) {
             // ACK packets in the SYN-RECEIVED state (simultaneous open) change it to ESTABLISHED.
             (State::SynReceived, TcpControl::None) => {
@@ -3071,10 +3123,6 @@ impl Socket {
                     tcp_trace!("received SYN");
                 }
                 if let Some(max_seg_size) = repr.max_seg_size {
-                    if max_seg_size == 0 {
-                        tcp_trace!("received SYNACK with zero MSS, ignoring");
-                        return None;
-                    }
                     self.remote_mss = clamp_remote_mss(max_seg_size);
                     self.congestion_controller.set_mss(self.remote_mss);
                 }
@@ -3150,21 +3198,32 @@ impl Socket {
             // ACK packets in LAST-ACK state change it to CLOSED.
             (State::LastAck, TcpControl::None) => {
                 if ack_of_fin {
-                    // Clear the remote endpoint, or we'll send an RST there.
-                    self.set_state(State::Closed);
+                    // RFC 9293 §3.10.7.4: disarm wire timers and tuple without
+                    // resetting rx_buffer/rx_fin_received so an attached owner
+                    // can still drain unread RX bytes to EOF.
+                    self.finish_staged_retransmit();
+                    if let Some(ack_number) = repr.ack_number {
+                        self.local_seq_no = ack_number;
+                        if self.remote_last_seq < self.local_seq_no {
+                            self.remote_last_seq = self.local_seq_no;
+                        }
+                    }
+                    self.tx_scoreboard.clear();
+                    self.timer = Timer::new();
+                    self.ack_delay_timer = AckDelayTimer::Idle;
+                    self.tlp_pto = None;
+                    self.tlp_high_seq = None;
+                    self.rack_reo_timeout = None;
+                    self.recovery_point = None;
+                    self.orphan_deadline = None;
                     self.tuple = None;
-                } else if ack_len == 0 {
-                    // Duplicate ACK; our FIN has not been acknowledged.
-                    // Per RFC 9293 (3.10.7.4), send a challenge ACK.
-                    return self.challenge_ack_reply(cx, ip_repr, repr);
+                    self.set_state(State::Closed);
+                    return None;
                 }
-                // Partial ACK: fall through to advance SND.UNA normally.
+                // Partial ACK (`ack_len > 0`): fall through to advance SND.UNA.
             }
 
-            _ => {
-                net_debug!("unexpected packet {}", repr);
-                return None;
-            }
+            _ => return None,
         }
 
         // Update remote state.
@@ -3182,26 +3241,6 @@ impl Socket {
 
         self.congestion_controller
             .set_remote_window(new_remote_win_len);
-
-        if ack_len > 0 {
-            // Dequeue acknowledged octets.
-            debug_assert!(self.tx_buffer.len() >= ack_len);
-            tcp_trace!(
-                "tx buffer: dequeueing {} octets (now {})",
-                ack_len,
-                self.tx_buffer.len() - ack_len
-            );
-            self.tx_buffer.dequeue_allocated(ack_len);
-
-            // The ACK of our FIN usually acknowledges the last data too, and
-            // the state change above ran before that data left the ring.
-            self.release_orphan_rings();
-            self.apply_pending_tx_growth();
-
-            // There's new room available in tx_buffer, wake the waiting task if any.
-            #[cfg(feature = "async")]
-            self.tx_waker.wake();
-        }
 
         // Fold the segment's SACK blocks into the scoreboard (RFC 2018),
         // recognizing DSACK duplicate reports (RFC 2883): a first block
