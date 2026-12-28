@@ -615,23 +615,3 @@ impl<'a> fmt::Display for Repr<'a> {
         }
     }
 }
-
-use crate::wire::pretty_print::{PrettyIndent, PrettyPrint};
-
-impl<T: AsRef<[u8]>> PrettyPrint for NdiscOption<T> {
-    fn pretty_print(
-        buffer: &dyn AsRef<[u8]>,
-        f: &mut fmt::Formatter,
-        indent: &mut PrettyIndent,
-    ) -> fmt::Result {
-        match NdiscOption::new_checked(buffer) {
-            Err(err) => write!(f, "{indent}({err})"),
-            Ok(ndisc) => match Repr::parse(&ndisc) {
-                Err(_) => Ok(()),
-                Ok(repr) => {
-                    write!(f, "{indent}{repr}")
-                }
-            },
-        }
-    }
-}

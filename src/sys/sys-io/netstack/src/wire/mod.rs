@@ -75,8 +75,6 @@ mod field {
     pub type Rest = ::core::ops::RangeFrom<usize>;
 }
 
-pub mod pretty_print;
-
 #[cfg(all(feature = "proto-ipv4", feature = "medium-ethernet"))]
 mod arp;
 #[cfg(feature = "proto-dhcpv4")]
@@ -114,8 +112,6 @@ mod udp;
 use core::fmt;
 
 use crate::phy::Medium;
-
-pub use self::pretty_print::PrettyPrinter;
 
 #[cfg(feature = "medium-ethernet")]
 pub use self::ethernet::{

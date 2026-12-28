@@ -94,38 +94,13 @@ pub use self::loopback::Loopback;
 #[cfg(feature = "proto-ipv4-fragmentation")]
 pub const IPV4_FRAGMENT_PAYLOAD_ALIGNMENT: usize = 8;
 
-/// Metadata associated to a packet.
+/// Metadata associated with a packet as it travels through the stack.
 ///
-/// The packet metadata is a set of attributes associated to network packets
-/// as they travel up or down the stack. The metadata is get/set by the
-/// [`Device`] implementations or by the user when sending/receiving packets from a
-/// socket.
-///
-/// Metadata fields are enabled via Cargo features. If no field is enabled, this
-/// struct becomes zero-sized, which allows the compiler to optimize it out as if
-/// the packet metadata mechanism didn't exist at all.
-///
-/// Currently only UDP sockets allow setting/retrieving packet metadata. The metadata
-/// for packets emitted with other sockets will be all default values.
-///
-/// This struct is marked as `#[non_exhaustive]`. This means it is not possible to
-/// create it directly by specifying all fields. You have to instead create it with
-/// default values and then set the fields you want. This makes adding metadata
-/// fields a non-breaking change.
-///
-/// ```rust
-/// let mut meta = moto_netstack::phy::PacketMeta::default();
-/// #[cfg(feature = "packetmeta-id")]
-/// {
-///     meta.id = 15;
-/// }
-/// ```
+/// This struct is marked as `#[non_exhaustive]`. Create it with default values
+/// and update fields through its builder methods.
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, Default)]
 #[non_exhaustive]
 pub struct PacketMeta {
-    #[cfg(feature = "packetmeta-id")]
-    pub id: u32,
-
     /// TCP segmentation offload: if nonzero, this packet is a TCP
     /// "super-segment" whose payload exceeds the connection's effective
     /// MSS, and the device must segment it on the wire into TCP segments

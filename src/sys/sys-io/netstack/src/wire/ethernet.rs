@@ -226,41 +226,6 @@ impl<T: AsRef<[u8]>> fmt::Display for Frame<T> {
     }
 }
 
-use crate::wire::pretty_print::{PrettyIndent, PrettyPrint};
-
-impl<T: AsRef<[u8]>> PrettyPrint for Frame<T> {
-    fn pretty_print(
-        buffer: &dyn AsRef<[u8]>,
-        f: &mut fmt::Formatter,
-        indent: &mut PrettyIndent,
-    ) -> fmt::Result {
-        let frame = match Frame::new_checked(buffer) {
-            Err(err) => return write!(f, "{indent}({err})"),
-            Ok(frame) => frame,
-        };
-        write!(f, "{indent}{frame}")?;
-
-        match frame.ethertype() {
-            #[cfg(feature = "proto-ipv4")]
-            EtherType::Arp => {
-                indent.increase(f)?;
-                super::ArpPacket::<&[u8]>::pretty_print(&frame.payload(), f, indent)
-            }
-            #[cfg(feature = "proto-ipv4")]
-            EtherType::Ipv4 => {
-                indent.increase(f)?;
-                super::Ipv4Packet::<&[u8]>::pretty_print(&frame.payload(), f, indent)
-            }
-            #[cfg(feature = "proto-ipv6")]
-            EtherType::Ipv6 => {
-                indent.increase(f)?;
-                super::Ipv6Packet::<&[u8]>::pretty_print(&frame.payload(), f, indent)
-            }
-            _ => Ok(()),
-        }
-    }
-}
-
 /// A high-level representation of an Internet Protocol version 4 packet header.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct Repr {

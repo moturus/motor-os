@@ -37,16 +37,16 @@ impl SipHasher24 {
             v3: self.k1 ^ 0x7465_6462_7974_6573,
         };
 
-        let mut blocks = msg.chunks_exact(8);
-        for block in blocks.by_ref() {
-            state.absorb(word(block));
+        let (blocks, remainder) = msg.as_chunks::<8>();
+        for block in blocks {
+            state.absorb(u64::from_le_bytes(*block));
         }
 
         // The last block is the leftover bytes with the message length in the
         // top one. That length byte is why messages that differ only in
         // trailing zeros -- or in how many bytes an address contributed --
         // cannot collide here.
-        state.absorb(word(blocks.remainder()) | ((msg.len() as u64 & 0xff) << 56));
+        state.absorb(word(remainder) | ((msg.len() as u64 & 0xff) << 56));
         state.finish()
     }
 }

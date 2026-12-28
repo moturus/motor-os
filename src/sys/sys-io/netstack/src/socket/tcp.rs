@@ -2099,7 +2099,7 @@ impl Socket {
             // A retransmitted run's delivery may be of the original copy;
             // only a sample at least the minimum RTT plausibly measures
             // the retransmission (RFC 8985 step 1).
-            if run.retransmitted && self.rack.min_rtt.map_or(true, |m| sample < m) {
+            if run.retransmitted && self.rack.min_rtt.is_none_or(|m| sample < m) {
                 continue;
             }
             if !run.retransmitted {
@@ -2113,7 +2113,7 @@ impl Socket {
                     self.rack.reordering_seen = true;
                 }
             }
-            if fack.map_or(true, |f| run.end > f) {
+            if fack.is_none_or(|f| run.end > f) {
                 fack = Some(run.end);
             }
             let advance = match self.rack.xmit_ts {
@@ -4211,8 +4211,10 @@ impl Socket {
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
 
-        let mut meta = PacketMeta::default();
-        meta.tcp_reset = repr.control == TcpControl::Rst;
+        let mut meta = PacketMeta {
+            tcp_reset: repr.control == TcpControl::Rst,
+            ..PacketMeta::default()
+        };
         {
             // Segments larger than the effective MSS exist only when the
             // device advertised TSO (see the sizing above); tell it the

@@ -11,9 +11,8 @@
 //!
 //! # The socket layer
 //! The socket layer APIs are provided in the module [socket](socket/index.html); currently,
-//! ICMP, TCP, UDP, and DHCPv4 sockets are provided. The socket API provides the usual primitives,
-//! but necessarily differs in many from the [Berkeley socket API][berk], as the latter was
-//! not designed to be used without heap allocation.
+//! ICMP, TCP, UDP, DHCPv4, and DHCPv6 sockets are provided. The socket API provides the usual
+//! primitives, but necessarily differs in many from the [Berkeley socket API][berk].
 //!
 //! The socket layer provides the buffering, packet construction and validation, and (for
 //! stateful sockets) the state machines, but it is interface-agnostic. An application must
@@ -39,8 +38,6 @@
 //! The wire layer APIs are designed by the principle "make illegal states ir-representable".
 //! If a wire layer object can be constructed, then it can also be parsed from or emitted to
 //! a lower level.
-//!
-//! The wire layer APIs also provide _tcpdump_-like pretty printing.
 //!
 //! ## The representation layer
 //! The representation layer APIs are provided in the module [wire].

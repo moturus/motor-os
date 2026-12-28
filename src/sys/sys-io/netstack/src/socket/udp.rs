@@ -39,10 +39,6 @@ impl<T: Into<IpEndpoint>> From<T> for UdpMetadata {
 
 impl core::fmt::Display for UdpMetadata {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        #[cfg(feature = "packetmeta-id")]
-        return write!(f, "{}, PacketID: {:?}", self.endpoint, self.meta);
-
-        #[cfg(not(feature = "packetmeta-id"))]
         write!(f, "{}", self.endpoint)
     }
 }
@@ -636,12 +632,12 @@ impl Socket {
     /// Discard the datagram blocking the transmit queue after a terminal
     /// egress failure. Returns whether there was one to discard.
     pub(crate) fn discard_tx_head(&mut self) -> bool {
-        if self.tx_buffer.dequeue().is_err() {
-            return false;
-        }
+        let discarded = self.tx_buffer.dequeue().is_ok();
         #[cfg(feature = "async")]
-        self.tx_waker.wake();
-        true
+        if discarded {
+            self.tx_waker.wake();
+        }
+        discarded
     }
 
     fn expire_recent_sends(&mut self, timestamp: Instant) {

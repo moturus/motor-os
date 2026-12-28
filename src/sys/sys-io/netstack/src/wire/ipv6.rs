@@ -5,7 +5,6 @@ use core::fmt;
 
 use super::{Error, Result};
 use crate::wire::HardwareAddress;
-use crate::wire::ip::pretty_print_ip_payload;
 
 pub use super::IpProtocol as Protocol;
 
@@ -636,30 +635,5 @@ impl fmt::Display for Repr {
             "IPv6 src={} dst={} nxt_hdr={} hop_limit={}",
             self.src_addr, self.dst_addr, self.next_header, self.hop_limit
         )
-    }
-}
-
-use crate::wire::pretty_print::{PrettyIndent, PrettyPrint};
-
-// TODO: This is very similar to the implementation for IPv4. Make
-// a way to have less copy and pasted code here.
-impl<T: AsRef<[u8]>> PrettyPrint for Packet<T> {
-    fn pretty_print(
-        buffer: &dyn AsRef<[u8]>,
-        f: &mut fmt::Formatter,
-        indent: &mut PrettyIndent,
-    ) -> fmt::Result {
-        let (ip_repr, payload) = match Packet::new_checked(buffer) {
-            Err(err) => return write!(f, "{indent}({err})"),
-            Ok(ip_packet) => match Repr::parse(&ip_packet) {
-                Err(_) => return Ok(()),
-                Ok(ip_repr) => {
-                    write!(f, "{indent}{ip_repr}")?;
-                    (ip_repr, ip_packet.payload())
-                }
-            },
-        };
-
-        pretty_print_ip_payload(f, indent, ip_repr, payload)
     }
 }

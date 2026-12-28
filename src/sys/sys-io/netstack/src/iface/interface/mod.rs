@@ -1642,8 +1642,10 @@ impl Interface {
                 tcp_repr.buffer_len(),
                 entry.hop_limit,
             );
-            let mut meta = PacketMeta::default();
-            meta.tcp_reset = true;
+            let meta = PacketMeta {
+                tcp_reset: true,
+                ..PacketMeta::default()
+            };
 
             match self.inner.dispatch_ip(
                 tx_token,
@@ -2361,17 +2363,18 @@ impl InterfaceInner {
     }
 
     pub(crate) fn in_same_network(&self, addr: &IpAddress) -> bool {
-        if self.ip_addrs.iter().any(|cidr| cidr.contains_addr(addr)) {
-            return true;
-        }
-        #[cfg(feature = "proto-ipv6-slaac")]
-        if self.slaac_enabled
-            && let IpAddress::Ipv6(v6) = *addr
-            && self.slaac.is_on_link(v6, self.now)
-        {
-            return true;
-        }
-        false
+        let on_link = {
+            #[cfg(feature = "proto-ipv6-slaac")]
+            {
+                self.slaac_enabled
+                    && matches!(*addr, IpAddress::Ipv6(v6) if self.slaac.is_on_link(v6, self.now))
+            }
+            #[cfg(not(feature = "proto-ipv6-slaac"))]
+            {
+                false
+            }
+        };
+        on_link || self.ip_addrs.iter().any(|cidr| cidr.contains_addr(addr))
     }
 
     fn route(&self, addr: &IpAddress, timestamp: Instant) -> Option<IpAddress> {
