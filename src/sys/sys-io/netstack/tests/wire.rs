@@ -799,12 +799,17 @@ fn dhcpv6_roundtrip_and_malformed_rejection() {
     reply.preference = Some(255);
     reply.status = Some(Dhcpv6StatusCode::Success);
     reply.set_dns_servers(&[dns1, dns2]);
+    reply.info_refresh_time = Some(3600);
     reply.sol_max_rt = Some(3600);
     reply.inf_max_rt = Some(86400);
 
     let mut info_req = Dhcpv6Repr::new(Dhcpv6MessageType::InformationRequest, 0x00_0001);
     info_req.client_id = Some(client_id);
-    info_req.set_oro(&[DHCPV6_OPT_DNS_SERVERS, DHCPV6_OPT_INF_MAX_RT]);
+    info_req.set_oro(&[
+        DHCPV6_OPT_DNS_SERVERS,
+        DHCPV6_OPT_INF_MAX_RT,
+        DHCPV6_OPT_INFO_REFRESH_TIME,
+    ]);
     info_req.elapsed_time = Some(0);
 
     for repr in [solicit, reply, info_req] {
@@ -838,7 +843,10 @@ fn dhcpv6_roundtrip_and_malformed_rejection() {
     }
     push_tlv(&mut raw, DHCPV6_OPT_DNS_SERVERS, &dns_payload);
 
-    // Multi-IAADDR IA_NA: leading valid_lifetime=0 withdrawal followed by usable lease.
+    // Multi-IAADDR IA_NA: leading valid_lifetime=0 withdrawal followed by usable lease;
+    // leading invalid-timer IA_NA (T1=20 > T2=10) replaced by valid-timer IA_NA.
+    let bad_t_ia = [0, 0, 0, 7, 0, 0, 0, 20, 0, 0, 0, 10];
+    push_tlv(&mut raw, DHCPV6_OPT_IA_NA, &bad_t_ia);
     let old_ip = Ipv6Address::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0x01);
     let mut ia_val = vec![0, 0, 0, 7, 0, 0, 7, 8, 0, 0, 11, 64]; // iaid=7, t1=1800, t2=2880
     let mut old_iaaddr = old_ip.octets().to_vec();
@@ -939,6 +947,14 @@ fn dhcpv6_roundtrip_and_malformed_rejection() {
         mk(7, &[(DHCPV6_OPT_ORO, &[0, 23, 0])]), // odd ORO length
         mk(7, &[(DHCPV6_OPT_DNS_SERVERS, &[])]), // empty DNS_SERVERS
         mk(7, &[(DHCPV6_OPT_DNS_SERVERS, &[0; 18])]), // non-multiple-of-16 DNS
+        mk(7, &[(DHCPV6_OPT_INFO_REFRESH_TIME, &[0; 3])]), // INFO_REFRESH_TIME != 4 bytes
+        mk(
+            7,
+            &[
+                (DHCPV6_OPT_INFO_REFRESH_TIME, &[0, 0, 2, 0x58]),
+                (DHCPV6_OPT_INFO_REFRESH_TIME, &[0, 0, 2, 0x58]),
+            ],
+        ), // duplicate INFO_REFRESH_TIME
         mk(7, &[(DHCPV6_OPT_SOL_MAX_RT, &[0; 2])]), // SOL_MAX_RT != 4 bytes
         mk(7, &[(DHCPV6_OPT_INF_MAX_RT, &[0; 3])]), // INF_MAX_RT != 4 bytes
     ];

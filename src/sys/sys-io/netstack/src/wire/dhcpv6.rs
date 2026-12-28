@@ -27,8 +27,13 @@ pub const OPT_PREFERENCE: u16 = 7;
 pub const OPT_ELAPSED_TIME: u16 = 8;
 pub const OPT_STATUS_CODE: u16 = 13;
 pub const OPT_DNS_SERVERS: u16 = 23;
+pub const OPT_INFO_REFRESH_TIME: u16 = 32;
 pub const OPT_SOL_MAX_RT: u16 = 82;
 pub const OPT_INF_MAX_RT: u16 = 83;
+
+/// RFC 9915 §7.6 / RFC 4242 §3.1 default and floor for `OPT_INFO_REFRESH_TIME` (seconds).
+pub const IRT_DEFAULT: u32 = 86_400;
+pub const IRT_MINIMUM: u32 = 600;
 
 const HEADER_LEN: usize = 4;
 const OPT_HDR_LEN: usize = 4;
@@ -155,6 +160,13 @@ pub struct IaNa {
     pub status: StatusCode,
 }
 
+impl IaNa {
+    /// RFC 9915 §21.4: an `IA_NA` with `T1 > T2` when both are nonzero MUST be discarded.
+    pub const fn has_valid_timers(&self) -> bool {
+        self.t1 == 0 || self.t2 == 0 || self.t1 <= self.t2
+    }
+}
+
 /// A read/write wrapper around a DHCPv6 client/server packet buffer.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct Packet<T: AsRef<[u8]>> {
@@ -227,6 +239,7 @@ pub struct Repr {
     pub status: Option<StatusCode>,
     pub dns_servers: [Ipv6Address; MAX_DNS_SERVER_COUNT],
     pub dns_servers_len: u8,
+    pub info_refresh_time: Option<u32>,
     pub sol_max_rt: Option<u32>,
     pub inf_max_rt: Option<u32>,
 }
@@ -349,6 +362,7 @@ impl Repr {
             status: None,
             dns_servers: [Ipv6Address::UNSPECIFIED; MAX_DNS_SERVER_COUNT],
             dns_servers_len: 0,
+            info_refresh_time: None,
             sol_max_rt: None,
             inf_max_rt: None,
         }
@@ -404,7 +418,10 @@ impl Repr {
                 }
                 OPT_IA_NA => {
                     let parsed = parse_ia_na(val)?;
-                    if repr.ia_na.is_none() {
+                    if repr
+                        .ia_na
+                        .is_none_or(|prev| parsed.has_valid_timers() && !prev.has_valid_timers())
+                    {
                         repr.ia_na = Some(parsed);
                     }
                 }
@@ -454,6 +471,12 @@ impl Repr {
                         }
                     }
                     repr.dns_servers_len = n as u8;
+                }
+                OPT_INFO_REFRESH_TIME => {
+                    if repr.info_refresh_time.is_some() || val.len() != 4 {
+                        return Err(Error);
+                    }
+                    repr.info_refresh_time = Some(NetworkEndian::read_u32(val));
                 }
                 OPT_SOL_MAX_RT => {
                     if repr.sol_max_rt.is_some() || val.len() != 4 {
@@ -516,6 +539,9 @@ impl Repr {
         let dns_n = usize::from(self.dns_servers_len).min(MAX_DNS_SERVER_COUNT);
         if dns_n > 0 {
             len += OPT_HDR_LEN + dns_n * 16;
+        }
+        if self.info_refresh_time.is_some() {
+            len += OPT_HDR_LEN + 4;
         }
         if self.sol_max_rt.is_some() {
             len += OPT_HDR_LEN + 4;
@@ -585,6 +611,9 @@ impl Repr {
                 out[pos..pos + 16].copy_from_slice(&addr.octets());
                 pos += 16;
             }
+        }
+        if let Some(v) = self.info_refresh_time {
+            write_tlv(out, &mut pos, OPT_INFO_REFRESH_TIME, &v.to_be_bytes());
         }
         if let Some(v) = self.sol_max_rt {
             write_tlv(out, &mut pos, OPT_SOL_MAX_RT, &v.to_be_bytes());
