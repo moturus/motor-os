@@ -3,6 +3,185 @@ use super::*;
 #[cfg(feature = "proto-ipv6-slaac")]
 use crate::iface::Route;
 
+/// RFC 4862 § 5.1 / RFC 4861 `RetransTimer` (`DupAddrDetectTransmits = 1`).
+#[cfg(feature = "medium-ethernet")]
+const DAD_RETRANS_TIMER: Duration = Duration::from_millis(1_000);
+
+/// RFC 4862 Duplicate Address Detection status for an IPv6 address.
+#[cfg(feature = "medium-ethernet")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ipv6DadState {
+    /// Address is not configured or tracked on the interface.
+    Unconfigured,
+    /// DAD is in progress; the address must not be used yet.
+    Tentative,
+    /// Address is assigned to the interface (statically or after passing DAD).
+    Assigned,
+    /// A conflict was detected during DAD; the address must not be used.
+    Duplicate,
+}
+
+#[cfg(feature = "medium-ethernet")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DadEntryState {
+    ProbePending,
+    Waiting { complete_at: Instant },
+    Assigned,
+    Duplicate,
+}
+
+#[cfg(feature = "medium-ethernet")]
+#[derive(Debug, Clone, Copy)]
+struct DadEntry {
+    cidr: Ipv6Cidr,
+    state: DadEntryState,
+}
+
+#[cfg(feature = "medium-ethernet")]
+impl DadEntry {
+    fn dad_state(&self) -> Ipv6DadState {
+        match self.state {
+            DadEntryState::ProbePending | DadEntryState::Waiting { .. } => Ipv6DadState::Tentative,
+            DadEntryState::Assigned => Ipv6DadState::Assigned,
+            DadEntryState::Duplicate => Ipv6DadState::Duplicate,
+        }
+    }
+
+    fn is_tentative(&self) -> bool {
+        self.dad_state() == Ipv6DadState::Tentative
+    }
+}
+
+/// Bounded per-interface RFC 4862 DAD table for autoconfigured IPv6 addresses.
+#[cfg(feature = "medium-ethernet")]
+pub(super) struct Ipv6Dad {
+    entries: alloc::vec::Vec<DadEntry>,
+}
+
+#[cfg(feature = "medium-ethernet")]
+impl Ipv6Dad {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: alloc::vec::Vec::new(),
+        }
+    }
+
+    fn find_mut(&mut self, addr: Ipv6Address) -> Option<&mut DadEntry> {
+        self.entries.iter_mut().find(|e| e.cidr.address() == addr)
+    }
+
+    pub(super) fn state(&self, addr: Ipv6Address) -> Option<Ipv6DadState> {
+        self.entries
+            .iter()
+            .find(|e| e.cidr.address() == addr)
+            .map(DadEntry::dad_state)
+    }
+
+    pub(super) fn is_tentative(&self, addr: Ipv6Address) -> bool {
+        self.state(addr) == Some(Ipv6DadState::Tentative)
+    }
+
+    pub(super) fn has_tentative_solicited_node(&self, addr: Ipv6Address) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.is_tentative() && addr == e.cidr.address().solicited_node())
+    }
+
+    pub(super) fn add(&mut self, cidr: Ipv6Cidr) -> bool {
+        if let Some(state) = self.state(cidr.address()) {
+            return state != Ipv6DadState::Duplicate;
+        }
+        if self.entries.len() >= crate::config::IFACE_MAX_AUTOCONF_IPV6_ADDRS {
+            return false;
+        }
+        self.entries.push(DadEntry {
+            cidr,
+            state: DadEntryState::ProbePending,
+        });
+        true
+    }
+
+    pub(super) fn remove(&mut self, addr: Ipv6Address) -> Option<Ipv6DadState> {
+        let idx = self.entries.iter().position(|e| e.cidr.address() == addr)?;
+        Some(self.entries.remove(idx).dad_state())
+    }
+
+    pub(super) fn has_unsent_probe(&self) -> bool {
+        self.next_unsent().is_some()
+    }
+
+    pub(super) fn next_unsent(&self) -> Option<Ipv6Address> {
+        self.entries
+            .iter()
+            .find(|e| e.state == DadEntryState::ProbePending)
+            .map(|e| e.cidr.address())
+    }
+
+    pub(super) fn mark_probe_sent(&mut self, addr: Ipv6Address, now: Instant) {
+        if let Some(e) = self.find_mut(addr)
+            && e.state == DadEntryState::ProbePending
+        {
+            e.state = DadEntryState::Waiting {
+                complete_at: now.saturating_add(DAD_RETRANS_TIMER),
+            };
+        }
+    }
+
+    pub(super) fn mark_duplicate_if_tentative(&mut self, addr: Ipv6Address) -> bool {
+        if let Some(e) = self.find_mut(addr)
+            && e.is_tentative()
+        {
+            e.state = DadEntryState::Duplicate;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn next_completion(&self) -> Option<Instant> {
+        self.entries
+            .iter()
+            .filter_map(|e| match e.state {
+                DadEntryState::Waiting { complete_at } => Some(complete_at),
+                _ => None,
+            })
+            .min()
+    }
+
+    pub(super) fn promote_due(
+        &mut self,
+        now: Instant,
+        ip_addrs: &mut alloc::vec::Vec<IpCidr>,
+    ) -> bool {
+        let mut promoted = false;
+        for e in &mut self.entries {
+            if let DadEntryState::Waiting { complete_at } = e.state
+                && complete_at <= now
+            {
+                e.state = DadEntryState::Assigned;
+                let addr = e.cidr.address();
+                if !ip_addrs
+                    .iter()
+                    .any(|c| matches!(c, IpCidr::Ipv6(c) if c.address() == addr))
+                {
+                    ip_addrs.push(IpCidr::Ipv6(e.cidr));
+                }
+                promoted = true;
+            }
+        }
+        promoted
+    }
+
+    pub(super) fn reconcile_ip_addrs(&mut self, ip_addrs: &[IpCidr]) {
+        self.entries.retain(|e| {
+            let present = ip_addrs
+                .iter()
+                .any(|c| matches!(c, IpCidr::Ipv6(c) if c.address() == e.cidr.address()));
+            (e.state == DadEntryState::Assigned) == present
+        });
+    }
+}
+
 #[cfg(feature = "proto-ipv6-fragmentation")]
 fn validate_ipv6_fragment(
     repr: Ipv6FragmentRepr,
@@ -268,17 +447,40 @@ impl InterfaceInner {
     }
 
     /// Determine if the given `Ipv6Address` is the solicited node
-    /// multicast address for a IPv6 addresses assigned to the interface.
+    /// multicast address for an assigned or tentative IPv6 address on the interface.
     /// See [RFC 4291 § 2.7.1] for more details.
     ///
     /// [RFC 4291 § 2.7.1]: https://tools.ietf.org/html/rfc4291#section-2.7.1
     pub fn has_solicited_node(&self, addr: Ipv6Address) -> bool {
-        self.ip_addrs.iter().any(|cidr| match *cidr {
-            IpCidr::Ipv6(cidr) if cidr.address() != Ipv6Address::LOCALHOST => {
+        if !addr.is_solicited_node_multicast() {
+            return false;
+        }
+        let in_assigned = self.ip_addrs.iter().any(|cidr| match *cidr {
+            IpCidr::Ipv6(cidr)
+                if cidr.address().x_is_unicast() && !cidr.address().is_loopback() =>
+            {
                 addr == cidr.address().solicited_node()
             }
             _ => false,
-        })
+        });
+        if in_assigned {
+            return true;
+        }
+        #[cfg(feature = "medium-ethernet")]
+        {
+            self.ipv6_dad.has_tentative_solicited_node(addr)
+        }
+        #[cfg(not(feature = "medium-ethernet"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "medium-ethernet")]
+    pub(super) fn has_assigned_ipv6_addr(&self, addr: Ipv6Address) -> bool {
+        self.ip_addrs
+            .iter()
+            .any(|cidr| matches!(cidr, IpCidr::Ipv6(c) if c.address() == addr))
     }
 
     /// Get the first IPv6 address if present.
@@ -324,6 +526,27 @@ impl InterfaceInner {
         let mut ipv6_repr = check!(Ipv6Repr::parse(ipv6_packet));
         #[cfg(not(feature = "proto-ipv6-fragmentation"))]
         let ipv6_repr = check!(Ipv6Repr::parse(ipv6_packet));
+
+        if ipv6_repr.src_addr.is_unspecified() {
+            // RFC 4862 § 5.4: accept `::` only for unfragmented NDISC DAD probes
+            // addressed to a joined solicited-node multicast group.
+            #[cfg(feature = "medium-ethernet")]
+            if matches!(self.caps.medium, Medium::Ethernet)
+                && ipv6_repr.next_header == IpProtocol::Icmpv6
+                && ipv6_repr.hop_limit == 0xff
+                && ipv6_repr.dst_addr.is_solicited_node_multicast()
+                && self.has_solicited_node(ipv6_repr.dst_addr)
+            {
+                return self.process_icmpv6(
+                    sockets,
+                    source_hardware_addr,
+                    ipv6_repr,
+                    ipv6_packet.payload(),
+                );
+            }
+            net_debug!("unspecified source address");
+            return None;
+        }
 
         if !ipv6_repr.src_addr.x_is_unicast() {
             // Discard packets with non-unicast source addresses.
@@ -507,7 +730,14 @@ impl InterfaceInner {
             );
         }
 
-        self.process_nxt_hdr(sockets, meta, ipv6_repr, next_header, ip_payload)
+        self.process_nxt_hdr(
+            sockets,
+            meta,
+            source_hardware_addr,
+            ipv6_repr,
+            next_header,
+            ip_payload,
+        )
     }
 
     fn process_hopbyhop<'frame>(
@@ -572,12 +802,15 @@ impl InterfaceInner {
         &mut self,
         sockets: &mut SocketSet,
         meta: PacketMeta,
+        source_hardware_addr: HardwareAddress,
         ipv6_repr: Ipv6Repr,
         nxt_hdr: IpProtocol,
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
         match nxt_hdr {
-            IpProtocol::Icmpv6 => self.process_icmpv6(sockets, ipv6_repr, ip_payload),
+            IpProtocol::Icmpv6 => {
+                self.process_icmpv6(sockets, source_hardware_addr, ipv6_repr, ip_payload)
+            }
 
             #[cfg(feature = "socket-udp")]
             IpProtocol::Udp => self.process_udp(sockets, meta, ipv6_repr.into(), ip_payload),
@@ -604,6 +837,7 @@ impl InterfaceInner {
     pub(super) fn process_icmpv6<'frame>(
         &mut self,
         sockets: &mut SocketSet,
+        #[allow(unused_variables)] source_hardware_addr: HardwareAddress,
         ip_repr: Ipv6Repr,
         ip_payload: &'frame [u8],
     ) -> Option<Packet<'frame>> {
@@ -614,6 +848,17 @@ impl InterfaceInner {
             &icmp_packet,
             &self.caps.checksum,
         ));
+
+        if ip_repr.src_addr.is_unspecified() {
+            #[cfg(feature = "medium-ethernet")]
+            if matches!(self.caps.medium, Medium::Ethernet)
+                && ip_repr.hop_limit == 0xff
+                && let Icmpv6Repr::Ndisc(repr @ NdiscRepr::NeighborSolicit { .. }) = icmp_repr
+            {
+                return self.process_ndisc(source_hardware_addr, ip_repr, repr);
+            }
+            return None;
+        }
 
         #[cfg(feature = "socket-icmp")]
         let mut handled_by_icmp_socket = false;
@@ -660,7 +905,7 @@ impl InterfaceInner {
             // Forward any NDISC packets to the ndisc packet handler
             #[cfg(feature = "medium-ethernet")]
             Icmpv6Repr::Ndisc(repr) if ip_repr.hop_limit == 0xff => match self.caps.medium {
-                Medium::Ethernet => self.process_ndisc(ip_repr, repr),
+                Medium::Ethernet => self.process_ndisc(source_hardware_addr, ip_repr, repr),
                 #[cfg(feature = "medium-ip")]
                 Medium::Ip => None,
             },
@@ -677,8 +922,61 @@ impl InterfaceInner {
     }
 
     #[cfg(feature = "medium-ethernet")]
+    fn mark_dad_duplicate(&mut self, addr: Ipv6Address) -> bool {
+        if self.ipv6_dad.mark_duplicate_if_tentative(addr) {
+            #[cfg(feature = "proto-ipv6-slaac")]
+            {
+                self.slaac_updated = self.now;
+            }
+            self.mark_neighbor_learned();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(feature = "medium-ethernet")]
+    fn parse_unicast_lladdr(
+        &self,
+        raw: Option<RawHardwareAddress>,
+    ) -> Option<Option<HardwareAddress>> {
+        match raw {
+            Some(raw) => {
+                let parsed = raw.parse(self.caps.medium).ok()?;
+                parsed.is_unicast().then_some(Some(parsed))
+            }
+            None => Some(None),
+        }
+    }
+
+    #[cfg(feature = "medium-ethernet")]
+    fn neighbor_advert_reply<'frame>(
+        &self,
+        flags: NdiscNeighborFlags,
+        target_addr: Ipv6Address,
+        dst_addr: Ipv6Address,
+    ) -> Packet<'frame> {
+        let advert = Icmpv6Repr::Ndisc(NdiscRepr::NeighborAdvert {
+            flags,
+            target_addr,
+            lladdr: Some(self.hardware_addr.into()),
+        });
+        Packet::new_ipv6(
+            Ipv6Repr {
+                src_addr: target_addr,
+                dst_addr,
+                next_header: IpProtocol::Icmpv6,
+                hop_limit: 0xff,
+                payload_len: advert.buffer_len(),
+            },
+            IpPayload::Icmpv6(advert),
+        )
+    }
+
+    #[cfg(feature = "medium-ethernet")]
     pub(super) fn process_ndisc<'frame>(
         &mut self,
+        source_hardware_addr: HardwareAddress,
         ip_repr: Ipv6Repr,
         repr: NdiscRepr<'frame>,
     ) -> Option<Packet<'frame>> {
@@ -695,12 +993,16 @@ impl InterfaceInner {
                     return None;
                 }
 
-                if let Some(lladdr) = lladdr {
-                    let lladdr = check!(lladdr.parse(self.caps.medium));
-                    if !lladdr.is_unicast() {
-                        return None;
-                    }
+                let parsed_lladdr = self.parse_unicast_lladdr(lladdr)?;
 
+                // RFC 4862 § 5.4.4: any non-self NA for a tentative address marks it duplicate.
+                if source_hardware_addr != self.hardware_addr
+                    && parsed_lladdr != Some(self.hardware_addr)
+                {
+                    self.mark_dad_duplicate(target_addr);
+                }
+
+                if let Some(lladdr) = parsed_lladdr {
                     let target = IpAddress::Ipv6(target_addr);
                     let current = self.neighbor_cache.lookup(&target, self.now);
                     let can_update = flags.contains(NdiscNeighborFlags::OVERRIDE)
@@ -720,35 +1022,54 @@ impl InterfaceInner {
             NdiscRepr::NeighborSolicit {
                 target_addr,
                 lladdr,
-                ..
             } => {
-                if let Some(lladdr) = lladdr {
-                    let lladdr = check!(lladdr.parse(self.caps.medium));
-                    if !lladdr.is_unicast() || !target_addr.x_is_unicast() {
+                if !target_addr.x_is_unicast() {
+                    return None;
+                }
+
+                if ip_repr.src_addr.is_unspecified() {
+                    // RFC 4861 § 7.1.1: DAD NS must omit SLLA and target `target.solicited_node()`.
+                    if lladdr.is_some()
+                        || ip_repr.dst_addr != target_addr.solicited_node()
+                        || source_hardware_addr == self.hardware_addr
+                        || target_addr.is_loopback()
+                    {
                         return None;
                     }
+                    // RFC 4862 § 5.4.3: simultaneous DAD conflict; send no NA.
+                    if self.mark_dad_duplicate(target_addr) {
+                        return None;
+                    }
+                    // RFC 4861 § 7.2.4: defend any assigned address (static or post-DAD).
+                    return self.has_assigned_ipv6_addr(target_addr).then(|| {
+                        self.neighbor_advert_reply(
+                            NdiscNeighborFlags::OVERRIDE,
+                            target_addr,
+                            IPV6_LINK_LOCAL_ALL_NODES,
+                        )
+                    });
+                }
+
+                let parsed_lladdr = self.parse_unicast_lladdr(lladdr)?;
+                if !(ip_repr.dst_addr == target_addr
+                    || ip_repr.dst_addr == target_addr.solicited_node())
+                    || self.ipv6_dad.is_tentative(target_addr)
+                    || !self.has_ip_addr(target_addr)
+                {
+                    return None;
+                }
+
+                if let Some(lladdr) = parsed_lladdr {
                     // A solicitation is the IPv6 counterpart of an ARP request:
                     // unsolicited, so it may not displace a cached neighbor.
                     self.fill_neighbor_unsolicited(ip_repr.src_addr.into(), lladdr, self.now);
                 }
 
-                if self.has_solicited_node(ip_repr.dst_addr) && self.has_ip_addr(target_addr) {
-                    let advert = Icmpv6Repr::Ndisc(NdiscRepr::NeighborAdvert {
-                        flags: NdiscNeighborFlags::SOLICITED,
-                        target_addr,
-                        lladdr: Some(self.hardware_addr.into()),
-                    });
-                    let ip_repr = Ipv6Repr {
-                        src_addr: target_addr,
-                        dst_addr: ip_repr.src_addr,
-                        next_header: IpProtocol::Icmpv6,
-                        hop_limit: 0xff,
-                        payload_len: advert.buffer_len(),
-                    };
-                    Some(Packet::new_ipv6(ip_repr, IpPayload::Icmpv6(advert)))
-                } else {
-                    None
-                }
+                Some(self.neighbor_advert_reply(
+                    NdiscNeighborFlags::SOLICITED | NdiscNeighborFlags::OVERRIDE,
+                    target_addr,
+                    ip_repr.src_addr,
+                ))
             }
             #[cfg(feature = "proto-ipv6-slaac")]
             NdiscRepr::RouterAdvert {
@@ -784,6 +1105,10 @@ impl InterfaceInner {
         ipv6_repr: Ipv6Repr,
         icmp_repr: Icmpv6Repr<'icmp>,
     ) -> Option<Packet<'frame>> {
+        // RFC 4443 § 2.4(e): never reply to unspecified or multicast sources.
+        if !ipv6_repr.src_addr.x_is_unicast() {
+            return None;
+        }
         let is_error = matches!(
             icmp_repr,
             Icmpv6Repr::DstUnreachable { .. }
@@ -830,6 +1155,117 @@ impl InterfaceInner {
 }
 
 impl Interface {
+    /// Queue an autoconfigured IPv6 CIDR (link-local, SLAAC, or DHCPv6) for
+    /// RFC 4862 Duplicate Address Detection on an Ethernet interface.
+    ///
+    /// The address stays tentative (absent from [`Interface::ip_addrs`]) until
+    /// its Neighbor Solicitation probe goes unanswered for 1 second. Returns
+    /// `false` if the interface is ineligible, the address is invalid or
+    /// already marked [`Ipv6DadState::Duplicate`], or the bounded DAD table is
+    /// full.
+    #[cfg(feature = "medium-ethernet")]
+    pub fn add_autoconf_ipv6_cidr(&mut self, cidr: Ipv6Cidr) -> bool {
+        let addr = cidr.address();
+        if !ipv6_dad_eligible(&self.inner.caps) || !addr.x_is_unicast() || addr.is_loopback() {
+            return false;
+        }
+        if self.inner.ipv6_dad.state(addr).is_none() && self.inner.has_assigned_ipv6_addr(addr) {
+            return true;
+        }
+        self.inner.ipv6_dad.add(cidr)
+    }
+
+    /// Withdraw an autoconfigured IPv6 address from DAD tracking and, if
+    /// already assigned, from [`Interface::ip_addrs`]. Static addresses are not
+    /// affected. Returns `true` if a tracked entry was removed.
+    #[cfg(feature = "medium-ethernet")]
+    pub fn remove_autoconf_ipv6_addr(&mut self, addr: Ipv6Address) -> bool {
+        let Some(state) = self.inner.ipv6_dad.remove(addr) else {
+            return false;
+        };
+        if state == Ipv6DadState::Assigned {
+            self.inner
+                .ip_addrs
+                .retain(|cidr| !matches!(cidr, IpCidr::Ipv6(c) if c.address() == addr));
+            self.reset_stale_fragmenter();
+            self.inner.mark_neighbor_learned();
+        }
+        true
+    }
+
+    /// Query the RFC 4862 DAD status of `addr` on this interface.
+    #[cfg(feature = "medium-ethernet")]
+    pub fn ipv6_dad_state(&self, addr: Ipv6Address) -> Ipv6DadState {
+        if let Some(state) = self.inner.ipv6_dad.state(addr) {
+            return state;
+        }
+        if self.inner.has_assigned_ipv6_addr(addr) {
+            Ipv6DadState::Assigned
+        } else {
+            Ipv6DadState::Unconfigured
+        }
+    }
+
+    /// Transmit pending RFC 4862 DAD Neighbor Solicitations (`src = ::`, no SLLA).
+    #[cfg(feature = "medium-ethernet")]
+    pub(super) fn ndisc_dad_egress(&mut self, device: &mut (impl Device + ?Sized)) -> bool {
+        let mut sent_any = false;
+        while let Some(target_addr) = self.inner.ipv6_dad.next_unsent() {
+            let Some(tx_token) = device.transmit(self.inner.now) else {
+                net_debug!("failed to transmit DAD Neighbor Solicitation: device exhausted");
+                break;
+            };
+            let solicit = Icmpv6Repr::Ndisc(NdiscRepr::NeighborSolicit {
+                target_addr,
+                lladdr: None,
+            });
+            let packet = Packet::new_ipv6(
+                Ipv6Repr {
+                    src_addr: Ipv6Address::UNSPECIFIED,
+                    dst_addr: target_addr.solicited_node(),
+                    next_header: IpProtocol::Icmpv6,
+                    payload_len: solicit.buffer_len(),
+                    hop_limit: 0xff,
+                },
+                IpPayload::Icmpv6(solicit),
+            );
+            match self.inner.dispatch_ip(
+                tx_token,
+                PacketMeta::default(),
+                packet,
+                &mut self.fragmenter,
+            ) {
+                Ok(()) => {
+                    self.inner
+                        .ipv6_dad
+                        .mark_probe_sent(target_addr, self.inner.now);
+                    sent_any = true;
+                }
+                Err(err) => {
+                    Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err);
+                    break;
+                }
+            }
+        }
+        sent_any
+    }
+
+    /// Promote tentative DAD entries whose `RetransTimer` has elapsed without conflict.
+    #[cfg(feature = "medium-ethernet")]
+    pub(super) fn poll_dad_maintenance(&mut self, timestamp: Instant) {
+        if self
+            .inner
+            .ipv6_dad
+            .promote_due(timestamp, &mut self.inner.ip_addrs)
+        {
+            #[cfg(feature = "proto-ipv6-slaac")]
+            {
+                self.inner.slaac_updated = timestamp;
+            }
+            self.inner.mark_neighbor_learned();
+        }
+    }
+
     /// Synchronize the slaac address and router state with the interface state.
     #[cfg(feature = "proto-ipv6-slaac")]
     pub(super) fn sync_slaac_state(&mut self, timestamp: Instant) {
@@ -860,25 +1296,16 @@ impl Interface {
             })
             .collect();
 
-        let addrs_changed =
-            required_addresses
-                .iter()
-                .any(|addr| !self.inner.ip_addrs.contains(&IpCidr::Ipv6(*addr)))
-                || self.inner.ip_addrs.iter().any(
-                    |addr| matches!(addr, IpCidr::Ipv6(addr) if removed_addresses.contains(addr)),
-                );
+        let mut addrs_changed = false;
+        for cidr in removed_addresses {
+            let was_assigned = self.inner.has_assigned_ipv6_addr(cidr.address());
+            if self.remove_autoconf_ipv6_addr(cidr.address()) && was_assigned {
+                addrs_changed = true;
+            }
+        }
 
-        if addrs_changed {
-            self.update_ip_addrs(|addresses| {
-                for address in required_addresses {
-                    if !addresses.contains(&IpCidr::Ipv6(address)) {
-                        addresses.push(IpCidr::Ipv6(address));
-                    }
-                }
-                addresses.retain(|address| {
-                    !matches!(address, IpCidr::Ipv6(address) if removed_addresses.contains(address))
-                });
-            });
+        for cidr in required_addresses {
+            let _ = self.add_autoconf_ipv6_cidr(cidr);
         }
 
         let matches_route = |entry: &Route, slaac_route: &crate::iface::slaac::Route| match (

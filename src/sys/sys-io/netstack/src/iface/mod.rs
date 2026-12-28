@@ -16,6 +16,8 @@ mod socket_set;
 
 mod packet;
 
+#[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+pub use self::interface::Ipv6DadState;
 #[cfg(feature = "socket-tcp")]
 pub(crate) use self::interface::TimeWaitEntry;
 pub use self::interface::{

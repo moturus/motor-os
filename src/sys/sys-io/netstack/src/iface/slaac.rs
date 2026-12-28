@@ -21,11 +21,6 @@ const RTR_SOLICITATION_INTERVAL: Duration = Duration::from_secs(4);
 const INFINITE_PREFIX_LIFETIME: Duration = Duration::from_secs(u32::MAX as u64);
 const IPV6_DEFAULT: Ipv6Cidr = Ipv6Cidr::new(Ipv6Address::UNSPECIFIED, 0);
 
-fn saturating_add(instant: Instant, duration: Duration) -> Instant {
-    let delta = i64::try_from(duration.total_micros()).unwrap_or(i64::MAX);
-    Instant::from_micros(instant.total_micros().saturating_add(delta))
-}
-
 /// Router solicitation state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SolicitationState {
@@ -65,7 +60,7 @@ impl PrefixInfo {
         let valid_until = if prefix.valid_lifetime >= INFINITE_PREFIX_LIFETIME {
             None
         } else {
-            Some(saturating_add(now, prefix.valid_lifetime))
+            Some(now.saturating_add(prefix.valid_lifetime))
         };
         Self { valid_until }
     }
@@ -208,7 +203,7 @@ impl Slaac {
         }
 
         if router_lifetime > Duration::ZERO {
-            self.add_route(&IPV6_DEFAULT, source, saturating_add(now, router_lifetime));
+            self.add_route(&IPV6_DEFAULT, source, now.saturating_add(router_lifetime));
             // RFC 4861 § 6.3.7: stop soliciting once a valid RA with non-zero
             // Router Lifetime arrives after at least one RS has been sent.
             if matches!(self.solicitation, SolicitationState::Retrying { .. }) {
@@ -257,13 +252,13 @@ impl Slaac {
         self.solicitation = match self.solicitation {
             SolicitationState::Initial => SolicitationState::Retrying {
                 remaining: INITIAL_RETRY_SOLICITATIONS,
-                next_at: saturating_add(now, RTR_SOLICITATION_INTERVAL),
+                next_at: now.saturating_add(RTR_SOLICITATION_INTERVAL),
             },
             SolicitationState::Retrying { remaining, next_at } if next_at <= now => {
                 match NonZeroU8::new(remaining.get() - 1) {
                     Some(remaining) => SolicitationState::Retrying {
                         remaining,
-                        next_at: saturating_add(now, RTR_SOLICITATION_INTERVAL),
+                        next_at: now.saturating_add(RTR_SOLICITATION_INTERVAL),
                     },
                     None => SolicitationState::Done,
                 }

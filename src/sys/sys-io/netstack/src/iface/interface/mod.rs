@@ -24,6 +24,8 @@ mod time_wait;
 #[cfg(feature = "socket-udp")]
 mod udp;
 
+#[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+pub use self::ipv6::Ipv6DadState;
 #[cfg(feature = "socket-tcp")]
 pub use self::listen::{SynRequestInfo, TcpAccepted, TcpListenConfig};
 #[cfg(feature = "socket-tcp")]
@@ -74,11 +76,10 @@ fn ipv6_device_eligible(caps: &DeviceCapabilities) -> bool {
     caps.ip_mtu() >= IPV6_MIN_MTU
 }
 
-#[cfg(feature = "proto-ipv6-slaac")]
-fn slaac_eligible(caps: &DeviceCapabilities) -> bool {
+#[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+pub(super) fn ipv6_dad_eligible(caps: &DeviceCapabilities) -> bool {
     ipv6_device_eligible(caps)
         && match caps.medium {
-            #[cfg(feature = "medium-ethernet")]
             Medium::Ethernet => true,
             #[cfg(feature = "medium-ip")]
             Medium::Ip => false,
@@ -195,6 +196,8 @@ pub struct InterfaceInner {
     /// bounds it, not this crate. SLAAC's inflow is bounded on its side.
     ip_addrs: Vec<IpCidr>,
     any_ip: bool,
+    #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+    ipv6_dad: ipv6::Ipv6Dad,
     #[cfg(feature = "proto-ipv6-slaac")]
     slaac_enabled: bool,
     #[cfg(feature = "proto-ipv6-slaac")]
@@ -519,7 +522,7 @@ impl Interface {
             routes.disable_ipv6();
         }
         #[cfg(feature = "proto-ipv6-slaac")]
-        let slaac_enabled = config.slaac && slaac_eligible(&caps);
+        let slaac_enabled = config.slaac && ipv6_dad_eligible(&caps);
 
         Interface {
             fragments: FragmentsBuffer {
@@ -541,6 +544,8 @@ impl Interface {
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
                 any_ip: false,
+                #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+                ipv6_dad: ipv6::Ipv6Dad::new(),
                 routes,
                 #[cfg(feature = "medium-ethernet")]
                 neighbor_cache: NeighborCache::new(),
@@ -1008,7 +1013,12 @@ impl Interface {
             panic!("IPv6 addresses require an interface MTU of at least 1280");
         }
         InterfaceInner::check_ip_addrs(&self.inner.ip_addrs);
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        self.inner.ipv6_dad.reconcile_ip_addrs(&self.inner.ip_addrs);
+        self.reset_stale_fragmenter();
+    }
 
+    pub(super) fn reset_stale_fragmenter(&mut self) {
         // A partially emitted datagram must not retain a withdrawn source
         // after its socket and the device's queued frames have been removed.
         #[cfg(feature = "proto-ipv4-fragmentation")]
@@ -1324,6 +1334,24 @@ impl Interface {
             };
         }
 
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        let dad_emitted = self.ndisc_dad_egress(device);
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        if self.inner.ipv6_dad.has_unsent_probe() {
+            if !dad_emitted {
+                self.egress_exhausted = true;
+            }
+            #[cfg(feature = "socket-tcp")]
+            let tcp_emitted = rst_emitted || tw_ack_emitted || synack_emitted;
+            #[cfg(not(feature = "socket-tcp"))]
+            let tcp_emitted = false;
+            return if tcp_emitted || dad_emitted {
+                PollResult::SocketStateChanged
+            } else {
+                PollResult::None
+            };
+        }
+
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled {
             self.ndisc_rs_egress(device);
@@ -1332,6 +1360,10 @@ impl Interface {
         let socket_res = self.socket_egress(device, sockets);
         #[cfg(feature = "socket-tcp")]
         if rst_emitted || tw_ack_emitted || synack_emitted {
+            return PollResult::SocketStateChanged;
+        }
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        if dad_emitted {
             return PollResult::SocketStateChanged;
         }
         socket_res
@@ -1373,6 +1405,9 @@ impl Interface {
         if self.inner.slaac_enabled && self.inner.slaac.sync_required(timestamp) {
             self.sync_slaac_state(timestamp)
         }
+
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        self.poll_dad_maintenance(timestamp);
     }
 
     /// Return a _soft deadline_ for calling [poll] the next time.
@@ -1396,6 +1431,11 @@ impl Interface {
             || self.inner.time_wait.has_pending_ack()
             || self.inner.listen_table.has_due_retransmit(timestamp)
         {
+            return Some(Instant::from_millis(0));
+        }
+
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        if self.inner.ipv6_dad.has_unsent_probe() {
             return Some(Instant::from_millis(0));
         }
 
@@ -1437,6 +1477,11 @@ impl Interface {
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled {
             res = earlier_instant(res, self.inner.slaac.poll_at(timestamp));
+        }
+
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        {
+            res = earlier_instant(res, self.inner.ipv6_dad.next_completion());
         }
 
         // The retired scan lives on as the oracle: the index may never
@@ -1503,6 +1548,11 @@ impl Interface {
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled {
             res = earlier_instant(res, self.inner.slaac.maintenance_poll_at(_timestamp));
+        }
+
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        {
+            res = earlier_instant(res, self.inner.ipv6_dad.next_completion());
         }
 
         let socket_expiry = sockets
@@ -1691,6 +1741,10 @@ impl Interface {
             || self.inner.time_wait.has_pending_ack()
             || self.inner.listen_table.has_due_retransmit(self.inner.now)
         {
+            return true;
+        }
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        if self.inner.ipv6_dad.has_unsent_probe() {
             return true;
         }
         #[cfg(feature = "proto-ipv6-slaac")]
@@ -2091,7 +2145,7 @@ impl InterfaceInner {
         }
     }
 
-    #[cfg(feature = "proto-ipv6-slaac")]
+    #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
     pub(super) fn mark_neighbor_learned(&mut self) {
         self.neighbor_learned = true;
     }

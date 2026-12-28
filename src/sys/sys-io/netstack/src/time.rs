@@ -89,6 +89,13 @@ impl Instant {
     pub const fn total_micros(&self) -> i64 {
         self.micros
     }
+
+    /// Add `rhs` to `self`, saturating at `i64::MAX` microseconds on overflow.
+    #[allow(dead_code)]
+    pub(crate) fn saturating_add(self, rhs: Duration) -> Instant {
+        let delta = i64::try_from(rhs.total_micros()).unwrap_or(i64::MAX);
+        Instant::from_micros(self.micros.saturating_add(delta))
+    }
 }
 
 /// Return the earlier of two optional deadlines, ignoring `None`.

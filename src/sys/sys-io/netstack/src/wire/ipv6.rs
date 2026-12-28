@@ -104,6 +104,9 @@ pub(crate) trait AddressExt {
     /// unicast.
     fn solicited_node(&self) -> Address;
 
+    /// Query whether this address is in the solicited-node multicast prefix `ff02::1:ff00:0/104`.
+    fn is_solicited_node_multicast(&self) -> bool;
+
     /// Return the scope of the address.
     ///
     /// `x_` prefix is to avoid a collision with the still-unstable method in `core::ip`.
@@ -166,6 +169,13 @@ impl AddressExt for Address {
             0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xFF, o[13],
             o[14], o[15],
         ])
+    }
+
+    fn is_solicited_node_multicast(&self) -> bool {
+        self.octets()[0..13]
+            == [
+                0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xff,
+            ]
     }
 
     fn x_multicast_scope(&self) -> MulticastScope {

@@ -9,6 +9,9 @@ pub const FRAGMENTATION_BUFFER_SIZE: usize = 65_536;
 /// Maximum number of active SLAAC prefixes tracked per interface.
 pub const IFACE_MAX_PREFIX_COUNT: usize = 4;
 
+/// Maximum number of autoconfigured IPv6 addresses tracked by DAD per interface.
+pub const IFACE_MAX_AUTOCONF_IPV6_ADDRS: usize = 8;
+
 /// Maximum number of entries in the per-interface neighbor cache.
 pub const IFACE_NEIGHBOR_CACHE_COUNT: usize = 64;
 
