@@ -65,7 +65,7 @@ pub enum Socket {
 }
 
 /// The identity ingress demux finds a socket under: the exact 4-tuple of an
-/// open connection, or a listening endpoint. Kept current in the socket's
+/// open TCP connection, or a bound UDP endpoint. Kept current in the socket's
 /// `Meta` by the `SocketSet` operations and the interface loops -- the one
 /// record the demux maps are maintained from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +74,6 @@ pub(crate) enum DemuxKey {
         local: crate::wire::IpEndpoint,
         remote: crate::wire::IpEndpoint,
     },
-    TcpListen(crate::wire::IpListenEndpoint),
     UdpBind(crate::wire::IpListenEndpoint),
 }
 

@@ -1,7 +1,6 @@
 //! Network config, completed backlog, DHCP snapshot, and stats self-tests.
 
 use crate::runtime::net::{
-    backlog::{DEFAULT_MAX_BACKLOG_GLOBAL, DEFAULT_MAX_BACKLOG_PER_LISTENER},
     completed::{CompletedBacklog, DEFAULT_MAX_GLOBAL, DEFAULT_MAX_PER_LISTENER},
     config::{DeviceCfg, IpRoute, NetConfig, find_route, ram_scaled},
     device::{
@@ -16,6 +15,8 @@ use crate::self_tests::{SelfTest, st_assert, st_assert_eq};
 use ipnetwork::IpNetwork;
 use std::net::IpAddr;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 pub(super) const TESTS: &[SelfTest] = &[
     ("net::completed::caps_globally", completed_caps_globally),
@@ -376,13 +377,10 @@ fn boot_routes_still_require_gateways() -> Result<(), String> {
 
 fn defaults_the_backlog_caps() -> Result<(), String> {
     let config = parse_cfg(MINIMAL)?;
-    st_assert_eq!(
-        config.max_backlog_global,
-        ram_scaled(DEFAULT_MAX_BACKLOG_GLOBAL)
-    );
+    st_assert_eq!(config.max_backlog_global, ram_scaled(DEFAULT_MAX_GLOBAL));
     st_assert_eq!(
         config.max_backlog_per_listener,
-        ram_scaled(DEFAULT_MAX_BACKLOG_PER_LISTENER)
+        ram_scaled(DEFAULT_MAX_PER_LISTENER)
     );
     Ok(())
 }
@@ -437,6 +435,7 @@ fn dhcp_snapshot() -> Result<(), String> {
         NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
             moto_netstack::phy::Medium::Ip,
         )),
+        Arc::new(AtomicU64::new(1)),
     ));
     let mut lease = dhcp::Lease {
         address: "192.0.2.10/24".into(),

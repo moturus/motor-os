@@ -13,123 +13,88 @@
 //! socket restoration live with the callers.
 
 use crate::siphash::SipHasher24;
-use crate::socket::tcp::{MIN_REMOTE_MSS, TcpCookieRestore};
+use crate::socket::tcp::MIN_REMOTE_MSS;
 use crate::time::{Duration, Instant};
 use crate::wire::{
     IpEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl, TcpRepr, TcpSeqNumber,
-    TcpTimestampRepr,
+    TcpTimestampGenerator, TcpTimestampRepr,
 };
 
 use super::InterfaceInner;
 use super::tcp::{MAX_TUPLE_LEN, write_tuple};
 
-/// What a stateless SYN|ACK advertises for one listening endpoint: the same
-/// numbers a socket from this listener's backlog pool would have put in its
-/// SYN|ACK, so restoration reproduces the connection the peer was promised.
-/// Supplied when the listener engages cookies, because only its owner knows
-/// its configured buffer sizing.
+/// What a stateless SYN|ACK advertises for a listener whose half-open table
+/// overflowed into SYN-cookie mode.
 #[derive(Clone, Copy, Debug)]
-pub struct TcpSynCookieConfig {
+pub(crate) struct TcpSynCookieConfig {
     /// The initial receive window, unscaled (RFC 7323: SYN segments carry
-    /// unscaled windows): a backlog socket's floor ring.
-    pub window_len: u16,
-    /// The receive window shift a backlog socket would announce, sized for
-    /// the buffer the listener is configured to grow to.
-    pub wscale: u8,
+    /// unscaled windows).
+    pub(crate) window_len: u16,
+    /// The receive window shift sized for the listener's configured buffer.
+    pub(crate) wscale: u8,
 }
 
-/// One listening endpoint's cookie-mode entry.
-///
-/// Minting while engaged, verifying-only for one cookie validity window
-/// after disengagement -- cookies already on the wire must still complete.
-/// The gate is what an endpoint that never engaged gets from this table:
-/// no verification surface at all, so a prober cannot brute-force the
-/// 21-bit tag into a phantom connection on an idle listener.
-pub(super) struct SynCookieListener {
-    pub(super) config: TcpSynCookieConfig,
-    /// `None` while engaged; once disengaged, the instant verification ends.
-    pub(super) draining_until: Option<Instant>,
+/// Connection parameters recovered from a verified SYN-cookie ACK.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct TcpCookieRestore {
+    pub(crate) local: IpEndpoint,
+    pub(crate) remote: IpEndpoint,
+    pub(crate) rcv_nxt: TcpSeqNumber,
+    pub(crate) snd_nxt: TcpSeqNumber,
+    pub(crate) remote_mss: u16,
+    pub(crate) remote_window: u16,
+    pub(crate) peer_wscale: Option<u8>,
+    pub(crate) peer_sack: bool,
+    pub(crate) peer_tsval: Option<u32>,
 }
 
-/// How long a disengaged endpoint keeps verifying: the two counter periods
-/// a cookie is honored for. Past this, every cookie it could refer to is
-/// dead anyway.
+/// How long after minting a cookie a listener keeps verifying completing ACKs:
+/// the two 64-second counter periods a cookie is honored for.
 pub(super) const DRAIN_WINDOW: Duration = Duration::from_secs(128);
 
+/// Verify an unmatched ACK as a stateless SYN-cookie completion.
+pub(super) fn check_cookie_ack(
+    key: &SipHasher24,
+    now: Instant,
+    tsval_generator: Option<TcpTimestampGenerator>,
+    local: IpEndpoint,
+    remote: IpEndpoint,
+    repr: &TcpRepr,
+) -> Option<TcpCookieRestore> {
+    let ack = repr.ack_number?;
+    let client_isn = repr.seq_number - 1;
+    let remote_mss = verify(key, local, remote, client_isn, counter(now), ack - 1)?;
+
+    // A timestamp on the ACK from a machine that has no timestamp clock is
+    // one this machine cannot have asked for; `?` refuses it.
+    let echo = match repr.timestamp {
+        Some(ts) => Some((validate_tsecr(ts.tsecr, (tsval_generator?)())?, ts.tsval)),
+        None => None,
+    };
+
+    Some(TcpCookieRestore {
+        local,
+        remote,
+        rcv_nxt: repr.seq_number,
+        snd_nxt: ack,
+        remote_mss,
+        remote_window: repr.window_len,
+        peer_wscale: echo.as_ref().and_then(|(e, _)| e.peer_wscale),
+        peer_sack: echo.as_ref().is_some_and(|(e, _)| e.peer_sack),
+        peer_tsval: echo.map(|(_, tsval)| tsval),
+    })
+}
+
 impl InterfaceInner {
-    /// The minting configuration of `endpoint`: engaged entries only, a
-    /// draining one no longer answers new SYNs.
-    pub(super) fn syn_cookie_config(&self, endpoint: &IpEndpoint) -> Option<TcpSynCookieConfig> {
-        self.syn_cookie_listeners
-            .iter()
-            .find(|(e, entry)| e == endpoint && entry.draining_until.is_none())
-            .map(|(_, entry)| entry.config)
-    }
-
-    /// Whether an unmatched ACK at `endpoint` deserves cookie verification:
-    /// the endpoint is minting, or stopped recently enough that cookies it
-    /// minted may still be live.
-    pub(super) fn syn_cookie_verifies(&self, endpoint: &IpEndpoint) -> bool {
-        self.syn_cookie_listeners.iter().any(|(e, entry)| {
-            e == endpoint && entry.draining_until.is_none_or(|until| self.now <= until)
-        })
-    }
-
-    /// Whether an unmatched ACK completes a stateless handshake: the cookie
-    /// must verify, and a timestamp echo, when present, is a second factor
-    /// that must decode as one this interface packed recently. `None` leaves
-    /// the segment to the reset path.
-    pub(super) fn check_cookie_ack(
-        &self,
-        ip_repr: &IpRepr,
-        repr: &TcpRepr,
-    ) -> Option<TcpCookieRestore> {
-        let local = IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port);
-        let remote = IpEndpoint::new(ip_repr.src_addr(), repr.src_port);
-        let ack = repr.ack_number?;
-
-        let client_isn = repr.seq_number - 1;
-        let remote_mss = verify(
-            &self.tcp_cookie_key,
-            local,
-            remote,
-            client_isn,
-            counter(self.now),
-            ack - 1,
-        )?;
-
-        // A timestamp on the ACK from a machine that has no timestamp clock
-        // is one this machine cannot have asked for; `?` refuses it.
-        let echo = match repr.timestamp {
-            Some(ts) => Some((
-                validate_tsecr(ts.tsecr, (self.tsval_generator?)())?,
-                ts.tsval,
-            )),
-            None => None,
-        };
-
-        Some(TcpCookieRestore {
-            local,
-            remote,
-            rcv_nxt: repr.seq_number,
-            snd_nxt: ack,
-            remote_mss,
-            remote_window: repr.window_len,
-            peer_wscale: echo.as_ref().and_then(|(e, _)| e.peer_wscale),
-            peer_sack: echo.as_ref().is_some_and(|(e, _)| e.peer_sack),
-            peer_tsval: echo.map(|(_, tsval)| tsval),
-        })
-    }
-
-    /// The stateless answer to a SYN nothing could admit: a SYN|ACK whose
-    /// sequence number is the cookie and whose TSval carries the peer's own
-    /// offer, with no socket behind any of it.
+    /// The stateless answer to a SYN that overflowed the half-open table: a
+    /// SYN|ACK whose sequence number is the cookie and whose TSval carries the
+    /// peer's own offer, with no socket behind any of it.
     ///
-    /// Option for option this mirrors what a listening socket sends from
-    /// SYN-RECEIVED: wscale and SACK are advertised only if the SYN offered
-    /// them, the timestamp only if the SYN carried one -- and only if this
-    /// interface has a timestamp clock at all, without which the peer gets no
-    /// echo and the eventual restoration degrades to no scaling and no SACK.
+    /// Option for option this mirrors what a `SynRequest` sends: wscale and
+    /// SACK are advertised only if the SYN offered them, the timestamp only if
+    /// the SYN carried one -- and only if this interface has a timestamp clock
+    /// at all, without which the peer gets no echo and the eventual
+    /// restoration degrades to no scaling and no SACK.
     pub(super) fn cookie_syn_ack(
         &mut self,
         config: TcpSynCookieConfig,

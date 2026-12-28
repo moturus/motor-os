@@ -5,8 +5,9 @@ use std::{
     io::ErrorKind,
     mem::ManuallyDrop,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     rc::Rc,
+    sync::{Arc, atomic::AtomicU64},
 };
 
 use super::config;
@@ -857,15 +858,19 @@ pub(crate) const DEFAULT_NEIGHBOR_SOLICIT_RESERVE: u32 = 4;
 #[derive(Clone, Copy)]
 pub(crate) struct InterfacePolicy {
     auto_icmp_echo_reply: bool,
-    max_icmp_error_rate: std::num::NonZeroU32,
-    max_rst_rate: std::num::NonZeroU32,
-    max_syn_cookie_rate: std::num::NonZeroU32,
+    max_backlog_global: NonZeroUsize,
+    max_backlog_per_listener: NonZeroUsize,
+    max_icmp_error_rate: NonZeroU32,
+    max_rst_rate: NonZeroU32,
+    max_syn_cookie_rate: NonZeroU32,
 }
 
 impl From<&config::NetConfig> for InterfacePolicy {
     fn from(config: &config::NetConfig) -> Self {
         Self {
             auto_icmp_echo_reply: config.auto_icmp_echo_reply,
+            max_backlog_global: config.max_backlog_global,
+            max_backlog_per_listener: config.max_backlog_per_listener,
             max_icmp_error_rate: config.max_icmp_error_rate,
             max_rst_rate: config.max_rst_rate,
             max_syn_cookie_rate: config.max_syn_cookie_rate,
@@ -889,6 +894,8 @@ pub(crate) fn iface_config(
     config.tcp_isn_key = random_bytes();
     config.tcp_cookie_key = random_bytes();
     config.time_wait_capacity = config::ram_scaled(super::orphan::DEFAULT_MAX_TIME_WAIT).get();
+    config.tcp_max_half_open_global = net_cfg.max_backlog_global.get();
+    config.tcp_max_half_open_per_listener = net_cfg.max_backlog_per_listener.get();
     config.loopback = !external;
     config.auto_icmp_echo_reply = auto_icmp_echo_reply;
     // Keep lost-request latency low without sys-io's old 5 ms request rate;
@@ -1102,9 +1109,16 @@ impl NetDev {
         dev_cfg: &config::DeviceCfg,
         net_cfg: &config::NetConfig,
         device: NetstackDevice,
+        id_counter: Arc<AtomicU64>,
     ) -> Self {
-        Self::try_new(name.to_owned(), dev_cfg.clone(), net_cfg.into(), device)
-            .expect("cannot allocate configured network interface")
+        Self::try_new(
+            name.to_owned(),
+            dev_cfg.clone(),
+            net_cfg.into(),
+            device,
+            id_counter,
+        )
+        .expect("cannot allocate configured network interface")
     }
 
     pub(crate) fn try_new(
@@ -1112,6 +1126,7 @@ impl NetDev {
         dev_cfg: config::DeviceCfg,
         policy: InterfacePolicy,
         mut device: NetstackDevice,
+        id_counter: Arc<AtomicU64>,
     ) -> std::io::Result<Self> {
         let hardware_addr = match &device {
             NetstackDevice::VirtIo(dev) => moto_netstack::wire::HardwareAddress::Ethernet(
@@ -1179,9 +1194,11 @@ impl NetDev {
 
         log::debug!("New NET device {name}.");
 
-        let mut sockets = moto_netstack::iface::SocketSet::new();
-        let dhcp_socket = (external && dev_cfg.dhcp)
-            .then(|| sockets.add(u64::MAX, moto_netstack::socket::dhcpv4::Socket::new()));
+        let mut sockets = moto_netstack::iface::SocketSet::with_id_counter(id_counter);
+        let dhcp_socket = (external && dev_cfg.dhcp).then(|| {
+            let id = sockets.alloc_id();
+            sockets.add(id, moto_netstack::socket::dhcpv4::Socket::new())
+        });
 
         Ok(Self {
             name,
@@ -1284,73 +1301,7 @@ impl NetDev {
         Ok(())
     }
 
-    /// Switch `addr` to SYN-cookie admission, advertising what a backlog
-    /// socket built under `sizes` would: the floor ring's window and the
-    /// shift sized for the configured buffer. Called at the half-open cap;
-    /// re-engaging just refreshes the numbers.
-    pub(super) fn engage_syn_cookies(
-        &mut self,
-        addr: SocketAddr,
-        sizes: super::socket::tcp::TcpBufferSizes,
-    ) {
-        let config = moto_netstack::iface::TcpSynCookieConfig {
-            window_len: super::socket::tcp::TcpBufferSizes::FLOOR as u16,
-            wscale: moto_netstack::socket::tcp::win_shift_for_capacity(sizes.rx),
-        };
-        if !self.iface.engage_tcp_syn_cookies(addr.into(), config) {
-            // The mode table is full; this endpoint keeps drop-and-retransmit.
-            log::warn!("{}: no SYN-cookie slot for {addr:?}", self.name);
-        }
-    }
-
-    /// Stop minting cookies for `addr`. Handshakes already on the wire keep
-    /// verifying through the netstack's drain window.
-    pub(super) fn disengage_syn_cookies(&mut self, addr: SocketAddr) {
-        self.iface.disengage_tcp_syn_cookies(addr.into());
-    }
-
-    pub(super) fn tcp_cookie_restores_pending(&self) -> bool {
-        self.iface.tcp_cookie_restores_pending()
-    }
-
-    pub(super) fn take_tcp_cookie_restores(
-        &mut self,
-    ) -> impl Iterator<Item = moto_netstack::socket::tcp::TcpCookieRestore> + use<> {
-        self.iface.take_tcp_cookie_restores().into_iter()
-    }
-
-    // Like tcp_connect above: borrows self twice, for the socket and the iface.
-    pub(super) fn tcp_restore(
-        &mut self,
-        handle: moto_netstack::iface::SocketHandle,
-        restore: &moto_netstack::socket::tcp::TcpCookieRestore,
-        sizes: super::socket::tcp::TcpBufferSizes,
-    ) -> Result<(), ()> {
-        self.sockets
-            .tcp_restore_from_cookie(handle, self.iface.context(), restore)
-            .map_err(|_err| {
-                log::warn!(
-                    "Cookie restore {:?} => {:?} failed: {_err:?}",
-                    restore.remote,
-                    restore.local
-                );
-            })?;
-        // Established with empty rings, so the configured growth applies now.
-        let netstack_socket = self
-            .sockets
-            .get_mut::<moto_netstack::socket::tcp::Socket>(handle);
-        netstack_socket.grow_rx_capacity(sizes.rx);
-        netstack_socket.grow_tx_capacity(sizes.tx);
-
-        self.device_runtime_notify.notify_one();
-        Ok(())
-    }
-
-    pub(crate) fn poll(
-        &mut self,
-        stats: &NetStats,
-        backlog: &super::backlog::BacklogBudget,
-    ) -> PollResult {
+    pub(crate) fn poll(&mut self, stats: &NetStats) -> PollResult {
         let NetDev {
             name,
             config,
@@ -1518,27 +1469,17 @@ impl NetDev {
                 .set(stats.tcp_syn_cookies_suppressed.get() + cookies_suppressed);
         }
 
-        let syn_dropped = iface.take_tcp_syn_backlog_dropped();
-        if syn_dropped != 0 {
-            stats
-                .tcp_syn_backlog_dropped
-                .set(stats.tcp_syn_backlog_dropped.get() + syn_dropped);
-            // A dropped request is a listening pool that ran out during this
-            // poll, which is the one thing its own socket accounting cannot
-            // see (see [`super::backlog::BacklogBudget::refused`]). The
-            // netstack drops only for endpoints a listener owns, but the pool
-            // can still be gone -- teardown races the poll -- so an address
-            // owning no pool is ignored.
-            for endpoint in iface.take_tcp_backlog_endpoints() {
-                backlog.refused(super::config::socket_addr_from_endpoint(endpoint));
-            }
-        }
-
         let cookies_sent = iface.take_tcp_syn_cookies_sent();
         if cookies_sent != 0 {
             stats
                 .tcp_syn_cookies_sent
                 .set(stats.tcp_syn_cookies_sent.get() + cookies_sent);
+        }
+        let cookies_accepted = iface.take_tcp_syn_cookies_accepted();
+        if cookies_accepted != 0 {
+            stats
+                .tcp_syn_cookies_accepted
+                .set(stats.tcp_syn_cookies_accepted.get() + cookies_accepted);
         }
         let cookies_rejected = iface.take_tcp_syn_cookies_rejected();
         if cookies_rejected != 0 {
@@ -1549,8 +1490,8 @@ impl NetDev {
         let restores_dropped = iface.take_tcp_cookie_restores_dropped();
         if restores_dropped != 0 {
             log::warn!(
-                "{name}: dropped {restores_dropped} verified cookie restorations: the per-poll \
-                 queue was full."
+                "{name}: dropped {restores_dropped} verified cookie restorations due to queue \
+                 overflow or allocation failure."
             );
             stats
                 .tcp_cookie_restores_dropped
@@ -1641,10 +1582,17 @@ impl NetDev {
         let port = find_ephemeral_port(ephemeral_scan_start(self.external), |port| {
             self.tcp_ports_in_use.contains(&port)
                 || self.iface.has_time_wait_local_port(port)
+                || self.iface.has_listen_local_port(port)
                 || remote_addr.is_some_and(|remote| {
                     let local = SocketAddr::new(*local_ip_addr, port);
                     self.iface.has_time_wait_tuple(local.into(), remote.into())
                         || self.iface.has_time_wait_tuple(remote.into(), local.into())
+                        || self
+                            .iface
+                            .has_syn_request_tuple(local.into(), remote.into())
+                        || self
+                            .iface
+                            .has_syn_request_tuple(remote.into(), local.into())
                 })
                 || is_reserved(port)
         })?;

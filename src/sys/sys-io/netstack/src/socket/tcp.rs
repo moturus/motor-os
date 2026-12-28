@@ -25,7 +25,7 @@ macro_rules! tcp_trace {
     ($($arg:expr),*) => (net_log!(trace, $($arg),*));
 }
 
-/// Error returned by [`Socket::listen`]
+/// Error returned by [`crate::iface::Interface::tcp_listen`].
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum ListenError {
     InvalidState,
@@ -43,9 +43,6 @@ impl Display for ListenError {
 
 impl std::error::Error for ListenError {}
 
-/// The connection a verified SYN-cookie ACK proves, as
-/// [`Socket::restore_from_cookie`] adopts it. Produced where the cookie is
-/// verified; every field comes from the cookie, the timestamp echo, or the
 /// Parameters required to materialize an `Established` passive socket once a
 /// `ListenTable` `SynRequest` or verified SYN cookie receives its completing ACK.
 pub(crate) struct AcceptedParams {
@@ -63,35 +60,6 @@ pub(crate) struct AcceptedParams {
     pub(crate) tsval_generator: Option<TcpTimestampGenerator>,
     pub(crate) initial_rtt_us: Option<u32>,
     pub(crate) config: crate::iface::TcpListenConfig,
-}
-
-/// restoring segment itself, because nothing else about the handshake was
-/// kept.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub struct TcpCookieRestore {
-    pub local: IpEndpoint,
-    pub remote: IpEndpoint,
-    /// RCV.NXT: the restoring segment's sequence number. When that segment
-    /// is the handshake ACK this is the peer's ISN plus one; a later segment
-    /// restoring a lost-ACK handshake starts the window at its own seq, and
-    /// whatever the peer sent before it is gone unacknowledged.
-    pub rcv_nxt: TcpSeqNumber,
-    /// SND.UNA and SND.NXT both: the minted cookie plus one, as the
-    /// restoring segment's acknowledgment number echoed it.
-    pub snd_nxt: TcpSeqNumber,
-    /// The peer's MSS as the cookie recorded it, rounded down to canonical.
-    pub remote_mss: u16,
-    /// SEG.WND of the restoring segment, not yet scaled by `peer_wscale`.
-    pub remote_window: u16,
-    /// The peer's window-scale offer, recovered from the timestamp echo.
-    /// `None` disables scaling in both directions, RFC 7323 parity for a
-    /// SYN whose options are no longer known.
-    pub peer_wscale: Option<u8>,
-    /// Whether the peer offered SACK, recovered from the timestamp echo.
-    pub peer_sack: bool,
-    /// The restoring segment's own TSval, seeding TS.Recent. `None` turns
-    /// timestamps off for the connection.
-    pub peer_tsval: Option<u32>,
 }
 
 /// Error returned by [`Socket::connect`]
@@ -640,9 +608,6 @@ pub struct Socket {
     keep_alive: Option<Duration>,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
-    /// Address passed to listen(). Listen address is set when listen() is called and
-    /// used every time the socket is reset back to the LISTEN state.
-    listen_endpoint: IpListenEndpoint,
     /// Current 4-tuple (local and remote endpoints).
     tuple: Option<Tuple>,
     /// The sequence number corresponding to the beginning of the transmit buffer.
@@ -667,10 +632,6 @@ pub struct Socket {
     /// The sending window scaling factor advertised to remotes which support RFC 1323.
     /// It is zero if the window <= 64KiB and/or the remote does not support it.
     remote_win_shift: u8,
-    /// When set, `remote_win_shift` announces this value instead of the one
-    /// derived from the rx ring, and `reset` restores it: the ring may start
-    /// smaller than the configured capacity the scale was chosen for.
-    win_shift_override: Option<u8>,
     /// Latched rx capacity target; applies once the connection is
     /// synchronized and neither the ring nor assembler holds bytes.
     pending_rx_capacity: Option<usize>,
@@ -781,9 +742,7 @@ fn clamp_remote_mss(mss: u16) -> usize {
     usize::from(mss.max(MIN_REMOTE_MSS))
 }
 
-/// The window scale [`Socket::new`] derives for a ring of `capacity` bytes:
-/// what a caller constructing a smaller ring passes to
-/// [`Socket::new_with_win_shift`] for its configured capacity.
+/// The window scale derived for a receive ring of `capacity` bytes.
 pub fn win_shift_for_capacity(capacity: usize) -> u8 {
     let cap_log2 = mem::size_of::<usize>() * 8 - capacity.leading_zeros() as usize;
     cap_log2.saturating_sub(16) as u8
@@ -833,7 +792,6 @@ impl Socket {
             timeout: None,
             keep_alive: None,
             hop_limit: None,
-            listen_endpoint: IpListenEndpoint::default(),
             tuple: None,
             local_seq_no: TcpSeqNumber::default(),
             remote_seq_no: TcpSeqNumber::default(),
@@ -843,7 +801,6 @@ impl Socket {
             remote_last_win: 0,
             remote_win_len: 0,
             remote_win_shift: win_shift_for_capacity(rx_capacity),
-            win_shift_override: None,
             pending_rx_capacity: None,
             pending_tx_capacity: None,
             remote_win_scale: None,
@@ -880,34 +837,6 @@ impl Socket {
             #[cfg(feature = "async")]
             tx_waker: WakerRegistration::new(),
         }
-    }
-
-    /// Create a socket using the given buffers, announcing the given window
-    /// scale instead of the one derived from the rx ring.
-    ///
-    /// This lets a socket start with a small rx ring and grow it later
-    /// (`SocketBuffer::grow_to`) up to what the scale can express: the scale
-    /// is announced in our SYN or SYN|ACK and is immutable for the
-    /// connection thereafter (RFC 7323), so it must be chosen from the
-    /// configured capacity, not the allocated one. A ring smaller than
-    /// `65535 << win_shift` is wire-legal; the window field simply reads
-    /// small.
-    ///
-    /// # Panics
-    /// Panics if `win_shift` exceeds 14, the largest scale RFC 7323 permits.
-    pub fn new_with_win_shift(
-        rx_buffer: SocketBuffer,
-        tx_buffer: SocketBuffer,
-        win_shift: u8,
-    ) -> Socket {
-        assert!(
-            win_shift <= 14,
-            "window scale must not exceed 14 (RFC 7323)"
-        );
-        let mut socket = Self::new(rx_buffer, tx_buffer);
-        socket.win_shift_override = Some(win_shift);
-        socket.remote_win_shift = win_shift;
-        socket
     }
 
     /// Enable or disable TCP Timestamp.
@@ -1123,32 +1052,19 @@ impl Socket {
         self.hop_limit = hop_limit
     }
 
-    /// Return the listen endpoint
-    #[inline]
     /// The key ingress demux finds this socket under, if any. `None` mirrors
-    /// exactly what `accepts()` would refuse outright: a Closed socket has no
-    /// identity even while its tuple field lingers ahead of the departing RST,
-    /// and a never-listened socket (port 0) matches nothing.
+    /// exactly what `accepts()` refuses outright.
+    #[inline]
     pub(crate) fn demux_key(&self) -> Option<crate::socket::DemuxKey> {
         use crate::socket::DemuxKey;
 
-        if matches!(self.state, State::Closed | State::TimeWait) {
+        if matches!(self.state, State::Closed | State::Listen | State::TimeWait) {
             return None;
         }
-        if let Some(tuple) = &self.tuple {
-            return Some(DemuxKey::TcpTuple {
-                local: tuple.local,
-                remote: tuple.remote,
-            });
-        }
-        if self.state == State::Listen && self.listen_endpoint.port != 0 {
-            return Some(DemuxKey::TcpListen(self.listen_endpoint));
-        }
-        None
-    }
-
-    pub fn listen_endpoint(&self) -> IpListenEndpoint {
-        self.listen_endpoint
+        self.tuple.map(|tuple| DemuxKey::TcpTuple {
+            local: tuple.local,
+            remote: tuple.remote,
+        })
     }
 
     /// Return the local endpoint, or None if not connected.
@@ -1223,8 +1139,6 @@ impl Socket {
             timeout: _,
             keep_alive: _,
             hop_limit: _,
-            listen_endpoint: _,
-            win_shift_override,
             pending_rx_capacity: _,
             pending_tx_capacity: _,
             ack_delay: _,
@@ -1300,8 +1214,7 @@ impl Socket {
         *local_seq_max = TcpSeqNumber::default();
         *remote_last_ack = None;
         *remote_last_win = 0;
-        *remote_win_shift =
-            win_shift_override.unwrap_or_else(|| win_shift_for_capacity(rx_capacity));
+        *remote_win_shift = win_shift_for_capacity(rx_capacity);
         *remote_win_len = 0;
         *remote_win_scale = None;
         *remote_has_sack = false;
@@ -1332,7 +1245,6 @@ impl Socket {
     fn reset(&mut self) {
         self.clear_connection_state();
         self.state = State::Closed;
-        self.listen_endpoint = IpListenEndpoint::default();
         // A latched growth must not survive into a reused socket's next
         // connection: its owner re-decides the sizes.
         self.pending_rx_capacity = None;
@@ -1344,43 +1256,6 @@ impl Socket {
             self.rx_waker.wake();
             self.tx_waker.wake();
         }
-    }
-
-    /// Start listening on the given endpoint.
-    ///
-    /// This function returns `Err(Error::InvalidState)` if the socket was already open
-    /// (see [is_open](#method.is_open)), and `Err(Error::Unaddressable)`
-    /// if the port in the given endpoint is zero.
-    pub(crate) fn listen<T>(&mut self, local_endpoint: T) -> Result<(), ListenError>
-    where
-        T: Into<IpListenEndpoint>,
-    {
-        let local_endpoint = local_endpoint.into();
-        if local_endpoint.port == 0 {
-            return Err(ListenError::Unaddressable);
-        }
-
-        if self.is_open() {
-            // If we were already listening to same endpoint there is nothing to do; exit early.
-            //
-            // In the past listening on an socket that was already listening was an error,
-            // however this makes writing an acceptor loop with multiple sockets impossible.
-            // Without this early exit, if you tried to listen on a socket that's already listening you'll
-            // immediately get an error. The only way around this is to abort the socket first
-            // before listening again, but this means that incoming connections can actually
-            // get aborted between the abort() and the next listen().
-            if matches!(self.state, State::Listen) && self.listen_endpoint == local_endpoint {
-                return Ok(());
-            } else {
-                return Err(ListenError::InvalidState);
-            }
-        }
-
-        self.reset();
-        self.listen_endpoint = local_endpoint;
-        self.tuple = None;
-        self.set_state(State::Listen);
-        Ok(())
     }
 
     /// Materialize an `Established` passive socket from a completed
@@ -1426,75 +1301,6 @@ impl Socket {
         socket.set_state(State::Established);
         socket.timer.set_for_idle(now, socket.keep_alive);
         Some(socket)
-    }
-
-    /// Adopt the connection a verified SYN cookie proves, going straight to
-    /// ESTABLISHED: the stateless replacement for the handshake a socket
-    /// would have carried.
-    ///
-    /// The socket must be fresh: its rings and announced window shift are
-    /// taken as built, so the caller must construct it with the same sizing
-    /// the cookie SYN|ACK advertised for this listener. Configured growth is
-    /// requested after this returns -- the socket is established with empty
-    /// rings, so it applies immediately. What a normal handshake would have
-    /// learned and cannot be recovered stays at its defaults -- most notably
-    /// the RTT estimate, which seeds from the first data exchange instead.
-    pub(crate) fn restore_from_cookie(
-        &mut self,
-        cx: &mut Context,
-        restore: &TcpCookieRestore,
-    ) -> Result<(), ListenError> {
-        if self.is_open() {
-            return Err(ListenError::InvalidState);
-        }
-        if restore.local.port == 0
-            || restore.remote.port == 0
-            || restore.remote.addr.is_unspecified()
-        {
-            return Err(ListenError::Unaddressable);
-        }
-        if cx.has_time_wait_tuple(restore.local, restore.remote)
-            || cx.has_syn_request_tuple(restore.local, restore.remote)
-        {
-            return Err(ListenError::InvalidState);
-        }
-
-        self.reset();
-        self.tuple = Some(Tuple {
-            local: restore.local,
-            remote: restore.remote,
-        });
-
-        self.local_seq_no = restore.snd_nxt;
-        self.remote_last_seq = restore.snd_nxt;
-        self.local_seq_max = restore.snd_nxt;
-        self.remote_seq_no = restore.rcv_nxt;
-        self.remote_last_ack = Some(restore.rcv_nxt);
-        // What the SYN|ACK advertised: the fresh ring, unscaled (RFC 7323:
-        // SYN segments carry unscaled windows). Growth applied at the
-        // ESTABLISHED edge below widens past this, and the next segment we
-        // send updates the peer.
-        self.remote_last_win = u16::try_from(self.rx_buffer.window())
-            .unwrap_or(u16::MAX)
-            .into();
-
-        self.remote_mss = clamp_remote_mss(restore.remote_mss);
-        self.congestion_controller.set_mss(self.remote_mss);
-        self.remote_has_sack = restore.peer_sack;
-        self.remote_win_scale = restore.peer_wscale;
-        if self.remote_win_scale.is_none() {
-            self.remote_win_shift = 0;
-        }
-        self.remote_win_len = (restore.remote_window as usize) << restore.peer_wscale.unwrap_or(0);
-        self.congestion_controller
-            .set_remote_window(self.remote_win_len);
-
-        self.negotiate_timestamp(restore.peer_tsval);
-        self.remote_last_ts = Some(cx.now());
-
-        self.set_state(State::Established);
-        self.timer.set_for_idle(cx.now(), self.keep_alive);
-        Ok(())
     }
 
     /// Connect to a given endpoint.
@@ -1833,17 +1639,6 @@ impl Socket {
         // There is no peer to reset when neighbor discovery failed, and
         // retaining the tuple would make CLOSED dispatch try to resolve it.
         self.reset();
-    }
-
-    /// Return whether the socket is passively listening for incoming connections.
-    ///
-    /// In terms of the TCP state machine, the socket must be in the `LISTEN` state.
-    #[inline]
-    pub fn is_listening(&self) -> bool {
-        match self.state {
-            State::Listen => true,
-            _ => false,
-        }
     }
 
     /// Return whether the socket is open.
@@ -2715,36 +2510,16 @@ impl Socket {
     }
 
     pub(crate) fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr) -> bool {
-        if matches!(self.state, State::Closed | State::TimeWait) {
+        if matches!(self.state, State::Closed | State::Listen | State::TimeWait) {
             return false;
         }
-
-        // If we're still listening for SYNs and the packet has an ACK or a RST,
-        // it cannot be destined to this socket, but another one may well listen
-        // on the same local endpoint.
-        if self.state == State::Listen
-            && (repr.ack_number.is_some() || repr.control == TcpControl::Rst)
-        {
+        let Some(tuple) = &self.tuple else {
             return false;
-        }
-        if self.state == State::Listen && ip_repr.src_addr().is_unspecified() {
-            return false;
-        }
-
-        if let Some(tuple) = &self.tuple {
-            // Reject packets not matching the 4-tuple
-            ip_repr.dst_addr() == tuple.local.addr
-                && repr.dst_port == tuple.local.port
-                && ip_repr.src_addr() == tuple.remote.addr
-                && repr.src_port == tuple.remote.port
-        } else {
-            // We're listening, reject packets not matching the listen endpoint.
-            let addr_ok = match self.listen_endpoint.addr {
-                Some(addr) => ip_repr.dst_addr() == addr,
-                None => true,
-            };
-            addr_ok && repr.dst_port != 0 && repr.dst_port == self.listen_endpoint.port
-        }
+        };
+        ip_repr.dst_addr() == tuple.local.addr
+            && repr.dst_port == tuple.local.port
+            && ip_repr.src_addr() == tuple.remote.addr
+            && repr.src_port == tuple.remote.port
     }
 
     /// Return the part of `payload` that lies inside the receive window,
@@ -2809,10 +2584,7 @@ impl Socket {
         // SYN-RECEIVED is left out: there a repeated SYN asks for the SYN|ACK
         // it missed, which our own retransmit already answers.
         if repr.control == TcpControl::Syn
-            && !matches!(
-                self.state,
-                State::Listen | State::SynSent | State::SynReceived
-            )
+            && !matches!(self.state, State::SynSent | State::SynReceived)
         {
             net_debug!(
                 "received a SYN at {} in state {}, sending a challenge ACK",
@@ -2839,11 +2611,6 @@ impl Socket {
             // Any other RST carries no acknowledgement worth checking; its
             // sequence number is validated against RCV.NXT further down.
             (_, TcpControl::Rst, _) => (),
-            // The initial SYN cannot contain an acknowledgement.
-            (State::Listen, _, None) => (),
-            // `accepts()` rejects this; drop it as well if a future demux
-            // regression reaches the state machine directly.
-            (State::Listen, _, Some(_)) => return None,
             // SYN|ACK in the SYN-SENT state must have the exact ACK number.
             (State::SynSent, TcpControl::Syn, Some(ack_number)) => {
                 if ack_number != self.local_seq_no + 1 {
@@ -2949,7 +2716,7 @@ impl Socket {
         // off-path attacker must therefore guess the one sequence number we
         // expect rather than any of the window's worth that used to do.
         if repr.control == TcpControl::Rst
-            && !matches!(self.state, State::Listen | State::SynSent)
+            && self.state != State::SynSent
             && segment_start != window_start
         {
             return if window_start < segment_start && segment_start < window_end {
@@ -2975,18 +2742,10 @@ impl Socket {
         // RST must not reach the rx-shutdown data check below and draw a reset
         // in response.
         if repr.control == TcpControl::Rst {
-            if self.state == State::SynReceived && self.listen_endpoint.port != 0 {
-                // This SYN-RECEIVED socket came from LISTEN, so a reset returns
-                // it to the listening pool. Simultaneous open has no endpoint.
-                tcp_trace!("received RST");
-                self.clear_connection_state();
-                self.set_state(State::Listen);
-            } else if self.state != State::Listen {
-                tcp_trace!("received RST");
-                self.rst_received = true;
-                self.set_state(State::Closed);
-                self.tuple = None;
-            }
+            tcp_trace!("received RST");
+            self.rst_received = true;
+            self.set_state(State::Closed);
+            self.tuple = None;
             return None;
         }
 
@@ -3002,14 +2761,14 @@ impl Socket {
         // because otherwise a spoofed segment with a stale timestamp would be
         // an amplification vector, and a healthy connection never comes here.
         //
-        // The exclusions are the RFC's. LISTEN and SYN-SENT have no TS.Recent
-        // to compare against; a reset is never subject to the check, since
-        // refusing one would keep a connection the peer has already torn down;
-        // and `None` means no peer timestamp has been observed yet.
+        // The exclusions are the RFC's. SYN-SENT has no TS.Recent to compare
+        // against; a reset is never subject to the check, since refusing one
+        // would keep a connection the peer has already torn down; and `None`
+        // means no peer timestamp has been observed yet.
         if self.timestamp_enabled()
             && let Some(ts_recent) = self.last_remote_tsval
             && repr.control != TcpControl::Rst
-            && !matches!(self.state, State::Listen | State::SynSent)
+            && self.state != State::SynSent
             && let Some(timestamp) = repr.timestamp
             // Modular, not numeric: the timestamp clock wraps every 49 days,
             // and "before" has to keep meaning "before" across that.
@@ -3024,8 +2783,8 @@ impl Socket {
         }
 
         let (payload, payload_offset) = match self.state {
-            // In LISTEN and SYN-SENT states, we have not yet synchronized with the remote end.
-            State::Listen | State::SynSent => (&[][..], 0),
+            // In SYN-SENT state, we have not yet synchronized with the remote end.
+            State::SynSent => (&[][..], 0),
             _ => {
                 // https://www.rfc-editor.org/rfc/rfc9293.html#name-segment-acceptability-tests
                 let segment_in_window = match (
@@ -3234,42 +2993,7 @@ impl Socket {
 
         // Validate and update the state.
         match (self.state, control) {
-            // SYN packets in the LISTEN state change it to SYN-RECEIVED.
-            (State::Listen, TcpControl::Syn) => {
-                if ip_repr.src_addr().is_unspecified() {
-                    return None;
-                }
-                tcp_trace!("received SYN");
-                if let Some(max_seg_size) = repr.max_seg_size {
-                    if max_seg_size == 0 {
-                        tcp_trace!("received SYNACK with zero MSS, ignoring");
-                        return None;
-                    }
-                    self.remote_mss = clamp_remote_mss(max_seg_size);
-                    self.congestion_controller.set_mss(self.remote_mss);
-                }
-
-                let local = IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port);
-                let remote = IpEndpoint::new(ip_repr.src_addr(), repr.src_port);
-                self.tuple = Some(Tuple { local, remote });
-                self.local_seq_no = Self::initial_seq_no(cx, local, remote);
-                self.remote_seq_no = repr.seq_number + 1;
-                self.remote_last_seq = self.local_seq_no;
-                self.local_seq_max = self.local_seq_no;
-                self.remote_has_sack = repr.sack_permitted;
-                self.remote_win_scale = repr.window_scale;
-                // Remote doesn't support window scaling, don't do it.
-                if self.remote_win_scale.is_none() {
-                    self.remote_win_shift = 0;
-                }
-                // Seed TS.Recent from the incoming SYN, or disable timestamps
-                // for this connection if the peer did not offer them.
-                self.negotiate_timestamp(repr.timestamp.map(|ts| ts.tsval));
-                self.set_state(State::SynReceived);
-                self.timer.set_for_idle(cx.now(), self.keep_alive);
-            }
-
-            // ACK packets in the SYN-RECEIVED state change it to ESTABLISHED.
+            // ACK packets in the SYN-RECEIVED state (simultaneous open) change it to ESTABLISHED.
             (State::SynReceived, TcpControl::None) => {
                 self.set_state(State::Established);
             }

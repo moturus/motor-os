@@ -271,49 +271,20 @@ pub struct InterfaceInner {
     #[cfg(feature = "socket-tcp")]
     tcp_syn_cookies_suppressed: u64,
 
-    /// Connection requests dropped because a listener owned the endpoint but
-    /// had no socket left to take them, since the last
-    /// [`Interface::take_tcp_syn_backlog_dropped`].
-    #[cfg(feature = "socket-tcp")]
-    tcp_syn_backlog_dropped: u64,
-
-    /// Which local endpoints those dropped requests were for, deduplicated.
-    /// This is the only unambiguous evidence that an accept backlog ran out: a
-    /// socket leaving `Listen` is ordinary, but a request nobody could take is
-    /// not. Bounded by [`MAX_BACKLOG_ENDPOINTS`] because the addresses come
-    /// from the network -- a machine with more listeners than this loses the
-    /// surplus for one poll rather than turning it into an unbounded list.
-    #[cfg(feature = "socket-tcp")]
-    tcp_backlog_endpoints: Vec<IpEndpoint>,
-
     /// Keys [`InterfaceInner::tcp_isn`], from [`Config::tcp_isn_key`].
     #[cfg(feature = "socket-tcp")]
     tcp_isn_key: SipHasher24,
 
-    /// Keys the SYN cookies minted for the endpoints below, from
+    /// Keys the SYN cookies minted by `ListenTable`, from
     /// [`Config::tcp_cookie_key`].
     #[cfg(feature = "socket-tcp")]
     tcp_cookie_key: SipHasher24,
 
-    /// The RFC 7323 timestamp clock for segments no socket sends -- today
-    /// only the cookie SYN|ACK. `None` leaves those segments without
-    /// timestamps, and their eventual restorations degraded.
+    /// The RFC 7323 timestamp clock for segments emitted without a socket
+    /// (`ListenTable` `SYN|ACK`s and cookie `SYN|ACK`s). `None` disables
+    /// timestamps on passive handshakes.
     #[cfg(feature = "socket-tcp")]
     tsval_generator: Option<TcpTimestampGenerator>,
-
-    /// Listening endpoints whose admission is at its half-open cap, bounded by
-    /// [`MAX_SYN_COOKIE_LISTENERS`]: a connection request one of these owns
-    /// but nothing can take is answered with a cookie SYN|ACK instead of being
-    /// dropped, and an unmatched ACK arriving for one is checked as a possible
-    /// cookie echo.
-    #[cfg(feature = "socket-tcp")]
-    syn_cookie_listeners: Vec<(IpEndpoint, syn_cookies::SynCookieListener)>,
-
-    /// Connections verified cookie ACKs proved, waiting for the owner to
-    /// build sockets for them (bounded by [`MAX_COOKIE_RESTORES`]); drained by
-    /// [`Interface::take_tcp_cookie_restores`] after every poll.
-    #[cfg(feature = "socket-tcp")]
-    tcp_cookie_restores: Vec<crate::socket::tcp::TcpCookieRestore>,
 
     /// Cookie SYN|ACKs sent, since the last
     /// [`Interface::take_tcp_syn_cookies_sent`].
@@ -374,27 +345,6 @@ enum IngressReply {
         crate::socket::tcp::WireSackRanges,
     ),
 }
-
-/// How many distinct local endpoints one poll reports as out of listening
-/// sockets. Only endpoints a listener owns are recorded, so a scan of closed
-/// ports cannot crowd out the listener that really ran out.
-#[cfg(feature = "socket-tcp")]
-pub const MAX_BACKLOG_ENDPOINTS: usize = 8;
-
-/// How many listening endpoints may run in SYN-cookie mode at once. A
-/// listener refused a slot here keeps the old behavior -- requests it cannot
-/// admit are dropped for the peer to retransmit.
-#[cfg(feature = "socket-tcp")]
-pub const MAX_SYN_COOKIE_LISTENERS: usize = 8;
-
-/// How many verified cookie restorations one poll may hold for the owner.
-/// The queue is drained every poll; a valid ACK lost to a full queue costs
-/// the peer a retransmission, not the connection.
-#[cfg(feature = "socket-tcp")]
-pub const MAX_COOKIE_RESTORES: usize = 16;
-
-#[cfg(feature = "socket-tcp")]
-pub use syn_cookies::TcpSynCookieConfig;
 
 /// Configuration structure used for creating a network interface.
 #[non_exhaustive]
@@ -637,19 +587,11 @@ impl Interface {
                 #[cfg(feature = "socket-tcp")]
                 tcp_syn_cookies_suppressed: 0,
                 #[cfg(feature = "socket-tcp")]
-                tcp_syn_backlog_dropped: 0,
-                #[cfg(feature = "socket-tcp")]
-                tcp_backlog_endpoints: Vec::new(),
-                #[cfg(feature = "socket-tcp")]
                 tcp_isn_key: SipHasher24::new(config.tcp_isn_key),
                 #[cfg(feature = "socket-tcp")]
                 tcp_cookie_key: SipHasher24::new(config.tcp_cookie_key),
                 #[cfg(feature = "socket-tcp")]
                 tsval_generator: None,
-                #[cfg(feature = "socket-tcp")]
-                syn_cookie_listeners: Vec::new(),
-                #[cfg(feature = "socket-tcp")]
-                tcp_cookie_restores: Vec::new(),
                 #[cfg(feature = "socket-tcp")]
                 tcp_syn_cookies_sent: 0,
                 #[cfg(feature = "socket-tcp")]
@@ -745,92 +687,18 @@ impl Interface {
     }
 
     /// Cookie SYN|ACKs [`Config::tcp_cookie_rate_limit`] suppressed: the
-    /// request was dropped for the peer to retransmit, exactly as if the
-    /// endpoint had not been in cookie mode. Reading the count clears it.
+    /// request was dropped for the peer to retransmit. Reading the count clears it.
     #[cfg(feature = "socket-tcp")]
     pub fn take_tcp_syn_cookies_suppressed(&mut self) -> u64 {
         core::mem::take(&mut self.inner.tcp_syn_cookies_suppressed)
     }
 
-    /// Connection requests dropped because the listener that owns their
-    /// endpoint had no socket left to take them. Reading the count clears it.
-    #[cfg(feature = "socket-tcp")]
-    pub fn take_tcp_syn_backlog_dropped(&mut self) -> u64 {
-        core::mem::take(&mut self.inner.tcp_syn_backlog_dropped)
-    }
-
-    /// The local endpoints those dropped requests were for, at most
-    /// [`MAX_BACKLOG_ENDPOINTS`] of them. Each one is a listener that had no
-    /// socket left to take a connection. Reading them clears the list.
-    #[cfg(feature = "socket-tcp")]
-    pub fn take_tcp_backlog_endpoints(&mut self) -> Vec<IpEndpoint> {
-        core::mem::take(&mut self.inner.tcp_backlog_endpoints)
-    }
-
-    /// Install the TCP timestamp clock used where no socket supplies one:
-    /// the cookie SYN|ACK. Without it those segments carry no timestamps and
-    /// their restorations degrade to no scaling and no SACK.
+    /// Install the TCP timestamp clock used for `ListenTable` passive
+    /// handshakes (`SynRequest`s and SYN cookies). Without it passive
+    /// handshakes carry no timestamps.
     #[cfg(feature = "socket-tcp")]
     pub fn set_tsval_generator(&mut self, generator: Option<TcpTimestampGenerator>) {
         self.inner.tsval_generator = generator;
-    }
-
-    /// Put `endpoint` in SYN-cookie mode: a request it owns that nothing can
-    /// take is answered statelessly instead of dropped. Re-engaging replaces
-    /// the advertised numbers. `false` means the table is full
-    /// ([`MAX_SYN_COOKIE_LISTENERS`]) and the endpoint keeps drop behavior.
-    #[cfg(feature = "socket-tcp")]
-    pub fn engage_tcp_syn_cookies(
-        &mut self,
-        endpoint: IpEndpoint,
-        config: TcpSynCookieConfig,
-    ) -> bool {
-        let now = self.inner.now;
-        let listeners = &mut self.inner.syn_cookie_listeners;
-        if let Some((_, entry)) = listeners.iter_mut().find(|(e, _)| *e == endpoint) {
-            entry.config = config;
-            entry.draining_until = None;
-            return true;
-        }
-        // A drained entry no longer verifies anything; reclaim its slot
-        // rather than refuse a live listener.
-        if listeners.len() >= MAX_SYN_COOKIE_LISTENERS
-            && let Some(i) = listeners
-                .iter()
-                .position(|(_, entry)| entry.draining_until.is_some_and(|until| until < now))
-        {
-            listeners.swap_remove(i);
-        }
-        if listeners.len() >= MAX_SYN_COOKIE_LISTENERS {
-            return false;
-        }
-        listeners.push((
-            endpoint,
-            syn_cookies::SynCookieListener {
-                config,
-                draining_until: None,
-            },
-        ));
-        true
-    }
-
-    /// Take `endpoint` out of SYN-cookie mode: no more cookies are minted
-    /// for it. Its table entry keeps verifying completing ACKs for one
-    /// cookie validity window, so handshakes already on the wire land; a
-    /// listener being torn down entirely should still call this, and the
-    /// entry ages out on its own.
-    #[cfg(feature = "socket-tcp")]
-    pub fn disengage_tcp_syn_cookies(&mut self, endpoint: IpEndpoint) {
-        let until = self.inner.now + syn_cookies::DRAIN_WINDOW;
-        if let Some((_, entry)) = self
-            .inner
-            .syn_cookie_listeners
-            .iter_mut()
-            .find(|(e, _)| *e == endpoint)
-            && entry.draining_until.is_none()
-        {
-            entry.draining_until = Some(until);
-        }
     }
 
     #[cfg(feature = "socket-tcp")]
@@ -1041,22 +909,9 @@ impl Interface {
         core::mem::take(&mut self.inner.tcp_syn_cookies_rejected)
     }
 
-    /// Whether [`Interface::take_tcp_cookie_restores`] has anything to take.
-    #[cfg(feature = "socket-tcp")]
-    pub fn tcp_cookie_restores_pending(&self) -> bool {
-        !self.inner.tcp_cookie_restores.is_empty()
-    }
-
-    /// The connections verified cookie ACKs proved since the last take, at
-    /// most [`MAX_COOKIE_RESTORES`]. The owner builds a socket for each and
-    /// restores it with [`crate::socket::tcp::Socket::restore_from_cookie`].
-    #[cfg(feature = "socket-tcp")]
-    pub fn take_tcp_cookie_restores(&mut self) -> Vec<crate::socket::tcp::TcpCookieRestore> {
-        core::mem::take(&mut self.inner.tcp_cookie_restores)
-    }
-
-    /// Verified restorations lost to a full queue; each cost the peer a
-    /// retransmission. Reading the count clears it.
+    /// Verified cookie restorations dropped due to accept queue overflow or
+    /// allocation failure; each cost the peer a retransmission. Reading the
+    /// count clears it.
     #[cfg(feature = "socket-tcp")]
     pub fn take_tcp_cookie_restores_dropped(&mut self) -> u64 {
         core::mem::take(&mut self.inner.tcp_cookie_restores_dropped)
@@ -2024,15 +1879,9 @@ impl Interface {
                 continue;
             }
 
-            let can_use_neighbor_reserve = match &item.socket {
-                #[cfg(feature = "socket-tcp")]
-                Socket::Tcp(socket) => {
-                    socket.state() != crate::socket::tcp::State::SynReceived
-                        || socket.listen_endpoint().port == 0
-                }
-                #[allow(unreachable_patterns)]
-                _ => true,
-            };
+            // Passive SYN-RECEIVED lives in ListenTable (whose egress passes
+            // `can_use_neighbor_reserve = false`); every socket in SocketSet is
+            // locally initiated or established and may use the neighbor reserve.
             let mut neighbor_addr = None;
             let mut served = false;
             let mut respond = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
@@ -2048,7 +1897,7 @@ impl Interface {
                         meta,
                         response,
                         &mut self.fragmenter,
-                        can_use_neighbor_reserve,
+                        true,
                     )
                     .map_err(EgressError::Dispatch)?;
 

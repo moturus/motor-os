@@ -146,7 +146,7 @@ fn icmp_packet(
 }
 
 fn poll_device(runtime: &NetRuntime, index: usize) {
-    runtime.inner.borrow_mut().devices[index].poll(&runtime.stats, &runtime.backlog);
+    runtime.inner.borrow_mut().devices[index].poll(&runtime.stats);
 }
 
 fn packet_echo_policy() -> Result<(), String> {

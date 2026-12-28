@@ -3,22 +3,24 @@ use crate::runtime::channel_budget::ClientSender;
 use moto_sys::SysHandle;
 use std::{
     cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     io::ErrorKind,
     net::{IpAddr, SocketAddr},
     rc::Rc,
 };
 
-const DEFAULT_NUM_LISTENING_SOCKETS: usize = 4;
 const MAX_NUM_LISTENING_SOCKETS: usize = 32;
 const MAX_PENDING_ACCEPTS: usize = 1024;
 
-type PendingSocket = (
-    u64,
-    SocketAddr,
-    moto_sdk::async_runtime::oneshot::Sender<()>,
-);
+type PendingSocket = (u64, SocketAddr);
 type PendingAccept = (moto_sdk::ipc::io_channel::Msg, ClientSender);
+
+#[derive(Clone, Copy)]
+struct BoundEndpoint {
+    endpoint: SocketAddr,
+    device_idx: usize,
+    stats_id: u64,
+}
 
 pub(crate) struct TcpListener {
     listener_id: u64,
@@ -31,32 +33,24 @@ pub(crate) struct TcpListener {
     socket_addr: SocketAddr,
     client_sender: ClientSender,
 
-    // If listener::accept() is called first, it's sqe will be added
+    // If listener::accept() is called first, its sqe will be added
     // to pending_accepts.
     pending_accepts: VecDeque<PendingAccept>,
 
-    // Connected sockets that did not yet emit the accept QE.
-    // When the socket is accepted, the oneshot should be fired.
+    // Connected sockets promoted by ListenTable waiting for accept().
     pending_sockets: VecDeque<PendingSocket>,
-
-    // Pure listening sockets. We need to track them to drop when the listener is dropped.
-    listening_sockets: HashSet<u64>,
 
     // Only present if the IP addr is specified. Which means that
     // in multi-device listeners this value is None.
     ephemeral_tcp_port: Option<Rc<super::EphemeralTcpPort>>,
 
-    // All specific IPs this listener listens on, with their devices.
-    listening_on: Vec<(SocketAddr, usize)>,
+    // All specific IPs this listener listens on, with their devices and `ss` ids.
+    listening_on: Vec<BoundEndpoint>,
 
-    // The client-requested starting depth for every address in this listener.
-    initial_pool_size: usize,
-
-    // Will be applied to all new sockets.
+    // Will be applied to all new handshakes via TcpListenConfig.
     ttl: u8,
 
-    // Buffer sizes for backlog sockets, read at their construction: a size
-    // configured later applies to later accepts (2026-08-11 review ruling).
+    // Buffer sizes applied to new passive handshakes via TcpListenConfig.
     buffer_sizes: super::socket::tcp::TcpBufferSizes,
 }
 
@@ -65,26 +59,14 @@ impl Drop for TcpListener {
         assert!(
             self.pending_accepts.is_empty()
                 && self.pending_sockets.is_empty()
-                && self.listening_sockets.is_empty()
+                && self.listening_on.is_empty()
         );
     }
 }
 
 impl TcpListener {
-    pub(super) fn runtime(&self) -> &super::NetRuntime {
-        &self.runtime
-    }
-
-    pub(super) fn listener_id(&self) -> u64 {
-        self.listener_id
-    }
-
     pub(super) fn client_sender(&self) -> &ClientSender {
         &self.client_sender
-    }
-
-    pub(super) fn buffer_sizes(&self) -> super::socket::tcp::TcpBufferSizes {
-        self.buffer_sizes
     }
 
     pub(super) fn ephemeral_port(&self) -> Option<Rc<super::EphemeralTcpPort>> {
@@ -92,7 +74,9 @@ impl TcpListener {
     }
 
     pub(super) fn listens_on(&self, socket_addr: SocketAddr, device_idx: usize) -> bool {
-        self.listening_on.contains(&(socket_addr, device_idx))
+        self.listening_on
+            .iter()
+            .any(|bound| bound.endpoint == socket_addr && bound.device_idx == device_idx)
     }
 
     pub(super) fn accepts_address(&self, address: IpAddr) -> bool {
@@ -103,11 +87,43 @@ impl TcpListener {
     pub(crate) fn has_device(&self, device_idx: usize) -> bool {
         self.listening_on
             .iter()
-            .any(|(_, index)| *index == device_idx)
+            .any(|bound| bound.device_idx == device_idx)
     }
 
     pub(super) fn port(&self) -> u16 {
         self.socket_addr.port()
+    }
+
+    pub(super) fn stats_snapshot(&self) -> (u64, SysHandle, Vec<(u64, usize, SocketAddr)>) {
+        let endpoints = self
+            .listening_on
+            .iter()
+            .map(|bound| (bound.stats_id, bound.device_idx, bound.endpoint))
+            .collect();
+        (
+            self.listener_id,
+            self.client_sender.remote_handle(),
+            endpoints,
+        )
+    }
+
+    fn build_listen_config(
+        ttl: u8,
+        buffer_sizes: super::socket::tcp::TcpBufferSizes,
+    ) -> moto_netstack::iface::TcpListenConfig {
+        moto_netstack::iface::TcpListenConfig {
+            rx_capacity: buffer_sizes.rx,
+            tx_capacity: buffer_sizes.tx,
+            hop_limit: ttl,
+            nagle: false,
+            ack_delay: Some(moto_netstack::time::Duration::from_millis(10)),
+            keep_alive: Some(moto_netstack::time::Duration::from_millis(20_000)),
+            timeout: Some(moto_netstack::time::Duration::from_millis(300_000)),
+        }
+    }
+
+    fn listen_config(&self) -> moto_netstack::iface::TcpListenConfig {
+        Self::build_listen_config(self.ttl, self.buffer_sizes)
     }
 
     /// Registration must fail if an expanded endpoint cannot be constructed;
@@ -117,108 +133,136 @@ impl TcpListener {
         address: IpAddr,
         device_idx: usize,
     ) -> std::io::Result<()> {
-        let (endpoint, count) = {
-            let mut listener = this.borrow_mut();
-            if !listener.accepts_address(address) {
-                return Ok(());
-            }
-            let endpoint = SocketAddr::new(address, listener.socket_addr.port());
-            let count = listener.initial_pool_size;
-            listener
-                .listening_on
-                .try_reserve(1)
-                .map_err(|_| ErrorKind::OutOfMemory)?;
-            listener
-                .listening_sockets
-                .try_reserve(count)
-                .map_err(|_| ErrorKind::OutOfMemory)?;
-            listener
-                .runtime
-                .backlog
-                .try_open((listener.listener_id, endpoint), count)?;
-            listener.listening_on.push((endpoint, device_idx));
-            (endpoint, count)
-        };
-        for _ in 0..count {
-            MotoSocket::create_tcp_listening_socket(Rc::downgrade(this), device_idx, endpoint)?;
+        let mut listener = this.borrow_mut();
+        if !listener.accepts_address(address) {
+            return Ok(());
         }
+        if !listener
+            .runtime
+            .client_is_active(listener.client_sender.remote_handle())
+        {
+            return Err(ErrorKind::NotConnected.into());
+        }
+        let endpoint = SocketAddr::new(address, listener.socket_addr.port());
+        if listener.listens_on(endpoint, device_idx) {
+            return Ok(());
+        }
+        listener
+            .listening_on
+            .try_reserve(1)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        let cfg = listener.listen_config();
+        let stats_id = {
+            let mut inner = listener.runtime.inner.borrow_mut();
+            inner.devices[device_idx]
+                .iface
+                .tcp_listen(listener.listener_id, endpoint, cfg)
+                .map_err(|_| ErrorKind::AddrInUse)?;
+            inner.next_socket_id()
+        };
+        listener.listening_on.push(BoundEndpoint {
+            endpoint,
+            device_idx,
+            stats_id,
+        });
+        listener
+            .runtime
+            .stats
+            .tcp_listening_sockets
+            .set(listener.runtime.stats.tcp_listening_sockets.get() + 1);
         Ok(())
     }
 
     pub(super) fn add_address(this: &Rc<RefCell<Self>>, address: IpAddr, device_idx: usize) {
-        let (runtime, endpoint, key) = {
-            let mut listener = this.borrow_mut();
-            let endpoint = SocketAddr::new(address, listener.socket_addr.port());
-            if !listener.accepts_address(address)
-                || listener.listening_on.contains(&(endpoint, device_idx))
+        let mut listener = this.borrow_mut();
+        let endpoint = SocketAddr::new(address, listener.socket_addr.port());
+        if !listener.accepts_address(address)
+            || listener.listens_on(endpoint, device_idx)
+            || !listener
+                .runtime
+                .client_is_active(listener.client_sender.remote_handle())
+        {
+            return;
+        }
+        let cfg = listener.listen_config();
+        let stats_id = {
+            let mut inner = listener.runtime.inner.borrow_mut();
+            let Some(device) = inner.devices.get_mut(device_idx) else {
+                return;
+            };
+            if device
+                .iface
+                .tcp_listen(listener.listener_id, endpoint, cfg)
+                .is_err()
             {
                 return;
             }
-            listener.listening_on.push((endpoint, device_idx));
-            let runtime = listener.runtime.clone();
-            let key = (listener.listener_id, endpoint);
-            runtime.backlog.open(key, listener.initial_pool_size);
-            (runtime, endpoint, key)
+            inner.next_socket_id()
         };
-
-        super::socket::tcp::replenish_pool(runtime, Rc::downgrade(this), device_idx, endpoint, key);
+        listener.listening_on.push(BoundEndpoint {
+            endpoint,
+            device_idx,
+            stats_id,
+        });
+        listener
+            .runtime
+            .stats
+            .tcp_listening_sockets
+            .set(listener.runtime.stats.tcp_listening_sockets.get() + 1);
     }
 
     pub(super) fn remove_address(this: &Rc<RefCell<Self>>, address: IpAddr, device_idx: usize) {
-        let endpoint = SocketAddr::new(address, this.borrow().socket_addr.port());
-        let (runtime, candidates) = {
-            let mut listener = this.borrow_mut();
-            let Some(position) = listener
-                .listening_on
-                .iter()
-                .position(|entry| *entry == (endpoint, device_idx))
-            else {
-                return;
-            };
-            listener.listening_on.swap_remove(position);
-            let runtime = listener.runtime.clone();
-            runtime.backlog.close((listener.listener_id, endpoint));
-            runtime.inner.borrow_mut().devices[device_idx].disengage_syn_cookies(endpoint);
-            let candidates = listener
-                .listening_sockets
-                .iter()
-                .filter_map(|socket_id| runtime.inner.borrow().sockets.get(socket_id).cloned())
-                .collect::<Vec<_>>();
-            (runtime, candidates)
+        let mut listener = this.borrow_mut();
+        let endpoint = SocketAddr::new(address, listener.socket_addr.port());
+        let Some(position) = listener
+            .listening_on
+            .iter()
+            .position(|bound| bound.endpoint == endpoint && bound.device_idx == device_idx)
+        else {
+            return;
         };
-
-        for socket in candidates {
-            MotoSocket::abort_if_listening(&socket, endpoint);
+        listener.listening_on.swap_remove(position);
+        let mut inner = listener.runtime.inner.borrow_mut();
+        if inner.devices[device_idx]
+            .iface
+            .tcp_unlisten_endpoint(endpoint)
+        {
+            listener
+                .runtime
+                .stats
+                .tcp_listening_sockets
+                .set(listener.runtime.stats.tcp_listening_sockets.get() - 1);
         }
-        runtime.inner.borrow().devices[device_idx]
-            .device_runtime_notify
-            .notify_one();
+        inner.devices[device_idx].device_runtime_notify.notify_one();
     }
 
     pub(super) fn detach_device(
         this: &Rc<RefCell<Self>>,
         device_idx: usize,
+        detach_listener: bool,
     ) -> VecDeque<PendingAccept> {
         let mut listener = this.borrow_mut();
         let runtime = listener.runtime.clone();
         let before = listener.pending_sockets.len();
-        listener.pending_sockets.retain(|(socket_id, _, _)| {
-            !runtime
+        listener.pending_sockets.retain(|(socket_id, _)| {
+            runtime
                 .inner
                 .borrow()
                 .sockets
                 .get(socket_id)
-                .is_some_and(|socket| socket.borrow().device_index() == Some(device_idx))
+                .is_some_and(|socket| socket.borrow().device_index() != Some(device_idx))
         });
         for _ in listener.pending_sockets.len()..before {
             runtime.completed.release(listener.listener_id);
         }
-        if listener.socket_addr.ip().is_unspecified() || !listener.listening_on.is_empty() {
+        if !detach_listener
+            || listener.socket_addr.ip().is_unspecified()
+            || !listener.listening_on.is_empty()
+        {
             return VecDeque::new();
         }
 
-        // Address hooks have already closed this listener's pools. Removing
-        // its maps now prevents a later accept or replenishment reviving it.
+        // Address hooks have already unregistered this listener's endpoints.
         let mut inner = runtime.inner.borrow_mut();
         inner.tcp_listeners.remove(&listener.listener_id);
         if let Some(client) = inner
@@ -227,21 +271,28 @@ impl TcpListener {
         {
             client.tcp_listeners.remove(&listener.listener_id);
         }
-        listener.listening_sockets.clear();
         std::mem::take(&mut listener.pending_accepts)
     }
 
-    // Called on conn drop.
+    // Called on conn drop or explicit listener drop.
     pub(super) async fn hard_reset(this: Rc<RefCell<Self>>) {
-        let pending_accepts = {
+        let (runtime, socket_ids, pending_accepts) = {
             let mut listener = this.borrow_mut();
-            listener.close_pools();
+            listener.unregister_endpoints();
             let pending_accepts = std::mem::take(&mut listener.pending_accepts);
-            while listener.pop_pending_socket().is_some() {}
-            listener.listening_sockets.clear();
-            pending_accepts
+            let mut socket_ids = Vec::with_capacity(listener.pending_sockets.len());
+            while let Some((socket_id, _)) = listener.pop_pending_socket() {
+                socket_ids.push(socket_id);
+            }
+            (listener.runtime.clone(), socket_ids, pending_accepts)
         };
         drop(this);
+        for socket_id in socket_ids {
+            let maybe_socket = runtime.inner.borrow().sockets.get(&socket_id).cloned();
+            if let Some(moto_socket) = maybe_socket {
+                MotoSocket::drop_tcp_socket(moto_socket);
+            }
+        }
         Self::cancel_pending_accepts(pending_accepts).await;
     }
 
@@ -274,58 +325,21 @@ impl TcpListener {
         Some(socket)
     }
 
-    // Hand back whatever demand-driven growth this listener's pools hold: they
-    // are charged against a global bound, which would otherwise ratchet closed
-    // as listeners come and go. Listen tasks may still be running, and find
-    // their pool gone; that is a replenishment nobody wants any more.
-    fn close_pools(&self) {
-        for (addr, device_idx) in &self.listening_on {
-            self.runtime.backlog.close((self.listener_id, *addr));
-            // A dead listener must stop minting SYN cookies at once; without
-            // this its endpoint would keep answering SYNs statelessly for as
-            // long as the caps once held.
-            self.runtime.inner.borrow_mut().devices[*device_idx].disengage_syn_cookies(*addr);
-        }
-    }
-
-    /// Take `count` of `key`'s sockets out of `Listen`: growth its pool did not
-    /// use in the last window (see [`super::backlog`]).
-    ///
-    /// Each one ends its listen task exactly as a socket that took a SYN and
-    /// lost it does, so the gauge, the pool accounting, and the socket itself
-    /// are torn down by the path that already owns them. A socket that has
-    /// taken a SYN is a handshake in progress rather than slack, so it is left
-    /// alone; the pool's target is already lowered, so what cannot be dropped
-    /// here simply drains as connections arrive.
-    pub(super) fn shrink_pool(
-        runtime: &super::NetRuntime,
-        key: super::backlog::PoolKey,
-        count: usize,
-    ) {
-        let (listener_id, addr) = key;
-
-        // Aborting borrows the runtime, so the candidates are collected first.
-        let candidates: Vec<Rc<RefCell<MotoSocket>>> = {
-            let inner = runtime.inner.borrow();
-            let Some(listener) = inner.tcp_listeners.get(&listener_id) else {
-                return;
-            };
-            let listener = listener.borrow();
-            listener
-                .listening_sockets
-                .iter()
-                .filter_map(|socket_id| inner.sockets.get(socket_id).cloned())
-                .collect()
-        };
-
-        let mut dropped = 0;
-        for moto_socket in candidates {
-            if dropped == count {
-                break;
+    fn unregister_endpoints(&mut self) {
+        let mut inner = self.runtime.inner.borrow_mut();
+        for bound in self.listening_on.drain(..) {
+            if inner.devices[bound.device_idx]
+                .iface
+                .tcp_unlisten_endpoint(bound.endpoint)
+            {
+                self.runtime
+                    .stats
+                    .tcp_listening_sockets
+                    .set(self.runtime.stats.tcp_listening_sockets.get() - 1);
             }
-            if MotoSocket::abort_if_listening(&moto_socket, addr) {
-                dropped += 1;
-            }
+            inner.devices[bound.device_idx]
+                .device_runtime_notify
+                .notify_one();
         }
     }
 
@@ -367,7 +381,7 @@ impl TcpListener {
             };
             if socket_addr.port() == 0 {
                 let ephemeral_tcp_port = runtime_mut
-                    .get_ephemeral_tcp_port(&runtime, device_idx, ip_addr)
+                    .get_ephemeral_tcp_port(runtime, device_idx, ip_addr)
                     .ok_or_else(|| {
                         log::info!("get_ephemeral_port({ip_addr:?}) failed");
                         std::io::Error::from(ErrorKind::OutOfMemory)
@@ -383,39 +397,12 @@ impl TcpListener {
         Ok((l, p))
     }
 
-    fn spawn_listening_sockets(
-        listener: Rc<RefCell<Self>>,
-        num_listeners: usize,
-    ) -> std::io::Result<()> {
-        let (runtime, listening_on) = {
-            let this = listener.borrow();
-            (this.runtime.clone(), this.listening_on.clone())
-        };
-
-        for (addr, device_idx) in listening_on {
-            for _ in 0..num_listeners {
-                MotoSocket::create_tcp_listening_socket(
-                    Rc::downgrade(&listener),
-                    device_idx,
-                    addr,
-                )?;
-            }
-        }
-
-        Ok(())
-    }
-
     async fn unregister_and_drop(runtime: &super::NetRuntime, tcp_listener: Rc<RefCell<Self>>) {
         let (listener_id, remote_handle) = {
             let listener = tcp_listener.borrow();
             (listener.listener_id, listener.client_sender.remote_handle())
         };
 
-        // Unregister the listener BEFORE dropping its sockets — same ordering
-        // as on_connection_done(): a listening socket leaving the Listen state
-        // respawns a replacement via its weak listener ref (socket/tcp.rs), so
-        // the listener must be unreachable first (removed from the maps AND
-        // this function's Rc dropped below), or the drained sets repopulate.
         {
             let mut inner = runtime.inner.borrow_mut();
             inner.tcp_listeners.remove(&listener_id);
@@ -424,143 +411,20 @@ impl TcpListener {
             }
         }
 
-        let (socket_ids, pending_accepts) = {
-            let mut listener = tcp_listener.borrow_mut();
-
-            listener.close_pools();
-            let pending_accepts = std::mem::take(&mut listener.pending_accepts);
-            let mut socket_ids = Vec::with_capacity(
-                listener.pending_sockets.len() + listener.listening_sockets.len(),
-            );
-
-            while let Some(entry) = listener.pop_pending_socket() {
-                socket_ids.push(entry.0);
-            }
-            socket_ids.extend(listener.listening_sockets.drain());
-            (socket_ids, pending_accepts)
-        };
-
-        // Prevent replenish tasks from upgrading their weak listener refs.
-        drop(tcp_listener);
-        Self::cancel_pending_accepts(pending_accepts).await;
-
-        for socket_id in socket_ids {
-            // Socket teardown is asynchronous and can cascade-remove another
-            // socket already listed here.
-            let maybe_socket = runtime.inner.borrow().sockets.get(&socket_id).cloned();
-            let Some(moto_socket) = maybe_socket else {
-                continue;
-            };
-            MotoSocket::drop_tcp_socket(moto_socket);
-        }
+        Self::hard_reset(tcp_listener).await;
     }
 
-    pub(super) fn add_listening_socket(&mut self, socket_id: u64) {
-        self.listening_sockets.insert(socket_id);
-    }
-
-    // Called when a socket still owned by this listener is dropped without being
-    // handed off to a client, e.g. a half-open handshake that timed out or was reset.
-    pub(super) fn on_socket_dropped(this: Rc<RefCell<Self>>, socket_id: u64) {
-        let mut this_ref = this.borrow_mut();
-        this_ref.listening_sockets.remove(&socket_id);
-        if let Some(position) = this_ref
-            .pending_sockets
-            .iter()
-            .position(|(id, _, _)| *id == socket_id)
-        {
-            this_ref.pending_sockets.remove(position);
-            this_ref.runtime.completed.release(this_ref.listener_id);
-        }
-    }
-
-    pub(super) async fn on_socket_connected(
-        this: Rc<RefCell<Self>>,
+    fn prepare_matched_accept(
+        this: &Rc<RefCell<Self>>,
         moto_socket: Rc<RefCell<MotoSocket>>,
-        accepted_tx: moto_sdk::async_runtime::oneshot::Sender<()>,
-    ) {
-        let (socket_id, remote_addr) = {
-            let socket_ref = moto_socket.borrow();
-            (
-                socket_ref.socket_id(),
-                socket_ref.unwrap_tcp().remote_addr().unwrap(),
-            )
-        };
-
-        log::debug!("TCP Listener: incoming conn {remote_addr:?} on socket 0x{socket_id:x}");
-
-        let (accepted, refused) = {
-            let mut this_ref = this.borrow_mut();
-            assert!(this_ref.listening_sockets.remove(&socket_id));
-            MotoSocket::set_ttl(&moto_socket, this_ref.ttl);
-
-            let pending_accept = loop {
-                let Some((msg, client)) = this_ref.pending_accepts.pop_front() else {
-                    break None;
-                };
-                if this_ref.runtime.client_is_active(client.remote_handle()) {
-                    break Some((msg, client));
-                }
-                log::debug!(
-                    "Discarding stale accept for closed connection 0x{:x}.",
-                    client.remote_handle().as_u64()
-                );
-            };
-
-            if let Some((msg, client)) = pending_accept {
-                (Some((msg, accepted_tx, client)), None)
-            } else {
-                match this_ref.queue_pending_socket((socket_id, remote_addr, accepted_tx), false) {
-                    Ok(()) => (None, None),
-                    Err((_, _, accepted_tx)) => (None, Some(accepted_tx)),
-                }
-            }
-        };
-
-        if let Some((accept_req, accepted_tx, client)) = accepted {
-            drop(moto_socket);
-            Self::process_matched_accept(
-                this,
-                socket_id,
-                remote_addr,
-                accepted_tx,
-                accept_req,
-                client,
-            )
-            .await
-        } else if let Some(_accepted_tx) = refused {
-            log::debug!("TCP accept backlog full; resetting socket 0x{socket_id:x}.");
-            MotoSocket::drop_tcp_socket(moto_socket);
-        }
-    }
-
-    async fn process_matched_accept(
-        this: Rc<RefCell<Self>>,
-        socket_id: u64,
         remote_addr: SocketAddr,
-        accepted_tx: moto_sdk::async_runtime::oneshot::Sender<()>,
-        accept_req: moto_sdk::ipc::io_channel::Msg,
-        client_sender: ClientSender,
-    ) {
-        let moto_socket = this
-            .borrow()
-            .runtime
-            .inner
-            .borrow()
-            .sockets
-            .get(&socket_id)
-            .cloned();
-
-        let Some(moto_socket) = moto_socket else {
-            this.borrow_mut()
-                .pending_accepts
-                .push_front((accept_req, client_sender));
-            return;
-        };
-
+        mut accept_req: moto_sdk::ipc::io_channel::Msg,
+        client_sender: &ClientSender,
+    ) -> Option<(Rc<RefCell<MotoSocket>>, moto_sdk::ipc::io_channel::Msg)> {
+        let socket_id = moto_socket.borrow().socket_id();
         let registered = {
             let mut socket_ref = moto_socket.borrow_mut();
-            if socket_ref.set_client_sender(&client_sender) {
+            if socket_ref.set_client_sender(client_sender) {
                 socket_ref
                     .unwrap_tcp_mut()
                     .set_subchannel_mask(accept_req.payload.args_64()[0]);
@@ -574,25 +438,98 @@ impl TcpListener {
                 "Discarding accept for closed connection 0x{:x}.",
                 client_sender.remote_handle().as_u64()
             );
-            let queued = this
+            if this
                 .borrow_mut()
-                .queue_pending_socket((socket_id, remote_addr, accepted_tx), true);
-            if let Err((_, _, _accepted_tx)) = queued {
+                .queue_pending_socket((socket_id, remote_addr), true)
+                .is_err()
+            {
                 MotoSocket::drop_tcp_socket(moto_socket);
             }
-            return;
+            return None;
         }
 
         log::debug!("Incoming TCP conn 0x{socket_id:x} <= {remote_addr:?} accepted.");
+        accept_req.handle = socket_id;
+        moto_sdk::sys_io::api_net::put_socket_addr(&mut accept_req.payload, &remote_addr);
+        accept_req.status = moto_rt::E_OK;
+        Some((moto_socket, accept_req))
+    }
 
-        let mut resp = accept_req;
-        resp.handle = socket_id;
-        moto_sdk::sys_io::api_net::put_socket_addr(&mut resp.payload, &remote_addr);
-        resp.status = moto_rt::E_OK;
+    /// Synchronously handle a passive connection promoted by `ListenTable`
+    /// right after `device.poll()`. Never blocks device polling on a full
+    /// client reply ring: falls back to a device task only when `try_send`
+    /// reports `NotReady`.
+    pub(super) fn on_socket_accepted(
+        this: Rc<RefCell<Self>>,
+        moto_socket: Rc<RefCell<MotoSocket>>,
+    ) {
+        let (socket_id, remote_addr, device_idx) = {
+            let socket_ref = moto_socket.borrow();
+            (
+                socket_ref.socket_id(),
+                socket_ref.unwrap_tcp().remote_addr().unwrap(),
+                socket_ref.device_index().unwrap(),
+            )
+        };
 
-        drop(this);
-        if MotoSocket::publish_ip_socket(moto_socket, resp).await {
-            let _ = accepted_tx.send(());
+        log::debug!("TCP Listener: incoming conn {remote_addr:?} on socket 0x{socket_id:x}");
+
+        let matched = {
+            let mut this_ref = this.borrow_mut();
+            let pending_accept = loop {
+                let Some((msg, client)) = this_ref.pending_accepts.pop_front() else {
+                    break None;
+                };
+                if this_ref.runtime.client_is_active(client.remote_handle()) {
+                    break Some((msg, client));
+                }
+                log::debug!(
+                    "Discarding stale accept for closed connection 0x{:x}.",
+                    client.remote_handle().as_u64()
+                );
+            };
+
+            if let Some(accept) = pending_accept {
+                Some(accept)
+            } else {
+                if this_ref
+                    .queue_pending_socket((socket_id, remote_addr), false)
+                    .is_err()
+                {
+                    drop(this_ref);
+                    log::debug!("TCP accept backlog full; resetting socket 0x{socket_id:x}.");
+                    MotoSocket::drop_tcp_socket(moto_socket);
+                }
+                return;
+            }
+        };
+
+        if let Some((accept_req, client_sender)) = matched
+            && let Some((moto_socket, resp)) = Self::prepare_matched_accept(
+                &this,
+                moto_socket,
+                remote_addr,
+                accept_req,
+                &client_sender,
+            )
+        {
+            let runtime = this.borrow().runtime.clone();
+            drop(this);
+            let weak = Rc::downgrade(&moto_socket);
+            match MotoSocket::try_publish_ip_socket(&moto_socket, resp) {
+                Ok(true) => MotoSocket::spawn_tcp_read_task(&runtime, device_idx, weak),
+                Ok(false) => MotoSocket::drop_tcp_socket(moto_socket),
+                Err(resp) => {
+                    let task_runtime = runtime.clone();
+                    runtime.spawn_device_task(device_idx, async move {
+                        if MotoSocket::publish_ip_socket(moto_socket, resp).await {
+                            MotoSocket::spawn_tcp_read_task(&task_runtime, device_idx, weak);
+                        } else if let Some(moto_socket) = weak.upgrade() {
+                            MotoSocket::drop_tcp_socket(moto_socket);
+                        }
+                    });
+                }
+            }
         }
     }
 
@@ -612,59 +549,86 @@ impl TcpListener {
             moto_sdk::sys_io::api_net::put_socket_addr(&mut resp.payload, &socket_addr);
         }
 
-        let num_listeners = if msg.flags == 0 {
-            DEFAULT_NUM_LISTENING_SOCKETS
-        } else {
-            msg.flags as usize
-        };
-        if num_listeners > MAX_NUM_LISTENING_SOCKETS {
+        if msg.flags as usize > MAX_NUM_LISTENING_SOCKETS {
             return Err(ErrorKind::InvalidInput.into());
         }
 
-        let mut runtime_mut = runtime.inner.borrow_mut();
+        let listener_id = {
+            let mut runtime_mut = runtime.inner.borrow_mut();
 
-        let overlaps_existing = listening_on.iter().any(|(addr, device_idx)| {
+            let overlaps_existing = listening_on.iter().any(|(addr, device_idx)| {
+                runtime_mut
+                    .tcp_listeners
+                    .values()
+                    .any(|listener| listener.borrow().listens_on(*addr, *device_idx))
+            });
+            if overlaps_existing {
+                return Err(ErrorKind::AddrInUse.into());
+            }
+
+            let listener_id = runtime_mut.next_socket_id();
+            let ttl = 64; // https://www.iana.org/assignments/ip-parameters/ip-parameters.xhtml
+            let buffer_sizes = super::socket::tcp::TcpBufferSizes::from_payload(&msg.payload);
+            let listen_cfg = Self::build_listen_config(ttl, buffer_sizes);
+
+            let mut bound_endpoints: Vec<BoundEndpoint> = Vec::with_capacity(listening_on.len());
+            for (addr, device_idx) in listening_on {
+                if runtime_mut.devices[device_idx]
+                    .iface
+                    .tcp_listen(listener_id, addr, listen_cfg)
+                    .is_err()
+                {
+                    for prev in bound_endpoints {
+                        if runtime_mut.devices[prev.device_idx]
+                            .iface
+                            .tcp_unlisten_endpoint(prev.endpoint)
+                        {
+                            runtime
+                                .stats
+                                .tcp_listening_sockets
+                                .set(runtime.stats.tcp_listening_sockets.get() - 1);
+                        }
+                    }
+                    return Err(ErrorKind::AddrInUse.into());
+                }
+                let stats_id = runtime_mut.next_socket_id();
+                runtime
+                    .stats
+                    .tcp_listening_sockets
+                    .set(runtime.stats.tcp_listening_sockets.get() + 1);
+                bound_endpoints.push(BoundEndpoint {
+                    endpoint: addr,
+                    device_idx,
+                    stats_id,
+                });
+            }
+
+            let listener = Rc::new(RefCell::new(TcpListener {
+                listener_id,
+                runtime: runtime.clone(),
+                socket_addr,
+                client_sender: client_sender.clone(),
+                pending_accepts: Default::default(),
+                pending_sockets: Default::default(),
+                ephemeral_tcp_port,
+                listening_on: bound_endpoints,
+                ttl,
+                buffer_sizes,
+            }));
+
             runtime_mut
                 .tcp_listeners
-                .values()
-                .any(|listener| listener.borrow().listens_on(*addr, *device_idx))
-        });
-        if overlaps_existing {
-            return Err(ErrorKind::AddrInUse.into());
-        }
-
-        // Create TcpListener object.
-        let listener_id = runtime_mut.next_socket_id();
-        for (addr, _) in &listening_on {
-            runtime.backlog.open((listener_id, *addr), num_listeners);
-        }
-        let listener = Rc::new(RefCell::new(TcpListener {
-            listener_id,
-            runtime: runtime.clone(),
-            socket_addr,
-            client_sender: client_sender.clone(),
-            pending_accepts: Default::default(),
-            pending_sockets: Default::default(),
-            listening_sockets: Default::default(),
-            ephemeral_tcp_port,
-            listening_on,
-            initial_pool_size: num_listeners,
-            ttl: 64, // https://www.iana.org/assignments/ip-parameters/ip-parameters.xhtml
-            buffer_sizes: super::socket::tcp::TcpBufferSizes::from_payload(&msg.payload),
-        }));
-
-        runtime_mut
-            .tcp_listeners
-            .insert(listener_id, listener.clone());
-        assert!(
-            runtime_mut
-                .clients
-                .get_mut(&client_sender.remote_handle())
-                .unwrap()
-                .tcp_listeners
-                .insert(listener_id)
-        );
-        drop(runtime_mut);
+                .insert(listener_id, listener.clone());
+            assert!(
+                runtime_mut
+                    .clients
+                    .get_mut(&client_sender.remote_handle())
+                    .unwrap()
+                    .tcp_listeners
+                    .insert(listener_id)
+            );
+            listener_id
+        };
 
         #[cfg(debug_assertions)]
         log::debug!(
@@ -672,12 +636,6 @@ impl TcpListener {
             socket_addr,
             client_sender.remote_handle().as_u64()
         );
-
-        // Start listening.
-        if let Err(err) = Self::spawn_listening_sockets(listener.clone(), num_listeners) {
-            Self::unregister_and_drop(runtime, listener).await;
-            return Err(err);
-        }
 
         resp.handle = listener_id;
         resp.status = moto_rt::E_OK;
@@ -745,26 +703,35 @@ impl TcpListener {
 
         Self::check_same_process(&tcp_listener, sender, "Accept", listener_id)?;
 
-        if let Some((socket_id, remote_addr, accepted_tx)) =
-            { tcp_listener.borrow_mut().pop_pending_socket() }
-        {
-            Self::process_matched_accept(
-                tcp_listener,
-                socket_id,
-                remote_addr,
-                accepted_tx,
-                msg,
-                sender.clone(),
-            )
-            .await;
-        } else {
-            log::debug!("Pending accept request for TCP listener 0x{listener_id:x}.");
-            let mut listener = tcp_listener.borrow_mut();
-            if listener.pending_accepts.len() >= MAX_PENDING_ACCEPTS {
-                return Err(ErrorKind::OutOfMemory.into());
+        loop {
+            let Some((socket_id, remote_addr)) = tcp_listener.borrow_mut().pop_pending_socket()
+            else {
+                break;
+            };
+            let Some(moto_socket) = runtime.inner.borrow().sockets.get(&socket_id).cloned() else {
+                continue;
+            };
+            if let Some((moto_socket, resp)) =
+                Self::prepare_matched_accept(&tcp_listener, moto_socket, remote_addr, msg, sender)
+            {
+                let device_idx = moto_socket.borrow().device_index().unwrap();
+                drop(tcp_listener);
+                let weak = Rc::downgrade(&moto_socket);
+                if MotoSocket::publish_ip_socket(moto_socket, resp).await {
+                    MotoSocket::spawn_tcp_read_task(runtime, device_idx, weak);
+                } else if let Some(moto_socket) = weak.upgrade() {
+                    MotoSocket::drop_tcp_socket(moto_socket);
+                }
             }
-            listener.pending_accepts.push_back((msg, sender.clone()));
+            return Ok(());
         }
+
+        log::debug!("Pending accept request for TCP listener 0x{listener_id:x}.");
+        let mut listener = tcp_listener.borrow_mut();
+        if listener.pending_accepts.len() >= MAX_PENDING_ACCEPTS {
+            return Err(ErrorKind::OutOfMemory.into());
+        }
+        listener.pending_accepts.push_back((msg, sender.clone()));
 
         Ok(())
     }
@@ -841,36 +808,61 @@ impl TcpListener {
 
         let options = msg.payload.args_64()[0];
         let mut resp = msg;
-        match options {
-            moto_sdk::sys_io::api_net::TCP_OPTION_TTL => {
-                let ttl = msg.payload.args_8()[23];
-                if ttl == 0 {
-                    return Err(ErrorKind::InvalidInput.into());
+        let update = {
+            let mut listener = tcp_listener.borrow_mut();
+            let mut config_changed = false;
+            match options {
+                moto_sdk::sys_io::api_net::TCP_OPTION_TTL => {
+                    let ttl = msg.payload.args_8()[23];
+                    if ttl == 0 {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                    listener.ttl = ttl;
+                    config_changed = true;
                 }
-                tcp_listener.borrow_mut().ttl = ttl;
-            }
-            // Applies to accepts served by backlog sockets constructed after
-            // this call (the 2026-08-11 review ruling); sockets already in
-            // the pool keep the sizes and scale they were built with.
-            moto_sdk::sys_io::api_net::TCP_OPTION_RCVBUF => {
-                let bytes = super::socket::tcp::TcpBufferSizes::normalize(msg.payload.args_64()[1]);
-                tcp_listener.borrow_mut().buffer_sizes.rx = bytes;
-                resp.payload.args_64_mut()[1] = bytes as u64;
-            }
-            moto_sdk::sys_io::api_net::TCP_OPTION_SNDBUF => {
-                let bytes = super::socket::tcp::TcpBufferSizes::normalize(msg.payload.args_64()[1]);
-                tcp_listener.borrow_mut().buffer_sizes.tx = bytes;
-                resp.payload.args_64_mut()[1] = bytes as u64;
-            }
-            moto_sdk::sys_io::api_net::TCP_OPTION_ONLY_V6 => {
-                if msg.payload.args_8()[23] > 1 {
-                    return Err(ErrorKind::InvalidInput.into());
+                moto_sdk::sys_io::api_net::TCP_OPTION_RCVBUF => {
+                    let bytes =
+                        super::socket::tcp::TcpBufferSizes::normalize(msg.payload.args_64()[1]);
+                    listener.buffer_sizes.rx = bytes;
+                    resp.payload.args_64_mut()[1] = bytes as u64;
+                    config_changed = true;
                 }
-                if !tcp_listener.borrow().socket_addr.is_ipv6() || msg.payload.args_8()[23] == 0 {
-                    return Err(ErrorKind::Unsupported.into());
+                moto_sdk::sys_io::api_net::TCP_OPTION_SNDBUF => {
+                    let bytes =
+                        super::socket::tcp::TcpBufferSizes::normalize(msg.payload.args_64()[1]);
+                    listener.buffer_sizes.tx = bytes;
+                    resp.payload.args_64_mut()[1] = bytes as u64;
+                    config_changed = true;
                 }
+                moto_sdk::sys_io::api_net::TCP_OPTION_ONLY_V6 => {
+                    if msg.payload.args_8()[23] > 1 {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                    if !listener.socket_addr.is_ipv6() || msg.payload.args_8()[23] == 0 {
+                        return Err(ErrorKind::Unsupported.into());
+                    }
+                }
+                _ => return Err(ErrorKind::InvalidInput.into()),
             }
-            _ => return Err(ErrorKind::InvalidInput.into()),
+            config_changed.then(|| {
+                (
+                    listener.listener_id,
+                    listener.listen_config(),
+                    listener
+                        .listening_on
+                        .iter()
+                        .map(|bound| bound.device_idx)
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+        if let Some((listener_id, config, devices)) = update {
+            let mut inner = runtime.inner.borrow_mut();
+            for device_idx in devices {
+                inner.devices[device_idx]
+                    .iface
+                    .tcp_update_listen_config(listener_id, config);
+            }
         }
         resp.status = moto_rt::E_OK;
 

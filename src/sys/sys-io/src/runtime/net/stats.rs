@@ -53,8 +53,6 @@ mod ids {
     pub const NET_TCP_HALF_OPEN: u32 = 22;
     pub const NET_TCP_HALF_OPEN_TOTAL: u32 = 23;
     pub const NET_TCP_SYN_RST_UNMATCHED: u32 = 24;
-    pub const NET_TCP_BACKLOG_EXTRA: u32 = 25;
-    pub const NET_TCP_SYN_BACKLOG_DROPPED: u32 = 26;
     pub const NET_NEIGHBOR_ADMISSION_REFUSED: u32 = 27;
     pub const NET_RX_LOOPBACK_DROPPED: u32 = 28;
 
@@ -63,8 +61,7 @@ mod ids {
     /// See [`super::RX_SIZE_BUCKETS`].
     pub const NET_DEVICE_RX_SIZE_BASE: u32 = 29;
 
-    // SYN cookies (see [`super::super::half_open`] for the caps that engage
-    // them).
+    // SYN cookies (engaged by ListenTable when half-open caps are reached).
     pub const NET_TCP_COOKIES_SENT: u32 = 41;
     pub const NET_TCP_COOKIES_ACCEPTED: u32 = 42;
     pub const NET_TCP_COOKIES_REJECTED: u32 = 43;
@@ -235,40 +232,27 @@ pub(crate) struct NetStats {
     /// corruption on the wire or a device that vouched for less than it should
     /// have.
     pub rx_csum_failed: Cell<u64>,
-    /// Listener tasks waiting for a peer to finish the handshake, charged to
-    /// the half-open admission budget. Each socket holds its receive and
-    /// transmit rings until the wait ends.
+    /// Active half-open `SYN-RECEIVED` requests tracked in `ListenTable`
+    /// across all devices.
     pub tcp_half_open: Cell<u64>,
-    /// Passive Listen -> SynReceived transitions, including handshakes that
-    /// finish before a listener task observes them. SYN retransmissions and
-    /// stateless cookie handshakes do not create another half-open socket.
+    /// Passive `ListenTable` `SYN-RECEIVED` admissions. SYN retransmissions
+    /// and stateless cookie handshakes do not create another half-open entry.
     pub tcp_half_open_total: Cell<u64>,
     /// Connection requests the netstack reset because nothing was listening for
     /// them. Only bare SYNs count.
     pub tcp_syn_rst_unmatched: Cell<u64>,
-    /// Connection requests the netstack dropped because the listener that owns
-    /// the endpoint had no socket left to take them. The peer retransmits, so
-    /// unlike a reset this is a connection delayed rather than lost; a rising
-    /// count is bursts arriving deeper than the pool they meet.
-    pub tcp_syn_backlog_dropped: Cell<u64>,
-    /// Listening sockets that demand added to the pools beyond what their
-    /// clients asked for at bind, summed over every pool: the memory bursts
-    /// commanded, and what `max_backlog_global` bounds. Falls back to zero as
-    /// the sweep returns growth the traffic stopped using.
-    pub tcp_backlog_extra: Cell<u64>,
     /// SYN cookies minted: connection requests answered statelessly because
-    /// a listener's admission was at its half-open cap. A rising count is a
-    /// SYN flood being ridden out.
+    /// a listener reached its half-open cap. A rising count is a SYN flood
+    /// being ridden out.
     pub tcp_syn_cookies_sent: Cell<u64>,
     /// Cookie handshakes completed: connections a verified cookie ACK proved
-    /// and a restored socket carried into the accept path.
+    /// and promoted into the accept path.
     pub tcp_syn_cookies_accepted: Cell<u64>,
     /// Unmatched ACKs at cookie-verifying endpoints that failed validation
     /// and were reset -- forged or expired cookies, or a bad timestamp echo.
     pub tcp_syn_cookies_rejected: Cell<u64>,
-    /// Verified restorations lost to a full per-poll queue or refused at
-    /// enrollment (listener torn down); each cost the peer
-    /// a retransmission.
+    /// Verified cookie restorations lost to queue overflow or allocation
+    /// failure; each cost the peer a retransmission.
     pub tcp_cookie_restores_dropped: Cell<u64>,
     /// Automatic ICMP errors `max_icmp_error_rate` suppressed. A rising count
     /// is a packet flood or scan being prevented from turning this interface
@@ -419,11 +403,6 @@ impl NetStats {
             MetricEntry::global(
                 ids::NET_TCP_SYN_RST_UNMATCHED,
                 self.tcp_syn_rst_unmatched.get(),
-            ),
-            MetricEntry::global(ids::NET_TCP_BACKLOG_EXTRA, self.tcp_backlog_extra.get()),
-            MetricEntry::global(
-                ids::NET_TCP_SYN_BACKLOG_DROPPED,
-                self.tcp_syn_backlog_dropped.get(),
             ),
             MetricEntry::global(
                 ids::NET_NEIGHBOR_ADMISSION_REFUSED,
@@ -585,11 +564,6 @@ pub(crate) fn descriptors() -> Vec<MetricDescWire> {
         MetricDescWire::new(ids::NET_TCP_HALF_OPEN, "net.tcp.half_open"),
         MetricDescWire::new(ids::NET_TCP_HALF_OPEN_TOTAL, "net.tcp.half_open_total"),
         MetricDescWire::new(ids::NET_TCP_SYN_RST_UNMATCHED, "net.tcp.syn_rst_unmatched"),
-        MetricDescWire::new(ids::NET_TCP_BACKLOG_EXTRA, "net.tcp.backlog_extra"),
-        MetricDescWire::new(
-            ids::NET_TCP_SYN_BACKLOG_DROPPED,
-            "net.tcp.syn_backlog_dropped",
-        ),
         MetricDescWire::new(
             ids::NET_NEIGHBOR_ADMISSION_REFUSED,
             "net.neighbor.admission_refused",
@@ -744,6 +718,7 @@ async fn stats_responder_task(
                         .packet_devices
                         .set(inner.devices.packet_count() as u64);
                 }
+                runtime.refresh_tcp_half_open();
                 let _ =
                     respond_to.send(runtime.stats.entries(runtime.channel_budget.net_channels()));
             }
@@ -825,9 +800,15 @@ fn collect_tcp_socket_stats(runtime: &super::NetRuntime, start_id: u64) -> Vec<T
     use moto_sdk::sys_io::api_net::TcpState;
     use moto_sdk::sys_io::stats::TcpProtocolState;
 
-    // Snapshot the socket handles, then drop the borrow: building each socket's
-    // stats re-borrows the runtime inner (to read the netstack state).
-    let sockets: Vec<_> = runtime.inner.borrow().sockets.values().cloned().collect();
+    // Snapshot handles and listeners, then drop the borrow: building stats and
+    // resolving connection PIDs re-borrow the runtime inner.
+    let (sockets, listeners): (Vec<_>, Vec<_>) = {
+        let inner = runtime.inner.borrow();
+        (
+            inner.sockets.values().cloned().collect(),
+            inner.tcp_listeners.values().cloned().collect(),
+        )
+    };
 
     let mut stats: Vec<TcpSocketStatsV1> = sockets
         .iter()
@@ -835,13 +816,58 @@ fn collect_tcp_socket_stats(runtime: &super::NetRuntime, start_id: u64) -> Vec<T
         .map(MotoSocket::collect_tcp_stats)
         .filter(|stat| stat.id >= start_id)
         .collect();
-
-    // Include retired TIME-WAIT entries owned by active interfaces, deduplicating
-    // by id so a still-attached client socket in TIME-WAIT appears once.
     let attached_ids: std::collections::HashSet<u64> = stats.iter().map(|s| s.id).collect();
+
+    // Active TcpListener bound endpoints + listener_id -> owner PID lookup for SynRequests.
+    let mut listener_pids = std::collections::HashMap::with_capacity(listeners.len());
+    for listener in &listeners {
+        let (listener_id, client_handle, endpoints) = listener.borrow().stats_snapshot();
+        let pid = runtime.connection_pid(client_handle);
+        listener_pids.insert(listener_id, pid);
+        for (stats_id, device_idx, endpoint) in endpoints {
+            if stats_id < start_id {
+                continue;
+            }
+            let (local_addr, local_port) = super::socket::tcp::addr_to_octets(&endpoint);
+            stats.push(TcpSocketStatsV1 {
+                id: stats_id,
+                device_id: device_idx as u64,
+                pid,
+                local_addr,
+                local_port,
+                remote_addr: [0u8; 16],
+                remote_port: 0,
+                tcp_state: TcpState::Listening,
+                protocol_state: TcpProtocolState::Listen,
+            });
+        }
+    }
+
+    // Active half-open SynRequests and retired TIME-WAIT entries owned by active
+    // interfaces, deduplicated against attached sockets by id.
     {
         let inner = runtime.inner.borrow();
         for (device_idx, device) in inner.devices.iter() {
+            for req in device.iface.tcp_syn_requests() {
+                if req.id < start_id || attached_ids.contains(&req.id) {
+                    continue;
+                }
+                let local = super::config::socket_addr_from_endpoint(req.local);
+                let remote = super::config::socket_addr_from_endpoint(req.remote);
+                let (local_addr, local_port) = super::socket::tcp::addr_to_octets(&local);
+                let (remote_addr, remote_port) = super::socket::tcp::addr_to_octets(&remote);
+                stats.push(TcpSocketStatsV1 {
+                    id: req.id,
+                    device_id: device_idx as u64,
+                    pid: listener_pids.get(&req.listener_id).copied().unwrap_or(0),
+                    local_addr,
+                    local_port,
+                    remote_addr,
+                    remote_port,
+                    tcp_state: TcpState::PendingAccept,
+                    protocol_state: TcpProtocolState::SynReceived,
+                });
+            }
             for entry in device.iface.time_wait_entries() {
                 if entry.id < start_id || attached_ids.contains(&entry.id) {
                     continue;

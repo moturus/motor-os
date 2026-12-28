@@ -19,7 +19,7 @@ use crate::wire::{
     TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr,
 };
 
-use super::syn_cookies::{DRAIN_WINDOW, TcpSynCookieConfig};
+use super::syn_cookies::{DRAIN_WINDOW, TcpCookieRestore, TcpSynCookieConfig};
 
 /// Fixed 15-second lifetime for an unanswered `SynRequest`.
 const SYN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -509,7 +509,7 @@ impl ListenTable {
         tsval_generator: Option<TcpTimestampGenerator>,
         iss: impl FnOnce() -> TcpSeqNumber,
         alloc_id: impl FnOnce() -> u64,
-        verify_cookie: impl FnOnce() -> Option<crate::socket::tcp::TcpCookieRestore>,
+        verify_cookie: impl FnOnce() -> Option<TcpCookieRestore>,
         tcp_half_open_total: &mut u64,
         tcp_syn_cookies_rejected: &mut u64,
         tcp_cookie_restores_dropped: &mut u64,

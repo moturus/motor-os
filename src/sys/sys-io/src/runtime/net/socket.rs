@@ -232,6 +232,10 @@ impl IpSocketBackend {
     pub(super) fn device_notify(&self) -> Rc<moto_sdk::async_runtime::LocalNotify> {
         self.device_notify.clone()
     }
+
+    pub(super) fn is_private(&self) -> bool {
+        matches!(self.publication, IpSocketPublication::Private)
+    }
 }
 
 pub(crate) struct MotoSocket {
@@ -377,6 +381,25 @@ impl MotoSocket {
         notice
     }
 
+    /// Try to publish the handle without awaiting. Returns `Ok(true)` if
+    /// published immediately, `Ok(false)` if the client channel failed, or
+    /// `Err(reply)` if the reply ring is full (`NotReady`).
+    pub(super) fn try_publish_ip_socket(
+        socket: &Rc<RefCell<Self>>,
+        reply: moto_sdk::ipc::io_channel::Msg,
+    ) -> Result<bool, moto_sdk::ipc::io_channel::Msg> {
+        let sender = socket.borrow().base.sender().clone();
+        match sender.try_send(reply) {
+            Ok(()) => {
+                socket.borrow_mut().base.ip_backend_mut().publication =
+                    IpSocketPublication::Published;
+                Ok(true)
+            }
+            Err(moto_rt::Error::NotReady) => Err(reply),
+            Err(_) => Ok(false),
+        }
+    }
+
     /// Publish the handle before starting I/O. Removal can take the receiver
     /// to order its terminal notification after this reply without retaining
     /// the socket while a client is not reading its channel.
@@ -384,17 +407,11 @@ impl MotoSocket {
         socket: Rc<RefCell<Self>>,
         reply: moto_sdk::ipc::io_channel::Msg,
     ) -> bool {
-        use futures::FutureExt;
-
+        let reply = match Self::try_publish_ip_socket(&socket, reply) {
+            Ok(published) => return published,
+            Err(reply) => reply,
+        };
         let sender = socket.borrow().base.sender().clone();
-        // The usual reply fits immediately and needs no extra allocation.
-        if let Some(result) = sender.send(reply).now_or_never() {
-            if result.is_ok() {
-                socket.borrow_mut().base.ip_backend_mut().publication =
-                    IpSocketPublication::Published;
-            }
-            return result.is_ok();
-        }
         let (sent, ready) = moto_sdk::async_runtime::oneshot();
         {
             let mut socket = socket.borrow_mut();

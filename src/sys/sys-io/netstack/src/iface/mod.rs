@@ -23,10 +23,7 @@ pub use self::interface::{
     PollResult,
 };
 #[cfg(feature = "socket-tcp")]
-pub use self::interface::{
-    MAX_COOKIE_RESTORES, MAX_SYN_COOKIE_LISTENERS, SynRequestInfo, TcpAccepted, TcpListenConfig,
-    TcpSynCookieConfig, TimeWaitInfo,
-};
+pub use self::interface::{SynRequestInfo, TcpAccepted, TcpListenConfig, TimeWaitInfo};
 
 pub use self::route::{Route, Routes};
 #[cfg(feature = "proto-ipv6-slaac")]

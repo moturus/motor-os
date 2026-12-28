@@ -1,26 +1,11 @@
 auto_icmp_echo_reply = true
 loopback = true
 
-# How many sockets may sit in SYN-RECEIVED (half-open) before sys-io stops
-# refilling the pool of listening sockets. Each one holds a 16 KiB receive and
-# a 16 KiB transmit ring until the handshake completes or times out, so 128
-# half-open sockets are 4 MiB. Lower these to answer a SYN flood sooner; raise
-# them for a server facing many slow or distant clients, where legitimate
-# half-opens are roughly connect_rate * round_trip_time. The defaults are 128
-# and 32, or a quarter of that below 256 MiB of RAM; omitting either key keeps
-# its default. Zero is rejected.
-# max_half_open_global = 128
-# max_half_open_per_listener = 32
-
-# How deep a pool of listening sockets may grow. A pool starts at the size the
-# program asked for -- 4 by default -- and doubles whenever a burst of
-# simultaneous connections empties it; a SYN arriving while the pool is drained
-# is dropped (so the peer retransmits once the pool refills or deepens) rather
-# than queued. Growth is what demand has already shown it needs, so raise these
-# for a server that meets large connection bursts: each listening socket holds
-# 32 KiB, per_listener bounds one listening address and global bounds the growth
-# of all of them together. The defaults are 128 and 32, or a quarter of that
-# below 256 MiB of RAM; omitting either key keeps its default. Zero is rejected.
+# TCP listener backlog caps, applied uniformly to both half-open SYN-RECEIVED
+# requests in ListenTable (before stateless SYN cookies engage) and established
+# connections waiting for accept(). The defaults are 128 globally and 32 per
+# listener, or a quarter of that below 256 MiB of RAM; omitting either key
+# keeps its default. Zero is rejected.
 # max_backlog_global = 128
 # max_backlog_per_listener = 32
 

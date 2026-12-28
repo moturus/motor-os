@@ -89,7 +89,6 @@ use std::{cell::RefCell, net::SocketAddr, rc::Rc, task::Poll};
 use moto_netstack::socket::tcp::State as NetstackTcpState;
 use moto_sdk::sys_io::api_net;
 use moto_sdk::sys_io::stats::TcpProtocolState;
-use moto_sys::SysHandle;
 
 use crate::runtime::channel_budget::ClientSender;
 use crate::runtime::net::tcp_listener::TcpListener;
@@ -136,10 +135,8 @@ impl TcpBufferSizes {
             32 * 1024
         }
     }
-    /// Below 16 KiB the TSO/page interplay wastes more than it saves. Also
-    /// the ring a lazily-built backlog socket starts with, and therefore the
-    /// window a cookie SYN|ACK advertises.
-    pub(in crate::runtime::net) const FLOOR: usize = 16 * 1024;
+    /// Below 16 KiB the TSO/page interplay wastes more than it saves.
+    const FLOOR: usize = 16 * 1024;
     /// 8 MiB per direction is WAN-relevant (~670 Mbit/s at 100 ms) and
     /// bounds the per-socket worst case (affirmed in design review).
     const CAP: usize = 8 * 1024 * 1024;
@@ -166,16 +163,6 @@ impl TcpBufferSizes {
             (bytes as usize).clamp(Self::FLOOR, Self::CAP)
         }
     }
-}
-
-/// How a new socket's rings relate to its configured sizes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RingBuild {
-    /// Rings allocated at the configured sizes.
-    Configured,
-    /// Floor-size rings announcing the configured window scale; the caller
-    /// latches growth to the configured sizes after listen().
-    LazyFloor,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -220,63 +207,9 @@ const fn verify_connect_state_actions() {
 
 const _: () = verify_connect_state_actions();
 
-/// Counts a listening socket while it waits for a peer to finish the handshake
-/// that peer started. Such a socket holds its full 128 KiB receive and transmit
-/// rings, so the count is the memory an unanswered SYN commands; only the
-/// 15-second listening-socket timeout bounds how long that lasts. A guard,
-/// rather than a pair of updates, because every exit from the wait must
-/// decrement -- including the socket disappearing under the task.
-struct HalfOpenGuard {
-    stats: Rc<super::super::stats::NetStats>,
-    budget: Rc<super::super::HalfOpenBudget>,
-    listener_id: u64,
-}
-
-impl HalfOpenGuard {
-    /// Count the socket as half-open, both for the gauge and against the cap.
-    ///
-    /// The returned flag is whether the listening pool may be refilled now;
-    /// `false` means the caller must park its replenishment with
-    /// [`super::super::half_open::HalfOpenBudget::defer`], which this guard
-    /// resumes when it drops.
-    fn admit(
-        stats: Rc<super::super::stats::NetStats>,
-        budget: Rc<super::super::HalfOpenBudget>,
-        listener_id: u64,
-    ) -> (Self, bool) {
-        stats.tcp_half_open.set(stats.tcp_half_open.get() + 1);
-
-        let may_replenish = budget.admit(listener_id);
-        (
-            Self {
-                stats,
-                budget,
-                listener_id,
-            },
-            may_replenish,
-        )
-    }
-}
-
-impl Drop for HalfOpenGuard {
-    fn drop(&mut self) {
-        self.stats
-            .tcp_half_open
-            .set(self.stats.tcp_half_open.get() - 1);
-
-        // The slot this socket held is what a deferred replenishment was
-        // waiting for. `release` hands it back rather than sending it itself,
-        // so nothing inside the budget is borrowed while a task is woken.
-        if let Some((_, connected_tx)) = self.budget.release(self.listener_id) {
-            let _ = connected_tx.send(());
-        }
-    }
-}
-
 pub struct TcpState {
     ephemeral_port: Option<Rc<EphemeralTcpPort>>,
     subchannel_mask: u64,
-    tcp_listener: Option<Weak<RefCell<TcpListener>>>,
     connect_req: Option<moto_sdk::ipc::io_channel::Msg>,
 
     remote_addr: Option<SocketAddr>,
@@ -361,38 +294,6 @@ impl MotoSocket {
                 && state.remote_addr == Some(local_addr))
     }
 
-    pub fn set_ttl(moto_socket: &Rc<RefCell<Self>>, ttl: u8) {
-        Self::with_tcp_netstack_socket(moto_socket, |_socket_id, netstack_socket, _state| {
-            netstack_socket.set_hop_limit(Some(ttl));
-        });
-    }
-
-    /// Take a socket of `addr`'s listening pool out of `Listen`, as a sweep
-    /// returning unused growth does, and say whether it was one.
-    ///
-    /// The state change wakes the listen task below, which runs the same
-    /// teardown as for a socket that took a SYN and lost it. A socket in
-    /// SYN-RECEIVED is a handshake, not pool slack, so it is left alone; a
-    /// `Listen` socket has no remote endpoint, so nothing is sent.
-    pub fn abort_if_listening(moto_socket: &Rc<RefCell<Self>>, addr: SocketAddr) -> bool {
-        {
-            let socket_ref = moto_socket.borrow();
-            if !socket_ref.is_tcp() || socket_ref.base.ip_backend().local_addr != addr {
-                return false;
-            }
-        }
-
-        Self::with_tcp_socket_set(moto_socket, |socket_id, sockets, handle, _state| {
-            let netstack_socket = sockets.get::<moto_netstack::socket::tcp::Socket>(handle);
-            if netstack_socket.state() != moto_netstack::socket::tcp::State::Listen {
-                return false;
-            }
-            log::debug!("tcp: listen: dropping unused listening socket 0x{socket_id:x}");
-            sockets.tcp_abort(handle);
-            true
-        })
-    }
-
     #[inline]
     pub(super) fn with_tcp_netstack_socket<F, T>(socket: &Rc<RefCell<Self>>, f: F) -> T
     where
@@ -471,6 +372,9 @@ impl MotoSocket {
             None => ([0u8; 16], 0),
         };
 
+        let pending_accept =
+            base.ip_backend().is_private() && tcp_state.connect_req.is_none() && !base.lingering;
+
         TcpSocketStatsV1 {
             id: base.socket_id(),
             device_id: base.ip_backend().device_idx as u64,
@@ -481,9 +385,9 @@ impl MotoSocket {
             remote_port,
             tcp_state: api_tcp_state(
                 netstack_state,
+                pending_accept,
                 tcp_state.rx_closed,
                 tcp_state.tx_closed,
-                tcp_state.tcp_listener.is_some(),
             ),
             protocol_state: tcp_protocol_state(netstack_state),
         }
@@ -496,7 +400,6 @@ impl MotoSocket {
         client_sender: ClientSender,
         subchannel_mask: u64,
         sizes: TcpBufferSizes,
-        rings: RingBuild,
     ) -> std::io::Result<Rc<RefCell<MotoSocket>>> {
         if runtime.inner.borrow().devices.get(device_idx).is_none() {
             return Err(ErrorKind::NotConnected.into());
@@ -514,38 +417,11 @@ impl MotoSocket {
             storage.resize(bytes, 0);
             Ok(moto_netstack::socket::tcp::SocketBuffer::new(storage))
         };
-        let mut netstack_socket = match rings {
-            // The configured sizes are real from the first byte: the caller
-            // committed to them (a connect request is on its way out).
-            RingBuild::Configured => {
-                moto_netstack::socket::tcp::Socket::new(buffer(sizes.rx)?, buffer(sizes.tx)?)
-            }
-            // Floor rings under the configured window scale: a listener-pool
-            // socket costs its configured sizes only once a connection is
-            // real. The caller latches the growth after listen().
-            RingBuild::LazyFloor => moto_netstack::socket::tcp::Socket::new_with_win_shift(
-                buffer(TcpBufferSizes::FLOOR)?,
-                buffer(TcpBufferSizes::FLOOR)?,
-                moto_netstack::socket::tcp::win_shift_for_capacity(sizes.rx),
-            ),
-        };
-        // RFC 7323 timestamps. Offering them is what turns them on at all --
-        // the netstack disables timestamps for that connection when a peer's
-        // SYN comes back without the option, so this decides only what we ask
-        // for. It costs 12 bytes on every segment and buys PAWS, which is the
-        // only defence against a wrapped sequence number on a link fast enough
-        // to wrap one.
-        //
-        // It does *not* buy the RTT half of RFC 7323: nothing reads the peer's
-        // `TSecr`, and on this path nothing should. The netstack times its own
-        // sends off a microsecond `Instant`, while section 5.4 bounds a
-        // timestamp tick at a millisecond or coarser -- so sampling from the
-        // option would be the truncation we just removed, reintroduced. What
-        // the option would still add is a sample per ACK rather than one per
-        // window, and one that survives a retransmission instead of being
-        // discarded for Karn's ambiguity.
+        let mut netstack_socket =
+            moto_netstack::socket::tcp::Socket::new(buffer(sizes.rx)?, buffer(sizes.tx)?);
+        // RFC 7323 timestamps: offer timestamps on every outbound SYN so PAWS
+        // protects high-throughput links against wrapped sequence numbers.
         netstack_socket.set_tsval_generator(Some(super::super::device::tsval::generator));
-        // netstack_socket.bind(socket_addr).unwrap();
 
         let socket_id = {
             let mut inner = runtime.inner.borrow_mut();
@@ -569,7 +445,6 @@ impl MotoSocket {
             SocketState::Tcp(TcpState {
                 ephemeral_port: None,
                 subchannel_mask,
-                tcp_listener: None,
                 connect_req: None,
                 remote_addr: None,
                 tx_queue: VecDeque::new(),
@@ -596,426 +471,93 @@ impl MotoSocket {
         Ok(socket)
     }
 
-    pub fn create_tcp_listening_socket(
-        weak_listener: Weak<RefCell<TcpListener>>,
-        device_idx: usize,
-        socket_addr: SocketAddr,
-    ) -> std::io::Result<()> {
-        let Some(tcp_listener) = weak_listener.upgrade() else {
-            return Err(ErrorKind::NotConnected.into());
-        };
-
-        let runtime = tcp_listener.borrow().runtime().clone();
-        // Create the socket.
-        let (weak_socket, key, socket_id) = {
-            let mut tcp_listener_mut = tcp_listener.borrow_mut();
-
-            // Read at construction time: a size configured on the listener
-            // later applies to later backlog sockets, not this one.
-            let sizes = tcp_listener_mut.buffer_sizes();
-            let moto_socket = Self::create_tcp_socket(
-                tcp_listener_mut.runtime(),
-                device_idx,
-                socket_addr,
-                tcp_listener_mut.client_sender().clone(),
-                0,
-                sizes,
-                RingBuild::LazyFloor,
-            )?;
-
-            tcp_listener_mut
-                .runtime()
-                .stats
-                .tcp_listening_sockets
-                .set(tcp_listener_mut.runtime().stats.tcp_listening_sockets.get() + 1);
-
-            {
-                let mut socket_ref = moto_socket.borrow_mut();
-                let socket_mut = &mut *socket_ref;
-                let Self { base, state } = socket_mut;
-                let state = state.unwrap_tcp_mut();
-
-                tcp_listener_mut.add_listening_socket(base.socket_id());
-                state.ephemeral_port = tcp_listener_mut.ephemeral_port();
-                state.tcp_listener = Some(weak_listener.clone());
-            }
-
-            Self::with_tcp_socket_set(&moto_socket, |socket_id, sockets, handle, _state| {
-                // moto-netstack does not expire SynReceived sockets without a timeout.
-                // Note: the numbers below are only for Listen/SynReceived sockets. They are
-                // re-set to different numbers on established sockets.
-                let netstack_socket = sockets.get_mut::<moto_netstack::socket::tcp::Socket>(handle);
-                netstack_socket
-                    .set_keep_alive(Some(moto_netstack::time::Duration::from_millis(5_000)));
-                netstack_socket
-                    .set_timeout(Some(moto_netstack::time::Duration::from_millis(15_000)));
-                sockets.tcp_listen(handle, socket_addr).unwrap();
-                // After listen(): its reset drops latches. The growth
-                // applies inside the netstack at the ESTABLISHED edge.
-                let netstack_socket = sockets.get_mut::<moto_netstack::socket::tcp::Socket>(handle);
-                netstack_socket.grow_rx_capacity(sizes.rx);
-                netstack_socket.grow_tx_capacity(sizes.tx);
-                log::debug!(
-                    "new TCP socket 0x{socket_id:x} listening on {socket_addr:?} for conn 0x{:x}",
-                    tcp_listener_mut.client_sender().remote_handle().as_u64(),
-                );
-            });
-
-            let key = (tcp_listener_mut.listener_id(), socket_addr);
-            runtime.backlog.entered_listen(key);
-
-            (
-                Rc::downgrade(&moto_socket),
-                key,
-                moto_socket.borrow().socket_id(),
-            )
-        };
-
-        // A fresh listening socket resumes stateful admission for this
-        // endpoint: minting stops, in-flight cookies keep verifying.
-        runtime.inner.borrow_mut().devices[device_idx].disengage_syn_cookies(socket_addr);
-
-        // Construct both lifecycle tasks together.
-        let (connected_tx, connected_rx) = moto_sdk::async_runtime::oneshot();
-        let listen_runtime = runtime.clone();
-        listen_runtime.spawn_device_task(device_idx, async move {
-            let _ = connected_rx.await;
-            replenish_pool(runtime, weak_listener, device_idx, socket_addr, key);
-        });
-
-        listen_runtime.spawn_device_task(
-            device_idx,
-            Self::tcp_listen_task(
-                listen_runtime.clone(),
-                socket_id,
-                connected_tx,
-                weak_socket,
-                device_idx,
-                key,
-            ),
-        );
-
-        Ok(())
-    }
-
-    /// Build and enroll the connection a verified SYN-cookie ACK proved: the
-    /// stateless replacement for the handshake a pool socket would have
-    /// carried. The socket goes straight to ESTABLISHED and flows into the
-    /// normal accept path. Any refusal here just drops the restoration --
-    /// the peer's retransmission earns another verification.
-    pub(in crate::runtime::net) async fn create_tcp_restored_socket(
+    /// Wrap a passive connection already promoted into `device.sockets` by
+    /// `ListenTable` and hand it to its `TcpListener` synchronously. Aborts
+    /// via `RstOutbox` if the listener, endpoint, or owner client is gone.
+    pub(in crate::runtime::net) fn adopt_accepted_tcp(
         runtime: &NetRuntime,
         device_idx: usize,
-        restore: moto_netstack::socket::tcp::TcpCookieRestore,
+        accepted: moto_netstack::iface::TcpAccepted,
     ) {
-        let drop_restore = |reason: &str| {
-            log::debug!("tcp: cookie restore refused: {reason}");
-            runtime
-                .stats
-                .tcp_cookie_restores_dropped
-                .set(runtime.stats.tcp_cookie_restores_dropped.get() + 1);
-        };
+        let local_addr = super::super::config::socket_addr_from_endpoint(accepted.local);
+        let remote_addr = super::super::config::socket_addr_from_endpoint(accepted.remote);
 
-        let local_addr = crate::runtime::net::config::socket_addr_from_endpoint(restore.local);
-        let tcp_listener = {
-            let inner = runtime.inner.borrow();
-            inner
-                .tcp_listeners
-                .values()
-                .find(|listener| listener.borrow().listens_on(local_addr, device_idx))
-                .cloned()
-        };
+        let tcp_listener = runtime
+            .inner
+            .borrow()
+            .tcp_listeners
+            .get(&accepted.listener_id)
+            .cloned();
         let Some(tcp_listener) = tcp_listener else {
-            // Torn down between the ACK and this drain.
-            return drop_restore("listener gone");
-        };
-
-        // Mirrors create_tcp_listening_socket's construction, minus listening
-        // accounting: this socket is never in Listen and never in a pool.
-        let (moto_socket, sizes) = {
-            let mut listener_mut = tcp_listener.borrow_mut();
-            let sizes = listener_mut.buffer_sizes();
-            let Ok(moto_socket) = Self::create_tcp_socket(
-                listener_mut.runtime(),
-                device_idx,
-                local_addr,
-                listener_mut.client_sender().clone(),
-                0,
-                sizes,
-                RingBuild::LazyFloor,
-            ) else {
-                return drop_restore("socket creation failed");
-            };
-
-            let mut socket_ref = moto_socket.borrow_mut();
-            let socket_mut = &mut *socket_ref;
-            let Self { base, state } = socket_mut;
-            let state = state.unwrap_tcp_mut();
-            // On the listener's books before on_incoming_connection takes it
-            // off them, exactly as a pool socket would be.
-            listener_mut.add_listening_socket(base.socket_id());
-            state.ephemeral_port = listener_mut.ephemeral_port();
-            state.tcp_listener = Some(Rc::downgrade(&tcp_listener));
-            drop(socket_ref);
-            (moto_socket, sizes)
-        };
-
-        let handle = {
-            let socket = moto_socket.borrow();
-            socket.base.ip_backend().handle(socket.base.socket_id)
-        };
-        let restored = runtime.inner.borrow_mut().devices[device_idx]
-            .tcp_restore(handle, &restore, sizes)
-            .is_ok();
-        if !restored {
-            drop_restore("netstack restore failed");
-            Self::drop_tcp_socket(moto_socket);
-            return;
-        }
-
-        runtime
-            .stats
-            .tcp_syn_cookies_accepted
-            .set(runtime.stats.tcp_syn_cookies_accepted.get() + 1);
-        log::debug!(
-            "tcp: cookie handshake completed: {:?} => {local_addr:?}",
-            restore.remote
-        );
-        let weak_socket = Rc::downgrade(&moto_socket);
-        drop(moto_socket);
-        Self::on_incoming_connection(weak_socket).await;
-    }
-
-    async fn tcp_listen_task(
-        runtime: NetRuntime,
-        socket_id: u64,
-        connected_tx: moto_sdk::async_runtime::oneshot::Sender<()>,
-        weak_socket: Weak<RefCell<Self>>, // Weak because called asynchronously.
-        device_idx: usize,
-        key: super::super::backlog::PoolKey,
-    ) {
-        let (listener_id, _) = key;
-        log::debug!("listen task for 0x{socket_id:x}");
-
-        // First, wait for a state change.
-        let weak_clone = weak_socket.clone();
-        let socket_state = std::future::poll_fn(move |cx| {
-            let Some(moto_socket) = weak_clone.upgrade() else {
-                return Poll::Ready(None);
-            };
-
-            Self::with_tcp_netstack_socket(&moto_socket, |socket_id, netstack_socket, _state| {
-                match netstack_socket.state() {
-                    moto_netstack::socket::tcp::State::Listen => {
-                        #[cfg(debug_assertions)]
-                        log::debug!(
-                            "Socket 0x{socket_id:x} in state Listen: task_id: {}",
-                            moto_sdk::async_runtime::task_id(cx)
-                        );
-                        netstack_socket.register_recv_waker(cx.waker());
-                        Poll::Pending
-                    }
-                    val => Poll::Ready(Some(val)),
-                }
-            })
-        })
-        .await;
-
-        runtime
-            .stats
-            .tcp_listening_sockets
-            .set(runtime.stats.tcp_listening_sockets.get() - 1);
-        // However this wait ended, the pool is one socket shallower, and a pool
-        // that just ran out was too shallow for the burst it met. Growth is
-        // charged against a global bound, so the first of it starts the sweep
-        // task that gives it back.
-        runtime.backlog.left_listen(key);
-        if runtime.backlog.needs_sweeper() {
-            super::super::backlog::spawn_sweeper(runtime.clone());
-        }
-
-        let Some(socket_state) = socket_state else {
-            let _ = connected_tx.send(());
-            log::debug!("tcp: listen: socket gone.");
+            runtime.inner.borrow_mut().devices[device_idx]
+                .tcp_abort_and_remove(accepted.handle, false);
             return;
         };
 
-        log::debug!("tcp: listen: socket 0x{socket_id:x}: {socket_state:?}");
-
-        if socket_state == moto_netstack::socket::tcp::State::Established {
-            let _ = connected_tx.send(());
-            Self::on_incoming_connection(weak_socket).await;
-            return;
-        }
-
-        // The socket took a SYN and now owes the peer nothing but patience: it
-        // is half-open for exactly as long as the wait below lasts, however
-        // that wait ends. Refilling the pool is what the cap holds back, so the
-        // replacement is spawned only if there is room for another half-open
-        // socket; otherwise the budget resumes it when a slot frees.
-        let half_open = if socket_state == moto_netstack::socket::tcp::State::SynReceived {
-            let (guard, may_replenish) = HalfOpenGuard::admit(
-                runtime.stats.clone(),
-                runtime.half_open.clone(),
-                listener_id,
-            );
-            if may_replenish {
-                let _ = connected_tx.send(());
-            } else {
-                log::debug!("tcp: listen: half-open cap reached; deferring pool replenishment");
-                runtime
-                    .half_open
-                    .defer(listener_id, (device_idx, connected_tx));
-                // The cap is what engages SYN cookies: while it holds the
-                // pool empty, this endpoint answers requests statelessly.
-                let sizes = weak_socket
-                    .upgrade()
-                    .and_then(|s| s.borrow().unwrap_tcp().tcp_listener.clone()?.upgrade())
-                    .map(|listener| listener.borrow().buffer_sizes());
-                if let Some(sizes) = sizes {
-                    let (_, socket_addr) = key;
-                    runtime.inner.borrow_mut().devices[device_idx]
-                        .engage_syn_cookies(socket_addr, sizes);
-                }
-            }
-            Some(guard)
-        } else {
-            let _ = connected_tx.send(());
-            None
-        };
-
-        // Then wait for either a successful remote connection, or a
-        // transition to a "going down" state.
-        let weak_clone = weak_socket.clone();
-        let established = std::future::poll_fn(move |cx| {
-            let Some(moto_socket) = weak_clone.upgrade() else {
-                return Poll::Ready(None);
-            };
-
-            Self::with_tcp_netstack_socket(&moto_socket, |_socket_id, netstack_socket, _state| {
-                match netstack_socket.state() {
-                    moto_netstack::socket::tcp::State::Listen => {
-                        // If a SynReceived socket gets RST, moto-netstack returns it to Listen.
-                        log::debug!(
-                            "tcp: listen: socket 0x{socket_id:x} was reset back to Listen; dropping"
-                        );
-                        Poll::Ready(Some(false))
-                    }
-
-                    moto_netstack::socket::tcp::State::SynSent => {
-                        // This is totally unexpected.
-                        log::error!(
-                            "tcp: listen: socket 0x{socket_id:x}: bad state {:?}",
-                            netstack_socket.state()
-                        );
-                        Poll::Ready(Some(false))
-                    }
-
-                    moto_netstack::socket::tcp::State::SynReceived => {
-                        netstack_socket.register_recv_waker(cx.waker());
-                        Poll::Pending
-                    }
-
-                    moto_netstack::socket::tcp::State::Established => Poll::Ready(Some(true)),
-
-                    moto_netstack::socket::tcp::State::Closed
-                    | moto_netstack::socket::tcp::State::FinWait1
-                    | moto_netstack::socket::tcp::State::FinWait2
-                    | moto_netstack::socket::tcp::State::CloseWait
-                    | moto_netstack::socket::tcp::State::Closing
-                    | moto_netstack::socket::tcp::State::LastAck
-                    | moto_netstack::socket::tcp::State::TimeWait => Poll::Ready(Some(false)),
-                }
-            })
-        })
-        .await;
-        drop(half_open);
-
-        let Some(established) = established else {
-            return;
-        };
-        if established {
-            Self::on_incoming_connection(weak_socket).await;
-        } else if let Some(moto_socket) = weak_socket.upgrade() {
-            Self::drop_tcp_socket(moto_socket);
-        }
-    }
-
-    /// Called when a listening socket becomes connected (state::Established).
-    async fn on_incoming_connection(weak_socket: Weak<RefCell<Self>>) {
-        let Some(moto_socket) = weak_socket.upgrade() else {
-            return;
-        };
-        let remote_addr = {
-            Self::with_tcp_netstack_socket(&moto_socket, |_socket_id, netstack_socket, _state| {
-                assert_eq!(
-                    netstack_socket.state(),
-                    moto_netstack::socket::tcp::State::Established
-                );
-
-                // Same as on the connect side (on_socket_connected): without these,
-                // remotely dropped sockets may hang around indefinitely.
-                netstack_socket
-                    .set_keep_alive(Some(moto_netstack::time::Duration::from_millis(20_000)));
-                netstack_socket
-                    .set_timeout(Some(moto_netstack::time::Duration::from_millis(300_000)));
-                netstack_socket.set_nagle_enabled(false); // A good idea, generally.
-                // Delayed ACKs (also set on the connect side; keep in sync).
-                // Sub-MSS ACKs wait up to 10ms so a prompt reply carries the
-                // ACK instead of a separate pure-ACK packet (halves egress
-                // packets in request/response traffic). Bulk transfers are
-                // unaffected: moto-netstack force-expires the timer once un-ACKed
-                // data exceeds one MSS, and window-update ACKs bypass it.
-                netstack_socket.set_ack_delay(Some(moto_netstack::time::Duration::from_millis(10)));
-
-                let remote_endpoint = netstack_socket.remote_endpoint().unwrap();
-                crate::runtime::net::config::socket_addr_from_endpoint(remote_endpoint)
-            })
-        };
-
-        let tcp_listener = {
-            let mut socket_ref = moto_socket.borrow_mut();
-            let tcp_state = socket_ref.state.unwrap_tcp_mut();
-            tcp_state.remote_addr = Some(remote_addr);
-
-            // The listener can be mid-teardown while this handshake was
-            // completing (its owner died, or it was closed under it), so the
-            // reference is as fallible here as on the socket drop path.
-            let Some(weak_listener) = tcp_state.tcp_listener.take() else {
-                // Taken by the drop path: the socket is already being torn
-                // down, and this task has nothing left to do.
-                return;
-            };
-            weak_listener.upgrade()
-        };
-        let Some(tcp_listener) = tcp_listener else {
-            // The listener is gone and nobody else knows this socket exists:
-            // without an explicit drop it would leak, with the peer holding
-            // a connection no one will ever serve.
-            log::debug!(
-                "on_incoming_connection: listener gone; dropping socket 0x{:x}.",
-                moto_socket.borrow().socket_id()
-            );
-            Self::drop_tcp_socket(moto_socket);
-            return;
-        };
-
-        let (accepted_tx, accepted_rx) = moto_sdk::async_runtime::oneshot();
-        let (runtime, device_idx) = {
-            let socket = moto_socket.borrow();
+        let (client_sender, ephemeral_port, active) = {
+            let listener = tcp_listener.borrow();
+            let active = runtime.client_is_active(listener.client_sender().remote_handle())
+                && listener.listens_on(local_addr, device_idx);
             (
-                socket.base.runtime.clone(),
-                socket.base.ip_backend().device_idx,
+                listener.client_sender().clone(),
+                listener.ephemeral_port(),
+                active,
             )
         };
-        TcpListener::on_socket_connected(tcp_listener, moto_socket, accepted_tx).await;
+        if !active {
+            runtime.inner.borrow_mut().devices[device_idx]
+                .tcp_abort_and_remove(accepted.handle, false);
+            return;
+        }
 
+        let socket_id = u64::from(accepted.handle);
+        let base = SocketBase::new_ip(
+            socket_id,
+            runtime.clone(),
+            device_idx,
+            local_addr,
+            client_sender,
+        );
+        let Ok(moto_socket) = MotoSocket::new_ip(
+            base,
+            SocketState::Tcp(TcpState {
+                ephemeral_port,
+                subchannel_mask: 0,
+                connect_req: None,
+                remote_addr: Some(remote_addr),
+                tx_queue: VecDeque::new(),
+                tx_queue_notify: Rc::new(moto_sdk::async_runtime::LocalNotify::new()),
+                rx_ready: Rc::new(moto_sdk::async_runtime::LocalNotify::new()),
+                cancel_rx: None,
+                stat_tx_bytes: 0,
+                stat_rx_bytes: 0,
+                rx_closed: false,
+                tx_closed: false,
+                linger_secs: None,
+            }),
+        ) else {
+            return;
+        };
+
+        runtime
+            .stats
+            .tcp_sockets
+            .set(runtime.stats.tcp_sockets.get() + 1);
+        runtime
+            .stats
+            .total_tcp_sockets
+            .set(runtime.stats.total_tcp_sockets.get() + 1);
+
+        TcpListener::on_socket_accepted(tcp_listener, moto_socket);
+    }
+
+    pub(in crate::runtime::net) fn spawn_tcp_read_task(
+        runtime: &NetRuntime,
+        device_idx: usize,
+        weak_socket: Weak<RefCell<Self>>,
+    ) {
         runtime.spawn_device_task(device_idx, async move {
-            // We don't do I/O on the socket until it is accepted by the client.
-            if accepted_rx.await.is_err() {
-                return;
-            }
-            Self::tcp_read_task(weak_socket).await
+            Self::tcp_read_task(weak_socket).await;
         });
     }
 
@@ -1138,10 +680,7 @@ impl MotoSocket {
             )
         };
         if Self::publish_ip_socket(moto_socket, msg).await {
-            runtime.spawn_device_task(
-                device_idx,
-                async move { Self::tcp_read_task(weak_socket).await },
-            );
+            Self::spawn_tcp_read_task(&runtime, device_idx, weak_socket);
         }
     }
 
@@ -1522,7 +1061,7 @@ impl MotoSocket {
     }
 
     fn drop_tcp_socket_inner(moto_socket: Rc<RefCell<Self>>, evict_time_wait: bool) {
-        let (socket_id, tcp_listener) = {
+        let socket_id = {
             let mut socket_ref = moto_socket.borrow_mut();
             let socket_mut = &mut *socket_ref;
             let Self { base, state } = socket_mut;
@@ -1555,19 +1094,11 @@ impl MotoSocket {
             }
             runtime_ref.sockets.remove(&socket_id);
             runtime_ref.devices.reap(device_idx);
-            drop(runtime_ref);
-
-            let tcp_listener = tcp_state.tcp_listener.take();
-            (socket_id, tcp_listener)
+            socket_id
         };
 
         log::debug!("Dropping TCP socket 0x{socket_id:x}.");
         drop(moto_socket);
-        if let Some(weak) = tcp_listener
-            && let Some(strong) = weak.upgrade()
-        {
-            TcpListener::on_socket_dropped(strong, socket_id);
-        }
     }
 
     /// Synchronously close a TCP socket: either drop/abort immediately or hand
@@ -1788,7 +1319,6 @@ impl MotoSocket {
                 sender.clone(),
                 subchannel_mask,
                 TcpBufferSizes::from_payload(&msg.payload),
-                RingBuild::Configured,
             )?;
 
             // A caller deadline may shorten, but never extend, the protocol's
@@ -2153,29 +1683,6 @@ impl MotoSocket {
     }
 }
 
-/// Refill the pool at `key` until its deficit is gone. The socket's lifecycle
-/// waiter calls this after the socket leaves Listen.
-pub(in crate::runtime::net) fn replenish_pool(
-    runtime: NetRuntime,
-    weak_listener: Weak<RefCell<TcpListener>>,
-    device_idx: usize,
-    socket_addr: SocketAddr,
-    key: super::super::backlog::PoolKey,
-) {
-    runtime.reclaim_if_pressured();
-    // The whole deficit, which a burst that emptied the pool has just
-    // deepened. Every departure replenishes, so re-reading it each time
-    // is what keeps them from overshooting together; a torn-down
-    // listener owes nothing, and this loop ends.
-    while runtime.backlog.deficit(key) > 0 {
-        if MotoSocket::create_tcp_listening_socket(weak_listener.clone(), device_idx, socket_addr)
-            .is_err()
-        {
-            break;
-        }
-    }
-}
-
 /// Convert a socket address into the IPv6 (IPv4-mapped) octets + port form used
 /// by [`moto_sdk::sys_io::stats::TcpSocketStatsV1`].
 pub(in crate::runtime::net) fn addr_to_octets(addr: &SocketAddr) -> ([u8; 16], u16) {
@@ -2242,25 +1749,24 @@ const _: () = {
 /// the Motor OS-level [`api_net::TcpState`] reported in stats.
 fn api_tcp_state(
     netstack_state: moto_netstack::socket::tcp::State,
+    pending_accept: bool,
     rx_closed: bool,
     tx_closed: bool,
-    has_listener: bool,
 ) -> api_net::TcpState {
     use api_net::TcpState as T;
     use moto_netstack::socket::tcp::State as S;
 
+    if pending_accept && !matches!(netstack_state, S::Closed | S::Listen) {
+        return T::PendingAccept;
+    }
+
     match netstack_state {
         S::Closed => T::Closed,
         S::Listen => T::Listening,
-        S::SynSent => T::Connecting,
-        S::SynReceived => {
-            // Still owned by a listener => an incoming connection awaiting accept.
-            if has_listener {
-                T::PendingAccept
-            } else {
-                T::Connecting
-            }
-        }
+        // Passive SYN-RECEIVED lives in ListenTable (reported directly as
+        // PendingAccept in stats.rs); any Socket in SynReceived is an active
+        // simultaneous open.
+        S::SynSent | S::SynReceived => T::Connecting,
         // Established: reflect which directions are still open.
         S::Established => match (rx_closed, tx_closed) {
             (false, false) => T::ReadWrite,

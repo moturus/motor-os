@@ -10,11 +10,10 @@ use std::{
     num::NonZeroUsize,
 };
 
-use super::backlog::{DEFAULT_MAX_BACKLOG_GLOBAL, DEFAULT_MAX_BACKLOG_PER_LISTENER};
+use super::completed::{DEFAULT_MAX_GLOBAL, DEFAULT_MAX_PER_LISTENER};
 use super::device::{
     DEFAULT_MAX_ICMP_ERROR_RATE, DEFAULT_MAX_RST_RATE, DEFAULT_MAX_SYN_COOKIE_RATE,
 };
-use super::half_open::{DEFAULT_MAX_HALF_OPEN_GLOBAL, DEFAULT_MAX_HALF_OPEN_PER_LISTENER};
 use std::num::NonZeroU32;
 
 #[derive(Clone)]
@@ -134,19 +133,11 @@ pub(crate) struct NetConfig {
     pub auto_icmp_echo_reply: bool,
     pub loopback: bool,
 
-    /// Half-open (SYN-RECEIVED) caps; see [`super::half_open`]. Absent keys
-    /// keep the compiled-in defaults, so a config written before the caps
-    /// existed still loads. `NonZeroUsize` refuses a zero while parsing: zero
-    /// parks listening-pool replenishments that nothing could ever resume.
-    #[serde(default = "default_max_half_open_global")]
-    pub max_half_open_global: NonZeroUsize,
-    #[serde(default = "default_max_half_open_per_listener")]
-    pub max_half_open_per_listener: NonZeroUsize,
-
-    /// How far a listening pool may grow under demand; see [`super::backlog`].
-    /// Zero is refused for the same reason: it reads as "never grow", which is
-    /// the behavior the growth exists to fix, and says so far less clearly than
-    /// leaving the keys out.
+    /// TCP listener backlog caps, applied uniformly to both half-open
+    /// `SYN-RECEIVED` entries in `ListenTable` (before SYN cookies engage) and
+    /// established unaccepted connections waiting for `accept()`. Absent keys
+    /// keep the compiled-in defaults (128 global / 32 per listener, quartered
+    /// below 256 MiB RAM); zero is rejected.
     #[serde(default = "default_max_backlog_global")]
     pub max_backlog_global: NonZeroUsize,
     #[serde(default = "default_max_backlog_per_listener")]
@@ -203,20 +194,12 @@ pub(crate) fn ram_scaled(limit: NonZeroUsize) -> NonZeroUsize {
     NonZeroUsize::new(limit.get() / 4).unwrap_or(NonZeroUsize::MIN)
 }
 
-fn default_max_half_open_global() -> NonZeroUsize {
-    ram_scaled(DEFAULT_MAX_HALF_OPEN_GLOBAL)
-}
-
-fn default_max_half_open_per_listener() -> NonZeroUsize {
-    ram_scaled(DEFAULT_MAX_HALF_OPEN_PER_LISTENER)
-}
-
 fn default_max_backlog_global() -> NonZeroUsize {
-    ram_scaled(DEFAULT_MAX_BACKLOG_GLOBAL)
+    ram_scaled(DEFAULT_MAX_GLOBAL)
 }
 
 fn default_max_backlog_per_listener() -> NonZeroUsize {
-    ram_scaled(DEFAULT_MAX_BACKLOG_PER_LISTENER)
+    ram_scaled(DEFAULT_MAX_PER_LISTENER)
 }
 
 fn default_max_icmp_error_rate() -> NonZeroU32 {

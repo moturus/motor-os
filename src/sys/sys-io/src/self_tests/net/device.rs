@@ -21,6 +21,8 @@ use moto_netstack::phy::{Device, RxToken, TxToken};
 use moto_sdk::iobuf::VirtioIoBuf;
 use std::net::{IpAddr, Ipv4Addr};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 pub(super) const TESTS: &[SelfTest] = &[
     (
@@ -127,6 +129,7 @@ fn packet_interface_owns_its_configuration() -> Result<(), String> {
         cfg,
         (&net_cfg()).into(),
         NetstackDevice::Packet(packet),
+        Arc::new(AtomicU64::new(1)),
     )
     .map_err(|error| error.to_string())?;
     st_assert!(device.is_packet() && device.is_external());
@@ -155,6 +158,7 @@ fn removal_cancels_icmp_probes() -> Result<(), String> {
         NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
             moto_netstack::phy::Medium::Ip,
         )),
+        Arc::new(AtomicU64::new(1)),
     );
     let (first, mut first_removed) = device.get_icmp_identifier().unwrap();
     let (second, mut second_removed) = device.get_icmp_identifier().unwrap();
@@ -337,6 +341,14 @@ fn only_external_devices_rate_limit_egress() -> Result<(), String> {
         external.neighbor_solicit_reserve,
         DEFAULT_NEIGHBOR_SOLICIT_RESERVE
     );
+    st_assert_eq!(
+        external.tcp_max_half_open_global,
+        cfg.max_backlog_global.get()
+    );
+    st_assert_eq!(
+        external.tcp_max_half_open_per_listener,
+        cfg.max_backlog_per_listener.get()
+    );
 
     let loopback = iface_config(
         moto_netstack::wire::HardwareAddress::Ip,
@@ -348,6 +360,14 @@ fn only_external_devices_rate_limit_egress() -> Result<(), String> {
     st_assert_eq!(loopback.tcp_cookie_rate_limit, 0);
     st_assert_eq!(loopback.neighbor_solicit_rate_limit, 0);
     st_assert_eq!(loopback.neighbor_solicit_reserve, 0);
+    st_assert_eq!(
+        loopback.tcp_max_half_open_global,
+        cfg.max_backlog_global.get()
+    );
+    st_assert_eq!(
+        loopback.tcp_max_half_open_per_listener,
+        cfg.max_backlog_per_listener.get()
+    );
     Ok(())
 }
 
@@ -376,6 +396,7 @@ fn a_large_config_is_installed_whole() -> Result<(), String> {
         NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
             moto_netstack::phy::Medium::Ip,
         )),
+        Arc::new(AtomicU64::new(1)),
     );
 
     st_assert_eq!(dev.iface.ip_addrs().len(), ENTRIES);
@@ -408,6 +429,7 @@ fn dhcp_lease_updates_are_reversible() -> Result<(), String> {
         NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
             moto_netstack::phy::Medium::Ip,
         )),
+        Arc::new(AtomicU64::new(1)),
     );
 
     let configured = DhcpUpdate::Configured {
@@ -633,6 +655,7 @@ fn removed_indices_stay_vacant_and_resources_retire() -> Result<(), String> {
             NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
                 moto_netstack::phy::Medium::Ip,
             )),
+            Arc::new(AtomicU64::new(1)),
         )
     };
 

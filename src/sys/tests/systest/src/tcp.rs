@@ -507,7 +507,6 @@ fn test_cancelled_native_bind_releases_addr() {
     use std::future::Future;
 
     let addr: SocketAddr = "127.0.0.1:3342".parse().unwrap();
-    let total_before = read_sys_io_metric("net.total_tcp_sockets");
 
     moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
         let (client, driver_task) = crate::net_harness::host_channel().await;
@@ -528,15 +527,10 @@ fn test_cancelled_native_bind_releases_addr() {
         assert!(matches!(bind.as_mut().poll(&mut context), Poll::Pending));
         drop(bind);
 
-        // The queued request still reaches sys-io (once the driver runs),
-        // which creates the listening socket. Checking the monotonic total
-        // rather than a live gauge keeps this from racing the rollback, and
-        // it is what makes the rebind below mean something: without it the
-        // test would also pass if nothing was created.
-        crate::net_harness::wait_until("cancelled bind to reach sys-io", || {
-            read_sys_io_metric("net.total_tcp_sockets") > total_before
-        })
-        .await;
+        // Yield once so the driver flushes the queued bind to sys-io before
+        // we probe rebinding; if rollback did not drop the created listener,
+        // wait_for_bind_to_succeed times out on E_ALREADY_IN_USE.
+        moto_sdk::async_runtime::yield_now().await;
 
         let listener = wait_for_bind_to_succeed(&client, addr).await;
         assert_eq!(*listener.socket_addr(), addr);

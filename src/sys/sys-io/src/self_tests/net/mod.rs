@@ -7,9 +7,9 @@ mod protocols;
 use super::{SelfTest, st_assert, st_assert_eq};
 use crate::runtime::channel_budget;
 use crate::runtime::net::{
-    ClientConnection, HalfOpenBudget, INLINE_DATA_YIELD_BUDGET, MAX_IN_FLIGHT, NetRuntime,
-    NetRuntimeInner, backlog, completed, config as net_config, device as net_device, icmp, orphan,
-    socket::MotoSocket, stats, tcp_listener, vsock,
+    ClientConnection, INLINE_DATA_YIELD_BUDGET, MAX_IN_FLIGHT, NetRuntime, NetRuntimeInner,
+    completed, config as net_config, device as net_device, icmp, orphan, socket::MotoSocket, stats,
+    tcp_listener, vsock,
 };
 use futures::FutureExt;
 use moto_sdk::ipc::io_channel::{self, Msg};
@@ -20,6 +20,8 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 pub(super) const TESTS: &[&[SelfTest]] = &[
     config::TESTS,
@@ -62,7 +64,7 @@ pub(super) fn runtime() -> Result<NetRuntime, String> {
     Ok(NetRuntime {
         interface_policy: (&cfg).into(),
         inner: Rc::new(RefCell::new(NetRuntimeInner {
-            next_socket_id: 1,
+            id_counter: Arc::new(AtomicU64::new(1)),
             sockets: HashMap::new(),
             tcp_listeners: HashMap::new(),
             devices: Default::default(),
@@ -70,15 +72,6 @@ pub(super) fn runtime() -> Result<NetRuntime, String> {
             vsock: vsock::VsockRuntime::new(None),
             clients: HashMap::new(),
         })),
-        half_open: Rc::new(HalfOpenBudget::new(
-            16.try_into().unwrap(),
-            8.try_into().unwrap(),
-        )),
-        backlog: Rc::new(backlog::BacklogBudget::new(
-            stats.clone(),
-            32.try_into().unwrap(),
-            16.try_into().unwrap(),
-        )),
         completed: Rc::new(completed::CompletedBacklog::new(
             stats.clone(),
             16.try_into().unwrap(),
@@ -98,6 +91,7 @@ pub(super) fn add_device(runtime: &NetRuntime, name: &str, address: &str) -> usi
         toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices]\n").unwrap();
     let mut dev_cfg = net_config::DeviceCfg::new("02:00:00:00:00:01");
     dev_cfg.cidrs.push(address.parse().unwrap());
+    let id_counter = runtime.inner.borrow().id_counter.clone();
     let dev = net_device::NetDev::new(
         name,
         &dev_cfg,
@@ -105,6 +99,7 @@ pub(super) fn add_device(runtime: &NetRuntime, name: &str, address: &str) -> usi
         net_device::NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
             moto_netstack::phy::Medium::Ip,
         )),
+        id_counter,
     );
     let index = runtime.inner.borrow_mut().devices.push(dev);
     runtime

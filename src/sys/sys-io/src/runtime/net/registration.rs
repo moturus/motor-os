@@ -164,11 +164,13 @@ impl NetRuntime {
         }
         let packet =
             packet_device::PacketDevice::new(registration.mtu as usize, self.stats.clone())?;
+        let id_counter = self.inner.borrow().id_counter.clone();
         let device = device::NetDev::try_new(
             registration.name,
             cfg,
             self.interface_policy,
             device::NetstackDevice::Packet(packet.clone()),
+            id_counter,
         )?;
         let index = {
             let mut inner = self.inner.borrow_mut();

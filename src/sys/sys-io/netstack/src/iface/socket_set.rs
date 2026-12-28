@@ -27,14 +27,9 @@ pub(crate) struct Item {
 #[derive(Debug, Default)]
 pub(crate) struct DemuxIndex {
     /// (local, remote) of every socket holding an open connection's tuple.
-    /// At most one live socket per tuple: a connect cannot claim a taken
-    /// port, a listener's SYN-take makes a tuple no live socket holds, and a
-    /// cookie restore verifies against the same demux this map serves.
+    /// At most one live socket per tuple: active connects and `ListenTable`
+    /// promotions both verify against this table and `TimeWaitTable`.
     tcp_tuples: HashMap<(IpEndpoint, IpEndpoint), SocketHandle>,
-    /// The listening pools: every `State::Listen` socket, under
-    /// (port, listen address), `None` the wildcard. Handles stay sorted, so
-    /// pool selection is deterministic -- the lowest live handle serves.
-    tcp_listeners: HashMap<(u16, Option<IpAddress>), Vec<SocketHandle>>,
     /// Every bound UDP socket, by port: (bound address, handle) pairs in
     /// handle order. One Vec per port rather than per (port, address),
     /// because a broadcast or multicast datagram may land on any binding of
@@ -59,16 +54,6 @@ impl DemuxIndex {
                     "two live sockets claim {local} <-> {remote}"
                 );
             }
-            Some(DemuxKey::TcpListen(endpoint)) => {
-                let pool = self
-                    .tcp_listeners
-                    .entry((endpoint.port, endpoint.addr))
-                    .or_default();
-                let position = pool
-                    .binary_search(&item.meta.handle)
-                    .expect_err("a handle has one identity, it cannot be pooled twice");
-                pool.insert(position, item.meta.handle);
-            }
             Some(DemuxKey::UdpBind(endpoint)) => {
                 let pool = self.udp_ports.entry(endpoint.port).or_default();
                 let position = pool
@@ -80,9 +65,8 @@ impl DemuxIndex {
         }
         item.meta.demux_key = new;
         // Clear per-peer neighbor/egress hold-down whenever a socket's demux
-        // identity changes (including SynReceived -> Listen and socket reuse),
-        // except on tcp_abort() where a Closed socket still owes one RST to
-        // its previous peer.
+        // identity changes, except on tcp_abort() where a Closed socket still
+        // owes one RST to its previous peer.
         #[cfg(feature = "socket-tcp")]
         let pending_abort_rst = new.is_none()
             && matches!(&item.socket, Socket::Tcp(s) if s.remote_endpoint().is_some());
@@ -103,15 +87,6 @@ impl DemuxIndex {
                     self.tcp_tuples.remove(&key);
                 }
             }
-            Some(DemuxKey::TcpListen(endpoint)) => {
-                let key = (endpoint.port, endpoint.addr);
-                if let Some(pool) = self.tcp_listeners.get_mut(&key) {
-                    pool.retain(|handle| *handle != meta.handle);
-                    if pool.is_empty() {
-                        self.tcp_listeners.remove(&key);
-                    }
-                }
-            }
             Some(DemuxKey::UdpBind(endpoint)) => {
                 if let Some(pool) = self.udp_ports.get_mut(&endpoint.port) {
                     pool.retain(|(_, handle)| *handle != meta.handle);
@@ -127,16 +102,6 @@ impl DemuxIndex {
     /// The socket holding the connection `(local, remote)`, if one does.
     pub(crate) fn tcp_tuple(&self, local: IpEndpoint, remote: IpEndpoint) -> Option<SocketHandle> {
         self.tcp_tuples.get(&(local, remote)).copied()
-    }
-
-    /// The listening socket serving `local`, if one does: a specific-address
-    /// pool outranks the wildcard pool on the same port (the Linux rule),
-    /// and within a pool the lowest handle serves.
-    pub(crate) fn tcp_listener(&self, local: IpEndpoint) -> Option<SocketHandle> {
-        self.tcp_listeners
-            .get(&(local.port, Some(local.addr)))
-            .or_else(|| self.tcp_listeners.get(&(local.port, None)))
-            .and_then(|pool| pool.first().copied())
     }
 
     /// The UDP socket serving a datagram to `local`, if one does. For a
@@ -377,11 +342,6 @@ impl SocketSet {
         self.demux.tcp_tuple(local, remote)
     }
 
-    /// The listening socket serving `local`, if one does.
-    pub(crate) fn tcp_listener(&self, local: IpEndpoint) -> Option<SocketHandle> {
-        self.demux.tcp_listener(local)
-    }
-
     /// The UDP socket serving a datagram to `local`, if one does.
     pub(crate) fn udp_socket(&self, local: IpEndpoint, promiscuous: bool) -> Option<SocketHandle> {
         self.demux.udp_socket(local, promiscuous)
@@ -482,34 +442,15 @@ impl SocketSet {
 
 /// The identity-changing TCP operations, mediated by the set.
 ///
-/// These five are the only ways a caller can change which packets a TCP
+/// These three are the only ways a caller can change which packets a TCP
 /// socket answers for -- [`crate::socket::tcp::Socket`] keeps them
 /// crate-private, so `get_mut` hands out data operations alone -- and each
-/// re-derives the socket's recorded demux key on the way out. The
-/// transitions that happen *inside* packet and timer handling are re-synced
-/// by the interface's own loops; between the two, `Meta::demux_key` is
-/// always current.
+/// re-derives the socket's recorded demux key on the way out. Passive opens
+/// are registered on [`crate::iface::Interface::tcp_listen`]. The transitions
+/// that happen *inside* packet and timer handling are re-synced by the
+/// interface's own loops; between the two, `Meta::demux_key` is always current.
 #[cfg(feature = "socket-tcp")]
 impl SocketSet {
-    /// [`tcp::Socket::listen`] through the set.
-    ///
-    /// # Panics
-    /// Panics if `handle` does not refer to a live TCP socket.
-    pub fn tcp_listen<T>(
-        &mut self,
-        handle: SocketHandle,
-        local_endpoint: T,
-    ) -> Result<(), crate::socket::tcp::ListenError>
-    where
-        T: Into<crate::wire::IpListenEndpoint>,
-    {
-        let result = self
-            .get_mut::<crate::socket::tcp::Socket>(handle)
-            .listen(local_endpoint);
-        self.sync_demux(handle);
-        result
-    }
-
     /// [`tcp::Socket::connect`] through the set.
     ///
     /// # Panics
@@ -530,30 +471,6 @@ impl SocketSet {
             remote_endpoint,
             local_endpoint,
         );
-        self.sync_demux(handle);
-        result
-    }
-
-    /// [`tcp::Socket::restore_from_cookie`] through the set.
-    ///
-    /// # Panics
-    /// Panics if `handle` does not refer to a live TCP socket.
-    pub fn tcp_restore_from_cookie(
-        &mut self,
-        handle: SocketHandle,
-        cx: &mut super::Context,
-        restore: &crate::socket::tcp::TcpCookieRestore,
-    ) -> Result<(), crate::socket::tcp::ListenError> {
-        let _ = self.get::<crate::socket::tcp::Socket>(handle);
-        if self.tcp_tuple(restore.local, restore.remote).is_some() {
-            // A retransmitted completing ACK can outlive the queue batch that
-            // first restored this tuple. The existing connection owns it.
-            return Err(crate::socket::tcp::ListenError::InvalidState);
-        }
-
-        let result = self
-            .get_mut::<crate::socket::tcp::Socket>(handle)
-            .restore_from_cookie(cx, restore);
         self.sync_demux(handle);
         result
     }

@@ -5,6 +5,8 @@ use moto_sys::SysHandle;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     io::{ErrorKind, Result},
     net::{IpAddr, Ipv4Addr},
@@ -15,13 +17,11 @@ use crate::runtime::channel_budget;
 use crate::runtime::net::socket::MotoSocket;
 use crate::util::map_err_into_native;
 
-pub(crate) mod backlog;
 pub(crate) mod completed;
 pub(crate) mod config;
 pub(crate) mod device;
 pub(crate) mod devices;
 pub(crate) mod dhcp;
-mod half_open;
 pub(crate) mod icmp;
 pub(crate) mod orphan;
 pub(crate) mod packet_device;
@@ -30,8 +30,6 @@ pub(crate) mod socket;
 pub(crate) mod stats;
 pub(crate) mod tcp_listener;
 pub(crate) mod vsock;
-
-pub(crate) use half_open::HalfOpenBudget;
 
 pub(crate) const MAX_IN_FLIGHT: usize = 64;
 pub(crate) const INLINE_DATA_YIELD_BUDGET: usize = 32;
@@ -150,7 +148,7 @@ impl ClientConnection {
 /// we never hold a reference over .await, and any cross-references
 /// happen via Rc<RefCell<NetRuntime>>.
 pub(crate) struct NetRuntimeInner {
-    pub(crate) next_socket_id: u64,
+    pub(crate) id_counter: Arc<AtomicU64>,
 
     pub(crate) sockets: HashMap<u64, Rc<RefCell<socket::MotoSocket>>>,
     pub(crate) tcp_listeners: HashMap<u64, Rc<RefCell<tcp_listener::TcpListener>>>,
@@ -186,10 +184,8 @@ impl NetRuntimeInner {
         selected == device_idx || (!packet_device && !self.devices[selected].is_packet())
     }
 
-    fn next_socket_id(&mut self) -> u64 {
-        let result = self.next_socket_id;
-        self.next_socket_id += 1;
-        result
+    fn next_socket_id(&self) -> u64 {
+        self.id_counter.fetch_add(1, Ordering::Relaxed)
     }
 
     fn get_ephemeral_tcp_port(
@@ -198,14 +194,8 @@ impl NetRuntimeInner {
         device_idx: usize,
         ip_addr: IpAddr,
     ) -> Option<Rc<EphemeralTcpPort>> {
-        let listeners = &self.tcp_listeners;
         let local_port =
-            self.devices[device_idx].get_ephemeral_tcp_port(&ip_addr, None, |port| {
-                let endpoint = SocketAddr::new(ip_addr, port);
-                listeners
-                    .values()
-                    .any(|listener| listener.borrow().listens_on(endpoint, device_idx))
-            })?;
+            self.devices[device_idx].get_ephemeral_tcp_port(&ip_addr, None, |_| false)?;
         Some(Rc::new(EphemeralTcpPort {
             dev_idx: device_idx,
             port: local_port,
@@ -220,12 +210,6 @@ pub(crate) struct NetRuntime {
     pub(crate) inner: Rc<RefCell<NetRuntimeInner>>,
 
     pub(crate) stats: Rc<stats::NetStats>,
-
-    // Bounds the listening sockets waiting on unfinished handshakes.
-    pub(crate) half_open: Rc<HalfOpenBudget>,
-
-    // Sizes each listening pool against the bursts it actually meets.
-    pub(crate) backlog: Rc<backlog::BacklogBudget>,
 
     // Bounds established sockets waiting for accept().
     pub(crate) completed: Rc<completed::CompletedBacklog>,
@@ -329,6 +313,33 @@ impl NetRuntime {
                 break;
             };
             socket::MotoSocket::drop_tcp_socket(socket);
+        }
+    }
+
+    pub(super) fn refresh_tcp_half_open(&self) {
+        let count: u64 = self
+            .inner
+            .borrow()
+            .devices
+            .iter()
+            .map(|(_, device)| device.iface.tcp_half_open_len() as u64)
+            .sum();
+        self.stats.tcp_half_open.set(count);
+    }
+
+    fn drain_tcp_accepted(&self, device_idx: usize) {
+        loop {
+            let accepted = {
+                let mut inner = self.inner.borrow_mut();
+                let Some(device) = inner.devices.get_mut(device_idx) else {
+                    return;
+                };
+                device.iface.pop_tcp_accepted()
+            };
+            let Some(accepted) = accepted else {
+                return;
+            };
+            socket::MotoSocket::adopt_accepted_tcp(self, device_idx, accepted);
         }
     }
 
@@ -437,36 +448,16 @@ impl NetRuntime {
                     let Some(device) = inner.devices.get_mut(device_idx) else {
                         return;
                     };
-                    device.poll(&this.stats, &this.backlog)
+                    device.poll(&this.stats)
                 };
+                this.refresh_tcp_half_open();
                 this.reap_orphans(device_idx);
+                this.drain_tcp_accepted(device_idx);
                 if outcome.addresses_changed {
                     this.rebuild_ip_addresses();
                 }
                 if outcome.dhcp_changed {
                     this.publish_dhcp();
-                }
-                // A poll that refused a connection request has just deepened
-                // that listener's pool; the growth needs a way back.
-                if this.backlog.needs_sweeper() {
-                    backlog::spawn_sweeper(this.clone());
-                }
-                // Connections that verified SYN-cookie ACKs proved during
-                // this poll: build each a socket into the accept path. Each
-                // gets its own task -- the accept path can park on a slow
-                // client's channel, which must not stall device polling.
-                if this.inner.borrow().devices[device_idx].tcp_cookie_restores_pending() {
-                    let restores =
-                        this.inner.borrow_mut().devices[device_idx].take_tcp_cookie_restores();
-                    for restore in restores {
-                        let runtime = this.clone();
-                        this.spawn_device_task(device_idx, async move {
-                            socket::MotoSocket::create_tcp_restored_socket(
-                                &runtime, device_idx, restore,
-                            )
-                            .await;
-                        });
-                    }
                 }
                 match outcome.activity {
                     moto_netstack::iface::PollResult::None => {
@@ -1028,16 +1019,13 @@ impl NetRuntime {
         if !self.inner.borrow_mut().devices.retire(device_idx) {
             return;
         }
-        self.half_open
-            .discard_deferred(|(index, _)| *index == device_idx);
         let (listeners, sockets) = {
             let inner = self.inner.borrow();
             (
                 inner
                     .tcp_listeners
                     .values()
-                    .filter(|listener| listener.borrow().has_device(device_idx))
-                    .cloned()
+                    .map(|listener| (listener.clone(), listener.borrow().has_device(device_idx)))
                     .collect::<Vec<_>>(),
                 inner
                     .sockets
@@ -1050,11 +1038,14 @@ impl NetRuntime {
         self.rebuild_ip_addresses();
         self.stats.num_devices.set(self.stats.num_devices.get() - 1);
         let mut accepts = Vec::new();
-        if detach_listeners {
-            for listener in listeners {
-                accepts.push(tcp_listener::TcpListener::detach_device(
-                    &listener, device_idx,
-                ));
+        for (listener, had_device) in listeners {
+            let pending = tcp_listener::TcpListener::detach_device(
+                &listener,
+                device_idx,
+                detach_listeners && had_device,
+            );
+            if !pending.is_empty() {
+                accepts.push(pending);
             }
         }
         let mut notices = Vec::new();
@@ -1065,6 +1056,14 @@ impl NetRuntime {
                 notices.push(notice);
             }
         }
+        {
+            let mut inner = self.inner.borrow_mut();
+            let device = &mut inner.devices[device_idx];
+            while let Some(accepted) = device.iface.pop_tcp_accepted() {
+                device.tcp_abort_and_remove(accepted.handle, false);
+            }
+        }
+        self.refresh_tcp_half_open();
         futures::join!(
             futures::future::join_all(notices.into_iter().map(|notice| notice.send())),
             futures::future::join_all(
@@ -1110,27 +1109,19 @@ impl NetRuntime {
     ) -> Option<Rc<EphemeralTcpPort>> {
         let mut inner = self.inner.borrow_mut();
         let NetRuntimeInner {
-            devices,
-            sockets,
-            tcp_listeners,
-            ..
+            devices, sockets, ..
         } = &mut *inner;
         let local_port =
             devices[device_idx].get_ephemeral_tcp_port(&ip_addr, Some(remote_addr), |port| {
                 let local_addr = SocketAddr::new(ip_addr, port);
-                // Explicit listener ports have no ephemeral reservation. Exclude
-                // their endpoints too, including each address of a wildcard bind.
-                tcp_listeners
-                    .values()
-                    .any(|listener| listener.borrow().listens_on(local_addr, device_idx))
-                    || sockets.values().any(|socket| {
-                        socket::MotoSocket::occupies_tcp_tuple(
-                            socket,
-                            device_idx,
-                            local_addr,
-                            remote_addr,
-                        )
-                    })
+                sockets.values().any(|socket| {
+                    socket::MotoSocket::occupies_tcp_tuple(
+                        socket,
+                        device_idx,
+                        local_addr,
+                        remote_addr,
+                    )
+                })
             })?;
         Some(Rc::new(EphemeralTcpPort {
             dev_idx: device_idx,
@@ -1252,6 +1243,7 @@ pub(super) async fn init(
 
     // Created before the devices: their rx/tx tasks bump the device counters.
     let net_stats = Rc::new(stats::NetStats::default());
+    let id_counter = Arc::new(AtomicU64::new(1));
 
     let mut devices = devices::Devices::default();
 
@@ -1269,6 +1261,7 @@ pub(super) async fn init(
             &loopback_cfg,
             &config,
             device::NetstackDevice::Loopback(loopback_dev),
+            id_counter.clone(),
         );
         devices.push(dev);
     }
@@ -1287,6 +1280,7 @@ pub(super) async fn init(
                 device_cfg,
                 &config,
                 device::NetstackDevice::VirtIo(device::VirtioDevice::new(dev, net_stats.clone())),
+                id_counter.clone(),
             ));
         } else {
             log::warn!("Cannot find NET device for {device_name}: {device_cfg:?}.");
@@ -1320,7 +1314,7 @@ pub(super) async fn init(
     let runtime = NetRuntime {
         interface_policy: (&config).into(),
         inner: Rc::new(RefCell::new(NetRuntimeInner {
-            next_socket_id: 1,
+            id_counter,
             sockets: HashMap::new(),
             tcp_listeners: HashMap::new(),
             devices,
@@ -1329,19 +1323,10 @@ pub(super) async fn init(
             clients: HashMap::new(),
         })),
         stats: net_stats.clone(),
-        half_open: Rc::new(HalfOpenBudget::new(
-            config.max_half_open_global,
-            config.max_half_open_per_listener,
-        )),
-        backlog: Rc::new(backlog::BacklogBudget::new(
+        completed: Rc::new(completed::CompletedBacklog::new(
             net_stats.clone(),
             config.max_backlog_global,
             config.max_backlog_per_listener,
-        )),
-        completed: Rc::new(completed::CompletedBacklog::new(
-            net_stats.clone(),
-            config::ram_scaled(completed::DEFAULT_MAX_GLOBAL),
-            config::ram_scaled(completed::DEFAULT_MAX_PER_LISTENER),
         )),
         orphans: Rc::new(orphan::OrphanQueue::new(config::ram_scaled(
             orphan::DEFAULT_MAX_ORPHANS,
