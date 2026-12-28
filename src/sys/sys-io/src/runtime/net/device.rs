@@ -962,6 +962,8 @@ pub(crate) fn iface_config(
     config.time_wait_capacity = config::ram_scaled(super::orphan::DEFAULT_MAX_TIME_WAIT).get();
     config.tcp_max_half_open_global = net_cfg.max_backlog_global.get();
     config.tcp_max_half_open_per_listener = net_cfg.max_backlog_per_listener.get();
+    config.tcp_max_backlog_global = net_cfg.max_backlog_global.get();
+    config.tcp_max_backlog_per_listener = net_cfg.max_backlog_per_listener.get();
     config.loopback = !external;
     config.auto_icmp_echo_reply = auto_icmp_echo_reply;
     config.slaac = external
@@ -1078,6 +1080,7 @@ pub(crate) struct PollResult {
     pub addresses_changed: bool,
     pub dhcp_changed: bool,
     pub tx_exhausted: bool,
+    pub passive_oom: bool,
 }
 
 pub(crate) enum DhcpUpdate {
@@ -1742,13 +1745,20 @@ impl NetDev {
         let restores_dropped = iface.take_tcp_cookie_restores_dropped();
         if restores_dropped != 0 {
             log::warn!(
-                "{name}: dropped {restores_dropped} verified cookie restorations due to queue \
-                 overflow or allocation failure."
+                "{name}: dropped {restores_dropped} verified cookie restorations due to \
+                 allocation failure."
             );
             stats
                 .tcp_cookie_restores_dropped
                 .set(stats.tcp_cookie_restores_dropped.get() + restores_dropped);
         }
+        let accept_overflow = iface.take_tcp_accept_overflow();
+        if accept_overflow != 0 {
+            stats
+                .tcp_accept_overflow
+                .set(stats.tcp_accept_overflow.get() + accept_overflow);
+        }
+        let passive_oom = iface.take_tcp_passive_alloc_failed() > 0;
         let abort_failed = iface.take_tcp_abort_failed();
         if abort_failed != 0 {
             stats
@@ -1761,6 +1771,7 @@ impl NetDev {
             addresses_changed,
             dhcp_changed,
             tx_exhausted,
+            passive_oom,
         }
     }
 

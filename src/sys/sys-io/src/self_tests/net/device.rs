@@ -475,6 +475,14 @@ fn only_external_devices_rate_limit_egress() -> Result<(), String> {
         external.tcp_max_half_open_per_listener,
         cfg.max_backlog_per_listener.get()
     );
+    st_assert_eq!(
+        external.tcp_max_backlog_global,
+        cfg.max_backlog_global.get()
+    );
+    st_assert_eq!(
+        external.tcp_max_backlog_per_listener,
+        cfg.max_backlog_per_listener.get()
+    );
 
     let loopback = iface_config(
         moto_netstack::wire::HardwareAddress::Ip,
@@ -510,6 +518,14 @@ fn only_external_devices_rate_limit_egress() -> Result<(), String> {
     );
     st_assert_eq!(
         loopback.tcp_max_half_open_per_listener,
+        cfg.max_backlog_per_listener.get()
+    );
+    st_assert_eq!(
+        loopback.tcp_max_backlog_global,
+        cfg.max_backlog_global.get()
+    );
+    st_assert_eq!(
+        loopback.tcp_max_backlog_per_listener,
         cfg.max_backlog_per_listener.get()
     );
     Ok(())

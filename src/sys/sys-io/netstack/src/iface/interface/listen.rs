@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use crate::iface::SocketHandle;
 use crate::socket::tcp::{
     ACK_DELAY_DEFAULT, AcceptedParams, DEFAULT_MSS, ListenError, MIN_REMOTE_MSS,
-    win_shift_for_capacity,
+    PASSIVE_RING_FLOOR, win_shift_for_capacity,
 };
 use crate::time::{Duration, Instant, earlier_instant};
 use crate::wire::{
@@ -66,7 +66,7 @@ impl TcpListenConfig {
     }
 
     pub(crate) fn syn_window_len(&self) -> u16 {
-        u16::try_from(self.rx_capacity).unwrap_or(u16::MAX)
+        u16::try_from(self.rx_capacity.min(PASSIVE_RING_FLOOR)).unwrap_or(u16::MAX)
     }
 
     pub(crate) fn syn_cookie_config(&self) -> TcpSynCookieConfig {
@@ -99,6 +99,13 @@ struct ListenerEntry {
     listener_id: u64,
     config: TcpListenConfig,
     cookies_valid_until: Option<Instant>,
+}
+
+struct ListenerState {
+    endpoints: usize,
+    half_open: usize,
+    queued_accepted: usize,
+    accept_budget: usize,
 }
 
 struct SynRequest {
@@ -219,6 +226,9 @@ pub(crate) enum ListenIngress {
     /// Unmatched ACK hit a registered listener whose cookies are inactive or
     /// failed verification; fall through to the rate-limited reflector RST.
     UnmatchedAck,
+    /// Valid completing ACK refused because the unpopped accept budget is full;
+    /// reset the peer without allocating a `tcp::Socket`.
+    AcceptOverflow { hop_limit: u8 },
     /// Valid completing ACK on a `SynRequest` or verified SYN cookie: ready to
     /// fallibly construct an `Established` socket and run `socket.process()`.
     Promote {
@@ -238,23 +248,42 @@ pub(crate) enum ListenIngress {
 pub(crate) struct ListenTable {
     max_global: usize,
     max_per_listener: usize,
+    accept_budget_global: usize,
+    default_listener_accept_budget: usize,
     listeners: HashMap<IpListenEndpoint, ListenerEntry>,
     listen_ports: HashMap<u16, u32>,
-    listener_half_open: HashMap<u64, usize>,
+    listener_state: HashMap<u64, ListenerState>,
     requests: HashMap<(IpEndpoint, IpEndpoint), SynRequest>,
     accepted: VecDeque<TcpAccepted>,
 }
 
 impl ListenTable {
-    pub(crate) fn new(max_global: usize, max_per_listener: usize) -> Self {
+    pub(crate) fn new(
+        max_global: usize,
+        max_per_listener: usize,
+        accept_budget_global: usize,
+        default_listener_accept_budget: usize,
+    ) -> Self {
         Self {
             max_global,
             max_per_listener,
+            accept_budget_global,
+            default_listener_accept_budget,
             listeners: HashMap::new(),
             listen_ports: HashMap::new(),
-            listener_half_open: HashMap::new(),
+            listener_state: HashMap::new(),
             requests: HashMap::with_capacity(max_global),
             accepted: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn set_accept_budget_global(&mut self, budget: usize) {
+        self.accept_budget_global = budget;
+    }
+
+    pub(crate) fn set_listener_accept_budget(&mut self, listener_id: u64, budget: usize) {
+        if let Some(state) = self.listener_state.get_mut(&listener_id) {
+            state.accept_budget = budget;
         }
     }
 
@@ -283,6 +312,16 @@ impl ListenTable {
             },
         );
         *self.listen_ports.entry(endpoint.port).or_insert(0) += 1;
+        let state = self
+            .listener_state
+            .entry(listener_id)
+            .or_insert(ListenerState {
+                endpoints: 0,
+                half_open: 0,
+                queued_accepted: 0,
+                accept_budget: self.default_listener_accept_budget,
+            });
+        state.endpoints += 1;
         Ok(())
     }
 
@@ -299,8 +338,12 @@ impl ListenTable {
             }
             keep
         });
-        if removed > 0 {
-            self.dec_listener_half_open(entry.listener_id, removed);
+        if let Some(state) = self.listener_state.get_mut(&entry.listener_id) {
+            state.endpoints = state.endpoints.saturating_sub(1);
+            state.half_open = state.half_open.saturating_sub(removed);
+            if state.endpoints == 0 && state.queued_accepted == 0 {
+                self.listener_state.remove(&entry.listener_id);
+            }
         }
         true
     }
@@ -323,7 +366,7 @@ impl ListenTable {
         }
         self.requests
             .retain(|_, req| req.listener_id != listener_id);
-        self.listener_half_open.remove(&listener_id);
+        self.listener_state.remove(&listener_id);
         true
     }
 
@@ -364,11 +407,21 @@ impl ListenTable {
     }
 
     pub(crate) fn push_accepted(&mut self, accepted: TcpAccepted) {
+        if let Some(state) = self.listener_state.get_mut(&accepted.listener_id) {
+            state.queued_accepted += 1;
+        }
         self.accepted.push_back(accepted);
     }
 
     pub(crate) fn pop_accepted(&mut self) -> Option<TcpAccepted> {
-        self.accepted.pop_front()
+        let accepted = self.accepted.pop_front()?;
+        if let Some(state) = self.listener_state.get_mut(&accepted.listener_id) {
+            state.queued_accepted = state.queued_accepted.saturating_sub(1);
+            if state.endpoints == 0 && state.queued_accepted == 0 {
+                self.listener_state.remove(&accepted.listener_id);
+            }
+        }
+        Some(accepted)
     }
 
     pub(crate) fn has_accepted(&self) -> bool {
@@ -386,14 +439,11 @@ impl ListenTable {
             return false;
         }
         let mut changed = false;
-        let listener_half_open = &mut self.listener_half_open;
+        let listener_state = &mut self.listener_state;
         self.requests.retain(|_, req| {
             if req.expires_at <= now {
-                if let Some(count) = listener_half_open.get_mut(&req.listener_id) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        listener_half_open.remove(&req.listener_id);
-                    }
+                if let Some(state) = listener_state.get_mut(&req.listener_id) {
+                    state.half_open = state.half_open.saturating_sub(1);
                 }
                 changed = true;
                 false
@@ -471,12 +521,17 @@ impl ListenTable {
     }
 
     fn dec_listener_half_open(&mut self, listener_id: u64, delta: usize) {
-        if let Some(count) = self.listener_half_open.get_mut(&listener_id) {
-            *count = count.saturating_sub(delta);
-            if *count == 0 {
-                self.listener_half_open.remove(&listener_id);
-            }
+        if let Some(state) = self.listener_state.get_mut(&listener_id) {
+            state.half_open = state.half_open.saturating_sub(delta);
         }
+    }
+
+    fn can_promote(&self, listener_id: u64) -> bool {
+        self.accepted.len() < self.accept_budget_global
+            && self
+                .listener_state
+                .get(&listener_id)
+                .is_some_and(|s| s.queued_accepted < s.accept_budget)
     }
 
     fn lookup_listener_key(&self, local: IpEndpoint) -> Option<IpListenEndpoint> {
@@ -512,7 +567,6 @@ impl ListenTable {
         verify_cookie: impl FnOnce() -> Option<TcpCookieRestore>,
         tcp_half_open_total: &mut u64,
         tcp_syn_cookies_rejected: &mut u64,
-        tcp_cookie_restores_dropped: &mut u64,
     ) -> ListenIngress {
         // 1. Existing SynRequest for (local, remote).
         if let Some(expired) = self
@@ -556,10 +610,9 @@ impl ListenTable {
             let listener_id = entry.listener_id;
             let config = entry.config;
             let per_listener = self
-                .listener_half_open
+                .listener_state
                 .get(&listener_id)
-                .copied()
-                .unwrap_or(0);
+                .map_or(0, |s| s.half_open);
 
             if self.requests.len() < self.max_global && per_listener < self.max_per_listener {
                 let id = alloc_id();
@@ -603,7 +656,9 @@ impl ListenTable {
                 };
                 let reply = can_reply.then(|| req.build_syn_ack(tsval_generator));
                 self.requests.insert((local, remote), req);
-                *self.listener_half_open.entry(listener_id).or_insert(0) += 1;
+                if let Some(state) = self.listener_state.get_mut(&listener_id) {
+                    state.half_open += 1;
+                }
                 *tcp_half_open_total = tcp_half_open_total.wrapping_add(1);
                 return ListenIngress::Handled(reply);
             }
@@ -623,15 +678,14 @@ impl ListenTable {
                 let entry = self.listeners.get(&listen_key).unwrap();
                 if entry.cookies_valid_until.is_some_and(|until| now <= until) {
                     if let Some(restore) = verify_cookie() {
-                        let cookie_queue_cap = self.max_global.max(64);
-                        if self.accepted.len() >= cookie_queue_cap {
-                            *tcp_cookie_restores_dropped =
-                                tcp_cookie_restores_dropped.wrapping_add(1);
-                            return ListenIngress::Handled(None);
-                        }
-                        let id = alloc_id();
                         let listener_id = entry.listener_id;
                         let config = entry.config;
+                        if !self.can_promote(listener_id) {
+                            return ListenIngress::AcceptOverflow {
+                                hop_limit: config.hop_limit,
+                            };
+                        }
+                        let id = alloc_id();
                         let local_wscale = restore
                             .peer_wscale
                             .map(|_| win_shift_for_capacity(config.rx_capacity));
@@ -760,14 +814,23 @@ impl ListenTable {
             return ListenIngress::Handled(reply);
         }
 
-        // Valid completing ACK: look up the listener's current config and hand
-        // promotion parameters back to `process_tcp`. Note `SynRequest` stays
-        // in `self.requests` until socket ring allocation succeeds so OOM
-        // leaves the request intact for peer retransmission.
-        let Some(config) = self.listeners.get(&req.listen_endpoint()).map(|l| l.config) else {
+        // Valid completing ACK: enforce unpopped accept budgets before
+        // allocating a socket, and otherwise hand promotion parameters back to
+        // `process_tcp`. `SynRequest` stays in `self.requests` until floor-ring
+        // allocation succeeds so OOM leaves it intact for peer retransmission.
+        let listen_ep = req.listen_endpoint();
+        let listener_id = req.listener_id;
+        let Some(config) = self.listeners.get(&listen_ep).map(|l| l.config) else {
             self.remove_syn_request(local, remote);
             return ListenIngress::Handled(None);
         };
+        if !self.can_promote(listener_id) {
+            self.remove_syn_request(local, remote);
+            return ListenIngress::AcceptOverflow {
+                hop_limit: config.hop_limit,
+            };
+        }
+        let req = &self.requests[&(local, remote)];
         let initial_rtt_us = (req.retransmits == 0).then(|| {
             now.total_micros()
                 .saturating_sub(req.first_sent_at.total_micros())

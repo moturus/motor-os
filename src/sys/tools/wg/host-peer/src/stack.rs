@@ -86,6 +86,10 @@ impl Stack {
     pub fn poll(&mut self, now: Instant) {
         self.interface.poll(now, &mut self.link, &mut self.sockets);
         while let Some(accepted) = self.interface.pop_tcp_accepted() {
+            let _ = self
+                .sockets
+                .get_mut::<tcp::Socket>(accepted.handle)
+                .admit_accepted_rings();
             self.services.push(Service {
                 handle: accepted.handle,
                 port: accepted.local.port,

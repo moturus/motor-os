@@ -423,6 +423,10 @@ impl RackState {
     }
 }
 
+/// Initial receive-ring ceiling allocated when promoting a passive 3WHS
+/// completion before application `accept()` admits full rings.
+pub(crate) const PASSIVE_RING_FLOOR: usize = 16 * 1024;
+
 /// What an orphaned socket's rings shrink to for the rest of the close
 /// handshake. Matches sys-io's ring floor; not zero, because a zero rx
 /// ring would advertise a zero window, against which the peer's FIN (one
@@ -638,6 +642,9 @@ pub struct Socket {
     /// Latched tx capacity target; applies once the connection is
     /// synchronized and the ring is fully acked and drained.
     pending_tx_capacity: Option<usize>,
+    /// Passive 3WHS socket awaiting owner admission (`accept` or direct I/O);
+    /// keeps floor rings from growing on wire ACKs/keepalives while backlogged.
+    passive_unadmitted: bool,
     /// The remote window size, relative to local_seq_no
     /// I.e. we're allowed to send octets until local_seq_no+remote_win_len
     remote_win_len: usize,
@@ -803,6 +810,7 @@ impl Socket {
             remote_win_shift: win_shift_for_capacity(rx_capacity),
             pending_rx_capacity: None,
             pending_tx_capacity: None,
+            passive_unadmitted: false,
             remote_win_scale: None,
             remote_has_sack: false,
             remote_mss: DEFAULT_MSS,
@@ -1141,6 +1149,7 @@ impl Socket {
             hop_limit: _,
             pending_rx_capacity: _,
             pending_tx_capacity: _,
+            passive_unadmitted,
             ack_delay: _,
             challenge_ack_timer: _,
             nagle: _,
@@ -1207,6 +1216,7 @@ impl Socket {
         *syn_retransmits = 0;
         *rx_closure = RxClosure::Open;
         *orphan_deadline = None;
+        *passive_unadmitted = false;
         *tuple = None;
         *local_seq_no = TcpSeqNumber::default();
         *remote_seq_no = TcpSeqNumber::default();
@@ -1258,12 +1268,14 @@ impl Socket {
         }
     }
 
-    /// Materialize an `Established` passive socket from a completed
-    /// `ListenTable` `SynRequest` or verified SYN cookie. Returns `None` on OOM
-    /// without panicking so the peer can retransmit.
+    /// Materialize an `Established` passive socket at floor ring capacity
+    /// (`<= 16 KiB` RX, `0 B` TX) with target capacities latched until
+    /// [`Self::admit_accepted_rings`] or owner I/O grows them. Returns `None`
+    /// on OOM without panicking so the peer can retransmit.
     pub(crate) fn try_new_accepted(now: Instant, params: AcceptedParams) -> Option<Self> {
-        let rx_buffer = SocketBuffer::try_new(params.config.rx_capacity)?;
-        let tx_buffer = SocketBuffer::try_new(params.config.tx_capacity)?;
+        let init_rx = params.config.rx_capacity.min(PASSIVE_RING_FLOOR);
+        let rx_buffer = SocketBuffer::try_new(init_rx)?;
+        let tx_buffer = SocketBuffer::new(alloc::vec::Vec::new());
         let mut socket = Socket::new(rx_buffer, tx_buffer);
         socket.set_hop_limit(Some(params.config.hop_limit));
         socket.set_nagle_enabled(params.config.nagle);
@@ -1298,7 +1310,18 @@ impl Socket {
             socket.rtte.sample(rtt_us);
         }
         socket.remote_last_ts = Some(now);
+        socket.passive_unadmitted = true;
         socket.set_state(State::Established);
+        let rx_target = params
+            .config
+            .rx_capacity
+            .min(65535usize << socket.remote_win_shift);
+        if rx_target > init_rx {
+            socket.pending_rx_capacity = Some(rx_target);
+        }
+        if params.config.tx_capacity > 0 {
+            socket.pending_tx_capacity = Some(params.config.tx_capacity);
+        }
         socket.timer.set_for_idle(now, socket.keep_alive);
         Some(socket)
     }
@@ -1461,6 +1484,7 @@ impl Socket {
     /// `Closed`, and answers any new incoming payload before the peer's FIN
     /// with an RST so detached TX drains never silently swallow unread data.
     pub fn set_orphaned(&mut self) {
+        self.passive_unadmitted = false;
         self.rx_closure = RxClosure::Orphaned;
         self.release_orphan_rings();
     }
@@ -1500,6 +1524,7 @@ impl Socket {
     pub(crate) fn close_orphaned(&mut self, tail: &[u8], deadline: Instant) -> bool {
         match self.state {
             State::Closed | State::TimeWait => {
+                self.passive_unadmitted = false;
                 self.rx_closure = RxClosure::Orphaned;
                 self.orphan_deadline = None;
                 self.release_orphan_rings();
@@ -1525,6 +1550,7 @@ impl Socket {
             self.pending_tx_capacity = None;
         }
 
+        self.passive_unadmitted = false;
         self.rx_closure = RxClosure::Orphaned;
         self.orphan_deadline = Some(deadline);
         self.close();
@@ -1725,11 +1751,12 @@ impl Socket {
     /// (see [may_send](#method.may_send)), and the transmit buffer is not full.
     #[inline]
     pub fn can_send(&self) -> bool {
-        if !self.may_send() {
-            return false;
-        }
-
-        !self.tx_buffer.is_full()
+        self.may_send()
+            && (!self.tx_buffer.is_full()
+                || (self.tx_buffer.is_empty()
+                    && self
+                        .pending_tx_capacity
+                        .is_some_and(|c| c > self.tx_buffer.capacity())))
     }
 
     /// Return the maximum number of bytes inside the recv buffer.
@@ -1760,14 +1787,15 @@ impl Socket {
             .unwrap_or_else(|| self.tx_buffer.capacity())
     }
 
-    /// Growth waits until the connection is synchronized: applying a
-    /// configured size to a listener-pool or handshaking socket would
-    /// defeat lazily-built backlog rings.
+    /// Growth waits until the connection is synchronized and admitted by its
+    /// owner: applying a configured size while handshaking or still queued in
+    /// a listener's accept backlog would defeat floor-sized backlog rings.
     fn growth_deferred(&self) -> bool {
-        matches!(
-            self.state,
-            State::Closed | State::Listen | State::SynSent | State::SynReceived
-        )
+        self.passive_unadmitted
+            || matches!(
+                self.state,
+                State::Closed | State::Listen | State::SynSent | State::SynReceived
+            )
     }
 
     /// Request that the receive ring grow to `bytes` capacity.
@@ -1874,18 +1902,43 @@ impl Socket {
         }
     }
 
+    /// Materialize latched target rings upon application `accept()`.
+    ///
+    /// Returns `false` only if an empty ring failed to grow due to OOM. If
+    /// `rx_buffer` or `assembler` already holds completing-ACK payload, RX
+    /// growth stays latched until [`Self::recv`] / [`Self::recv_slice`] drains
+    /// it.
+    pub fn admit_accepted_rings(&mut self) -> bool {
+        self.passive_unadmitted = false;
+        if self.state == State::Closed {
+            self.pending_rx_capacity = None;
+            self.pending_tx_capacity = None;
+            return true;
+        }
+        self.apply_pending_rx_growth();
+        self.apply_pending_tx_growth();
+        (self.pending_rx_capacity.is_none()
+            || !self.rx_buffer.is_empty()
+            || !self.assembler.is_empty())
+            && self.pending_tx_capacity.is_none()
+    }
+
     /// Check whether the receive buffer is not empty.
     #[inline]
     pub fn can_recv(&self) -> bool {
         !self.rx_buffer.is_empty()
     }
 
-    fn send_impl<'b, F, R>(&'b mut self, f: F) -> Result<R, SendError>
+    fn send_impl<F, R>(&mut self, f: F) -> Result<R, SendError>
     where
-        F: FnOnce(&'b mut SocketBuffer) -> (usize, R),
+        F: FnOnce(&mut SocketBuffer) -> (usize, R),
     {
         if !self.may_send() {
             return Err(SendError::InvalidState);
+        }
+        self.passive_unadmitted = false;
+        if self.tx_buffer.is_empty() && self.pending_tx_capacity.is_some() {
+            self.apply_pending_tx_growth();
         }
 
         let old_length = self.tx_buffer.len();
@@ -1924,9 +1977,9 @@ impl Socket {
     ///
     /// This function returns `Err(Error::Illegal)` if the transmit half of
     /// the connection is not open; see [may_send](#method.may_send).
-    pub fn send<'b, F, R>(&'b mut self, f: F) -> Result<R, SendError>
+    pub fn send<F, R>(&mut self, f: F) -> Result<R, SendError>
     where
-        F: FnOnce(&'b mut [u8]) -> (usize, R),
+        F: FnOnce(&mut [u8]) -> (usize, R),
     {
         self.send_impl(|tx_buffer| tx_buffer.enqueue_many_with(f))
     }
@@ -1958,11 +2011,12 @@ impl Socket {
         Ok(())
     }
 
-    fn recv_impl<'b, F, R>(&'b mut self, f: F) -> Result<R, RecvError>
+    fn recv_impl<F, R>(&mut self, f: F) -> Result<R, RecvError>
     where
-        F: FnOnce(&'b mut SocketBuffer) -> (usize, R),
+        F: FnOnce(&mut SocketBuffer) -> (usize, R),
     {
         self.recv_error_check()?;
+        self.passive_unadmitted = false;
 
         let _old_length = self.rx_buffer.len();
         let (size, result) = f(&mut self.rx_buffer);
@@ -1974,6 +2028,9 @@ impl Socket {
                 size,
                 _old_length - size
             );
+        }
+        if self.rx_buffer.is_empty() && self.pending_rx_capacity.is_some() {
+            self.apply_pending_rx_growth();
         }
         Ok(result)
     }
@@ -1988,9 +2045,9 @@ impl Socket {
     ///
     /// In all other cases, `Err(Error::Illegal)` is returned and previously received data (if any)
     /// may be incomplete (truncated).
-    pub fn recv<'b, F, R>(&'b mut self, f: F) -> Result<R, RecvError>
+    pub fn recv<F, R>(&mut self, f: F) -> Result<R, RecvError>
     where
-        F: FnOnce(&'b mut [u8]) -> (usize, R),
+        F: FnOnce(&mut [u8]) -> (usize, R),
     {
         self.recv_impl(|rx_buffer| rx_buffer.dequeue_many_with(f))
     }
@@ -2002,12 +2059,10 @@ impl Socket {
     ///
     /// See also [recv](#method.recv).
     pub fn recv_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
-        let result = self.recv_impl(|rx_buffer| {
+        self.recv_impl(|rx_buffer| {
             let size = rx_buffer.dequeue_slice(data);
             (size, size)
-        });
-        self.apply_pending_rx_growth();
-        result
+        })
     }
 
     /// Peek at a sequence of received octets without removing them from
@@ -3697,12 +3752,10 @@ impl Socket {
             return Some(tuple);
         }
 
-        // A growth latched behind a borrowing `recv` applies here, before
-        // this pass computes the window it will advertise.
-        {
-            self.apply_pending_rx_growth();
-            self.apply_pending_tx_growth();
-        }
+        // Retry any latched growth on admitted sockets before computing the
+        // window this pass will advertise.
+        self.apply_pending_rx_growth();
+        self.apply_pending_tx_growth();
 
         if self.remote_last_ts.is_none() {
             // We get here in exactly two cases:

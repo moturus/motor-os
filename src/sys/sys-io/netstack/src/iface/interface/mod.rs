@@ -159,8 +159,6 @@ pub struct Interface {
     pub(crate) inner: InterfaceInner,
     fragments: FragmentsBuffer,
     fragmenter: Fragmenter,
-    #[cfg(feature = "socket-tcp")]
-    rst_outbox: tcp::RstOutbox,
     /// Where the next egress pass starts; see [`Interface::socket_egress`].
     egress_cursor: u64,
     /// A refused socket owns the next shared TX slot and is first at `egress_cursor`.
@@ -304,15 +302,29 @@ pub struct InterfaceInner {
     #[cfg(feature = "socket-tcp")]
     tcp_syn_cookies_rejected: u64,
 
-    /// Verified restorations lost to a full queue, since the last
+    /// Verified restorations lost to allocation failure, since the last
     /// [`Interface::take_tcp_cookie_restores_dropped`].
     #[cfg(feature = "socket-tcp")]
     tcp_cookie_restores_dropped: u64,
+
+    /// Completed passive 3WHS handshakes reset because the unpopped accept
+    /// budget was full, since the last [`Interface::take_tcp_accept_overflow`].
+    #[cfg(feature = "socket-tcp")]
+    tcp_accept_overflow: u64,
+
+    /// Passive 3WHS promotions that failed floor-ring allocation on OOM, since
+    /// the last [`Interface::take_tcp_passive_alloc_failed`].
+    #[cfg(feature = "socket-tcp")]
+    tcp_passive_alloc_failed: u64,
 
     /// Queued synchronous abort RSTs dropped due to outbox overflow or
     /// terminal egress failure, since the last [`Interface::take_tcp_abort_failed`].
     #[cfg(feature = "socket-tcp")]
     tcp_abort_failed: u64,
+
+    /// Fixed-capacity FIFO outbox of deferred TCP resets.
+    #[cfg(feature = "socket-tcp")]
+    rst_outbox: tcp::RstOutbox,
 
     /// Per-interface TCP listener registry and lightweight `SYN-RECEIVED` table.
     #[cfg(feature = "socket-tcp")]
@@ -421,6 +433,18 @@ pub struct Config {
     #[cfg(feature = "socket-tcp")]
     pub tcp_max_half_open_per_listener: usize,
 
+    /// Initial global cap on unpopped promoted passive TCP sockets queued in
+    /// [`Interface`]'s `ListenTable` (defaults to
+    /// [`crate::config::TCP_MAX_HALF_OPEN_GLOBAL`]).
+    #[cfg(feature = "socket-tcp")]
+    pub tcp_max_backlog_global: usize,
+
+    /// Initial per-listener cap on unpopped promoted passive TCP sockets queued
+    /// in [`Interface`]'s `ListenTable` (defaults to
+    /// [`crate::config::TCP_MAX_HALF_OPEN_PER_LISTENER`]).
+    #[cfg(feature = "socket-tcp")]
+    pub tcp_max_backlog_per_listener: usize,
+
     /// Set the Hardware address the interface will use.
     ///
     /// # Panics
@@ -484,6 +508,10 @@ impl Config {
             tcp_max_half_open_global: crate::config::TCP_MAX_HALF_OPEN_GLOBAL,
             #[cfg(feature = "socket-tcp")]
             tcp_max_half_open_per_listener: crate::config::TCP_MAX_HALF_OPEN_PER_LISTENER,
+            #[cfg(feature = "socket-tcp")]
+            tcp_max_backlog_global: crate::config::TCP_MAX_HALF_OPEN_GLOBAL,
+            #[cfg(feature = "socket-tcp")]
+            tcp_max_backlog_per_listener: crate::config::TCP_MAX_HALF_OPEN_PER_LISTENER,
             hardware_addr,
             #[cfg(feature = "proto-ipv6")]
             slaac: false,
@@ -532,8 +560,6 @@ impl Interface {
                 reassembly_timeout: Duration::from_secs(60),
             },
             fragmenter: Fragmenter::new(),
-            #[cfg(feature = "socket-tcp")]
-            rst_outbox: tcp::RstOutbox::new(),
             egress_cursor: 0,
             socket_refused: false,
             egress_exhausted: false,
@@ -606,11 +632,19 @@ impl Interface {
                 #[cfg(feature = "socket-tcp")]
                 tcp_cookie_restores_dropped: 0,
                 #[cfg(feature = "socket-tcp")]
+                tcp_accept_overflow: 0,
+                #[cfg(feature = "socket-tcp")]
+                tcp_passive_alloc_failed: 0,
+                #[cfg(feature = "socket-tcp")]
                 tcp_abort_failed: 0,
+                #[cfg(feature = "socket-tcp")]
+                rst_outbox: tcp::RstOutbox::new(),
                 #[cfg(feature = "socket-tcp")]
                 listen_table: listen::ListenTable::new(
                     config.tcp_max_half_open_global,
                     config.tcp_max_half_open_per_listener,
+                    config.tcp_max_backlog_global,
+                    config.tcp_max_backlog_per_listener,
                 ),
                 #[cfg(feature = "socket-tcp")]
                 time_wait: time_wait::TimeWaitTable::new(config.time_wait_capacity),
@@ -706,33 +740,6 @@ impl Interface {
         self.inner.tsval_generator = generator;
     }
 
-    #[cfg(feature = "socket-tcp")]
-    fn queue_abort_rst(
-        inner: &mut InterfaceInner,
-        rst_outbox: &mut tcp::RstOutbox,
-        rst: Option<crate::socket::tcp::AbortRst>,
-    ) -> bool {
-        let Some((local, remote, seq_number, ack_number, hop_limit)) = rst else {
-            return false;
-        };
-        if !inner.has_ip_addr(local.addr) {
-            return false;
-        }
-        let entry = tcp::RstEntry {
-            local,
-            remote,
-            seq_number,
-            ack_number,
-            hop_limit,
-        };
-        if rst_outbox.push(entry) {
-            true
-        } else {
-            inner.tcp_abort_failed = inner.tcp_abort_failed.wrapping_add(1);
-            false
-        }
-    }
-
     /// Abort the TCP socket `handle`, queuing any owed `RST` in the interface's
     /// fixed-capacity outbox, and remove it from `sockets` synchronously.
     ///
@@ -750,7 +757,7 @@ impl Interface {
             panic!("handle does not refer to a TCP socket");
         };
         let rst = socket.take_abort_rst();
-        Self::queue_abort_rst(&mut self.inner, &mut self.rst_outbox, rst)
+        self.inner.queue_abort_rst(rst)
     }
 
     /// Close TCP socket `handle` as a netstack-owned closing orphan bounded by
@@ -893,6 +900,22 @@ impl Interface {
         self.inner.listen_table.syn_requests()
     }
 
+    /// Dynamically update the global bound on unpopped promoted TCP connections
+    /// queued in this interface's `ListenTable`.
+    #[cfg(feature = "socket-tcp")]
+    pub fn set_tcp_accept_budget_global(&mut self, budget: usize) {
+        self.inner.listen_table.set_accept_budget_global(budget);
+    }
+
+    /// Dynamically update the bound on unpopped promoted TCP connections queued
+    /// for `listener_id` in this interface's `ListenTable`.
+    #[cfg(feature = "socket-tcp")]
+    pub fn set_tcp_listener_accept_budget(&mut self, listener_id: u64, budget: usize) {
+        self.inner
+            .listen_table
+            .set_listener_accept_budget(listener_id, budget);
+    }
+
     /// Pop the next passive connection promoted into `SocketSet` by
     /// `ListenTable`.
     #[cfg(feature = "socket-tcp")]
@@ -914,12 +937,25 @@ impl Interface {
         core::mem::take(&mut self.inner.tcp_syn_cookies_rejected)
     }
 
-    /// Verified cookie restorations dropped due to accept queue overflow or
-    /// allocation failure; each cost the peer a retransmission. Reading the
-    /// count clears it.
+    /// Verified cookie restorations dropped due to socket allocation failure;
+    /// each cost the peer a retransmission. Reading the count clears it.
     #[cfg(feature = "socket-tcp")]
     pub fn take_tcp_cookie_restores_dropped(&mut self) -> u64 {
         core::mem::take(&mut self.inner.tcp_cookie_restores_dropped)
+    }
+
+    /// Completed passive 3WHS handshakes reset because the unpopped accept
+    /// budget was full. Reading the count clears it.
+    #[cfg(feature = "socket-tcp")]
+    pub fn take_tcp_accept_overflow(&mut self) -> u64 {
+        core::mem::take(&mut self.inner.tcp_accept_overflow)
+    }
+
+    /// Passive 3WHS promotions that failed floor-ring allocation on OOM.
+    /// Reading the count clears it.
+    #[cfg(feature = "socket-tcp")]
+    pub fn take_tcp_passive_alloc_failed(&mut self) -> u64 {
+        core::mem::take(&mut self.inner.tcp_passive_alloc_failed)
     }
 
     /// Get the socket context.
@@ -1170,7 +1206,7 @@ impl Interface {
             if let Socket::Tcp(socket) = &mut item.socket
                 && let Some(rst) = socket.abort_expired_orphan(timestamp)
             {
-                Self::queue_abort_rst(&mut self.inner, &mut self.rst_outbox, rst);
+                self.inner.queue_abort_rst(rst);
                 item.meta.reset_egress();
                 demux.resync(item);
                 refresh_poll_at(&mut self.inner, poll_index, item);
@@ -1299,7 +1335,7 @@ impl Interface {
         #[cfg(feature = "socket-tcp")]
         let rst_emitted = self.rst_outbox_egress(device);
         #[cfg(feature = "socket-tcp")]
-        if !self.rst_outbox.is_empty() {
+        if !self.inner.rst_outbox.is_empty() {
             if !rst_emitted {
                 self.egress_exhausted = true;
             }
@@ -1433,7 +1469,7 @@ impl Interface {
         }
 
         #[cfg(feature = "socket-tcp")]
-        if !self.rst_outbox.is_empty()
+        if !self.inner.rst_outbox.is_empty()
             || self.inner.time_wait.has_pending_ack()
             || self.inner.listen_table.has_due_retransmit(timestamp)
         {
@@ -1606,20 +1642,20 @@ impl Interface {
     #[cfg(feature = "socket-tcp")]
     fn rst_outbox_egress(&mut self, device: &mut (impl Device + ?Sized)) -> bool {
         let mut sent_any = false;
-        while let Some(entry) = self.rst_outbox.peek() {
+        while let Some(entry) = self.inner.rst_outbox.peek() {
             #[cfg(feature = "_proto-fragmentation")]
             if !self.fragmenter.is_empty() {
                 break;
             }
             if !self.inner.has_ip_addr(entry.local.addr) {
-                self.rst_outbox.pop();
+                self.inner.rst_outbox.pop();
                 continue;
             }
             let Some(tx_token) = device.transmit(self.inner.now) else {
                 net_debug!("failed to transmit queued TCP RST: device exhausted");
                 break;
             };
-            self.rst_outbox.pop();
+            self.inner.rst_outbox.pop();
 
             let tcp_repr = TcpRepr {
                 src_port: entry.local.port,
@@ -1745,7 +1781,7 @@ impl Interface {
             return true;
         }
         #[cfg(feature = "socket-tcp")]
-        if !self.rst_outbox.is_empty()
+        if !self.inner.rst_outbox.is_empty()
             || self.inner.time_wait.has_pending_ack()
             || self.inner.listen_table.has_due_retransmit(self.inner.now)
         {
@@ -1888,7 +1924,7 @@ impl Interface {
             if let Socket::Tcp(socket) = &mut item.socket
                 && let Some(rst) = socket.abort_expired_orphan(self.inner.now)
             {
-                Self::queue_abort_rst(&mut self.inner, &mut self.rst_outbox, rst);
+                self.inner.queue_abort_rst(rst);
                 item.meta.reset_egress();
                 demux.resync(item);
                 refresh_poll_at(&mut self.inner, poll_index, item);

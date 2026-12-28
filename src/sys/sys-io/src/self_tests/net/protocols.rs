@@ -146,6 +146,7 @@ fn icmp_packet(
 }
 
 fn poll_device(runtime: &NetRuntime, index: usize) {
+    runtime.sync_tcp_accept_budgets(index);
     runtime.inner.borrow_mut().devices[index].poll(&runtime.stats);
 }
 

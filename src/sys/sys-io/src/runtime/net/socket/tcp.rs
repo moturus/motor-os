@@ -255,18 +255,23 @@ impl TcpState {
     fn drain_tx(
         &mut self,
         socket: &mut moto_netstack::socket::tcp::Socket,
-    ) -> Result<(), moto_netstack::socket::tcp::SendError> {
+    ) -> Result<bool, moto_netstack::socket::tcp::SendError> {
+        let mut sent_any = false;
         while let Some(buf) = self.tx_queue.front_mut()
             && socket.can_send()
         {
             let sent = socket.send_slice(buf.bytes())?;
+            if sent == 0 {
+                break;
+            }
+            sent_any = true;
             if buf.advance(sent) {
                 self.tx_queue.pop_front();
             } else {
                 break;
             }
         }
-        Ok(())
+        Ok(sent_any)
     }
 }
 
@@ -548,6 +553,49 @@ impl MotoSocket {
             .set(runtime.stats.total_tcp_sockets.get() + 1);
 
         TcpListener::on_socket_accepted(tcp_listener, moto_socket);
+    }
+
+    /// Grow a newly accepted socket from its passive floor rings (`16 KiB` RX /
+    /// `0 B` TX) to its configured sizes, reclaiming caches and evicting
+    /// detached orphans on OOM.
+    pub(in crate::runtime::net) fn admit_accepted_tcp_rings(socket: &Rc<RefCell<Self>>) {
+        let (runtime, device_notify) = {
+            let s = socket.borrow();
+            (s.base.runtime.clone(), s.base.ip_backend().device_notify())
+        };
+        let try_admit = || {
+            Self::with_tcp_netstack_socket(socket, |_, netstack_socket, _| {
+                let prev_rx = netstack_socket.recv_capacity();
+                let ok = netstack_socket.admit_accepted_rings();
+                (ok, netstack_socket.recv_capacity() > prev_rx)
+            })
+        };
+        let (mut ok, mut rx_grew) = try_admit();
+        if !ok {
+            runtime.free_caches.reclaim();
+            loop {
+                let (retry_ok, retry_grew) = try_admit();
+                ok = retry_ok;
+                rx_grew |= retry_grew;
+                if ok || !runtime.evict_detached_for_pressure() {
+                    break;
+                }
+            }
+            if !ok {
+                Self::with_tcp_netstack_socket(socket, |_, netstack_socket, _| {
+                    if netstack_socket.send_capacity() == 0 {
+                        let target_tx = netstack_socket.effective_send_capacity();
+                        netstack_socket.grow_tx_capacity(TcpBufferSizes::FLOOR);
+                        if target_tx > netstack_socket.send_capacity() {
+                            netstack_socket.grow_tx_capacity(target_tx);
+                        }
+                    }
+                });
+            }
+        }
+        if rx_grew {
+            device_notify.notify_one();
+        }
     }
 
     pub(in crate::runtime::net) fn spawn_tcp_read_task(
@@ -938,11 +986,17 @@ impl MotoSocket {
                     if state.tx_queue.is_empty() {
                         return Poll::Ready(Step::WaitForData);
                     }
-                    if let Err(err) = state.drain_tx(tcp) {
-                        log::error!("TCP TX: socket 0x{socket_id:x} rejected send: {err:?}.");
-                        return Poll::Ready(Step::Done);
+                    match state.drain_tx(tcp) {
+                        Ok(true) => Poll::Ready(Step::Sent),
+                        Ok(false) => {
+                            tcp.register_send_waker(cx.waker());
+                            Poll::Pending
+                        }
+                        Err(err) => {
+                            log::error!("TCP TX: socket 0x{socket_id:x} rejected send: {err:?}.");
+                            Poll::Ready(Step::Done)
+                        }
                     }
-                    Poll::Ready(Step::Sent)
                 })
             })
             .await;

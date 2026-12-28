@@ -90,6 +90,20 @@ impl TcpListener {
             .any(|bound| bound.device_idx == device_idx)
     }
 
+    pub(super) fn active_pending_accepts(
+        &self,
+        clients: &std::collections::HashMap<SysHandle, super::ClientConnection>,
+    ) -> usize {
+        self.pending_accepts
+            .iter()
+            .filter(|(_, sender)| {
+                clients
+                    .get(&sender.remote_handle())
+                    .is_some_and(|client| !client.shutting_down)
+            })
+            .count()
+    }
+
     pub(super) fn port(&self) -> u16 {
         self.socket_addr.port()
     }
@@ -448,6 +462,7 @@ impl TcpListener {
             return None;
         }
 
+        MotoSocket::admit_accepted_tcp_rings(&moto_socket);
         log::debug!("Incoming TCP conn 0x{socket_id:x} <= {remote_addr:?} accepted.");
         accept_req.handle = socket_id;
         moto_sdk::sys_io::api_net::put_socket_addr(&mut accept_req.payload, &remote_addr);

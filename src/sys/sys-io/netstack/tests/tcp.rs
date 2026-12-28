@@ -593,6 +593,10 @@ fn run_black_box_transfer(
         if receiver.is_none()
             && let Some(accepted) = ib.pop_tcp_accepted()
         {
+            assert!(
+                sb.get_mut::<tcp::Socket>(accepted.handle)
+                    .admit_accepted_rings()
+            );
             receiver = Some(accepted.handle);
         }
 
@@ -1561,7 +1565,7 @@ fn rst_outbox_capacity_overflow_tx_backpressure_and_reservation() {
     assert_eq!(synacks.len(), total);
     let _ = iface.take_tcp_syn_cookies_sent();
     let mut handles = Vec::with_capacity(total);
-    for chunk in synacks.chunks(33) {
+    for chunk in synacks.chunks(32) {
         for frame in chunk {
             let (_, sa) = parse_tcp_ip(frame);
             dev.push_rx(build_tcp_ip(
@@ -2994,7 +2998,7 @@ fn listen_table_syn_request_retransmit_expiry_and_rfc5961() {
     assert_eq!(paws_tx.len(), 1);
     let (_, paws_ack) = parse_tcp_ip(&paws_tx[0]);
     assert_eq!(paws_ack.control, TcpControl::None);
-    assert_eq!(paws_ack.window_len, u16::MAX >> 2);
+    assert_eq!(paws_ack.window_len, 16_384 >> 2);
     assert_eq!(iface.tcp_half_open_len(), 1);
     assert!(!iface.has_tcp_accepted());
 
@@ -3223,4 +3227,214 @@ fn listen_table_syn_cookie_overflow_client_isn_binding_and_monotonic_tsval() {
         (ts_after.wrapping_sub(cookie_tsval) as i32) >= 0,
         "subsequent TSval {ts_after} stepped behind cookie TSval {cookie_tsval}"
     );
+}
+
+#[test]
+fn passive_batch_floors_rings_until_admission_and_bounds_promotions() {
+    static BATCH_CLOCK: AtomicU32 = AtomicU32::new(10_000);
+    BATCH_CLOCK.store(10_000, Ordering::Relaxed);
+
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |cfg| {
+            cfg.tcp_isn_key = [0x11; 16];
+            cfg.tcp_cookie_key = [0x22; 16];
+            cfg.tcp_max_half_open_global = 1;
+            cfg.tcp_max_half_open_per_listener = 1;
+        },
+    );
+    iface.set_tsval_generator(Some(|| BATCH_CLOCK.load(Ordering::Relaxed)));
+    let mut sockets = SocketSet::new();
+    iface
+        .tcp_listen(1, (LOCAL_V4, 8080), TcpListenConfig::new(131_072, 131_072))
+        .unwrap();
+
+    let seg = |src_port, control, seq, ack, wscale, ts: Option<(u32, u32)>, payload| {
+        build_tcp_ip(
+            PEER_V4.into(),
+            LOCAL_V4.into(),
+            TcpRepr {
+                src_port,
+                dst_port: 8080,
+                control,
+                seq_number: seq,
+                ack_number: ack,
+                window_len: 16_384,
+                window_scale: wscale,
+                max_seg_size: (control == TcpControl::Syn).then_some(1460),
+                sack_permitted: control == TcpControl::Syn,
+                sack_ranges: [None, None, None],
+                timestamp: ts.map(|(v, e)| TcpTimestampRepr::new(v, e)),
+                payload,
+            },
+        )
+    };
+
+    // 33 SYNs in one batch: 1 tracked SynRequest + 32 stateless SYN cookies.
+    for i in 0u16..33 {
+        let seq = TcpSeqNumber(10_000 + i as i32 * 100);
+        let ts = Some((5000 + u32::from(i), 0));
+        dev.push_rx(seg(
+            50_000 + i,
+            TcpControl::Syn,
+            seq,
+            None,
+            Some(7),
+            ts,
+            &[],
+        ));
+    }
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 1);
+    assert_eq!(iface.take_tcp_syn_cookies_sent(), 32);
+    assert_eq!(sockets.iter().count(), 0);
+    let synacks = dev.drain_tx();
+    assert_eq!(synacks.len(), 33);
+
+    // Every SYN|ACK advertises the 16 KiB floor window with the 128 KiB scale (shift 2).
+    for (i, frame) in synacks.iter().enumerate() {
+        let (_, sa) = parse_tcp_ip(frame);
+        assert_eq!(
+            (sa.control, sa.dst_port, sa.window_len, sa.window_scale),
+            (TcpControl::Syn, 50_000 + i as u16, 16_384, Some(2))
+        );
+        let tsecr = sa.timestamp.unwrap().tsval;
+        let (c_seq, s_ack) = (sa.ack_number.unwrap(), Some(sa.seq_number + 1));
+        let payload: &[u8] = if i < 2 { b"ack-payload-" } else { b"" };
+        dev.push_rx(seg(
+            sa.dst_port,
+            TcpControl::None,
+            c_seq,
+            s_ack,
+            None,
+            Some((6000 + i as u32, tsecr)),
+            payload,
+        ));
+        if i < 2 {
+            dev.push_rx(seg(
+                sa.dst_port,
+                TcpControl::Psh,
+                c_seq + payload.len(),
+                s_ack,
+                None,
+                Some((6100 + i as u32, tsecr)),
+                b"trailing-seg",
+            ));
+        }
+    }
+
+    BATCH_CLOCK.store(10_010, Ordering::Relaxed);
+    iface.poll(millis(10), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 0);
+    assert_eq!(iface.take_tcp_syn_cookies_accepted(), 31);
+    assert_eq!(iface.take_tcp_accept_overflow(), 1);
+    assert_eq!(iface.take_tcp_passive_alloc_failed(), 0);
+    assert_eq!(iface.take_tcp_cookie_restores_dropped(), 0);
+    assert_eq!(sockets.iter().count(), 32);
+    assert!(dev.drain_tx().iter().any(|frame| {
+        let (_, s) = parse_tcp_ip(frame);
+        s.dst_port == 50_032 && s.control == TcpControl::Rst
+    }));
+
+    // All 32 unpopped sockets hold 16 KiB RX + 0 B TX = 512 KiB aggregate (not 8 MiB).
+    let caps = |s: &tcp::Socket| (s.recv_capacity(), s.send_capacity());
+    let eff_caps = |s: &tcp::Socket| (s.effective_recv_capacity(), s.effective_send_capacity());
+    let total_alloc: usize = sockets
+        .iter()
+        .map(|(_, s)| {
+            let moto_netstack::socket::Socket::Tcp(sock) = s else {
+                panic!("expected TCP socket");
+            };
+            assert_eq!(caps(sock), (16_384, 0));
+            assert_eq!(eff_caps(sock), (131_072, 131_072));
+            sock.recv_capacity() + sock.send_capacity()
+        })
+        .sum();
+    assert_eq!(total_alloc, 32 * 16_384);
+
+    let accepted: Vec<_> = core::iter::from_fn(|| iface.pop_tcp_accepted()).collect();
+    assert_eq!(accepted.len(), 32);
+
+    for acc in &accepted[..2] {
+        let sock = sockets.get_mut::<tcp::Socket>(acc.handle);
+        assert!(sock.admit_accepted_rings());
+        assert_eq!(caps(sock), (16_384, 131_072));
+        let mut buf = [0u8; 64];
+        let n = sock.recv_slice(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ack-payload-trailing-seg");
+        assert_eq!(sock.recv_capacity(), 131_072);
+    }
+    let sock2 = sockets.get_mut::<tcp::Socket>(accepted[2].handle);
+    assert!(sock2.admit_accepted_rings());
+    assert_eq!(caps(sock2), (131_072, 131_072));
+
+    let sock3 = sockets.get_mut::<tcp::Socket>(accepted[3].handle);
+    assert!(sock3.can_send());
+    assert_eq!(sock3.send_slice(b"direct-tx"), Ok(9));
+    assert_eq!(sock3.send_capacity(), 131_072);
+
+    BATCH_CLOCK.store(10_030, Ordering::Relaxed);
+    iface.poll(millis(30), &mut dev, &mut sockets);
+    let post_admit_tx = dev.drain_tx();
+    for port in [50_000u16, 50_001, 50_002, 50_003] {
+        assert!(post_admit_tx.iter().any(|frame| {
+            let (_, s) = parse_tcp_ip(frame);
+            s.dst_port == port && s.window_len == (131_072 >> 2) as u16
+        }));
+    }
+    assert_eq!(
+        caps(sockets.get::<tcp::Socket>(accepted[3].handle)),
+        (131_072, 131_072)
+    );
+    for acc in &accepted[4..] {
+        assert_eq!(caps(sockets.get::<tcp::Socket>(acc.handle)), (16_384, 0));
+    }
+
+    // Dynamic budget 0 under TX exhaustion removes SynRequest and queues RST in RstOutbox.
+    dev.push_rx(seg(
+        50_099,
+        TcpControl::Syn,
+        TcpSeqNumber(90_000),
+        None,
+        Some(2),
+        None,
+        &[],
+    ));
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 1);
+    let sa99_seq = parse_tcp_ip(&dev.drain_tx()[0]).1.seq_number;
+
+    iface.set_tcp_accept_budget_global(0);
+    dev.tx_capacity = Some(0);
+    let ack99 = Some(sa99_seq + 1);
+    dev.push_rx(seg(
+        50_099,
+        TcpControl::None,
+        TcpSeqNumber(90_001),
+        ack99,
+        None,
+        None,
+        &[],
+    ));
+    iface.poll(millis(1010), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 0);
+    assert_eq!(iface.take_tcp_accept_overflow(), 1);
+    assert_eq!(sockets.iter().count(), 32);
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(
+        iface.poll_at(millis(1010), &sockets),
+        Some(Instant::from_millis(0))
+    );
+
+    dev.tx_capacity = None;
+    iface.poll(millis(1010), &mut dev, &mut sockets);
+    let rst_tx = dev.drain_tx_captured();
+    assert_eq!(rst_tx.len(), 1);
+    assert!(rst_tx[0].meta.tcp_reset);
+    let (_, rst99) = parse_tcp_ip(&rst_tx[0].bytes);
+    assert_eq!((rst99.dst_port, rst99.control), (50_099, TcpControl::Rst));
 }

@@ -61,6 +61,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             "net::tcp_tx_fast_path_backpressure_fifo_and_shut_wr",
             tcp_tx_fast_path_backpressure_fifo_and_shut_wr,
         ),
+        (
+            "net::passive_backlog_keeps_floor_rings_until_accept",
+            passive_backlog_keeps_floor_rings_until_accept,
+        ),
     ],
 ];
 
@@ -1185,6 +1189,192 @@ fn tcp_tx_fast_path_backpressure_fifo_and_shut_wr() -> Result<(), String> {
         runtime.on_connection_done(sender.remote_handle()).await;
         drop((client, replies, sender));
         runtime.remove_device(device).await;
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn passive_backlog_keeps_floor_rings_until_accept() -> Result<(), String> {
+    use moto_netstack::socket::tcp::Socket as NetstackTcpSocket;
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now};
+    use std::collections::HashSet;
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let device = add_device(&runtime, "lo", "127.0.0.1/8");
+        let (sender, client, mut replies, _requests) = channel(&runtime).await;
+
+        let mut bind_req =
+            api_net::bind_tcp_listener_request(&"127.0.0.1:0".parse().unwrap(), Some(1));
+        bind_req.id = 1;
+        let code = api_net::tcp_buf_size_to_code(128 * 1024);
+        bind_req.payload.args_8_mut()[api_net::TCP_BUF_SIZE_POS_RX] = code;
+        bind_req.payload.args_8_mut()[api_net::TCP_BUF_SIZE_POS_TX] = code;
+        tcp_listener::TcpListener::bind(&runtime, bind_req, &sender)
+            .await
+            .unwrap();
+        let bound = replies.recv().await.unwrap();
+        st_assert_eq!(bound.status, moto_rt::E_OK);
+        let (listener_id, listen_addr) = (bound.handle, api_net::get_socket_addr(&bound.payload));
+
+        // Establish 8 backlogged connections sequentially so FIFO order in
+        // CompletedBacklog is deterministic (per-listener backlog cap == 8).
+        let mut known_handles = HashSet::new();
+        let mut first_client = 0;
+        for i in 0u64..8 {
+            let mut req = api_net::tcp_stream_connect_request(&listen_addr, 0);
+            req.id = 10 + i;
+            MotoSocket::tcp_connect(&runtime, req, &sender)
+                .await
+                .unwrap();
+            let reply = replies.recv().await.unwrap();
+            st_assert_eq!((reply.id, reply.status), (10 + i, moto_rt::E_OK));
+            if i == 0 {
+                first_client = reply.handle;
+            }
+            known_handles.insert(reply.handle);
+            while runtime.stats.tcp_accept_backlog.get() < i + 1 {
+                yield_now().await;
+            }
+        }
+        st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 8);
+        st_assert_eq!(runtime.stats.tcp_accept_overflow.get(), 0);
+        st_assert_eq!(runtime.stats.total_tcp_sockets.get(), 16);
+
+        // 9th connect hits AcceptOverflow RST on its completing ACK without
+        // allocating a 9th server MotoSocket. If loopback completes SYN|ACK ->
+        // ACK -> RST before tcp_connect_task polls, on_connect_failed replies
+        // E_NOT_CONNECTED directly; otherwise drain its two CAUSE_RESET events.
+        let mut req9 = api_net::tcp_stream_connect_request(&listen_addr, 0);
+        req9.id = 18;
+        MotoSocket::tcp_connect(&runtime, req9, &sender)
+            .await
+            .unwrap();
+        let c9 = replies.recv().await.unwrap();
+        st_assert_eq!(c9.id, 18);
+        if c9.status == moto_rt::E_OK {
+            known_handles.insert(c9.handle);
+            let mut c9_ack = Msg::new();
+            c9_ack.command = NetCmd::TcpStreamRxAck as u16;
+            c9_ack.handle = c9.handle;
+            MotoSocket::tcp_rx_ack_received(&runtime, &c9_ack, &sender);
+
+            let mut reset_states = 0u32;
+            for _ in 0..2 {
+                let ev = replies.recv().await.unwrap();
+                st_assert_eq!(ev.id, 0);
+                st_assert_eq!(ev.command, NetCmd::EvtTcpStreamStateChanged as u16);
+                st_assert_eq!(ev.handle, c9.handle);
+                st_assert_eq!(
+                    ev.payload.args_32()[1],
+                    api_net::TCP_STATE_CHANGE_CAUSE_RESET
+                );
+                reset_states |= 1 << ev.payload.args_32()[0];
+            }
+            let expected_reset_states = (1 << (api_net::TcpState::ReadOnly as u32))
+                | (1 << (api_net::TcpState::WriteOnly as u32));
+            st_assert_eq!(reset_states, expected_reset_states);
+        } else {
+            st_assert_eq!(c9.status, moto_rt::E_NOT_CONNECTED);
+        }
+        st_assert!(replies.recv().now_or_never().is_none());
+        st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 8);
+        st_assert_eq!(runtime.stats.tcp_accept_overflow.get(), 1);
+        st_assert_eq!(runtime.stats.total_tcp_sockets.get(), 17);
+
+        // Deliver 1024 B on client 0 before accept so backlogged socket 0 holds unread RX data.
+        let page = client
+            .alloc_page(api_net::io_subchannel_mask(0))
+            .await
+            .unwrap();
+        page.bytes_mut()[..1024].fill(0x5a);
+        MotoSocket::tcp_tx(
+            &runtime,
+            api_net::tcp_stream_tx_msg(first_client, page, 1024, 0),
+            &sender,
+        )
+        .unwrap();
+        loop {
+            let delivered = runtime.inner.borrow().devices[device]
+                .sockets
+                .iter()
+                .any(|(h, s)| {
+                    !known_handles.contains(&u64::from(h))
+                        && matches!(s, moto_netstack::socket::Socket::Tcp(t) if t.recv_queue() == 1024)
+                });
+            if delivered {
+                break;
+            }
+            yield_now().await;
+        }
+
+        let assert_backlogged = |exclude: &HashSet<u64>, expected: usize| -> Result<(), String> {
+            let inner = runtime.inner.borrow();
+            let mut count = 0usize;
+            for (handle, sock) in inner.devices[device].sockets.iter() {
+                if !exclude.contains(&u64::from(handle))
+                    && let moto_netstack::socket::Socket::Tcp(tcp) = sock
+                {
+                    count += 1;
+                    st_assert_eq!((tcp.recv_capacity(), tcp.send_capacity()), (16 * 1024, 0));
+                    st_assert_eq!(tcp.effective_recv_capacity(), 128 * 1024);
+                    st_assert_eq!(tcp.effective_send_capacity(), 128 * 1024);
+                }
+            }
+            st_assert_eq!(count, expected);
+            Ok(())
+        };
+        assert_backlogged(&known_handles, 8)?;
+
+        let ring_caps = |id: u64| -> (usize, usize, usize) {
+            let inner = runtime.inner.borrow();
+            let tcp = inner.devices[device]
+                .sockets
+                .get::<NetstackTcpSocket>(id.into());
+            (tcp.recv_capacity(), tcp.send_capacity(), tcp.recv_queue())
+        };
+
+        // Socket 0 has 1024 B unread RX (RX grows after drain); socket 1 grows immediately.
+        for (id, expected) in [
+            (100u64, (16 * 1024, 128 * 1024, 1024)),
+            (101, (128 * 1024, 128 * 1024, 0)),
+        ] {
+            let mut req =
+                api_net::accept_tcp_listener_request(listener_id, api_net::io_subchannel_mask(1));
+            req.id = id;
+            tcp_listener::TcpListener::accept(&runtime, req, &sender)
+                .await
+                .unwrap();
+            let acc = replies.recv().await.unwrap();
+            st_assert_eq!((acc.id, acc.status), (id, moto_rt::E_OK));
+            st_assert_eq!(ring_caps(acc.handle), expected);
+            known_handles.insert(acc.handle);
+            if id == 100 {
+                let mut rx_ack = Msg::new();
+                rx_ack.command = NetCmd::TcpStreamRxAck as u16;
+                rx_ack.handle = acc.handle;
+                MotoSocket::tcp_rx_ack_received(&runtime, &rx_ack, &sender);
+                let rx_msg = replies.recv().await.unwrap();
+                st_assert_eq!(rx_msg.command, NetCmd::TcpStreamRx as u16);
+                st_assert_eq!(rx_msg.payload.args_64()[1], 1024);
+                let rx_page = client
+                    .get_remote_page(rx_msg.payload.shared_pages()[0])
+                    .unwrap();
+                st_assert!(rx_page.bytes()[..1024].iter().all(|&b| b == 0x5a));
+                drop(rx_page);
+                st_assert_eq!(ring_caps(acc.handle), (128 * 1024, 128 * 1024, 0));
+            }
+        }
+
+        st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 6);
+        assert_backlogged(&known_handles, 6)?;
+
+        runtime.on_connection_done(sender.remote_handle()).await;
+        drop((client, replies, sender));
+        runtime.remove_device(device).await;
+        st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 0);
         st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
         st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
         st_assert!(runtime.inner.borrow().sockets.is_empty());

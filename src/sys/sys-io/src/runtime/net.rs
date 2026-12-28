@@ -328,6 +328,39 @@ impl NetRuntime {
         self.stats.tcp_half_open.set(count);
     }
 
+    pub(crate) fn sync_tcp_accept_budgets(&self, device_idx: usize) {
+        let rem_global = self.completed.remaining_global();
+        let mut inner = self.inner.borrow_mut();
+        let NetRuntimeInner {
+            devices,
+            tcp_listeners,
+            clients,
+            ..
+        } = &mut *inner;
+        let Some(device) = devices.get_mut(device_idx) else {
+            return;
+        };
+        let mut total_waiting = 0usize;
+        for (&listener_id, listener) in tcp_listeners.iter() {
+            let listener = listener.borrow();
+            if !listener.has_device(device_idx) {
+                continue;
+            }
+            let waiting = listener.active_pending_accepts(clients);
+            let rem = self
+                .completed
+                .remaining_for_listener(listener_id)
+                .min(rem_global);
+            device
+                .iface
+                .set_tcp_listener_accept_budget(listener_id, waiting.saturating_add(rem));
+            total_waiting = total_waiting.saturating_add(waiting);
+        }
+        device
+            .iface
+            .set_tcp_accept_budget_global(rem_global.saturating_add(total_waiting));
+    }
+
     fn drain_tcp_accepted(&self, device_idx: usize) {
         loop {
             let accepted = {
@@ -444,6 +477,7 @@ impl NetRuntime {
 
             loop {
                 this.stats.poll_runs.set(this.stats.poll_runs.get() + 1);
+                this.sync_tcp_accept_budgets(device_idx);
                 let outcome = {
                     let mut inner = this.inner.borrow_mut();
                     let Some(device) = inner.devices.get_mut(device_idx) else {
@@ -454,6 +488,10 @@ impl NetRuntime {
                 this.refresh_tcp_half_open();
                 this.reap_orphans(device_idx);
                 this.drain_tcp_accepted(device_idx);
+                if outcome.passive_oom {
+                    this.free_caches.reclaim();
+                    let _ = this.evict_detached_for_pressure();
+                }
                 if outcome.addresses_changed {
                     this.rebuild_ip_addresses();
                 }

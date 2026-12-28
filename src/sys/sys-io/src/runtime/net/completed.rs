@@ -75,4 +75,18 @@ impl CompletedBacklog {
             per_listener.remove(&listener_id);
         }
     }
+
+    pub(crate) fn remaining_global(&self) -> usize {
+        self.max_global.saturating_sub(self.global.get())
+    }
+
+    pub(crate) fn remaining_for_listener(&self, listener_id: u64) -> usize {
+        let used = self
+            .per_listener
+            .borrow()
+            .get(&listener_id)
+            .copied()
+            .unwrap_or(0);
+        self.max_per_listener.saturating_sub(used)
+    }
 }

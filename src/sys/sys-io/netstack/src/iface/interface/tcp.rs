@@ -63,6 +63,28 @@ impl RstOutbox {
 }
 
 impl InterfaceInner {
+    pub(crate) fn queue_abort_rst(&mut self, rst: Option<crate::socket::tcp::AbortRst>) -> bool {
+        let Some((local, remote, seq_number, ack_number, hop_limit)) = rst else {
+            return false;
+        };
+        if !self.has_ip_addr(local.addr) {
+            return false;
+        }
+        let entry = RstEntry {
+            local,
+            remote,
+            seq_number,
+            ack_number,
+            hop_limit,
+        };
+        if self.rst_outbox.push(entry) {
+            true
+        } else {
+            self.tcp_abort_failed = self.tcp_abort_failed.wrapping_add(1);
+            false
+        }
+    }
+
     /// The initial sequence number a connection between these two endpoints
     /// starts from. See [`tcp_isn`].
     pub(crate) fn tcp_isn(&self, local: IpEndpoint, remote: IpEndpoint) -> TcpSeqNumber {
@@ -148,7 +170,6 @@ impl InterfaceInner {
         let tcp_cookie_key = &self.tcp_cookie_key;
         let mut half_open_total = self.tcp_half_open_total;
         let mut cookies_rejected = self.tcp_syn_cookies_rejected;
-        let mut cookie_restores_dropped = self.tcp_cookie_restores_dropped;
 
         let outcome = self.listen_table.process(
             local,
@@ -173,11 +194,9 @@ impl InterfaceInner {
             },
             &mut half_open_total,
             &mut cookies_rejected,
-            &mut cookie_restores_dropped,
         );
         self.tcp_half_open_total = half_open_total;
         self.tcp_syn_cookies_rejected = cookies_rejected;
-        self.tcp_cookie_restores_dropped = cookie_restores_dropped;
 
         let listen_unmatched_ack = match outcome {
             listen::ListenIngress::NotMatched => false,
@@ -197,6 +216,21 @@ impl InterfaceInner {
                 let (ip, tcp) = self.cookie_syn_ack(config, hop_limit, local, remote, &tcp_repr);
                 return Some(Packet::new(ip, IpPayload::Tcp(tcp)));
             }
+            listen::ListenIngress::AcceptOverflow { hop_limit } => {
+                self.tcp_accept_overflow = self.tcp_accept_overflow.wrapping_add(1);
+                if self.ingress_can_reply() {
+                    let (ip, tcp) = tcp::Socket::rst_reply(&ip_repr, &tcp_repr);
+                    return Some(Packet::new(ip, IpPayload::Tcp(tcp)));
+                }
+                let _ = self.queue_abort_rst(Some((
+                    local,
+                    remote,
+                    tcp_repr.ack_number.unwrap_or_default(),
+                    tcp_repr.seq_number + tcp_repr.segment_len(),
+                    hop_limit,
+                )));
+                return None;
+            }
             listen::ListenIngress::Promote {
                 id,
                 listener_id,
@@ -204,6 +238,7 @@ impl InterfaceInner {
                 params,
             } => {
                 let Some(socket) = Socket::try_new_accepted(self.now, params) else {
+                    self.tcp_passive_alloc_failed = self.tcp_passive_alloc_failed.wrapping_add(1);
                     if !from_syn_request {
                         self.tcp_cookie_restores_dropped =
                             self.tcp_cookie_restores_dropped.wrapping_add(1);
