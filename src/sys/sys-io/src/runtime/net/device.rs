@@ -203,18 +203,34 @@ const TSO_MAX_PAYLOAD: usize = 60 * 1024;
 
 pub(crate) const SMALL_BUF_SIZE: usize = 2048; // RX buffers + MTU-sized TX packets.
 pub(crate) const BIG_BUF_SIZE: usize = 65536; // TSO TX super-segments.
+/// Pre-allocated scratch size for [`VirtioTxToken::consume`] when DMA buffer
+/// allocation fails or a frame exceeds the token reservation. Covers the
+/// largest Ethernet + IPv6 packet (14 + 40 + 65,535 = 65,589 bytes) with
+/// headroom, keeping the OOM drop path allocation-free.
+pub(crate) const TX_DROP_SCRATCH_LEN: usize = BIG_BUF_SIZE + 128;
+
+const RX_REFILL_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+pub(crate) type TxDropScratch = Rc<RefCell<Box<[u8]>>>;
+
+pub(crate) fn new_tx_drop_scratch() -> TxDropScratch {
+    Rc::new(RefCell::new(
+        vec![0u8; TX_DROP_SCRATCH_LEN].into_boxed_slice(),
+    ))
+}
 
 #[derive(Default, Clone)]
-struct BufCache {
+pub(crate) struct BufCache {
     small: Rc<RefCell<Vec<VirtioIoBuf>>>,
     big: Rc<RefCell<Vec<VirtioIoBuf>>>,
+    small_recycle_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
 }
 
 impl BufCache {
     /// `None` when `len` exceeds the largest pooled buffer, or when the
     /// allocation fails. Both are for the caller to recover from: a device
     /// buffer is not worth aborting every connection on the machine for.
-    fn pop_buf(&self, len: usize) -> Option<VirtioIoBuf> {
+    pub(crate) fn pop_buf(&self, len: usize) -> Option<VirtioIoBuf> {
         let (pool, size) = if len <= SMALL_BUF_SIZE {
             (&self.small, SMALL_BUF_SIZE)
         } else if len <= BIG_BUF_SIZE {
@@ -231,12 +247,17 @@ impl BufCache {
             .or_else(|| VirtioIoBuf::new_for_dma(size))
     }
 
-    fn push_buf(&self, buf: VirtioIoBuf) {
+    pub(crate) fn push_buf(&self, buf: VirtioIoBuf) {
         if buf.capacity() <= SMALL_BUF_SIZE {
             self.small.borrow_mut().push(buf);
+            self.small_recycle_notify.notify_one();
         } else {
             self.big.borrow_mut().push(buf);
         }
+    }
+
+    pub(crate) fn small_notified(&self) -> moto_sdk::async_runtime::NotifiedFuture<'_> {
+        self.small_recycle_notify.notified()
     }
 }
 
@@ -269,6 +290,7 @@ pub(crate) struct VirtioDevice {
     tso: bool,
 
     buf_cache: BufCache,
+    tx_drop_scratch: TxDropScratch,
     stats: Rc<NetStats>,
 }
 
@@ -356,6 +378,7 @@ impl VirtioDevice {
             csum_offload,
             tso,
             buf_cache: Default::default(),
+            tx_drop_scratch: new_tx_drop_scratch(),
             stats: stats.clone(),
         };
 
@@ -379,16 +402,15 @@ impl VirtioDevice {
     }
 
     fn tx_token(&self, (reservation, kind): (usize, TxKind)) -> VirtioTxToken {
-        VirtioTxToken {
-            tx_queue: self.tx_queue.clone(),
-            tx_notify: self.tx_notify.clone(),
-            buf_cache: self.buf_cache.clone(),
-            stats: self.stats.clone(),
-            tso_seg_size: 0,
-            tcp_reset: false,
+        VirtioTxToken::new(
+            self.tx_queue.clone(),
+            self.tx_notify.clone(),
+            self.buf_cache.clone(),
+            self.tx_drop_scratch.clone(),
+            self.stats.clone(),
             reservation,
             kind,
-        }
+        )
     }
 
     fn mac(&self) -> &[u8; 6] {
@@ -402,24 +424,14 @@ impl VirtioDevice {
         buf_cache: BufCache,
         stats: Rc<NetStats>,
     ) {
-        // Submit RX buffers to net_dev. Wait. Once RX happens, push
-        // the buffer into rx_queue, notify. Once RX buffer is consumed,
-        // push it again into net_dev.
-
-        // TODO: optimize.
+        use futures::FutureExt;
 
         let rxq_sz = net_dev.rxq_sz() as usize;
-
-        // Pre-submit blocks.
-        let mut completions = VecDeque::with_capacity(rxq_sz);
-        for _ in 0..rxq_sz {
-            let Some(buf) = buf_cache.pop_buf(SMALL_BUF_SIZE) else {
-                log::error!("NET: RX: could not allocate a receive buffer.");
-                break;
-            };
-            completions.push_back(net_dev.clone().post_read(buf).await);
+        if rxq_sz == 0 {
+            return;
         }
-        let mut rx_deficit = rxq_sz - completions.len();
+        let mut completions = VecDeque::with_capacity(rxq_sz);
+        let mut rx_deficit = rxq_sz;
 
         #[cfg(debug_assertions)]
         {
@@ -431,16 +443,52 @@ impl VirtioDevice {
         }
 
         loop {
+            while let Some(refill) =
+                allocate_rx_refill(&mut rx_deficit, || buf_cache.pop_buf(SMALL_BUF_SIZE))
+            {
+                completions.push_back(net_dev.clone().post_read(refill).await);
+            }
+            debug_assert_eq!(completions.len() + rx_deficit, rxq_sz);
+
+            if completions.is_empty() {
+                // Every RX buffer failed to allocate; wait for a recycled small
+                // buffer or bounded retry timer instead of exiting permanently.
+                let mut recycled = buf_cache.small_notified().fuse();
+                let mut retry = moto_sdk::async_runtime::sleep(RX_REFILL_RETRY_INTERVAL).fuse();
+                futures::select_biased! {
+                    _ = recycled => {}
+                    _ = retry => {}
+                }
+                continue;
+            }
+
             rx_queue.wait_for_space().await;
-            let Some(completion) = completions.pop_front() else {
-                // Nothing is posted, so no completion can ever arrive. A
-                // receive path that is logged as dead beats an abort that
-                // takes every other device and socket with it.
-                log::error!("NET: RX: no posted buffers left; RX stopped.");
-                return;
+
+            // Fast path when the ring is full: no timer or select overhead.
+            // Degraded partial-ring path also wakes on recycled small buffers or
+            // the retry timer so missing descriptors repost on an idle link.
+            let (packet, result) = if rx_deficit == 0 {
+                log::trace!("NET: RX: waiting for completion");
+                completions.pop_front().unwrap().await
+            } else {
+                let resolved = {
+                    let mut next = completions.front_mut().unwrap().fuse();
+                    let mut recycled = buf_cache.small_notified().fuse();
+                    let mut retry = moto_sdk::async_runtime::sleep(RX_REFILL_RETRY_INTERVAL).fuse();
+                    futures::select_biased! {
+                        res = next => Some(res),
+                        _ = recycled => None,
+                        _ = retry => None,
+                    }
+                };
+                match resolved {
+                    Some(res) => {
+                        completions.pop_front();
+                        res
+                    }
+                    None => continue,
+                }
             };
-            log::trace!("NET: RX: waiting for completion");
-            let (packet, result) = completion.await;
 
             // A failed or rejected completion carries no data and its buffer
             // keeps the length we posted it with, so re-post that buffer
@@ -468,8 +516,8 @@ impl VirtioDevice {
                     rx_notify.notify_one();
 
                     let Some(buf) = buf_cache.pop_buf(SMALL_BUF_SIZE) else {
-                        // One fewer buffer in flight; the queue keeps working.
-                        log::error!("NET: RX: could not allocate a receive buffer.");
+                        // One fewer buffer in flight; avoid allocating log
+                        // formatting under OOM and let the top of loop refill.
                         rx_deficit += 1;
                         debug_assert!(rx_deficit <= rxq_sz);
                         continue;
@@ -480,13 +528,6 @@ impl VirtioDevice {
 
             log::trace!("NET: RX: posting read.");
             completions.push_back(net_dev.clone().post_read(next_buf).await);
-            while let Some(refill) =
-                allocate_rx_refill(&mut rx_deficit, || buf_cache.pop_buf(SMALL_BUF_SIZE))
-            {
-                log::debug!("NET: RX: refilling missing read.");
-                completions.push_back(net_dev.clone().post_read(refill).await);
-            }
-            debug_assert_eq!(completions.len() + rx_deficit, rxq_sz);
         }
     }
 
@@ -579,6 +620,7 @@ pub struct VirtioTxToken {
     tx_queue: TxQueue,
     tx_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
     buf_cache: BufCache,
+    tx_drop_scratch: TxDropScratch,
     stats: Rc<NetStats>,
     // From PacketMeta::tso_seg_size via set_meta (the iface calls it just
     // before consume): nonzero marks a TCP super-segment.
@@ -586,6 +628,30 @@ pub struct VirtioTxToken {
     tcp_reset: bool,
     reservation: usize,
     kind: TxKind,
+}
+
+impl VirtioTxToken {
+    pub(crate) fn new(
+        tx_queue: TxQueue,
+        tx_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
+        buf_cache: BufCache,
+        tx_drop_scratch: TxDropScratch,
+        stats: Rc<NetStats>,
+        reservation: usize,
+        kind: TxKind,
+    ) -> Self {
+        Self {
+            tx_queue,
+            tx_notify,
+            buf_cache,
+            tx_drop_scratch,
+            stats,
+            tso_seg_size: 0,
+            tcp_reset: false,
+            reservation,
+            kind,
+        }
+    }
 }
 
 impl Drop for VirtioTxToken {
@@ -614,12 +680,9 @@ impl moto_netstack::phy::TxToken for VirtioTxToken {
             None
         };
         let Some(mut packet) = packet else {
-            // The netstack is owed its slice whatever happens, so fill an
-            // ordinary heap buffer and drop it: the packet is lost, which
-            // TCP recovers from and UDP is already allowed. The pooled
-            // buffers are DMA-capable and page-aligned, a scarcer resource
-            // than the plain allocation used here.
-            log::error!("NET: TX: dropping a {len}-byte packet: no buffer.");
+            // The netstack is owed a mutable slice even when DMA buffer
+            // allocation fails. Reuse the per-device scratch buffer and skip
+            // formatting logs so this OOM drop path performs zero allocations.
             self.stats
                 .device_tx_allocation_drops
                 .set(self.stats.device_tx_allocation_drops.get() + 1);
@@ -628,8 +691,10 @@ impl moto_netstack::phy::TxToken for VirtioTxToken {
                     .tcp_abort_failed
                     .set(self.stats.tcp_abort_failed.get() + 1);
             }
-            let mut scratch = vec![0u8; len];
-            return f(scratch.as_mut_slice());
+            let mut scratch = self.tx_drop_scratch.borrow_mut();
+            let slice = &mut scratch[..len];
+            slice.fill(0);
+            return f(slice);
         };
         packet.set_len(len);
         let result = f(packet.as_mut());

@@ -3,12 +3,13 @@
 use crate::runtime::net::{
     config::{DeviceCfg, IpRoute, NetConfig},
     device::{
-        BIG_BUF_SIZE, DEFAULT_IP_MTU, DEFAULT_MAX_ICMP_ERROR_RATE, DEFAULT_MAX_RST_RATE,
+        BIG_BUF_SIZE, BufCache, DEFAULT_IP_MTU, DEFAULT_MAX_ICMP_ERROR_RATE, DEFAULT_MAX_RST_RATE,
         DEFAULT_MAX_SYN_COOKIE_RATE, DEFAULT_NEIGHBOR_SOLICIT_RATE,
         DEFAULT_NEIGHBOR_SOLICIT_RESERVE, DhcpUpdate, EPHEMERAL_PORT_MAX, EPHEMERAL_PORT_MIN,
         MAX_IP_MTU, NetDev, NetstackDevice, REPLY_BYTE_LIMIT, RxMeta, RxQueue, SMALL_BUF_SIZE,
-        TxKind, TxQueueState, allocate_rx_refill, apply_dhcp_update, ephemeral_scan_start,
-        find_ephemeral_port, frame_mtu, iface_config, tsval,
+        TX_DROP_SCRATCH_LEN, TxKind, TxQueueState, VirtioTxToken, allocate_rx_refill,
+        apply_dhcp_update, ephemeral_scan_start, find_ephemeral_port, frame_mtu, iface_config,
+        new_tx_drop_scratch, tsval,
     },
     devices::Devices,
     packet_device::{PacketDevice, QUEUE_SIZE},
@@ -76,6 +77,14 @@ pub(super) const TESTS: &[SelfTest] = &[
     (
         "net::device::rx_ring_refills_after_transient_allocation_failure",
         rx_ring_refills_after_transient_allocation_failure,
+    ),
+    (
+        "net::device::buf_cache_recycles_small_buffers_and_wakes_rx_refill",
+        buf_cache_recycles_small_buffers_and_wakes_rx_refill,
+    ),
+    (
+        "net::device::tx_token_drop_uses_preallocated_scratch_and_cancels_reservation",
+        tx_token_drop_uses_preallocated_scratch_and_cancels_reservation,
     ),
     (
         "net::device::rx_queue_is_bounded_and_reopens",
@@ -198,6 +207,116 @@ fn rx_ring_refills_after_transient_allocation_failure() -> Result<(), String> {
         None
     );
     st_assert_eq!(calls, 0);
+    Ok(())
+}
+
+fn buf_cache_recycles_small_buffers_and_wakes_rx_refill() -> Result<(), String> {
+    let cache = BufCache::default();
+    let small_a = VirtioIoBuf::new_for_dma(SMALL_BUF_SIZE)
+        .ok_or_else(|| "could not allocate small DMA self-test buffer".to_owned())?;
+    let small_b = VirtioIoBuf::new_for_dma(SMALL_BUF_SIZE)
+        .ok_or_else(|| "could not allocate small DMA self-test buffer".to_owned())?;
+    let big = VirtioIoBuf::new_for_dma(BIG_BUF_SIZE)
+        .ok_or_else(|| "could not allocate big DMA self-test buffer".to_owned())?;
+    let phys_a = small_a.phys_addr();
+    let phys_b = small_b.phys_addr();
+    let phys_big = big.phys_addr();
+
+    let mut waiting = std::pin::pin!(cache.small_notified());
+    st_assert!(waiting.as_mut().now_or_never().is_none());
+
+    // Recycling a big TSO buffer must not spuriously wake RX small-buffer refill.
+    cache.push_buf(big);
+    st_assert!(waiting.as_mut().now_or_never().is_none());
+
+    // Recycling a small buffer wakes the refill waiter immediately.
+    cache.push_buf(small_a);
+    st_assert!(waiting.as_mut().now_or_never().is_some());
+    cache.push_buf(small_b);
+
+    let mut deficit = 2;
+    let mut recovered = Vec::new();
+    while let Some(buf) = allocate_rx_refill(&mut deficit, || cache.pop_buf(SMALL_BUF_SIZE)) {
+        recovered.push(buf.phys_addr());
+    }
+    st_assert_eq!(deficit, 0);
+    st_assert_eq!(recovered, vec![phys_b, phys_a]);
+
+    let popped_big = cache.pop_buf(BIG_BUF_SIZE).unwrap();
+    st_assert_eq!(popped_big.phys_addr(), phys_big);
+    Ok(())
+}
+
+fn tx_token_drop_uses_preallocated_scratch_and_cancels_reservation() -> Result<(), String> {
+    use moto_netstack::phy::PacketMeta;
+    use std::cell::RefCell;
+
+    const MAX_ETH_IPV6_FRAME: usize = 14 + 40 + u16::MAX as usize;
+    st_assert!(TX_DROP_SCRATCH_LEN >= MAX_ETH_IPV6_FRAME);
+
+    let tx_queue = Rc::new(RefCell::new(TxQueueState::new(4, false)));
+    let tx_notify = Rc::new(moto_sdk::async_runtime::LocalNotify::new());
+    let buf_cache = BufCache::default();
+    let scratch = new_tx_drop_scratch();
+    let scratch_ptr = scratch.borrow().as_ptr();
+    let stats = Rc::new(NetStats::default());
+
+    // 1. Egress drop up to max Ethernet + IPv6 frame size reuses pre-allocated
+    // scratch and cancels its egress reservation without waking tx_notify.
+    let (res, kind) = tx_queue.borrow_mut().reserve().unwrap();
+    st_assert_eq!(tx_queue.borrow().egress_bytes, SMALL_BUF_SIZE);
+    let token = VirtioTxToken::new(
+        tx_queue.clone(),
+        tx_notify.clone(),
+        buf_cache.clone(),
+        scratch.clone(),
+        stats.clone(),
+        res,
+        kind,
+    );
+    let (ptr, len, all_zero) = token.consume(MAX_ETH_IPV6_FRAME, |slice| {
+        let all_zero = slice.iter().all(|&b| b == 0);
+        slice.fill(0xaa);
+        (slice.as_ptr(), slice.len(), all_zero)
+    });
+    st_assert_eq!(ptr, scratch_ptr);
+    st_assert_eq!(len, MAX_ETH_IPV6_FRAME);
+    st_assert!(all_zero);
+    st_assert_eq!(tx_queue.borrow().egress_bytes, 0);
+    st_assert_eq!(tx_queue.borrow().reply_bytes, 0);
+    st_assert!(tx_queue.borrow().work.is_empty());
+    st_assert!(tx_notify.notified().now_or_never().is_none());
+    st_assert_eq!(stats.device_tx_allocation_drops.get(), 1);
+    st_assert_eq!(stats.tcp_abort_failed.get(), 0);
+
+    // 2. Reply drop with tcp_reset re-zeroes scratch, cancels reply reservation,
+    // and accounts both device_tx_allocation_drops and tcp_abort_failed.
+    let (res, kind) = tx_queue.borrow_mut().reserve_reply().unwrap();
+    st_assert_eq!(tx_queue.borrow().reply_bytes, SMALL_BUF_SIZE);
+    let mut token = VirtioTxToken::new(
+        tx_queue.clone(),
+        tx_notify.clone(),
+        buf_cache,
+        scratch,
+        stats.clone(),
+        res,
+        kind,
+    );
+    let mut meta = PacketMeta::default();
+    meta.tcp_reset = true;
+    token.set_meta(meta);
+    let (ptr, len, all_zero) = token.consume(SMALL_BUF_SIZE + 1, |slice| {
+        (slice.as_ptr(), slice.len(), slice.iter().all(|&b| b == 0))
+    });
+    st_assert_eq!(ptr, scratch_ptr);
+    st_assert_eq!(len, SMALL_BUF_SIZE + 1);
+    st_assert!(all_zero);
+    st_assert_eq!(tx_queue.borrow().egress_bytes, 0);
+    st_assert_eq!(tx_queue.borrow().reply_bytes, 0);
+    st_assert!(tx_queue.borrow().work.is_empty());
+    st_assert!(tx_notify.notified().now_or_never().is_none());
+    st_assert_eq!(stats.device_tx_allocation_drops.get(), 2);
+    st_assert_eq!(stats.tcp_abort_failed.get(), 1);
     Ok(())
 }
 
