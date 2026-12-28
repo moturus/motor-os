@@ -6,8 +6,7 @@
 use alloc::boxed::Box;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use moto_sys::SysHandle;
 
 type LocalBoxFuture = Pin<Box<dyn Future<Output = ()> + 'static>>;
@@ -18,6 +17,9 @@ type TaskConstructor = Box<dyn FnOnce() -> LocalBoxFuture + Send + 'static>;
 
 struct Spawner {
     tasks_tx: moto_sdk::async_runtime::channel::Sender<TaskConstructor>,
+    // `SysHandle` of the `rt::io_runtime` thread itself (from `current_thread()`),
+    // populated by `runtime_thread` before polling any resident task.
+    self_handle: AtomicU64,
 }
 
 static SPAWNER: AtomicUsize = AtomicUsize::new(SPAWNER_NONE);
@@ -25,17 +27,20 @@ static SPAWNER: AtomicUsize = AtomicUsize::new(SPAWNER_NONE);
 const SPAWNER_NONE: usize = 0;
 const SPAWNER_PENDING: usize = 1;
 
-/// Spawn the future `make_task` builds onto the core IO runtime,
-/// creating the runtime thread on first use. Must not be called from
-/// the runtime thread itself: residents spawn siblings directly via
-/// `LocalRuntime::spawn`.
+/// Spawn the future `make_task` builds onto the core IO runtime, creating the
+/// runtime thread on first use. Safe to call re-entrantly from tasks already
+/// running on the IO runtime thread (spawns directly onto its `LocalRuntime`).
 pub fn spawn<C, F>(make_task: C)
 where
     C: FnOnce() -> F + Send + 'static,
     F: Future<Output = ()> + 'static,
 {
-    let ctor: TaskConstructor = Box::new(move || Box::pin(make_task()));
     let spawner = get_spawner();
+    if spawner.self_handle.load(Ordering::Acquire) == moto_sys::current_thread().as_u64() {
+        core::mem::drop(moto_sdk::async_runtime::LocalRuntime::spawn(make_task()));
+        return;
+    }
+    let ctor: TaskConstructor = Box::new(move || Box::pin(make_task()));
     moto_sdk::async_runtime::block_on_sync(async {
         let _ = spawner.tasks_tx.send(ctor).await;
     });
@@ -72,9 +77,12 @@ fn get_spawner() -> &'static Spawner {
 
 fn create_spawner() -> &'static Spawner {
     let (tasks_tx, tasks_rx) = moto_sdk::async_runtime::channel(8);
-    let spawner: &'static Spawner = Box::leak(Box::new(Spawner { tasks_tx }));
+    let spawner: &'static Spawner = Box::leak(Box::new(Spawner {
+        tasks_tx,
+        self_handle: AtomicU64::new(SysHandle::NONE.as_u64()),
+    }));
 
-    let thread_param = Box::into_raw(Box::new(tasks_rx));
+    let thread_param = Box::into_raw(Box::new((tasks_rx, spawner)));
     moto_sys::SysCpu::spawn(
         SysHandle::SELF,
         4096 * 16,
@@ -89,14 +97,23 @@ fn create_spawner() -> &'static Spawner {
 
 extern "C" fn runtime_thread(param: u64) {
     // Safety: uniquely owned; see create_spawner().
-    let mut tasks_rx = *unsafe {
+    let (mut tasks_rx, spawner) = *unsafe {
         Box::from_raw(
-            param as usize as *mut moto_sdk::async_runtime::channel::Receiver<TaskConstructor>,
+            param as usize
+                as *mut (
+                    moto_sdk::async_runtime::channel::Receiver<TaskConstructor>,
+                    &'static Spawner,
+                ),
         )
     };
     moto_sys::set_current_thread_name("rt::io_runtime").unwrap();
 
     moto_sdk::async_runtime::LocalRuntime::new().block_on(async move {
+        // Publish this thread's own handle before any resident can call
+        // `io_runtime::spawn` re-entrantly.
+        spawner
+            .self_handle
+            .store(moto_sys::current_thread().as_u64(), Ordering::Release);
         // The allocator's housekeeping rides the IO runtime thread: it
         // returns slab slack to the kernel (see rt_alloc.rs).
         core::mem::drop(moto_sdk::async_runtime::LocalRuntime::spawn(

@@ -872,15 +872,19 @@ impl LocalRuntime {
     /// Defer a peer wake to the executor (design 3.3): delivered exactly
     /// once, folded as the wake target of the next sleep syscall, or issued
     /// explicitly if the executor resumes polling instead of sleeping.
-    /// The handle is only ever a wake target, never a swap target.
+    /// Same-handle repeats coalesce; a distinct peer handle flushes the
+    /// previous deferred wake immediately so multiple drivers can share one
+    /// `LocalRuntime` without losing wakes.
     /// Must be called within a LocalRuntime context.
     pub fn set_wake_on_sleep(handle: SysHandle) {
         let prev = LocalRuntimeInner::current()
             .wake_on_sleep
             .replace(Some(handle));
-        // Same-handle sets coalesce; a second distinct handle would lose
-        // the first wake.
-        debug_assert!(prev.is_none() || prev == Some(handle));
+        if let Some(prev_handle) = prev
+            && prev_handle != handle
+        {
+            let _ = moto_sys::SysCpu::wake(prev_handle);
+        }
     }
 
     /// Spawn a new asynchronous task. Must be called within a LocalRuntime context.

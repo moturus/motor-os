@@ -1,18 +1,15 @@
-//! The vDSO-owned channel pool and channel-thread entry (design 6.1, 6.2).
+//! The vDSO-owned channel pool, multiplexed onto [`crate::io_runtime`].
 //!
-//! The production socket host: every vdso stream, UDP socket, and
-//! listener lives on a pool-owned channel (the temporary `moto-io`
-//! compatibility pool it replaced is deleted).
+//! Every vDSO stream, UDP socket, and listener lives on a pool-owned channel
+//! driven as an async task on the process-wide `rt::io_runtime` thread rather
+//! than spawning an OS thread per 4 sockets.
 //!
-//! The miss path coalesces provisioning (design 6.1 steps 2-5): an
-//! unsatisfied `reserve` parks as a pool waiter, one channel is started per
-//! `IO_SUBCHANNELS` of parked demand rather than one per caller, and a
-//! published channel satisfies up to its whole capacity of waiters before
-//! another is started. Waiters are cancellation-aware (design 6.1 step 2):
-//! a dropped `reserve` future removes its queue entry, so a cancelled
-//! caller stops counting as demand the moment it cancels -- channels
-//! already provisioned for it are absorbed by the satisfy-or-shut-down
-//! rules below, but no new one is started on its account.
+//! The miss path coalesces provisioning: an unsatisfied `reserve` parks as a
+//! pool waiter, one channel is started per `IO_SUBCHANNELS` of parked demand,
+//! and a published channel satisfies up to its whole capacity of waiters
+//! before another is started. Waiters are cancellation-aware: a dropped
+//! `reserve` future removes its queue entry so cancelled demand starts no new
+//! channel.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
@@ -20,7 +17,6 @@ use alloc::vec::Vec;
 use moto_rt::mutex::Mutex;
 use moto_sdk::io::net::NetClient;
 use moto_sdk::io::net::{Reservation, ReserveError};
-use moto_sys::SysHandle;
 
 type WaiterTx = moto_sdk::async_runtime::oneshot::Sender<Result<Reservation, moto_rt::Error>>;
 
@@ -98,15 +94,8 @@ fn try_reserve(client: &NetClient) -> Result<Option<Reservation>, moto_rt::Error
 impl NetPool {
     /// Reserve one socket slot, parking until a channel has room.
     /// Synchronous POSIX entry points bridge via
-    /// `block_on_sync(NET_POOL.reserve())`; sys-io connect retries sleep
-    /// on the new channel's own runtime thread, never on that bridge.
-    ///
-    /// A slot freed on an existing channel is found by the next caller's
-    /// scan but does not wake parked waiters -- they are satisfied only by
-    /// a channel publication. Waiters exist only while every channel is
-    /// full and provisioning is already in flight, so the wasted window is
-    /// one channel connect; if the connection-storm soak owed at the flip
-    /// shows it matters, release notification is the follow-up.
+    /// `block_on_sync(NET_POOL.reserve())`; sys-io connect retries sleep on
+    /// `rt::io_runtime`, never on that bridge.
     pub async fn reserve(&'static self) -> Result<Reservation, moto_rt::Error> {
         let (tx, rx) = moto_sdk::async_runtime::oneshot();
         let (need_spawn, id) = {
@@ -141,13 +130,10 @@ impl NetPool {
         };
         let _guard = WaiterGuard { pool: self, id };
 
-        // The spawn itself runs outside the pool lock (design 6.1 step 3).
-        if need_spawn && let Err(code) = spawn_channel_thread(self) {
-            let mut inner = self.inner.lock();
-            inner.provisions_in_flight -= 1;
-            // This caller's waiter is in the queue too: the error arrives
-            // through its own oneshot below.
-            inner.fail_waiters(code.into());
+        // Spawn onto `rt::io_runtime` outside the pool lock (re-entrant when
+        // called from an `io_runtime` resident such as `AcceptPump`).
+        if need_spawn {
+            crate::io_runtime::spawn(move || run_channel(self));
         }
 
         rx.await
@@ -162,36 +148,11 @@ impl NetPool {
     }
 }
 
-const CHANNEL_THREAD_STACK_SIZE: u64 = 4096 * 16;
-
-fn spawn_channel_thread(pool: &'static NetPool) -> Result<(), moto_rt::ErrorCode> {
-    moto_sys::SysCpu::spawn(
-        SysHandle::SELF,
-        CHANNEL_THREAD_STACK_SIZE,
-        channel_thread_entry as *const () as usize as u64,
-        pool as *const NetPool as usize as u64,
-    )
-    .map(|_| ())
-}
-
-/// One pool channel's whole vDSO lifecycle (design 6.2): connect, satisfy
-/// waiters, publish, drive, unpublish, thread teardown.
-extern "C" fn channel_thread_entry(ctx: u64) {
-    // Safety: the pool is a static; see spawn_channel_thread().
-    let pool: &'static NetPool = unsafe { &*(ctx as usize as *const NetPool) };
-    moto_sys::set_current_thread_name("rt_net::pool_channel").unwrap();
-    run_channel(pool);
-
-    // What the compatibility host's thread-exit hook used to do: reclaim
-    // TLS, then exit; the kernel reaps the thread.
-    exit_channel_thread();
-}
-
-// Owns the runtime so that it is freed when this returns: SysObj::put(SELF)
-// ends the thread without dropping its caller's locals.
-fn run_channel(pool: &'static NetPool) {
-    let mut runtime = match moto_sdk::async_runtime::LocalRuntime::try_new() {
-        Ok(runtime) => runtime,
+/// One pool channel's full vDSO lifecycle on `rt::io_runtime`: connect,
+/// satisfy waiters, publish, drive, and unpublish on exit.
+async fn run_channel(pool: &'static NetPool) {
+    let (client, driver) = match moto_sdk::io::net::connect().await {
+        Ok(pair) => pair,
         Err(err) => {
             let mut inner = pool.inner.lock();
             inner.provisions_in_flight -= 1;
@@ -200,90 +161,63 @@ fn run_channel(pool: &'static NetPool) {
         }
     };
 
-    runtime.block_on(async move {
-        let (client, driver) = match moto_sdk::io::net::connect().await {
-            Ok(pair) => pair,
-            Err(err) => {
-                let mut inner = pool.inner.lock();
-                inner.provisions_in_flight -= 1;
-                inner.fail_waiters(err);
-                return;
-            }
-        };
-
-        let client = match Arc::try_new(client) {
-            Ok(client) => client,
-            Err(_) => {
-                let mut inner = pool.inner.lock();
-                inner.provisions_in_flight -= 1;
-                inner.fail_waiters(moto_rt::Error::OutOfMemory);
-                return;
-            }
-        };
-        let satisfied = {
+    let client = match Arc::try_new(client) {
+        Ok(client) => client,
+        Err(_) => {
             let mut inner = pool.inner.lock();
             inner.provisions_in_flight -= 1;
+            inner.fail_waiters(moto_rt::Error::OutOfMemory);
+            return;
+        }
+    };
+    let satisfied = {
+        let mut inner = pool.inner.lock();
+        inner.provisions_in_flight -= 1;
 
-            // Publication must not allocate after handing out reservations.
-            if inner.clients.try_reserve(1).is_err() {
-                inner.fail_waiters(moto_rt::Error::OutOfMemory);
-                return;
-            }
+        // Publication must not allocate after handing out reservations.
+        if inner.clients.try_reserve(1).is_err() {
+            inner.fail_waiters(moto_rt::Error::OutOfMemory);
+            return;
+        }
 
-            // Satisfy up to the channel's capacity of waiters (design 6.1
-            // step 5). `next` pins the channel open between sends: a
-            // reservation bounced by a dead waiter (cancelled between its
-            // guard sweep and this send -- the guard makes that window
-            // small but not empty) is reused for the next one instead of
-            // dropped, so the count cannot touch zero mid-loop and close
-            // the channel under us. The sends run under the pool lock;
-            // the wakers they run flag and wake a parked thread and take
-            // no pool re-entry.
-            let mut next = Some(
-                client
-                    .try_reserve()
-                    .expect("fresh channel cleanup storage was preallocated"),
-            );
-            let mut satisfied = 0usize;
-            while let Some(reservation) = next.take() {
-                let Some(waiter) = inner.waiters.pop_front() else {
-                    // Drops the spare slot; with `satisfied == 0` that is
-                    // the last release, and the never-published channel
-                    // shuts itself down.
-                    break;
-                };
-                match waiter.tx.send(Ok(reservation)) {
-                    Ok(()) => {
-                        satisfied += 1;
-                        next = match try_reserve(&client) {
-                            Ok(next) => next,
-                            Err(err) => {
-                                inner.fail_waiters(err);
-                                None
-                            }
-                        };
-                    }
-                    Err(returned) => {
-                        next = returned.ok();
-                    }
+        // Satisfy up to the channel's capacity of waiters. `next` pins the
+        // channel open between sends so a reservation bounced by a cancelled
+        // waiter is reused instead of dropping the channel to zero mid-loop.
+        let mut next = Some(
+            client
+                .try_reserve()
+                .expect("fresh channel cleanup storage was preallocated"),
+        );
+        let mut satisfied = 0usize;
+        while let Some(reservation) = next.take() {
+            let Some(waiter) = inner.waiters.pop_front() else {
+                break;
+            };
+            match waiter.tx.send(Ok(reservation)) {
+                Ok(()) => {
+                    satisfied += 1;
+                    next = match try_reserve(&client) {
+                        Ok(next) => next,
+                        Err(err) => {
+                            inner.fail_waiters(err);
+                            None
+                        }
+                    };
+                }
+                Err(returned) => {
+                    next = returned.ok();
                 }
             }
-
-            if satisfied > 0 {
-                inner.clients.push(client.clone());
-            }
-            satisfied
-        };
-
-        driver.run().await;
-        if satisfied > 0 {
-            pool.remove(&client);
         }
-    });
-}
 
-fn exit_channel_thread() -> ! {
-    unsafe { crate::rt_tls::on_thread_exiting() };
-    let _ = moto_sys::SysObj::put(SysHandle::SELF);
-    unreachable!("the pool channel thread exited");
+        if satisfied > 0 {
+            inner.clients.push(client.clone());
+        }
+        satisfied
+    };
+
+    driver.run().await;
+    if satisfied > 0 {
+        pool.remove(&client);
+    }
 }

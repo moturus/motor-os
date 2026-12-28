@@ -130,21 +130,14 @@ fn four_slot_stream_write_shut_wr_close_and_slot_reuse() {
 
 #[test]
 fn late_canceled_open_cleanup_and_slot_reuse() {
-    // Host the peer channel on its own LocalRuntime thread (one NetDriver per
-    // LocalRuntime until set_wake_on_sleep supports multiple handles).
-    let (peer_tx, peer_rx) = std::sync::mpsc::sync_channel(1);
-    let peer_thread = std::thread::spawn(move || {
-        LocalRuntime::new().block_on(async move {
-            let (peer_client, peer_driver) = connect().await.unwrap();
-            peer_tx.send(peer_client).unwrap();
-            peer_driver.run().await;
-        });
-    });
-    let peer_client = peer_rx.recv().unwrap();
-
+    // Both NetDrivers share one LocalRuntime (exercising multi-handle
+    // LocalRuntime::set_wake_on_sleep).
     LocalRuntime::new().block_on(async {
         let (client, driver) = connect().await.unwrap();
         let driver_task = LocalRuntime::spawn(driver.run());
+
+        let (peer_client, peer_driver) = connect().await.unwrap();
+        let peer_driver_task = LocalRuntime::spawn(peer_driver.run());
 
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let keepalive =
@@ -218,8 +211,74 @@ fn late_canceled_open_cleanup_and_slot_reuse() {
         drop(peer_listener);
         drop(keepalive);
         driver_task.await;
+        peer_driver_task.await;
     });
-    peer_thread.join().unwrap();
+}
+
+#[test]
+fn multiple_drivers_share_one_local_runtime() {
+    // Drive 6 simultaneous stream pairs (12 streams + 1 listener = 13 slots
+    // across 4 NetDrivers) on a single LocalRuntime to verify multi-handle
+    // wake-on-sleep delivers every peer wake without stalling.
+    LocalRuntime::new().block_on(async {
+        let mut clients = Vec::new();
+        let mut drivers = Vec::new();
+        for _ in 0..4 {
+            let (client, driver) = connect().await.unwrap();
+            clients.push(client);
+            drivers.push(LocalRuntime::spawn(driver.run()));
+        }
+
+        let reserve_any = |clients: &[NetClient]| {
+            clients
+                .iter()
+                .find_map(|c| c.try_reserve().ok())
+                .expect("pool of 4 channels has 16 slots")
+        };
+
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listener = TcpListener::bind_reserved(reserve_any(&clients), &addr, None, None)
+            .await
+            .unwrap();
+        let bound_addr = *listener.socket_addr();
+
+        let mut pairs = Vec::new();
+        for _ in 0..6 {
+            listener.post_accept(reserve_any(&clients));
+            let res = reserve_any(&clients);
+            let (c, a) = futures_join(
+                TcpStream::connect_reserved(res, &bound_addr, None, None, None),
+                listener.accept(),
+            )
+            .await;
+            pairs.push((c.unwrap(), a.unwrap().0));
+        }
+
+        // Exchange payloads across all 6 pairs concurrently on the single runtime.
+        let mut tasks = Vec::new();
+        for (i, (c, s)) in pairs.into_iter().enumerate() {
+            let msg = vec![(i as u8).wrapping_add(1); PAGE_SIZE + 77 + i];
+            tasks.push(LocalRuntime::spawn(async move {
+                let ((), received) = futures_join(
+                    async {
+                        write_all(&c, &msg).await;
+                        c.shutdown_async(Shutdown::Write).await.unwrap();
+                    },
+                    read_all_until_eof(&s),
+                )
+                .await;
+                assert_eq!(received, msg);
+            }));
+        }
+        for task in tasks {
+            task.await;
+        }
+
+        drop(listener);
+        for driver in drivers {
+            driver.await;
+        }
+    });
 }
 
 async fn futures_join<F1: Future, F2: Future>(f1: F1, f2: F2) -> (F1::Output, F2::Output) {

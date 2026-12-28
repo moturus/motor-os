@@ -1623,24 +1623,11 @@ fn test_reserved_delivered_then_cancelled_accept_redelivers() {
 fn test_accept_ids_unique_across_channels() {
     let loopback: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-    // Channel B on its own runtime thread, as in production: one
-    // LocalRuntime hosts one channel driver (the wake-on-sleep slot is
-    // single-handle). The thread ends when B's last reservation releases.
-    let (client_b_tx, client_b_rx) = std::sync::mpsc::channel();
-    let driver_b_thread = std::thread::spawn(move || {
-        moto_sdk::async_runtime::LocalRuntime::new().block_on(async move {
-            let (client, driver) = moto_sdk::io::net::connect()
-                .await
-                .expect("async connect to sys-io failed");
-            client_b_tx.send(client).unwrap();
-            driver.run().await;
-        });
-    });
-    let client_b = client_b_rx.recv().unwrap();
-
+    // Host both channels on one LocalRuntime, matching production rt::io_runtime.
     let mut runtime = moto_sdk::async_runtime::LocalRuntime::new();
     let result = runtime.block_on(async {
         let (client_a, driver_a) = host_channel().await;
+        let (client_b, driver_b) = host_channel().await;
 
         let listener = moto_sdk::io::net::tcp::TcpListener::bind_reserved(
             client_a.try_reserve().unwrap(),
@@ -1681,21 +1668,19 @@ fn test_accept_ids_unique_across_channels() {
                 None => all_accepted = false,
             }
         }
-        (all_accepted, accepted, peer_threads, driver_a)
+        (all_accepted, accepted, peer_threads, driver_a, driver_b)
     });
-    let (all_accepted, accepted, peer_threads, driver_a) = result;
+    let (all_accepted, accepted, peer_threads, driver_a, driver_b) = result;
     assert!(all_accepted, "cross-channel accept did not complete");
     for peer in peer_threads {
         peer.join().unwrap();
     }
     drop(accepted);
-    // Socket drops queue their closes; keep A running until it sends them.
+    // Socket drops queue their closes; keep both drivers running until they drain.
     assert!(
-        runtime.block_on(async { bounded(driver_a, 5).await }),
-        "cross-channel accept driver A did not exit"
+        runtime.block_on(async { bounded(driver_a, 5).await && bounded(driver_b, 5).await }),
+        "cross-channel accept drivers did not exit"
     );
-    drop(client_b);
-    driver_b_thread.join().unwrap();
     println!("net_driver::test_accept_ids_unique_across_channels PASS");
 }
 
@@ -1945,6 +1930,51 @@ fn test_connected_udp_ignores_foreign_datagrams() {
     println!("net_driver::test_connected_udp_ignores_foreign_datagrams PASS");
 }
 
+/// Verify `AcceptPump::run` on `rt::io_runtime` can trigger >8 re-entrant
+/// `NET_POOL.reserve() -> io_runtime::spawn` channel provisions without
+/// panicking on nested runtime contexts or deadlocking the 8-slot `tasks_tx`.
+fn test_vdso_accept_pump_reentrant_pool_spawn() {
+    use std::io::{Read, Write};
+
+    // 40 bound listeners fill 10 full 4-slot NET_POOL channels. Setting each
+    // nonblocking arms its AcceptPump on rt::io_runtime, which reserves 40
+    // standing accept slots (10 more channels, exceeding tasks_tx capacity 8).
+    let listeners: Vec<_> = (0..40)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    for listener in &listeners {
+        listener.set_nonblocking(true).unwrap();
+    }
+
+    let last = listeners.last().unwrap();
+    let addr = last.local_addr().unwrap();
+    let mut client = std::net::TcpStream::connect(addr).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut server = loop {
+        match last.accept() {
+            Ok((stream, _)) => break stream,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out accepting after re-entrant NET_POOL provisions"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("accept failed: {err:?}"),
+        }
+    };
+    server.set_nonblocking(false).unwrap();
+    client.write_all(b"reentrant").unwrap();
+    let mut buf = [0u8; 9];
+    server.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"reentrant");
+
+    drop(client);
+    drop(server);
+    drop(listeners);
+    println!("net_driver::test_vdso_accept_pump_reentrant_pool_spawn PASS");
+}
+
 /// Requires the test harness's standard image with a NIC and no vsock device.
 pub fn test_vsock_discovery_on_standard_image() {
     test_vsock_discovery_inner("absent", true);
@@ -1962,6 +1992,7 @@ pub fn run_all_tests() {
     test_reserved_cancelled_accept_redelivers();
     test_reserved_delivered_then_cancelled_accept_redelivers();
     test_accept_ids_unique_across_channels();
+    test_vdso_accept_pump_reentrant_pool_spawn();
     test_partial_write_raises_writable();
     test_connected_udp_ignores_foreign_datagrams();
     crate::net_caps::test_admission();
