@@ -38,6 +38,7 @@ verbose = []
 "socket-tcp" = ["socket"]
 "socket-icmp" = ["socket"]
 "socket-dhcpv4" = ["socket", "medium-ethernet", "proto-dhcpv4"]
+"socket-dhcpv6" = ["socket", "medium-ethernet", "proto-dhcpv6"]
 
 "packetmeta-id" = []
 
@@ -48,7 +49,7 @@ default = [
   "medium-ethernet", "medium-ip",
   "proto-ipv4", "proto-dhcpv4", "proto-ipv6", "proto-dhcpv6", "proto-ipv6-slaac",
   "proto-ipv4-fragmentation", "proto-ipv6-fragmentation",
-  "socket-icmp", "socket-udp", "socket-tcp", "socket-dhcpv4",
+  "socket-icmp", "socket-udp", "socket-tcp", "socket-dhcpv4", "socket-dhcpv6",
   "packetmeta-id", "async"
 ]
 

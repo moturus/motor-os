@@ -199,7 +199,7 @@ native_crates() {
     test_crate src/sys/tests/javy-smoke --test installed
     test_crate src/sys/tests/wasmtime-smoke --test installed
   fi
-  net_features=async,medium-ethernet,medium-ip,proto-ipv4,proto-ipv4-fragmentation,proto-ipv6,proto-ipv6-fragmentation,proto-ipv6-slaac,socket-dhcpv4,socket-icmp,socket-tcp,socket-udp
+  net_features=async,medium-ethernet,medium-ip,proto-ipv4,proto-ipv4-fragmentation,proto-ipv6,proto-ipv6-fragmentation,proto-ipv6-slaac,socket-dhcpv4,socket-dhcpv6,socket-icmp,socket-tcp,socket-udp
   # On Motor these run in debug only: Lorry needs 3.5 minutes there to build
   # them in release, and Linux runs them in both profiles.
   if [ "$OS" = linux ] || [ "$BUILD" = debug ]; then

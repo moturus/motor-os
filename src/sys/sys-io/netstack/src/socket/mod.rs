@@ -16,6 +16,8 @@ use crate::time::Instant;
 
 #[cfg(feature = "socket-dhcpv4")]
 pub mod dhcpv4;
+#[cfg(feature = "socket-dhcpv6")]
+pub mod dhcpv6;
 #[cfg(feature = "socket-icmp")]
 pub mod icmp;
 #[cfg(feature = "socket-tcp")]
@@ -62,6 +64,8 @@ pub enum Socket {
     Tcp(tcp::Socket),
     #[cfg(feature = "socket-dhcpv4")]
     Dhcpv4(dhcpv4::Socket),
+    #[cfg(feature = "socket-dhcpv6")]
+    Dhcpv6(dhcpv6::Socket),
 }
 
 /// The identity ingress demux finds a socket under: the exact 4-tuple of an
@@ -88,6 +92,8 @@ impl Socket {
             Socket::Tcp(s) => s.poll_at(cx),
             #[cfg(feature = "socket-dhcpv4")]
             Socket::Dhcpv4(s) => s.poll_at(cx),
+            #[cfg(feature = "socket-dhcpv6")]
+            Socket::Dhcpv6(s) => s.poll_at(cx),
         }
     }
 
@@ -113,20 +119,24 @@ impl Socket {
             Socket::Tcp(s) => s.maintenance_poll_at(),
             #[cfg(feature = "socket-dhcpv4")]
             Socket::Dhcpv4(s) => s.maintenance_poll_at(),
+            #[cfg(feature = "socket-dhcpv6")]
+            Socket::Dhcpv6(s) => s.maintenance_poll_at(),
             #[allow(unreachable_patterns)]
             _ => None,
         }
     }
 
     /// Advance non-TX expiry transitions (`TIME-WAIT`, `SYN-SENT` timeout,
-    /// DHCPv4 lease expiry) when TX backpressure prevented egress dispatch.
-    /// Returns whether socket state changed.
-    pub(crate) fn maintain(&mut self, _cx: &Context, _now: Instant) -> bool {
+    /// DHCPv4/DHCPv6 lease expiry and DAD promotion) when TX backpressure
+    /// prevented egress dispatch. Returns whether socket state changed.
+    pub(crate) fn maintain(&mut self, _cx: &mut Context, _now: Instant) -> bool {
         match self {
             #[cfg(feature = "socket-tcp")]
             Socket::Tcp(s) => s.maintain(_cx, _now),
             #[cfg(feature = "socket-dhcpv4")]
             Socket::Dhcpv4(s) => s.maintain(_now),
+            #[cfg(feature = "socket-dhcpv6")]
+            Socket::Dhcpv6(s) => s.maintain(_cx, _now),
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -144,6 +154,8 @@ impl Socket {
             Socket::Tcp(s) => s.wake(),
             #[cfg(feature = "socket-dhcpv4")]
             Socket::Dhcpv4(s) => s.wake(),
+            #[cfg(feature = "socket-dhcpv6")]
+            Socket::Dhcpv6(s) => s.wake(),
         }
     }
 }
@@ -216,3 +228,5 @@ from_socket!(udp::Socket, Udp);
 from_socket!(tcp::Socket, Tcp);
 #[cfg(feature = "socket-dhcpv4")]
 from_socket!(dhcpv4::Socket, Dhcpv4);
+#[cfg(feature = "socket-dhcpv6")]
+from_socket!(dhcpv6::Socket, Dhcpv6);

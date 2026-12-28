@@ -135,6 +135,15 @@ impl<'p> Packet<'p> {
                 |buf| dhcp_repr.emit(&mut DhcpPacket::new_unchecked(buf)).unwrap(),
                 &caps.checksum,
             ),
+            #[cfg(feature = "socket-dhcpv6")]
+            IpPayload::Dhcpv6(udp_repr, dhcp_repr) => udp_repr.emit(
+                &mut UdpPacket::new_unchecked(payload),
+                &_ip_repr.src_addr(),
+                &_ip_repr.dst_addr(),
+                dhcp_repr.buffer_len(),
+                |buf| dhcp_repr.emit(&mut Dhcpv6Packet::new_unchecked(buf)),
+                &caps.checksum,
+            ),
         }
     }
 }
@@ -155,6 +164,7 @@ pub(crate) struct PacketV6<'p> {
     pub(crate) payload: IpPayload<'p>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq)]
 pub(crate) enum IpPayload<'p> {
     #[cfg(feature = "proto-ipv4")]
@@ -167,6 +177,8 @@ pub(crate) enum IpPayload<'p> {
     Tcp(TcpRepr<'p>),
     #[cfg(feature = "socket-dhcpv4")]
     Dhcpv4(UdpRepr, DhcpRepr<'p>),
+    #[cfg(feature = "socket-dhcpv6")]
+    Dhcpv6(UdpRepr, Dhcpv6Repr),
 }
 
 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]

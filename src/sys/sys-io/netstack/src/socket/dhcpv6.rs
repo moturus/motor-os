@@ -1,0 +1,861 @@
+// RFC 9915 DHCPv6 client state machine (stateless Information-Request and
+// stateful IA_NA with integrated RFC 4862 DAD and Decline).
+
+use alloc::vec::Vec;
+#[cfg(feature = "async")]
+use core::task::Waker;
+
+use crate::iface::{Context, Ipv6DadState};
+use crate::time::{Duration, Instant};
+#[cfg(feature = "proto-ipv6-slaac")]
+use crate::wire::NdiscRouterFlags;
+use crate::wire::{
+    DHCPV6_CLIENT_PORT, DHCPV6_OPT_DNS_SERVERS, DHCPV6_OPT_INF_MAX_RT, DHCPV6_OPT_SOL_MAX_RT,
+    DHCPV6_SERVER_PORT, Dhcpv6Duid, Dhcpv6IaAddr, Dhcpv6IaNa, Dhcpv6MessageType, Dhcpv6Packet,
+    Dhcpv6Repr, Dhcpv6StatusCode, EthernetAddress, HardwareAddress,
+    IPV6_ALL_DHCP_RELAY_AGENTS_AND_SERVERS, IpProtocol, Ipv6Address, Ipv6AddressExt, Ipv6Cidr,
+    Ipv6Repr, UdpRepr,
+};
+
+use super::PollAt;
+#[cfg(feature = "async")]
+use super::WakerRegistration;
+
+const SOL_TIMEOUT: Duration = Duration::from_secs(1);
+const DEFAULT_MAX_RT: Duration = Duration::from_secs(120);
+const REQ_TIMEOUT: Duration = Duration::from_secs(1);
+const REQ_MAX_RT: Duration = Duration::from_secs(30);
+const REQ_MAX_RC: u8 = 10;
+const REN_TIMEOUT: Duration = Duration::from_secs(10);
+const REN_MAX_RT: Duration = Duration::from_secs(600);
+const XID_MASK: u32 = 0x00ff_ffff;
+
+/// Operational mode for the DHCPv6 client socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Transmit nothing and withdraw any active leased address.
+    Disabled,
+    /// Follow Router Advertisement `M`/`O` flags (`M=1` stateful, `O=1` stateless).
+    #[default]
+    Auto,
+    /// Stateless `Information-Request` (RFC 9915 §18.2.6) for DNS configuration.
+    Stateless,
+    /// Stateful `IA_NA` address and DNS lease acquisition (RFC 9915 §18.2.1).
+    Stateful,
+}
+
+/// IPv6 configuration data provided by a DHCPv6 server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// Leased `/128` IPv6 address (`Some` for stateful leases, `None` for stateless).
+    pub address: Option<Ipv6Cidr>,
+    /// Recursive DNS servers from option 23.
+    pub dns_servers: Vec<Ipv6Address>,
+    /// Server DUID that provided this configuration.
+    pub server_id: Dhcpv6Duid,
+}
+
+/// Event yielded by [`Socket::poll`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Previously published DHCPv6 configuration was lost or revoked.
+    Deconfigured,
+    /// Configuration was acquired or renewed (after DAD completes for stateful addresses).
+    Configured(Config),
+}
+
+/// Active stateful lease timers; `None` denotes an infinite (`u32::MAX`) lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseTimes {
+    pub renew_at: Option<Instant>,
+    pub rebind_at: Option<Instant>,
+    pub expires_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Exchange {
+    started_at: Option<Instant>,
+    retry_at: Instant,
+    retrans: Duration,
+    retries: u8,
+}
+
+impl Exchange {
+    fn new(now: Instant, irt: Duration) -> Self {
+        Self {
+            started_at: None,
+            retry_at: now,
+            retrans: irt,
+            retries: 0,
+        }
+    }
+
+    fn elapsed_hundredths(&self, now: Instant) -> u16 {
+        match self.started_at {
+            Some(s) if now > s => ((now - s).total_millis() / 10).min(u16::MAX as u64) as u16,
+            _ => 0,
+        }
+    }
+
+    fn on_sent(&mut self, now: Instant, max_rt: Duration, cap: Option<Instant>) {
+        self.started_at.get_or_insert(now);
+        let next = now.saturating_add(self.retrans);
+        self.retry_at = cap.map_or(next, |limit| next.min(limit));
+        self.retrans =
+            Duration::from_micros(self.retrans.total_micros().saturating_mul(2)).min(max_rt);
+        self.retries = self.retries.saturating_add(1);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveLease {
+    config: Config,
+    times: LeaseTimes,
+}
+
+impl ActiveLease {
+    fn addr(&self) -> Ipv6Address {
+        self.config.address.unwrap().address()
+    }
+}
+
+#[derive(Debug)]
+struct Renewal {
+    rebinding: bool,
+    exchange: Exchange,
+}
+
+#[derive(Debug)]
+enum State {
+    Idle,
+    InformationRequesting(Exchange),
+    StatelessBound,
+    Soliciting(Exchange),
+    Requesting {
+        exchange: Exchange,
+        server_id: Dhcpv6Duid,
+        offered_addr: Ipv6Address,
+    },
+    VerifyingDad(ActiveLease),
+    Bound {
+        lease: ActiveLease,
+        renewal: Option<Renewal>,
+    },
+}
+
+/// RFC 9915 DHCPv6 client socket.
+#[derive(Debug)]
+pub struct Socket {
+    mode: Mode,
+    state: State,
+    xid: u32,
+    configured: bool,
+    pending_event: Option<Event>,
+    pending_withdraw: Option<Ipv6Address>,
+    sol_max_rt: Duration,
+    inf_max_rt: Duration,
+    #[cfg(feature = "async")]
+    waker: WakerRegistration,
+}
+
+fn earlier(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn clamp_max_rt(secs: u32) -> Duration {
+    Duration::from_secs(u64::from(secs.clamp(60, 3_600)))
+}
+
+fn ia_na_opt(iaid: u32, addr: Option<Ipv6Address>) -> Dhcpv6IaNa {
+    Dhcpv6IaNa {
+        iaid,
+        t1: 0,
+        t2: 0,
+        addr: addr.map(|addr| Dhcpv6IaAddr {
+            addr,
+            preferred_lifetime: 0,
+            valid_lifetime: 0,
+            status: Dhcpv6StatusCode::Success,
+        }),
+        status: Dhcpv6StatusCode::Success,
+    }
+}
+
+fn compute_lease_times(
+    now: Instant,
+    ia_na: &Dhcpv6IaNa,
+    ia_addr: &Dhcpv6IaAddr,
+) -> (LeaseTimes, Option<Instant>) {
+    let finite = |s: u32| (s != u32::MAX).then(|| Duration::from_secs(u64::from(s)));
+    let (valid_s, pref_s) = (ia_addr.valid_lifetime, ia_addr.preferred_lifetime);
+    let valid_dur = finite(valid_s);
+    let base_s = if pref_s > 0 { pref_s } else { valid_s };
+    let def_t1 = (base_s != u32::MAX).then(|| Duration::from_millis(u64::from(base_s) * 500));
+    let def_t2 = (base_s != u32::MAX).then(|| Duration::from_millis(u64::from(base_s) * 800));
+    let ok = |t: u32| valid_s == u32::MAX || t < valid_s;
+
+    let (t1, t2) = match (ia_na.t1, ia_na.t2) {
+        (u32::MAX, u32::MAX) => (None, None),
+        (0, 0) => (def_t1, def_t2),
+        (t1, 0) if ok(t1) => {
+            let d1 = finite(t1);
+            let d2 = def_t2
+                .zip(d1)
+                .map(|(a, b)| a.max(b))
+                .map(|d| valid_dur.map_or(d, |v| d.min(v)))
+                .or(def_t2);
+            (d1, d2)
+        }
+        (0, t2) if ok(t2) => {
+            let d2 = finite(t2);
+            (def_t1.zip(d2).map(|(a, b)| a.min(b)).or(def_t1), d2)
+        }
+        (t1, t2) if t1 <= t2 && ok(t2) => (finite(t1), finite(t2)),
+        _ => (def_t1, def_t2),
+    };
+    let times = LeaseTimes {
+        renew_at: t1.map(|d| now.saturating_add(d)),
+        rebind_at: t2.map(|d| now.saturating_add(d)),
+        expires_at: valid_dur.map(|d| now.saturating_add(d)),
+    };
+    (times, finite(pref_s).map(|d| now.saturating_add(d)))
+}
+
+impl Socket {
+    /// Create a DHCPv6 client socket in [`Mode::Auto`].
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self {
+            mode: Mode::Auto,
+            state: State::Idle,
+            xid: 0,
+            configured: false,
+            pending_event: None,
+            pending_withdraw: None,
+            sol_max_rt: DEFAULT_MAX_RT,
+            inf_max_rt: DEFAULT_MAX_RT,
+            #[cfg(feature = "async")]
+            waker: WakerRegistration::new(),
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Change operational mode. Switching to [`Mode::Disabled`] or away from an
+    /// active stateful lease schedules withdrawal of any leased `/128` address.
+    pub fn set_mode(&mut self, mode: Mode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        match mode {
+            Mode::Disabled => {
+                self.schedule_withdraw();
+                self.state = State::Idle;
+            }
+            Mode::Stateless => {
+                if matches!(self.state, State::VerifyingDad(_) | State::Bound { .. }) {
+                    self.schedule_withdraw();
+                }
+                if !matches!(
+                    self.state,
+                    State::InformationRequesting(_) | State::StatelessBound
+                ) {
+                    self.state = State::Idle;
+                }
+            }
+            Mode::Stateful
+                if matches!(
+                    self.state,
+                    State::InformationRequesting(_) | State::StatelessBound
+                ) =>
+            {
+                self.state = State::Idle;
+            }
+            Mode::Stateful | Mode::Auto => {}
+        }
+    }
+
+    /// Clear active state and schedule withdrawal of any leased `/128` address.
+    pub fn reset(&mut self) {
+        self.schedule_withdraw();
+        self.state = State::Idle;
+        self.sol_max_rt = DEFAULT_MAX_RT;
+        self.inf_max_rt = DEFAULT_MAX_RT;
+    }
+
+    /// Retrieve the next pending configuration event, if any.
+    pub fn poll(&mut self) -> Option<Event> {
+        self.pending_event.take()
+    }
+
+    /// Current stateful lease timers, or `None` unless actively bound.
+    pub fn lease_times(&self) -> Option<LeaseTimes> {
+        match &self.state {
+            State::Bound { lease, .. } => Some(lease.times),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "async")]
+    pub fn register_waker(&mut self, waker: &Waker) {
+        self.waker.register(waker);
+    }
+
+    #[cfg(feature = "async")]
+    pub(crate) fn wake(&mut self) {
+        self.waker.wake();
+    }
+
+    fn emit_event(&mut self, event: Event) {
+        self.pending_event = Some(event);
+        #[cfg(feature = "async")]
+        self.waker.wake();
+    }
+
+    fn deconfigure(&mut self) {
+        if core::mem::take(&mut self.configured) {
+            self.emit_event(Event::Deconfigured);
+        }
+    }
+
+    fn schedule_withdraw(&mut self) {
+        if let State::VerifyingDad(lease) | State::Bound { lease, .. } = &self.state {
+            self.pending_withdraw = Some(lease.addr());
+        }
+        self.deconfigure();
+    }
+
+    /// Resolve `Mode::Auto` against RA `M`/`O` flags to `Some(Stateful | Stateless)` or `None`.
+    fn target_mode(&self, cx: &Context) -> Option<Mode> {
+        match self.mode {
+            Mode::Disabled => None,
+            Mode::Stateless | Mode::Stateful => Some(self.mode),
+            Mode::Auto => {
+                #[cfg(feature = "proto-ipv6-slaac")]
+                {
+                    let flags = cx.slaac_router_flags();
+                    if flags.contains(NdiscRouterFlags::MANAGED) {
+                        Some(Mode::Stateful)
+                    } else if flags.contains(NdiscRouterFlags::OTHER) {
+                        Some(Mode::Stateless)
+                    } else {
+                        None
+                    }
+                }
+                #[cfg(not(feature = "proto-ipv6-slaac"))]
+                {
+                    let _ = cx;
+                    None
+                }
+            }
+        }
+    }
+
+    fn ethernet_mac(cx: &Context) -> Option<EthernetAddress> {
+        match cx.hardware_addr() {
+            HardwareAddress::Ethernet(mac) => Some(mac),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    fn restart(&mut self, cx: &Context, now: Instant) {
+        self.state = match self.target_mode(cx) {
+            Some(Mode::Stateful) => State::Soliciting(Exchange::new(now, SOL_TIMEOUT)),
+            Some(Mode::Stateless) => State::InformationRequesting(Exchange::new(now, SOL_TIMEOUT)),
+            _ => State::Idle,
+        };
+    }
+
+    pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
+        if self.pending_withdraw.is_some() {
+            return PollAt::Now;
+        }
+        if Self::ethernet_mac(cx).is_none() {
+            return PollAt::Ingress;
+        }
+        let has_ll = cx.link_local_ipv6_address().is_some();
+        let target = self.target_mode(cx);
+
+        match &self.state {
+            State::Idle if has_ll && target.is_some() => PollAt::Now,
+            State::InformationRequesting(ex) if has_ll => match target {
+                Some(Mode::Stateful) => PollAt::Now,
+                Some(Mode::Stateless) => PollAt::Time(ex.retry_at),
+                _ => PollAt::Ingress,
+            },
+            State::StatelessBound if has_ll && target == Some(Mode::Stateful) => PollAt::Now,
+            State::Soliciting(ex) | State::Requesting { exchange: ex, .. } if has_ll => {
+                match target {
+                    Some(Mode::Stateful) => PollAt::Time(ex.retry_at),
+                    Some(Mode::Stateless) => PollAt::Now,
+                    _ => PollAt::Ingress,
+                }
+            }
+            State::VerifyingDad(lease) => match cx.ipv6_dad_state(lease.addr()) {
+                Ipv6DadState::Assigned | Ipv6DadState::Unconfigured => PollAt::Now,
+                Ipv6DadState::Duplicate if has_ll => PollAt::Now,
+                Ipv6DadState::Tentative | Ipv6DadState::Duplicate => {
+                    lease.times.expires_at.map_or(PollAt::Ingress, PollAt::Time)
+                }
+            },
+            State::Bound { lease, renewal } => {
+                let mut wake = lease.times.expires_at;
+                if has_ll {
+                    let tx_wake = match renewal {
+                        Some(r) if r.rebinding => Some(r.exchange.retry_at),
+                        Some(r) => earlier(Some(r.exchange.retry_at), lease.times.rebind_at),
+                        None => earlier(lease.times.renew_at, lease.times.rebind_at),
+                    };
+                    wake = earlier(wake, tx_wake);
+                }
+                wake.map_or(PollAt::Ingress, PollAt::Time)
+            }
+            _ => PollAt::Ingress,
+        }
+    }
+
+    pub(crate) fn maintenance_poll_at(&self) -> Option<Instant> {
+        if self.pending_withdraw.is_some() {
+            return Some(Instant::from_millis(0));
+        }
+        match &self.state {
+            State::VerifyingDad(lease) | State::Bound { lease, .. } => lease.times.expires_at,
+            _ => None,
+        }
+    }
+
+    /// Advance non-TX transitions (pending withdrawals, DAD completion, and
+    /// lease expiry) so TX backpressure never strands leased addresses.
+    pub(crate) fn maintain(&mut self, cx: &mut Context, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some(addr) = self.pending_withdraw.take() {
+            cx.remove_autoconf_ipv6_addr(addr);
+            changed = true;
+        }
+        match &self.state {
+            State::VerifyingDad(lease) => {
+                let addr = lease.addr();
+                if lease.times.expires_at.is_some_and(|exp| exp <= now) {
+                    cx.remove_autoconf_ipv6_addr(addr);
+                    self.restart(cx, now);
+                    return true;
+                }
+                match cx.ipv6_dad_state(addr) {
+                    Ipv6DadState::Assigned => {
+                        let State::VerifyingDad(lease) =
+                            core::mem::replace(&mut self.state, State::Idle)
+                        else {
+                            unreachable!();
+                        };
+                        let config = lease.config.clone();
+                        self.state = State::Bound {
+                            lease,
+                            renewal: None,
+                        };
+                        self.configured = true;
+                        self.emit_event(Event::Configured(config));
+                        return true;
+                    }
+                    Ipv6DadState::Unconfigured => {
+                        self.restart(cx, now);
+                        return true;
+                    }
+                    Ipv6DadState::Tentative | Ipv6DadState::Duplicate => {}
+                }
+            }
+            State::Bound { lease, .. } if lease.times.expires_at.is_some_and(|exp| exp <= now) => {
+                let addr = lease.addr();
+                cx.remove_autoconf_ipv6_addr(addr);
+                self.deconfigure();
+                self.restart(cx, now);
+                return true;
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    pub(crate) fn process(
+        &mut self,
+        cx: &mut Context,
+        ip_repr: &Ipv6Repr,
+        udp_repr: &UdpRepr,
+        payload: &[u8],
+    ) {
+        assert!(udp_repr.src_port == DHCPV6_SERVER_PORT && udp_repr.dst_port == DHCPV6_CLIENT_PORT);
+        if !ip_repr.dst_addr.is_unicast_link_local()
+            || !ip_repr.src_addr.x_is_unicast()
+            || ip_repr.src_addr.is_loopback()
+            || (!ip_repr.src_addr.is_unicast_link_local()
+                && !cx.in_same_network(&ip_repr.src_addr.into()))
+        {
+            return;
+        }
+        let Some(mac) = Self::ethernet_mac(cx) else {
+            return;
+        };
+        let Ok(pkt) = Dhcpv6Packet::new_checked(payload) else {
+            return;
+        };
+        let Ok(repr) = Dhcpv6Repr::parse(&pkt) else {
+            return;
+        };
+        if repr.client_id != Some(Dhcpv6Duid::ll_ethernet(mac)) {
+            return;
+        }
+        let Some(server_id) = repr.server_id else {
+            return;
+        };
+
+        let iaid = u32::from_be_bytes(mac.as_bytes()[2..6].try_into().unwrap());
+        let now = cx.now();
+        let top_status = repr.status.unwrap_or(Dhcpv6StatusCode::Success);
+        let target = self.target_mode(cx);
+
+        match (&self.state, repr.msg_type) {
+            (State::InformationRequesting(ex), Dhcpv6MessageType::Reply)
+                if target == Some(Mode::Stateless)
+                    && ex.started_at.is_some()
+                    && repr.transaction_id == self.xid
+                    && top_status == Dhcpv6StatusCode::Success =>
+            {
+                if let Some(v) = repr.inf_max_rt {
+                    self.inf_max_rt = clamp_max_rt(v);
+                }
+                self.state = State::StatelessBound;
+                self.configured = true;
+                self.emit_event(Event::Configured(Config {
+                    address: None,
+                    dns_servers: repr.dns_servers_slice().to_vec(),
+                    server_id,
+                }));
+            }
+            (State::Soliciting(ex), Dhcpv6MessageType::Advertise)
+                if target == Some(Mode::Stateful)
+                    && ex.started_at.is_some()
+                    && repr.transaction_id == self.xid
+                    && top_status == Dhcpv6StatusCode::Success =>
+            {
+                if let Some(v) = repr.sol_max_rt {
+                    self.sol_max_rt = clamp_max_rt(v);
+                }
+                if let Some(ia) = repr
+                    .ia_na
+                    .filter(|ia| ia.iaid == iaid && ia.status == Dhcpv6StatusCode::Success)
+                    && let Some(ia_addr) = ia.addr.filter(Dhcpv6IaAddr::is_usable)
+                {
+                    self.state = State::Requesting {
+                        exchange: Exchange::new(now, REQ_TIMEOUT),
+                        server_id,
+                        offered_addr: ia_addr.addr,
+                    };
+                }
+            }
+            (
+                State::Requesting {
+                    exchange,
+                    server_id: expected_sid,
+                    ..
+                },
+                Dhcpv6MessageType::Reply,
+            ) if target == Some(Mode::Stateful)
+                && exchange.started_at.is_some()
+                && repr.transaction_id == self.xid
+                && server_id == *expected_sid =>
+            {
+                self.handle_stateful_reply(cx, now, &repr, server_id, iaid, None);
+            }
+            (
+                State::Bound {
+                    lease,
+                    renewal: Some(r),
+                },
+                Dhcpv6MessageType::Reply,
+            ) if r.exchange.started_at.is_some()
+                && repr.transaction_id == self.xid
+                && (r.rebinding || server_id == lease.config.server_id) =>
+            {
+                let prev = lease.addr();
+                self.handle_stateful_reply(cx, now, &repr, server_id, iaid, Some(prev));
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_stateful_reply(
+        &mut self,
+        cx: &mut Context,
+        now: Instant,
+        repr: &Dhcpv6Repr,
+        server_id: Dhcpv6Duid,
+        iaid: u32,
+        prev_addr: Option<Ipv6Address>,
+    ) {
+        if let Some(v) = repr.sol_max_rt {
+            self.sol_max_rt = clamp_max_rt(v);
+        }
+        let top_status = repr.status.unwrap_or(Dhcpv6StatusCode::Success);
+        let ia_na = repr.ia_na.filter(|ia| ia.iaid == iaid);
+
+        // RFC 9915 §18.2.10.1: NoBinding during Renew/Rebind triggers Request.
+        if let Some(prev) = prev_addr
+            && (top_status == Dhcpv6StatusCode::NoBinding
+                || ia_na.is_some_and(|ia| ia.status == Dhcpv6StatusCode::NoBinding))
+        {
+            cx.remove_autoconf_ipv6_addr(prev);
+            self.deconfigure();
+            self.state = State::Requesting {
+                exchange: Exchange::new(now, REQ_TIMEOUT),
+                server_id,
+                offered_addr: prev,
+            };
+            return;
+        }
+        if top_status != Dhcpv6StatusCode::Success {
+            if let Some(prev) = prev_addr {
+                cx.remove_autoconf_ipv6_addr(prev);
+                self.deconfigure();
+            }
+            self.restart(cx, now);
+            return;
+        }
+        let Some(ia_na) = ia_na else {
+            return;
+        };
+        let Some(ia_addr) = ia_na
+            .addr
+            .filter(|a| ia_na.status == Dhcpv6StatusCode::Success && a.is_usable())
+        else {
+            if let Some(prev) = prev_addr {
+                cx.remove_autoconf_ipv6_addr(prev);
+                self.deconfigure();
+            }
+            self.restart(cx, now);
+            return;
+        };
+        if let Some(prev) = prev_addr
+            && ia_addr.addr != prev
+        {
+            cx.remove_autoconf_ipv6_addr(prev);
+            self.deconfigure();
+        }
+
+        let (times, preferred_until) = compute_lease_times(now, &ia_na, &ia_addr);
+        let cidr = Ipv6Cidr::new(ia_addr.addr, 128);
+        if !cx.add_autoconf_ipv6_cidr(cidr, preferred_until)
+            && cx.ipv6_dad_state(ia_addr.addr) != Ipv6DadState::Duplicate
+        {
+            self.restart(cx, now);
+            return;
+        }
+        let lease = ActiveLease {
+            config: Config {
+                address: Some(cidr),
+                dns_servers: repr.dns_servers_slice().to_vec(),
+                server_id,
+            },
+            times,
+        };
+        match cx.ipv6_dad_state(ia_addr.addr) {
+            Ipv6DadState::Assigned => {
+                let config = lease.config.clone();
+                self.state = State::Bound {
+                    lease,
+                    renewal: None,
+                };
+                self.configured = true;
+                self.emit_event(Event::Configured(config));
+            }
+            Ipv6DadState::Tentative | Ipv6DadState::Duplicate => {
+                self.state = State::VerifyingDad(lease);
+            }
+            Ipv6DadState::Unconfigured => self.restart(cx, now),
+        }
+    }
+
+    pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<bool, E>
+    where
+        F: FnOnce(&mut Context, (Ipv6Repr, UdpRepr, Dhcpv6Repr)) -> Result<(), E>,
+    {
+        let now = cx.now();
+        if self.maintain(cx, now) {
+            return Ok(true);
+        }
+        let Some(mac) = Self::ethernet_mac(cx) else {
+            return Ok(false);
+        };
+
+        // Apply RA M/O or explicit mode transitions before transmitting.
+        match (&self.state, self.target_mode(cx)) {
+            (
+                State::Idle | State::Soliciting(_) | State::Requesting { .. },
+                Some(Mode::Stateless),
+            ) => {
+                self.state = State::InformationRequesting(Exchange::new(now, SOL_TIMEOUT));
+            }
+            (
+                State::Idle | State::InformationRequesting(_) | State::StatelessBound,
+                Some(Mode::Stateful),
+            ) => {
+                self.state = State::Soliciting(Exchange::new(now, SOL_TIMEOUT));
+            }
+            (
+                State::InformationRequesting(_) | State::Soliciting(_) | State::Requesting { .. },
+                None,
+            ) => {
+                self.state = State::Idle;
+                return Ok(false);
+            }
+            _ => {}
+        }
+
+        let Some(ll_src) = cx.link_local_ipv6_address() else {
+            return Ok(false);
+        };
+        let duid = Dhcpv6Duid::ll_ethernet(mac);
+        let iaid = u32::from_be_bytes(mac.as_bytes()[2..6].try_into().unwrap());
+
+        let send = |cx: &mut Context, repr: Dhcpv6Repr, emit: F| -> Result<(), E> {
+            let udp = UdpRepr {
+                src_port: DHCPV6_CLIENT_PORT,
+                dst_port: DHCPV6_SERVER_PORT,
+            };
+            let ip = Ipv6Repr {
+                src_addr: ll_src,
+                dst_addr: IPV6_ALL_DHCP_RELAY_AGENTS_AND_SERVERS,
+                next_header: IpProtocol::Udp,
+                payload_len: udp.header_len() + repr.buffer_len(),
+                hop_limit: 1,
+            };
+            emit(cx, (ip, udp, repr))
+        };
+
+        if let State::VerifyingDad(lease) = &self.state {
+            if cx.ipv6_dad_state(lease.addr()) != Ipv6DadState::Duplicate {
+                return Ok(false);
+            }
+            // RFC 9915 §18.2.8: transmit Decline before clearing the duplicate slot.
+            let xid = cx.rand().rand_u32() & XID_MASK;
+            let mut repr = Dhcpv6Repr::new(Dhcpv6MessageType::Decline, xid);
+            repr.client_id = Some(duid);
+            repr.server_id = Some(lease.config.server_id);
+            repr.ia_na = Some(ia_na_opt(iaid, Some(lease.addr())));
+            repr.elapsed_time = Some(0);
+            send(cx, repr, emit)?;
+            self.xid = xid;
+            let dup = lease.addr();
+            cx.remove_autoconf_ipv6_addr(dup);
+            self.restart(cx, now);
+            return Ok(true);
+        }
+
+        if let State::Requesting { exchange, .. } = &self.state
+            && now >= exchange.retry_at
+            && exchange.retries >= REQ_MAX_RC
+        {
+            self.restart(cx, now);
+            return Ok(true);
+        }
+
+        if let State::Bound { lease, renewal } = &mut self.state {
+            let at_rebind = lease.times.rebind_at.is_some_and(|t2| now >= t2);
+            let at_renew = lease.times.renew_at.is_some_and(|t1| now >= t1);
+            if at_rebind && !renewal.as_ref().is_some_and(|r| r.rebinding) {
+                *renewal = Some(Renewal {
+                    rebinding: true,
+                    exchange: Exchange::new(now, REN_TIMEOUT),
+                });
+            } else if !at_rebind && at_renew && renewal.is_none() {
+                *renewal = Some(Renewal {
+                    rebinding: false,
+                    exchange: Exchange::new(now, REN_TIMEOUT),
+                });
+            }
+        }
+
+        let (msg_type, server_id, ia_na, oro, ex, max_rt, cap) = match &mut self.state {
+            State::InformationRequesting(ex) => (
+                Dhcpv6MessageType::InformationRequest,
+                None,
+                None,
+                &[DHCPV6_OPT_DNS_SERVERS, DHCPV6_OPT_INF_MAX_RT][..],
+                ex,
+                self.inf_max_rt,
+                None,
+            ),
+            State::Soliciting(ex) => (
+                Dhcpv6MessageType::Solicit,
+                None,
+                Some(ia_na_opt(iaid, None)),
+                &[DHCPV6_OPT_DNS_SERVERS, DHCPV6_OPT_SOL_MAX_RT][..],
+                ex,
+                self.sol_max_rt,
+                None,
+            ),
+            State::Requesting {
+                exchange,
+                server_id,
+                offered_addr,
+            } => (
+                Dhcpv6MessageType::Request,
+                Some(*server_id),
+                Some(ia_na_opt(iaid, Some(*offered_addr))),
+                &[DHCPV6_OPT_DNS_SERVERS, DHCPV6_OPT_SOL_MAX_RT][..],
+                exchange,
+                REQ_MAX_RT,
+                None,
+            ),
+            State::Bound {
+                lease,
+                renewal: Some(r),
+            } => {
+                // RFC 9915 §18.2.5: Rebind MUST NOT include a Server Identifier.
+                let (mt, sid, cap) = if r.rebinding {
+                    (Dhcpv6MessageType::Rebind, None, lease.times.expires_at)
+                } else {
+                    (
+                        Dhcpv6MessageType::Renew,
+                        Some(lease.config.server_id),
+                        earlier(lease.times.rebind_at, lease.times.expires_at),
+                    )
+                };
+                (
+                    mt,
+                    sid,
+                    Some(ia_na_opt(iaid, Some(lease.addr()))),
+                    &[DHCPV6_OPT_DNS_SERVERS, DHCPV6_OPT_SOL_MAX_RT][..],
+                    &mut r.exchange,
+                    REN_MAX_RT,
+                    cap,
+                )
+            }
+            _ => return Ok(false),
+        };
+
+        if now < ex.retry_at {
+            return Ok(false);
+        }
+        let xid = if ex.started_at.is_none() {
+            cx.rand().rand_u32() & XID_MASK
+        } else {
+            self.xid
+        };
+        let mut repr = Dhcpv6Repr::new(msg_type, xid);
+        repr.client_id = Some(duid);
+        repr.server_id = server_id;
+        repr.ia_na = ia_na;
+        repr.elapsed_time = Some(ex.elapsed_hundredths(now));
+        repr.set_oro(oro);
+        send(cx, repr, emit)?;
+        self.xid = xid;
+        ex.on_sent(now, max_rt, cap);
+        Ok(true)
+    }
+}

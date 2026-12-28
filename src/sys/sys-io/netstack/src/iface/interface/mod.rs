@@ -1015,6 +1015,8 @@ impl Interface {
         InterfaceInner::check_ip_addrs(&self.inner.ip_addrs);
         #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
         self.inner.ipv6_dad.reconcile_ip_addrs(&self.inner.ip_addrs);
+        #[cfg(feature = "medium-ethernet")]
+        self.inner.mark_neighbor_learned();
         self.reset_stale_fragmenter();
     }
 
@@ -1175,12 +1177,16 @@ impl Interface {
                 changed = true;
                 continue;
             }
-            if item.socket.maintain(&self.inner, timestamp) {
+            if item.socket.maintain(&mut self.inner, timestamp) {
                 item.meta.reset_egress();
                 demux.resync(item);
                 refresh_poll_at(&mut self.inner, poll_index, item);
                 changed = true;
             }
+        }
+        #[cfg(feature = "socket-dhcpv6")]
+        if changed {
+            self.reset_stale_fragmenter();
         }
         changed
     }
@@ -1840,6 +1846,8 @@ impl Interface {
         if self.inner.slaac_enabled && self.inner.slaac.has_ra_update() {
             self.sync_slaac_state(self.inner.now);
         }
+        #[cfg(feature = "socket-dhcpv6")]
+        self.reset_stale_fragmenter();
         result
     }
 
@@ -1923,7 +1931,8 @@ impl Interface {
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
             {
-                if item.socket.maintain(&self.inner, self.inner.now) {
+                let now = self.inner.now;
+                if item.socket.maintain(&mut self.inner, now) {
                     item.meta.reset_egress();
                     demux.resync(item);
                     result = PollResult::SocketStateChanged;
@@ -2002,6 +2011,23 @@ impl Interface {
                             Packet::new_ipv4(ip, IpPayload::Dhcpv4(udp, dhcp)),
                         )
                     })
+                }
+                #[cfg(feature = "socket-dhcpv6")]
+                Socket::Dhcpv6(socket) => {
+                    match socket.dispatch(&mut self.inner, |inner, (ip, udp, dhcp)| {
+                        respond(
+                            inner,
+                            PacketMeta::default(),
+                            Packet::new_ipv6(ip, IpPayload::Dhcpv6(udp, dhcp)),
+                        )
+                    }) {
+                        Ok(true) => {
+                            result = PollResult::SocketStateChanged;
+                            Ok(())
+                        }
+                        Ok(false) => Ok(()),
+                        Err(err) => Err(err),
+                    }
                 }
             };
 
@@ -2090,6 +2116,10 @@ impl Interface {
             self.egress_cursor = id.wrapping_add(1);
         }
         self.egress_order = order;
+        #[cfg(feature = "socket-dhcpv6")]
+        if result == PollResult::SocketStateChanged {
+            self.reset_stale_fragmenter();
+        }
         result
     }
 }
@@ -2145,7 +2175,7 @@ impl InterfaceInner {
         }
     }
 
-    #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+    #[cfg(feature = "medium-ethernet")]
     pub(super) fn mark_neighbor_learned(&mut self) {
         self.neighbor_learned = true;
     }
@@ -2330,7 +2360,7 @@ impl InterfaceInner {
         }
     }
 
-    fn in_same_network(&self, addr: &IpAddress) -> bool {
+    pub(crate) fn in_same_network(&self, addr: &IpAddress) -> bool {
         if self.ip_addrs.iter().any(|cidr| cidr.contains_addr(addr)) {
             return true;
         }

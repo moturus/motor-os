@@ -93,10 +93,11 @@ compile_error!("You must enable at least one of the following features: proto-ip
         feature = "socket-tcp",
         feature = "socket-icmp",
         feature = "socket-dhcpv4",
+        feature = "socket-dhcpv6",
     ))
 ))]
 compile_error!(
-    "If you enable the socket feature, you must enable at least one of the following features: socket-udp, socket-tcp, socket-icmp, socket-dhcpv4"
+    "If you enable the socket feature, you must enable at least one of the following features: socket-udp, socket-tcp, socket-icmp, socket-dhcpv4, socket-dhcpv6"
 );
 
 #[cfg(all(

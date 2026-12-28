@@ -35,6 +35,7 @@ enum DadEntryState {
 struct DadEntry {
     cidr: Ipv6Cidr,
     state: DadEntryState,
+    preferred_until: Option<Instant>,
 }
 
 #[cfg(feature = "medium-ethernet")]
@@ -87,13 +88,19 @@ impl Ipv6Dad {
             .any(|e| e.is_tentative() && addr == e.cidr.address().solicited_node())
     }
 
-    /// Queue `cidr` for DAD or update the prefix length of an existing non-duplicate entry.
-    /// Returns `(ok, assigned_cidr_changed)`.
-    pub(super) fn add(&mut self, cidr: Ipv6Cidr, ip_addrs: &mut [IpCidr]) -> (bool, bool) {
+    /// Queue `cidr` for DAD or update the prefix length / preferred deadline of
+    /// an existing non-duplicate entry. Returns `(ok, assigned_cidr_changed)`.
+    pub(super) fn add(
+        &mut self,
+        cidr: Ipv6Cidr,
+        preferred_until: Option<Instant>,
+        ip_addrs: &mut [IpCidr],
+    ) -> (bool, bool) {
         if let Some(entry) = self.find_mut(cidr.address()) {
             if entry.state == DadEntryState::Duplicate {
                 return (false, false);
             }
+            entry.preferred_until = preferred_until;
             if entry.cidr != cidr {
                 entry.cidr = cidr;
                 if entry.state == DadEntryState::Assigned {
@@ -113,8 +120,17 @@ impl Ipv6Dad {
         self.entries.push(DadEntry {
             cidr,
             state: DadEntryState::ProbePending,
+            preferred_until,
         });
         (true, false)
+    }
+
+    pub(super) fn is_deprecated(&self, addr: Ipv6Address, now: Instant) -> bool {
+        self.entries.iter().any(|e| {
+            e.cidr.address() == addr
+                && e.state == DadEntryState::Assigned
+                && e.preferred_until.is_some_and(|until| until <= now)
+        })
     }
 
     pub(super) fn remove(&mut self, addr: Ipv6Address) -> Option<Ipv6DadState> {
@@ -343,18 +359,20 @@ impl Default for HopByHopResponse<'_> {
 impl InterfaceInner {
     /// Query whether `addr` is a deprecated autoconfigured IPv6 address.
     pub(crate) fn is_ipv6_addr_deprecated(&self, addr: Ipv6Address) -> bool {
+        #[cfg(feature = "medium-ethernet")]
+        if self.ipv6_dad.is_deprecated(addr, self.now) {
+            return true;
+        }
         #[cfg(feature = "proto-ipv6-slaac")]
+        if self.slaac_enabled
+            && self
+                .slaac
+                .is_addr_deprecated(addr, self.hardware_addr, self.now)
         {
-            self.slaac_enabled
-                && self
-                    .slaac
-                    .is_addr_deprecated(addr, self.hardware_addr, self.now)
+            return true;
         }
-        #[cfg(not(feature = "proto-ipv6-slaac"))]
-        {
-            let _ = addr;
-            false
-        }
+        let _ = addr;
+        false
     }
 
     /// Latest RA `M`/`O` flags observed on this interface.
@@ -483,8 +501,8 @@ impl InterfaceInner {
     }
 
     /// Get the first link-local IPv6 address of the interface, if present.
-    #[cfg(feature = "proto-ipv6-slaac")]
-    fn link_local_ipv6_address(&self) -> Option<Ipv6Address> {
+    #[cfg(any(feature = "proto-ipv6-slaac", feature = "socket-dhcpv6"))]
+    pub(crate) fn link_local_ipv6_address(&self) -> Option<Ipv6Address> {
         self.ip_addrs.iter().find_map(|addr| match *addr {
             #[cfg(feature = "proto-ipv4")]
             IpCidr::Ipv4(_) => None,
@@ -498,6 +516,51 @@ impl InterfaceInner {
                 }
             }
         })
+    }
+
+    #[cfg(feature = "medium-ethernet")]
+    pub(crate) fn add_autoconf_ipv6_cidr(
+        &mut self,
+        cidr: Ipv6Cidr,
+        preferred_until: Option<Instant>,
+    ) -> bool {
+        let addr = cidr.address();
+        if !ipv6_dad_eligible(&self.caps) || !addr.x_is_unicast() || addr.is_loopback() {
+            return false;
+        }
+        if self.ipv6_dad.state(addr).is_none() && self.has_assigned_ipv6_addr(addr) {
+            return true;
+        }
+        let (ok, changed) = self.ipv6_dad.add(cidr, preferred_until, &mut self.ip_addrs);
+        if changed {
+            self.mark_neighbor_learned();
+        }
+        ok
+    }
+
+    #[cfg(feature = "medium-ethernet")]
+    pub(crate) fn remove_autoconf_ipv6_addr(&mut self, addr: Ipv6Address) -> bool {
+        let Some(state) = self.ipv6_dad.remove(addr) else {
+            return false;
+        };
+        if state == Ipv6DadState::Assigned {
+            self.ip_addrs
+                .retain(|cidr| !matches!(cidr, IpCidr::Ipv6(c) if c.address() == addr));
+        }
+        self.mark_neighbor_learned();
+        true
+    }
+
+    #[cfg(feature = "medium-ethernet")]
+    pub(crate) fn ipv6_dad_state(&self, addr: Ipv6Address) -> Ipv6DadState {
+        if let Some(state) = self.ipv6_dad.state(addr) {
+            return state;
+        }
+        if self.has_assigned_ipv6_addr(addr) {
+            Ipv6DadState::Assigned
+        } else {
+            Ipv6DadState::Unconfigured
+        }
     }
 
     pub(super) fn process_ipv6<'frame>(
@@ -802,8 +865,52 @@ impl InterfaceInner {
                 self.process_icmpv6(sockets, source_hardware_addr, ipv6_repr, ip_payload)
             }
 
-            #[cfg(feature = "socket-udp")]
-            IpProtocol::Udp => self.process_udp(sockets, meta, ipv6_repr.into(), ip_payload),
+            #[cfg(any(feature = "socket-udp", feature = "socket-dhcpv6"))]
+            IpProtocol::Udp => {
+                #[cfg(feature = "socket-dhcpv6")]
+                if matches!(self.caps.medium, Medium::Ethernet)
+                    && ipv6_repr.dst_addr.x_is_unicast()
+                    && let Ok(udp_packet) = UdpPacket::new_checked(ip_payload)
+                    && udp_packet.src_port() == DHCPV6_SERVER_PORT
+                    && udp_packet.dst_port() == DHCPV6_CLIENT_PORT
+                    && let Some(dhcp_socket) = sockets
+                        .items_mut()
+                        .find_map(|i| crate::socket::dhcpv6::Socket::downcast_mut(&mut i.socket))
+                {
+                    let checksum_caps = self.caps.checksum.rx_vouched(meta.l4_csum_vouched);
+                    match UdpRepr::parse(
+                        &udp_packet,
+                        &ipv6_repr.src_addr.into(),
+                        &ipv6_repr.dst_addr.into(),
+                        &checksum_caps,
+                    ) {
+                        Ok(udp_repr) => {
+                            dhcp_socket.process(self, &ipv6_repr, &udp_repr, udp_packet.payload());
+                        }
+                        Err(_) => {
+                            if checksum_caps.udp.rx()
+                                && !udp_packet.verify_checksum(
+                                    &ipv6_repr.src_addr.into(),
+                                    &ipv6_repr.dst_addr.into(),
+                                )
+                            {
+                                self.rx_csum_failed = self.rx_csum_failed.wrapping_add(1);
+                            }
+                            net_trace!("iface: malformed dhcpv6 udp packet");
+                        }
+                    }
+                    return None;
+                }
+                #[cfg(feature = "socket-udp")]
+                {
+                    self.process_udp(sockets, meta, ipv6_repr.into(), ip_payload)
+                }
+                #[cfg(not(feature = "socket-udp"))]
+                {
+                    let _ = (sockets, meta);
+                    None
+                }
+            }
 
             #[cfg(feature = "socket-tcp")]
             IpProtocol::Tcp => self.process_tcp(sockets, meta, ipv6_repr.into(), ip_payload),
@@ -1156,18 +1263,7 @@ impl Interface {
     /// full.
     #[cfg(feature = "medium-ethernet")]
     pub fn add_autoconf_ipv6_cidr(&mut self, cidr: Ipv6Cidr) -> bool {
-        let addr = cidr.address();
-        if !ipv6_dad_eligible(&self.inner.caps) || !addr.x_is_unicast() || addr.is_loopback() {
-            return false;
-        }
-        if self.inner.ipv6_dad.state(addr).is_none() && self.inner.has_assigned_ipv6_addr(addr) {
-            return true;
-        }
-        let (ok, changed) = self.inner.ipv6_dad.add(cidr, &mut self.inner.ip_addrs);
-        if changed {
-            self.inner.mark_neighbor_learned();
-        }
-        ok
+        self.inner.add_autoconf_ipv6_cidr(cidr, None)
     }
 
     /// Withdraw an autoconfigured IPv6 address from DAD tracking and, if
@@ -1175,30 +1271,17 @@ impl Interface {
     /// affected. Returns `true` if a tracked entry was removed.
     #[cfg(feature = "medium-ethernet")]
     pub fn remove_autoconf_ipv6_addr(&mut self, addr: Ipv6Address) -> bool {
-        let Some(state) = self.inner.ipv6_dad.remove(addr) else {
-            return false;
-        };
-        if state == Ipv6DadState::Assigned {
-            self.inner
-                .ip_addrs
-                .retain(|cidr| !matches!(cidr, IpCidr::Ipv6(c) if c.address() == addr));
+        let removed = self.inner.remove_autoconf_ipv6_addr(addr);
+        if removed {
             self.reset_stale_fragmenter();
-            self.inner.mark_neighbor_learned();
         }
-        true
+        removed
     }
 
     /// Query the RFC 4862 DAD status of `addr` on this interface.
     #[cfg(feature = "medium-ethernet")]
     pub fn ipv6_dad_state(&self, addr: Ipv6Address) -> Ipv6DadState {
-        if let Some(state) = self.inner.ipv6_dad.state(addr) {
-            return state;
-        }
-        if self.inner.has_assigned_ipv6_addr(addr) {
-            Ipv6DadState::Assigned
-        } else {
-            Ipv6DadState::Unconfigured
-        }
+        self.inner.ipv6_dad_state(addr)
     }
 
     /// Transmit pending RFC 4862 DAD Neighbor Solicitations (`src = ::`, no SLLA).
