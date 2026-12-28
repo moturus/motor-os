@@ -53,6 +53,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             "net::udp_tx_ack_queue_saturation",
             udp_tx_ack_queue_saturation,
         ),
+        (
+            "net::tcp_tx_fast_path_backpressure_fifo_and_shut_wr",
+            tcp_tx_fast_path_backpressure_fifo_and_shut_wr,
+        ),
     ],
 ];
 
@@ -374,7 +378,7 @@ fn remote_page_pool_isolation() -> Result<(), String> {
         st_assert!(!sender.may_alloc_page(1));
         let forged_server_idx = 1_u16 << 15;
 
-        // 1. Single- and multi-page TcpStreamTx.
+        // 1. Single- and multi-page TcpStreamTx (forged, suffix, duplicate).
         let mut tcp_single = Msg::new();
         tcp_single.command = NetCmd::TcpStreamTx as u16;
         tcp_single.handle = 0xdead;
@@ -382,7 +386,6 @@ fn remote_page_pool_isolation() -> Result<(), String> {
         tcp_single.payload.args_64_mut()[1] = 16;
         st_assert_eq!(
             MotoSocket::tcp_tx(&runtime, tcp_single, &sender)
-                .await
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidInput
@@ -398,7 +401,41 @@ fn remote_page_pool_isolation() -> Result<(), String> {
         );
         st_assert_eq!(
             MotoSocket::tcp_tx(&runtime, tcp_multi, &sender)
-                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        st_assert!(client.may_alloc_page(1));
+        st_assert!(!sender.may_alloc_page(1));
+
+        // Forged entry followed by a valid suffix page must still free the suffix.
+        let donated = client.alloc_page(1).await.unwrap();
+        let tcp_suffix = api_net::tcp_stream_tx_multi_msg(
+            0xdead,
+            &[forged_server_idx, IoPage::into_u16(donated)],
+            (io_channel::PAGE_SIZE + 8) as u32,
+            0,
+        );
+        st_assert_eq!(
+            MotoSocket::tcp_tx(&runtime, tcp_suffix, &sender)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        st_assert!(client.may_alloc_page(1));
+        st_assert!(!sender.may_alloc_page(1));
+
+        // Duplicate client page index must be rejected without double-freeing.
+        let donated = client.alloc_page(1).await.unwrap();
+        let dup_idx = IoPage::into_u16(donated);
+        let tcp_dup = api_net::tcp_stream_tx_multi_msg(
+            0xdead,
+            &[dup_idx, dup_idx],
+            (io_channel::PAGE_SIZE + 8) as u32,
+            0,
+        );
+        st_assert_eq!(
+            MotoSocket::tcp_tx(&runtime, tcp_dup, &sender)
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidInput
@@ -846,6 +883,203 @@ fn udp_tx_dispatches_inline_and_yields_to_io() -> Result<(), String> {
         server_task.await;
         runtime.remove_device(device).await;
         st_assert_eq!(runtime.stats.udp_sockets.get(), 0);
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn tcp_tx_fast_path_backpressure_fifo_and_shut_wr() -> Result<(), String> {
+    use moto_netstack::socket::tcp::{Socket as NetstackTcpSocket, State as TcpProtoState};
+    use moto_sdk::async_runtime::{LocalRuntime, sleep};
+    use moto_sdk::ipc::io_channel::{IoPage, PAGE_SIZE};
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let device = add_device(&runtime, "lo", "127.0.0.1/8");
+        let (sender, client, mut replies, _requests) = channel(&runtime).await;
+
+        let mask = api_net::io_subchannel_mask(0);
+        let free_pages = |client: &io_channel::Sender| -> usize {
+            let mut held = Vec::new();
+            while let Some(Ok(page)) = client.alloc_page(mask).now_or_never() {
+                held.push(page);
+            }
+            held.len()
+        };
+        let total_pages = free_pages(&client);
+        st_assert_eq!(total_pages, 16);
+
+        // Bind listener on 127.0.0.1:0, accept on subchannel 1, connect on
+        // subchannel 0 with a 32 KiB (8-page) TX ring so we can fill it cleanly.
+        let mut bind_req =
+            api_net::bind_tcp_listener_request(&"127.0.0.1:0".parse().unwrap(), Some(1));
+        bind_req.id = 1;
+        tcp_listener::TcpListener::bind(&runtime, bind_req, &sender)
+            .await
+            .unwrap();
+        let bound = replies.recv().await.unwrap();
+        st_assert_eq!(bound.status, moto_rt::E_OK);
+        let listener_id = bound.handle;
+        let listen_addr = api_net::get_socket_addr(&bound.payload);
+
+        let mut accept_req =
+            api_net::accept_tcp_listener_request(listener_id, api_net::io_subchannel_mask(1));
+        accept_req.id = 2;
+        tcp_listener::TcpListener::accept(&runtime, accept_req, &sender)
+            .await
+            .unwrap();
+
+        let mut connect_req = api_net::tcp_stream_connect_request(&listen_addr, 0);
+        connect_req.id = 3;
+        connect_req.payload.args_8_mut()[api_net::TCP_BUF_SIZE_POS_TX] =
+            api_net::tcp_buf_size_to_code(32 * 1024);
+        MotoSocket::tcp_connect(&runtime, connect_req, &sender)
+            .await
+            .unwrap();
+
+        let mut client_id = None;
+        let mut server_id = None;
+        for _ in 0..2 {
+            let reply = replies.recv().await.unwrap();
+            st_assert_eq!(reply.status, moto_rt::E_OK);
+            if reply.id == 2 {
+                server_id = Some(reply.handle);
+            } else if reply.id == 3 {
+                client_id = Some(reply.handle);
+            }
+        }
+        let client_id = client_id.unwrap();
+        let server_id = server_id.unwrap();
+
+        let send_queue_and_state = |socket_id: u64| -> (usize, usize, TcpProtoState) {
+            let inner = runtime.inner.borrow();
+            let sock = inner.devices[device]
+                .sockets
+                .get::<NetstackTcpSocket>(socket_id.into());
+            (sock.send_queue(), sock.send_capacity(), sock.state())
+        };
+        let (_, tx_cap, state) = send_queue_and_state(client_id);
+        st_assert_eq!(tx_cap, 32 * 1024);
+        st_assert_eq!(state, TcpProtoState::Established);
+
+        // Helper to build filled pages from subchannel 0 without yielding.
+        let alloc_filled = |byte: u8| -> IoPage {
+            let page = client.alloc_page(mask).now_or_never().unwrap().unwrap();
+            page.bytes_mut().fill(byte);
+            page
+        };
+
+        // 1. Single-page sync fast path (1 KiB): enters netstack ring directly
+        // and frees the donated IoPage synchronously with zero yields.
+        let p0 = alloc_filled(0x11);
+        let msg = api_net::tcp_stream_tx_msg(client_id, p0, 1024, 0);
+        MotoSocket::tcp_tx(&runtime, msg, &sender).unwrap();
+        st_assert_eq!(free_pages(&client), total_pages);
+        st_assert_eq!(send_queue_and_state(client_id).0, 1024);
+
+        // 2. Multi-page sync fast path (2 pages = 6 KiB): both pages return
+        // synchronously and bytes land directly in netstack tx_buffer.
+        let p1 = IoPage::into_u16(alloc_filled(0x22));
+        let p2 = IoPage::into_u16(alloc_filled(0x33));
+        let msg = api_net::tcp_stream_tx_multi_msg(client_id, &[p1, p2], 6144, 0);
+        MotoSocket::tcp_tx(&runtime, msg, &sender).unwrap();
+        st_assert_eq!(free_pages(&client), total_pages);
+        st_assert_eq!(send_queue_and_state(client_id).0, 7168);
+
+        // Fill 5 more pages (20 KiB -> 27,648 B), leaving 5,120 B (1 page + 1 KiB) free.
+        let fill5: Vec<u16> = (0..5)
+            .map(|i| IoPage::into_u16(alloc_filled(0x40 + i)))
+            .collect();
+        let msg = api_net::tcp_stream_tx_multi_msg(client_id, &fill5, (5 * PAGE_SIZE) as u32, 0);
+        MotoSocket::tcp_tx(&runtime, msg, &sender).unwrap();
+        st_assert_eq!(free_pages(&client), total_pages);
+        st_assert_eq!(send_queue_and_state(client_id).0, 27_648);
+
+        // 3. Partial fast-path spill (3 pages = 12 KiB into 5,120 B free):
+        // page 0 (0x55) is consumed and freed immediately; page 1 (0x66) spills
+        // with 3,072 B left; page 2 (0x77) spills behind it -> 2 pages held.
+        let s0 = IoPage::into_u16(alloc_filled(0x55));
+        let s1 = IoPage::into_u16(alloc_filled(0x66));
+        let s2 = IoPage::into_u16(alloc_filled(0x77));
+        let msg =
+            api_net::tcp_stream_tx_multi_msg(client_id, &[s0, s1, s2], (3 * PAGE_SIZE) as u32, 0);
+        MotoSocket::tcp_tx(&runtime, msg, &sender).unwrap();
+        st_assert_eq!(free_pages(&client), total_pages - 2);
+        st_assert_eq!(send_queue_and_state(client_id).0, tx_cap);
+
+        // 4. Subsequent write while tx_queue is non-empty queues strictly behind
+        // existing pages (no bypass) -> 3 pages held.
+        let tail_page = alloc_filled(0x88);
+        let msg = api_net::tcp_stream_tx_msg(client_id, tail_page, 512, 0);
+        MotoSocket::tcp_tx(&runtime, msg, &sender).unwrap();
+        st_assert_eq!(free_pages(&client), total_pages - 3);
+
+        // 5. SHUT_WR must defer FIN while tx_queue still holds staged pages.
+        let mut shut_wr = Msg::new();
+        shut_wr.command = NetCmd::TcpStreamSetOption as u16;
+        shut_wr.handle = client_id;
+        shut_wr.payload.args_64_mut()[0] = api_net::TCP_OPTION_SHUT_WR;
+        MotoSocket::tcp_setsockopt(&runtime, &mut shut_wr, &sender).unwrap();
+        st_assert_eq!(
+            send_queue_and_state(client_id).2,
+            TcpProtoState::Established
+        );
+
+        // Enable RX on server_id and drain every byte + EOF in FIFO order.
+        let mut rx_ack = Msg::new();
+        rx_ack.command = NetCmd::TcpStreamRxAck as u16;
+        rx_ack.handle = server_id;
+        MotoSocket::tcp_rx_ack_received(&runtime, rx_ack, &sender)
+            .await
+            .unwrap();
+
+        let mut received = Vec::new();
+        let mut server_saw_eof = false;
+        while !server_saw_eof {
+            let msg = replies.recv().await.unwrap();
+            if msg.command == NetCmd::TcpStreamRx as u16 && msg.handle == server_id {
+                let page = client
+                    .get_remote_page(msg.payload.shared_pages()[0])
+                    .unwrap();
+                let sz = msg.payload.args_64()[1] as usize;
+                received.extend_from_slice(&page.bytes()[..sz]);
+            } else if msg.command == NetCmd::EvtTcpStreamStateChanged as u16
+                && msg.handle == server_id
+                && msg.payload.args_32()[0] == api_net::TcpState::WriteOnly as u32
+            {
+                server_saw_eof = true;
+            }
+        }
+
+        let mut expected = Vec::new();
+        expected.extend(std::iter::repeat_n(0x11_u8, 1024));
+        expected.extend(std::iter::repeat_n(0x22_u8, PAGE_SIZE));
+        expected.extend(std::iter::repeat_n(0x33_u8, 2048));
+        for i in 0..5_u8 {
+            expected.extend(std::iter::repeat_n(0x40 + i, PAGE_SIZE));
+        }
+        expected.extend(std::iter::repeat_n(0x55_u8, PAGE_SIZE));
+        expected.extend(std::iter::repeat_n(0x66_u8, PAGE_SIZE));
+        expected.extend(std::iter::repeat_n(0x77_u8, PAGE_SIZE));
+        expected.extend(std::iter::repeat_n(0x88_u8, 512));
+
+        st_assert_eq!(received.len(), expected.len());
+        st_assert_eq!(received, expected);
+
+        st_assert_eq!(free_pages(&client), total_pages);
+        for _ in 0..25 {
+            if send_queue_and_state(client_id).2 != TcpProtoState::FinWait1 {
+                break;
+            }
+            sleep(std::time::Duration::from_millis(2)).await;
+        }
+        st_assert_eq!(send_queue_and_state(client_id).2, TcpProtoState::FinWait2);
+
+        runtime.on_connection_done(sender.remote_handle()).await;
+        drop((client, replies, sender));
+        runtime.remove_device(device).await;
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
         st_assert!(runtime.inner.borrow().sockets.is_empty());
         Ok(())
     })

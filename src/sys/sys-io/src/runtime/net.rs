@@ -28,6 +28,7 @@ pub(crate) mod packet_device;
 mod registration;
 pub(crate) mod socket;
 pub(crate) mod stats;
+pub(crate) mod stream_io;
 pub(crate) mod tcp_listener;
 pub(crate) mod vsock;
 
@@ -1184,7 +1185,7 @@ impl NetRuntime {
             NetCmd::TcpStreamGetOption => {
                 socket::MotoSocket::tcp_getsockopt(self, msg, sender).await
             }
-            NetCmd::TcpStreamTx => socket::MotoSocket::tcp_tx(self, msg, sender).await,
+            NetCmd::TcpStreamTx => socket::MotoSocket::tcp_tx(self, msg, sender),
             NetCmd::TcpStreamRxAck => {
                 socket::MotoSocket::tcp_rx_ack_received(self, msg, sender).await
             }

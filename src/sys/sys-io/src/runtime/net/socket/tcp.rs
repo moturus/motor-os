@@ -91,6 +91,7 @@ use moto_sdk::sys_io::api_net;
 use moto_sdk::sys_io::stats::TcpProtocolState;
 
 use crate::runtime::channel_budget::ClientSender;
+use crate::runtime::net::stream_io::{StreamRxPage, StreamTxBatch, StreamTxPage};
 use crate::runtime::net::tcp_listener::TcpListener;
 
 use super::super::EphemeralTcpPort;
@@ -214,7 +215,7 @@ pub struct TcpState {
 
     remote_addr: Option<SocketAddr>,
 
-    tx_queue: VecDeque<TcpTxBuf>,
+    tx_queue: VecDeque<StreamTxPage>,
     tx_queue_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
 
     stat_tx_bytes: u64,
@@ -258,12 +259,10 @@ impl TcpState {
         while let Some(buf) = self.tx_queue.front_mut()
             && socket.can_send()
         {
-            let bytes = buf.bytes();
-            let sent = socket.send_slice(bytes)?;
-            if sent == bytes.len() {
+            let sent = socket.send_slice(buf.bytes())?;
+            if buf.advance(sent) {
                 self.tx_queue.pop_front();
             } else {
-                buf.consumed += sent;
                 break;
             }
         }
@@ -770,6 +769,9 @@ impl MotoSocket {
                     log::debug!("RX: socket 0x{socket_id:x} gone.");
                     return Poll::Ready(false);
                 };
+                if moto_socket.borrow().base.lingering {
+                    return Poll::Ready(false);
+                }
 
                 Self::with_tcp_netstack_socket(
                     &moto_socket,
@@ -824,11 +826,14 @@ impl MotoSocket {
             // Step 4: read bytes from the socket. Note that we read at most one page,
             // because to read more, we need to check if the socket has more bytes to read,
             // which is done in step 1 above.
-            let mut rx_buf = TcpRxBuf::new(page);
+            let mut rx_buf = StreamRxPage::new(page);
             {
                 let Some(moto_socket) = weak_socket.upgrade() else {
                     break;
                 };
+                if moto_socket.borrow().base.lingering {
+                    break;
+                }
 
                 Self::with_tcp_netstack_socket(&moto_socket, |_, netstack_socket, tcp_state| {
                     if !tcp_state.rx_closed {
@@ -849,7 +854,8 @@ impl MotoSocket {
                     }
                 });
             }
-            if rx_buf.consumed == 0 {
+            let sz = rx_buf.len();
+            if sz == 0 {
                 break;
             }
 
@@ -864,12 +870,9 @@ impl MotoSocket {
 
             // Step 5. Send bytes to the client.
             {
-                let (io_page, sz) = (rx_buf.page, rx_buf.consumed);
                 stats.tcp_rx_msgs.set(stats.tcp_rx_msgs.get() + 1);
                 stats.tcp_rx_bytes.set(stats.tcp_rx_bytes.get() + sz as u64);
-                let mut msg =
-                    moto_sdk::sys_io::api_net::tcp_stream_rx_msg(socket_id, io_page, sz, 0);
-                msg.status = moto_rt::E_OK;
+                let msg = rx_buf.into_tcp_msg(socket_id);
                 let _ = sender
                     .send_with_owned_page(msg, msg.payload.shared_pages()[0])
                     .await;
@@ -898,6 +901,9 @@ impl MotoSocket {
                 return;
             };
             let socket = socket.borrow();
+            if socket.base.lingering {
+                return;
+            }
             (
                 socket.unwrap_tcp().tx_queue_notify.clone(),
                 socket.base.ip_backend().device_notify(),
@@ -916,6 +922,9 @@ impl MotoSocket {
                 let Some(socket) = weak_socket.upgrade() else {
                     return Poll::Ready(Step::Done);
                 };
+                if socket.borrow().base.lingering {
+                    return Poll::Ready(Step::Done);
+                }
                 Self::with_tcp_netstack_socket(&socket, |_, tcp, state| {
                     // FIN must follow the last staged byte even when that byte
                     // filled the send ring. Check before arming its waker.
@@ -945,26 +954,25 @@ impl MotoSocket {
         }
 
         log::debug!("Socket 0x{socket_id:x} TX task done.");
-        {
-            if let Some(moto_socket) = weak_socket.upgrade() {
-                let closed = Self::with_tcp_socket_set(
-                    &moto_socket,
-                    |_socket_id, sockets, handle, state| {
-                        let may_send = sockets
-                            .get::<moto_netstack::socket::tcp::Socket>(handle)
-                            .may_send();
-                        if may_send {
-                            sockets.tcp_close(handle);
-                        }
-                        state.tx_closed = true;
-                        state.tx_queue.clear();
+        if let Some(moto_socket) = weak_socket.upgrade() {
+            if moto_socket.borrow().base.lingering {
+                return;
+            }
+            let closed =
+                Self::with_tcp_socket_set(&moto_socket, |_socket_id, sockets, handle, state| {
+                    let may_send = sockets
+                        .get::<moto_netstack::socket::tcp::Socket>(handle)
+                        .may_send();
+                    if may_send {
+                        sockets.tcp_close(handle);
+                    }
+                    state.tx_closed = true;
+                    state.tx_queue.clear();
 
-                        may_send
-                    },
-                );
-                if closed {
-                    device_notify.notify_one();
-                }
+                    may_send
+                });
+            if closed {
+                device_notify.notify_one();
             }
         }
         Self::tcp_state_change_notify(weak_socket, api_net::TcpState::ReadOnly).await;
@@ -1378,59 +1386,81 @@ impl MotoSocket {
         Ok(())
     }
 
-    pub async fn tcp_tx(
+    pub fn tcp_tx(
         runtime: &NetRuntime,
         msg: moto_sdk::ipc::io_channel::Msg,
         sender: &moto_sdk::ipc::io_channel::Sender,
     ) -> std::io::Result<()> {
-        // Recover the page(s) first, before any validation, so that they are
-        // freed on every return path. `flags` distinguishes the two request
-        // formats: zero = classic single page (size in args_64[1]), nonzero =
-        // multi-page (flags = total size, pages full except the last) — see
-        // api_net::tcp_stream_tx_multi_msg.
-        let (pages, total) = if msg.flags == 0 {
-            let page = sender
-                .get_remote_page(msg.payload.shared_pages()[0])
-                .map_err(|_| ErrorKind::InvalidInput)?;
-            let sz = msg.payload.args_64()[1] as usize;
-            if sz > moto_sdk::ipc::io_channel::PAGE_SIZE {
-                return Err(ErrorKind::InvalidInput.into());
-            }
-            (vec![page], sz)
-        } else {
-            let (pages, total) = api_net::tcp_stream_tx_multi_decode(&msg, sender)
-                .map_err(|_| ErrorKind::InvalidInput)?;
-            (pages, total as usize)
-        };
+        let mut batch =
+            StreamTxBatch::decode(&msg, sender, true).map_err(|_| ErrorKind::InvalidInput)?;
 
-        let socket = Self::lookup_client_tcp_socket(runtime, &msg, sender)?;
-        let mut socket = socket.borrow_mut();
-        let state = socket.unwrap_tcp_mut();
-        if state.tx_closed {
-            return Err(ErrorKind::NotConnected.into());
+        let moto_socket = Self::lookup_client_tcp_socket(runtime, &msg, sender)?;
+        let total = batch.total_bytes();
+        let sent_any =
+            Self::with_tcp_netstack_socket(&moto_socket, |socket_id, netstack_socket, state| {
+                if state.tx_closed {
+                    return Err(ErrorKind::NotConnected.into());
+                }
+                state.stat_tx_bytes += total as u64;
+                runtime
+                    .stats
+                    .tcp_tx_msgs
+                    .set(runtime.stats.tcp_tx_msgs.get() + 1);
+                runtime
+                    .stats
+                    .tcp_tx_bytes
+                    .set(runtime.stats.tcp_tx_bytes.get() + total as u64);
+
+                let mut sent_any = false;
+                if state.tx_queue.is_empty() && netstack_socket.can_send() {
+                    let page_count = batch.page_count();
+                    for idx in 0..page_count {
+                        let Some(mut page) = batch.take_next(idx) else {
+                            continue;
+                        };
+                        while page.remaining() > 0 && netstack_socket.can_send() {
+                            match netstack_socket.send_slice(page.bytes()) {
+                                Ok(0) => break,
+                                Ok(sent) => {
+                                    sent_any = true;
+                                    if page.advance(sent) {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    log::error!(
+                                        "TCP TX: socket 0x{socket_id:x} rejected send: {err:?}."
+                                    );
+                                    state.tx_closed = true;
+                                    state.tx_queue_notify.notify_one();
+                                    return Err(ErrorKind::NotConnected.into());
+                                }
+                            }
+                        }
+                        if page.remaining() > 0 {
+                            state.tx_queue.push_back(page);
+                            batch.drain_into(&mut state.tx_queue);
+                            state.tx_queue_notify.notify_one();
+                            break;
+                        }
+                        // Fully consumed page drops here, freeing its IoPage immediately.
+                    }
+                } else if batch.page_count() > 0 {
+                    batch.drain_into(&mut state.tx_queue);
+                    state.tx_queue_notify.notify_one();
+                }
+
+                Ok::<_, std::io::Error>(sent_any)
+            })?;
+
+        if sent_any {
+            moto_socket
+                .borrow()
+                .base
+                .ip_backend()
+                .device_notify()
+                .notify_one();
         }
-        state.stat_tx_bytes += total as u64;
-        runtime
-            .stats
-            .tcp_tx_msgs
-            .set(runtime.stats.tcp_tx_msgs.get() + 1);
-        runtime
-            .stats
-            .tcp_tx_bytes
-            .set(runtime.stats.tcp_tx_bytes.get() + total as u64);
-        let mut remaining = total;
-        for page in pages {
-            let len = remaining.min(moto_sdk::ipc::io_channel::PAGE_SIZE);
-            remaining -= len;
-            if len != 0 {
-                state.tx_queue.push_back(TcpTxBuf {
-                    page,
-                    len,
-                    consumed: 0,
-                });
-            }
-        }
-        state.tx_queue_notify.notify_one();
         Ok(())
     }
 
@@ -1790,37 +1820,5 @@ fn api_tcp_state(
                 T::ReadOnly
             }
         }
-    }
-}
-
-struct TcpRxBuf {
-    page: moto_sdk::ipc::io_channel::IoPage,
-    consumed: usize,
-}
-
-impl TcpRxBuf {
-    fn new(page: moto_sdk::ipc::io_channel::IoPage) -> Self {
-        Self { page, consumed: 0 }
-    }
-
-    fn consume(&mut self, sz: usize) {
-        self.consumed += sz;
-        assert!(self.consumed <= moto_sdk::ipc::io_channel::PAGE_SIZE);
-    }
-
-    fn bytes_mut(&self) -> &mut [u8] {
-        &mut self.page.bytes_mut()[self.consumed..]
-    }
-}
-
-struct TcpTxBuf {
-    page: moto_sdk::ipc::io_channel::IoPage,
-    len: usize,
-    consumed: usize,
-}
-
-impl TcpTxBuf {
-    fn bytes(&self) -> &[u8] {
-        &self.page.bytes()[self.consumed..self.len]
     }
 }

@@ -17,6 +17,7 @@ use virtio_async::vsock::{
 
 use super::NetRuntime;
 use super::socket::{MotoSocket, SocketBase};
+use super::stream_io::{StreamRxPage, StreamTxBatch, StreamTxPage};
 use crate::runtime::channel_budget::ClientSender;
 use crate::runtime::vsock::admission::{
     AdmissionError, ConnectionTuple, MAX_LISTENERS, TupleIndex, VsockAddr,
@@ -215,15 +216,9 @@ impl VsockRuntime {
     }
 }
 
-struct TxPage {
-    page: io_channel::IoPage,
-    len: usize,
-    consumed: usize,
-}
-
 pub(super) struct VsockSocketState {
     connection: Connection,
-    tx_pages: VecDeque<TxPage>,
+    tx_pages: VecDeque<StreamTxPage>,
     subchannel_mask: u64,
     listener_id: Option<u64>,
     connect_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
@@ -770,34 +765,7 @@ impl NetRuntime {
     }
 
     fn vsock_tx(&self, msg: io_channel::Msg, sender: &ClientSender) -> Result<(), moto_rt::Error> {
-        let mut pages = if msg.flags == 0 {
-            let page = sender.get_remote_page(msg.payload.shared_pages()[0])?;
-            let len = usize::try_from(msg.payload.args_64()[1])
-                .map_err(|_| moto_rt::Error::InvalidArgument)?;
-            if len == 0 || len > io_channel::PAGE_SIZE {
-                return Err(moto_rt::Error::InvalidArgument);
-            }
-            VecDeque::from([TxPage {
-                page,
-                len,
-                consumed: 0,
-            }])
-        } else {
-            let (pages, total) = api_vsock::stream_tx_multi_decode(&msg, sender)?;
-            let mut remaining = total as usize;
-            pages
-                .into_iter()
-                .map(|page| {
-                    let len = remaining.min(io_channel::PAGE_SIZE);
-                    remaining -= len;
-                    TxPage {
-                        page,
-                        len,
-                        consumed: 0,
-                    }
-                })
-                .collect()
-        };
+        let mut batch = StreamTxBatch::decode(&msg, sender, false)?;
 
         let socket = self.owned_vsock_socket(msg.handle, sender.remote_handle())?;
         {
@@ -806,10 +774,10 @@ impl NetRuntime {
             if !state.connection.accepts_new_writes() {
                 return Err(connection_write_error(&state.connection));
             }
-            if state.tx_pages.len() + pages.len() > MAX_PENDING_TX_PAGES {
+            if state.tx_pages.len() + batch.page_count() > MAX_PENDING_TX_PAGES {
                 return Err(moto_rt::Error::InvalidArgument);
             }
-            state.tx_pages.append(&mut pages);
+            batch.drain_into(&mut state.tx_pages);
         }
         self.inner.borrow().vsock.notify_submit();
         Ok(())
@@ -1109,7 +1077,7 @@ impl NetRuntime {
                     let page = state.tx_pages.front().unwrap();
                     driver.try_send(
                         stream_header(&socket, Operation::ReadWrite, 0, len as u32),
-                        &page.page.bytes()[page.consumed..page.consumed + len],
+                        &page.bytes()[..len],
                     )
                 };
                 match result {
@@ -1121,8 +1089,7 @@ impl NetRuntime {
                             .charge_tx_after_publish(len as u32)
                             .expect("vsock TX credit changed during synchronous publication");
                         let page = state.tx_pages.front_mut().unwrap();
-                        page.consumed += len;
-                        if page.consumed == page.len {
+                        if page.advance(len) {
                             state.tx_pages.pop_front();
                         }
                         state.connect_notify.notify_all();
@@ -1207,7 +1174,8 @@ impl NetRuntime {
             });
         }
         let page = state.tx_pages.front().unwrap();
-        let len = (page.len - page.consumed)
+        let len = page
+            .remaining()
             .min(allowance)
             .min(moto_sys::sys_mem::PAGE_SIZE_SMALL as usize);
         drop(socket_ref);
@@ -2105,7 +2073,7 @@ impl NetRuntime {
 
                 let output_lock = socket.borrow().unwrap_vsock().output_lock.clone();
                 let _guard = output_lock.lock().await;
-                let (page, len, orderly_reset) = {
+                let (rx_page, orderly_reset) = {
                     let mut socket = socket.borrow_mut();
                     let state = socket.unwrap_vsock_mut();
                     if state.connection.local_receive_shutdown()
@@ -2114,20 +2082,21 @@ impl NetRuntime {
                         drop(page);
                         continue;
                     }
-                    let mut page = page;
-                    let outcome = state.connection.read_into_reserved(page.bytes_mut());
+                    let mut rx_page = StreamRxPage::new(page);
+                    let outcome = state.connection.read_into_reserved(rx_page.bytes_mut());
                     let ReadOutcome::Copied(len) = outcome else {
-                        drop(page);
+                        drop(rx_page);
                         continue;
                     };
+                    rx_page.consume(len);
                     let orderly_reset = state.connection.take_orderly_reset_if_ready();
-                    (page, len, orderly_reset)
+                    (rx_page, orderly_reset)
                 };
                 let socket_id = socket.borrow().socket_id();
                 // Encoding transfers the page into a Copy message. Keep this
                 // publication serialized ahead of a later failure state; the
                 // native side discards queued RX when it observes that state.
-                let message = api_vsock::stream_rx_msg(socket_id, page, len, 0);
+                let message = rx_page.into_vsock_msg(socket_id);
                 let sent = sender.send(message).await.is_ok();
                 drop(_guard);
                 if !sent {
