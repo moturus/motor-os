@@ -1346,7 +1346,8 @@ impl NetDev {
         let now = netstack_now();
         let (mut iface, notify) = match &mut device {
             NetstackDevice::VirtIo(dev) => (
-                moto_netstack::iface::Interface::new(config, dev, now),
+                moto_netstack::iface::Interface::try_new(config, dev, now)
+                    .ok_or(std::io::ErrorKind::OutOfMemory)?,
                 // Netstack interfaces have a single poll() that does both RX and TX.
                 // RX is driven by VirtioNET device; TX is driven by user sockets.
                 //
@@ -1354,12 +1355,14 @@ impl NetDev {
                 dev.rx_notify.clone(),
             ),
             NetstackDevice::Loopback(dev) => (
-                moto_netstack::iface::Interface::new(config, dev, now),
+                moto_netstack::iface::Interface::try_new(config, dev, now)
+                    .ok_or(std::io::ErrorKind::OutOfMemory)?,
                 // The loopback device has a self-contained runtime notify.
                 Rc::new(moto_sdk::async_runtime::LocalNotify::default()),
             ),
             NetstackDevice::Packet(dev) => (
-                moto_netstack::iface::Interface::new(config, dev, now),
+                moto_netstack::iface::Interface::try_new(config, dev, now)
+                    .ok_or(std::io::ErrorKind::OutOfMemory)?,
                 dev.poll_ready.clone(),
             ),
         };

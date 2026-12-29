@@ -77,6 +77,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             "net::waiting_accept_stays_local_and_revokes_on_disconnect",
             waiting_accept_stays_local_and_revokes_on_disconnect,
         ),
+        (
+            "net::wildcard_listener_expansion_and_registration_rollback",
+            wildcard_listener_expansion_and_registration_rollback,
+        ),
     ],
 ];
 
@@ -2076,6 +2080,158 @@ fn waiting_accept_stays_local_and_revokes_on_disconnect() -> Result<(), String> 
         st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
         st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
         st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn wildcard_listener_expansion_and_registration_rollback() -> Result<(), String> {
+    use moto_sdk::async_runtime::LocalRuntime;
+    use moto_sdk::sys_io::api_ip_device::{Cidr, Registration};
+
+    let packet_reg = || Registration {
+        name: "wg-exp".into(),
+        mtu: 1420,
+        addresses: vec![
+            Cidr {
+                address: "10.55.1.1".parse().unwrap(),
+                prefix_len: 32,
+            },
+            Cidr {
+                address: "10.55.2.1".parse().unwrap(),
+                prefix_len: 32,
+            },
+        ],
+        routes: Vec::new(),
+    };
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let boot = add_device(&runtime, "boot", "10.55.0.1/24");
+        let old = add_device(&runtime, "old", "10.55.2.1/32");
+
+        let (sender_1, client_1, mut replies_1, _req_1) = channel(&runtime).await;
+        let (sender_2, client_2, mut replies_2, _req_2) = channel(&runtime).await;
+
+        tcp_listener::TcpListener::bind(
+            &runtime,
+            api_net::bind_tcp_listener_request(&"0.0.0.0:1234".parse().unwrap(), Some(1)),
+            &sender_1,
+        )
+        .await
+        .unwrap();
+        let wildcard_id = replies_1.recv().await.unwrap().handle;
+        let mut accept_req =
+            api_net::accept_tcp_listener_request(wildcard_id, api_net::io_subchannel_mask(0));
+        accept_req.id = 77;
+        tcp_listener::TcpListener::accept(&runtime, accept_req, &sender_1)
+            .await
+            .unwrap();
+
+        tcp_listener::TcpListener::bind(
+            &runtime,
+            api_net::bind_tcp_listener_request(&"10.55.2.1:5678".parse().unwrap(), Some(1)),
+            &sender_2,
+        )
+        .await
+        .unwrap();
+        let explicit_id = replies_2.recv().await.unwrap().handle;
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 3);
+
+        // Withdraw `old` while preserving `explicit_id`, then mark client 2 shutting down.
+        runtime.remove_device_inner(old, false).await;
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 1);
+        runtime
+            .inner
+            .borrow_mut()
+            .clients
+            .get_mut(&sender_2.remote_handle())
+            .unwrap()
+            .shutting_down = true;
+
+        // 1. Dynamic address addition expands active wildcard and ignores shutting-down explicit.
+        {
+            let mut inner = runtime.inner.borrow_mut();
+            let dev = &mut inner.devices[boot];
+            st_assert!(net_device::apply_dhcp_update(
+                "boot",
+                &mut dev.config,
+                &mut dev.iface,
+                &mut dev.dhcp_lease,
+                net_device::DhcpUpdate::Configured {
+                    address: "10.55.2.1/32".parse().unwrap(),
+                    router: None,
+                },
+            ));
+        }
+        runtime.rebuild_ip_addresses();
+        runtime.rebuild_ip_addresses();
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 2);
+        st_assert!(
+            !runtime.inner.borrow().tcp_listeners[&explicit_id]
+                .borrow()
+                .has_device(boot)
+        );
+
+        {
+            let mut inner = runtime.inner.borrow_mut();
+            let dev = &mut inner.devices[boot];
+            st_assert!(net_device::apply_dhcp_update(
+                "boot",
+                &mut dev.config,
+                &mut dev.iface,
+                &mut dev.dhcp_lease,
+                net_device::DhcpUpdate::Deconfigured,
+            ));
+        }
+        runtime.rebuild_ip_addresses();
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 1);
+
+        // 2. Packet-device registration fails on `explicit_id` after expanding `wildcard_id`
+        // onto `10.55.1.1` and `10.55.2.1`, and rolls back every partial endpoint cleanly.
+        let err = runtime
+            .register_packet_device(packet_reg())
+            .await
+            .err()
+            .ok_or_else(|| "expected shutting-down listener to abort registration".to_owned())?;
+        st_assert_eq!(err.kind(), ErrorKind::NotConnected);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 1);
+        st_assert_eq!(runtime.stats.num_devices.get(), 1);
+        st_assert_eq!(runtime.stats.packet_buffer_bytes.get(), 0);
+        st_assert_eq!(runtime.inner.borrow().ip_addresses.len(), 1);
+
+        // 3. Once client 2 finishes disconnecting, packet-device registration expands
+        // the wildcard listener across both new addresses cleanly.
+        runtime
+            .inner
+            .borrow_mut()
+            .clients
+            .get_mut(&sender_2.remote_handle())
+            .unwrap()
+            .shutting_down = false;
+        runtime.on_connection_done(sender_2.remote_handle()).await;
+        drop((client_2, replies_2, sender_2));
+
+        let (pkt_idx, packet) = runtime.register_packet_device(packet_reg()).await.unwrap();
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 3);
+        st_assert!(
+            runtime.inner.borrow().tcp_listeners[&wildcard_id]
+                .borrow()
+                .has_device(pkt_idx)
+        );
+
+        drop(packet);
+        runtime.remove_device(pkt_idx).await;
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 1);
+        st_assert_eq!(runtime.stats.packet_buffer_bytes.get(), 0);
+        runtime.on_connection_done(sender_1.remote_handle()).await;
+        let cancelled = replies_1.recv().await.unwrap();
+        st_assert_eq!(
+            (cancelled.id, cancelled.status),
+            (77, moto_rt::E_NOT_CONNECTED)
+        );
+        drop((client_1, replies_1, sender_1));
+        runtime.remove_device(boot).await;
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
         Ok(())
     })
 }

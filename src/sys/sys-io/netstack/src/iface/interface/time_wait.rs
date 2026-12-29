@@ -119,19 +119,35 @@ pub(crate) struct TimeWaitTable {
 }
 
 impl TimeWaitTable {
-    pub(crate) fn new(capacity: usize) -> Self {
-        let capacity = capacity.min(NONE_IDX as usize);
-        Self {
+    pub(crate) fn try_new(capacity: usize) -> Option<Self> {
+        if capacity > NONE_IDX as usize {
+            return None;
+        }
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(capacity).ok()?;
+        slots.resize_with(capacity, || None);
+
+        let mut free = Vec::new();
+        free.try_reserve_exact(capacity).ok()?;
+        free.extend((0..capacity as u32).rev());
+
+        let mut by_tuple = HashMap::new();
+        by_tuple.try_reserve(capacity).ok()?;
+
+        let mut local_ports = HashMap::new();
+        local_ports.try_reserve(capacity).ok()?;
+
+        Some(Self {
             capacity,
-            slots: (0..capacity).map(|_| None).collect(),
-            free: (0..capacity as u32).rev().collect(),
-            by_tuple: HashMap::with_capacity(capacity),
-            local_ports: HashMap::with_capacity(capacity),
+            slots,
+            free,
+            by_tuple,
+            local_ports,
             head: NONE_IDX,
             tail: NONE_IDX,
             len: 0,
             pending_acks: 0,
-        }
+        })
     }
 
     pub(crate) fn insert(&mut self, entry: TimeWaitEntry) {

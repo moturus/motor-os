@@ -30,6 +30,7 @@ macro_rules! tcp_trace {
 pub enum ListenError {
     InvalidState,
     Unaddressable,
+    OutOfMemory,
 }
 
 impl Display for ListenError {
@@ -37,6 +38,7 @@ impl Display for ListenError {
         match *self {
             ListenError::InvalidState => write!(f, "invalid state"),
             ListenError::Unaddressable => write!(f, "unaddressable destination"),
+            ListenError::OutOfMemory => write!(f, "out of memory"),
         }
     }
 }

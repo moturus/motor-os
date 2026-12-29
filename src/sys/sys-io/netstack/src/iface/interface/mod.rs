@@ -531,15 +531,41 @@ impl Interface {
     /// Create a network interface using the previously provided configuration.
     ///
     /// # Panics
-    /// This function panics if the [`Config::hardware_address`] does not match
-    /// the medium of the device.
+    /// This function panics if [`Config::hardware_addr`] does not match the
+    /// medium of the device, or if interface tables cannot be allocated.
     pub fn new(config: Config, device: &mut (impl Device + ?Sized), now: Instant) -> Self {
+        Self::try_new(config, device, now).expect("cannot allocate network interface")
+    }
+
+    /// Fallibly create a network interface using the previously provided configuration.
+    ///
+    /// Returns `None` if interface tables or staging buffers cannot be allocated.
+    ///
+    /// # Panics
+    /// This function panics if [`Config::hardware_addr`] does not match the
+    /// medium of the device.
+    pub fn try_new(
+        config: Config,
+        device: &mut (impl Device + ?Sized),
+        now: Instant,
+    ) -> Option<Self> {
         let caps = device.capabilities();
         assert_eq!(
             config.hardware_addr.medium(),
             caps.medium,
             "The hardware address does not match the medium of the interface."
         );
+
+        let fragmenter = Fragmenter::try_new()?;
+        #[cfg(feature = "socket-tcp")]
+        let listen_table = listen::ListenTable::try_new(
+            config.tcp_max_half_open_global,
+            config.tcp_max_half_open_per_listener,
+            config.tcp_max_backlog_global,
+            config.tcp_max_backlog_per_listener,
+        )?;
+        #[cfg(feature = "socket-tcp")]
+        let time_wait = time_wait::TimeWaitTable::try_new(config.time_wait_capacity)?;
 
         let rand = Rand::new(config.random_seed);
 
@@ -552,14 +578,14 @@ impl Interface {
         #[cfg(feature = "proto-ipv6-slaac")]
         let slaac_enabled = config.slaac && ipv6_dad_eligible(&caps);
 
-        Interface {
+        Some(Interface {
             fragments: FragmentsBuffer {
                 #[cfg(feature = "_proto-fragmentation")]
                 assembler: PacketAssemblerSet::new(),
                 #[cfg(feature = "_proto-fragmentation")]
                 reassembly_timeout: Duration::from_secs(60),
             },
-            fragmenter: Fragmenter::new(),
+            fragmenter,
             egress_cursor: 0,
             socket_refused: false,
             egress_exhausted: false,
@@ -639,21 +665,16 @@ impl Interface {
                 #[cfg(feature = "socket-tcp")]
                 rst_outbox: tcp::RstOutbox::new(),
                 #[cfg(feature = "socket-tcp")]
-                listen_table: listen::ListenTable::new(
-                    config.tcp_max_half_open_global,
-                    config.tcp_max_half_open_per_listener,
-                    config.tcp_max_backlog_global,
-                    config.tcp_max_backlog_per_listener,
-                ),
+                listen_table,
                 #[cfg(feature = "socket-tcp")]
-                time_wait: time_wait::TimeWaitTable::new(config.time_wait_capacity),
+                time_wait,
                 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
                 loopback: config.loopback,
                 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
                 rx_loopback_dropped: 0,
                 ingress_reply: IngressReply::Available,
             },
-        }
+        })
     }
 
     /// Received TCP and UDP segments dropped because their checksum did not

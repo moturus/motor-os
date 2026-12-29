@@ -447,8 +447,8 @@ pub(crate) struct Fragmenter {}
 
 #[cfg(not(feature = "_proto-fragmentation"))]
 impl Fragmenter {
-    pub(crate) fn new() -> Self {
-        Self {}
+    pub(crate) fn try_new() -> Option<Self> {
+        Some(Self {})
     }
 }
 
@@ -499,14 +499,15 @@ pub(crate) struct Ipv6Fragmenter {
 
 #[cfg(feature = "_proto-fragmentation")]
 impl Fragmenter {
-    pub(crate) fn new() -> Self {
-        Self {
-            // Build the array allocation from a boxed slice so its 64 KiB do
-            // not exist as a temporary on the caller's stack.
-            buffer: alloc::vec![0u8; FRAGMENTATION_BUFFER_SIZE]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap(),
+    pub(crate) fn try_new() -> Option<Self> {
+        // Build the array allocation fallibly from a Vec so its 64 KiB do not
+        // exist as a temporary on the caller's stack.
+        let mut buf = Buffer::new();
+        buf.try_reserve_exact(FRAGMENTATION_BUFFER_SIZE).ok()?;
+        buf.resize(FRAGMENTATION_BUFFER_SIZE, 0);
+        let buffer = buf.into_boxed_slice().try_into().ok()?;
+        Some(Self {
+            buffer,
             packet_len: 0,
             sent_bytes: 0,
             #[cfg(any(
@@ -544,7 +545,7 @@ impl Fragmenter {
                 ident: 0,
                 path_mtu: 0,
             },
-        }
+        })
     }
 
     /// Return `true` when everything is transmitted.

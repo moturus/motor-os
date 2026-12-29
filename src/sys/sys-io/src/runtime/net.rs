@@ -1046,7 +1046,7 @@ impl NetRuntime {
         }
         for (address, device_idx) in added {
             for listener in &listeners {
-                tcp_listener::TcpListener::add_address(listener, address, device_idx);
+                let _ = tcp_listener::TcpListener::try_add_address(listener, address, device_idx);
             }
         }
     }

@@ -158,8 +158,16 @@ impl TcpListener {
         Self::build_listen_config(self.ttl, self.buffer_sizes)
     }
 
+    fn map_listen_error(err: moto_netstack::socket::tcp::ListenError) -> ErrorKind {
+        match err {
+            moto_netstack::socket::tcp::ListenError::OutOfMemory => ErrorKind::OutOfMemory,
+            moto_netstack::socket::tcp::ListenError::InvalidState => ErrorKind::AddrInUse,
+            moto_netstack::socket::tcp::ListenError::Unaddressable => ErrorKind::InvalidInput,
+        }
+    }
+
     /// Registration must fail if an expanded endpoint cannot be constructed;
-    /// the caller rolls back every endpoint belonging to the new device.
+    /// dynamic address sync ignores failures on retired or pressured endpoints.
     pub(super) fn try_add_address(
         this: &Rc<RefCell<Self>>,
         address: IpAddr,
@@ -191,11 +199,14 @@ impl TcpListener {
             .remaining_for_listener(listener.listener_id);
         let stats_id = {
             let mut inner = listener.runtime.inner.borrow_mut();
-            let device = &mut inner.devices[device_idx];
+            let device = inner
+                .devices
+                .get_mut(device_idx)
+                .ok_or(ErrorKind::NotConnected)?;
             device
                 .iface
                 .tcp_listen(listener.listener_id, endpoint, cfg)
-                .map_err(|_| ErrorKind::AddrInUse)?;
+                .map_err(Self::map_listen_error)?;
             device
                 .iface
                 .set_tcp_listener_accept_budgets(listener.listener_id, waiting, rem);
@@ -212,52 +223,6 @@ impl TcpListener {
             .tcp_listening_sockets
             .set(listener.runtime.stats.tcp_listening_sockets.get() + 1);
         Ok(())
-    }
-
-    pub(super) fn add_address(this: &Rc<RefCell<Self>>, address: IpAddr, device_idx: usize) {
-        let mut listener = this.borrow_mut();
-        let endpoint = SocketAddr::new(address, listener.socket_addr.port());
-        if !listener.accepts_address(address)
-            || listener.listens_on(endpoint, device_idx)
-            || !listener
-                .runtime
-                .client_is_active(listener.client_sender.remote_handle())
-        {
-            return;
-        }
-        let cfg = listener.listen_config();
-        let waiting = listener.pending_accepts.len();
-        let rem = listener
-            .runtime
-            .completed
-            .remaining_for_listener(listener.listener_id);
-        let stats_id = {
-            let mut inner = listener.runtime.inner.borrow_mut();
-            let Some(device) = inner.devices.get_mut(device_idx) else {
-                return;
-            };
-            if device
-                .iface
-                .tcp_listen(listener.listener_id, endpoint, cfg)
-                .is_err()
-            {
-                return;
-            }
-            device
-                .iface
-                .set_tcp_listener_accept_budgets(listener.listener_id, waiting, rem);
-            inner.next_socket_id()
-        };
-        listener.listening_on.push(BoundEndpoint {
-            endpoint,
-            device_idx,
-            stats_id,
-        });
-        listener
-            .runtime
-            .stats
-            .tcp_listening_sockets
-            .set(listener.runtime.stats.tcp_listening_sockets.get() + 1);
     }
 
     pub(super) fn remove_address(this: &Rc<RefCell<Self>>, address: IpAddr, device_idx: usize) {
@@ -653,12 +618,15 @@ impl TcpListener {
             let listen_cfg = Self::build_listen_config(ttl, buffer_sizes);
             let rem = runtime.completed.remaining_for_listener(listener_id);
 
-            let mut bound_endpoints: Vec<BoundEndpoint> = Vec::with_capacity(listening_on.len());
+            let mut bound_endpoints: Vec<BoundEndpoint> = Vec::new();
+            bound_endpoints
+                .try_reserve_exact(listening_on.len())
+                .map_err(|_| ErrorKind::OutOfMemory)?;
             for (addr, device_idx) in listening_on {
-                if runtime_mut.devices[device_idx]
-                    .iface
-                    .tcp_listen(listener_id, addr, listen_cfg)
-                    .is_err()
+                if let Err(err) =
+                    runtime_mut.devices[device_idx]
+                        .iface
+                        .tcp_listen(listener_id, addr, listen_cfg)
                 {
                     for prev in bound_endpoints {
                         if runtime_mut.devices[prev.device_idx]
@@ -671,7 +639,7 @@ impl TcpListener {
                                 .set(runtime.stats.tcp_listening_sockets.get() - 1);
                         }
                     }
-                    return Err(ErrorKind::AddrInUse.into());
+                    return Err(Self::map_listen_error(err).into());
                 }
                 runtime_mut.devices[device_idx]
                     .iface

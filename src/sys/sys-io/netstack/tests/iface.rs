@@ -24,6 +24,53 @@ fn hardware_addr_medium_mismatch_panics() {
     );
 }
 
+#[cfg(feature = "medium-ip")]
+#[test]
+fn interface_try_new_and_listen_error_checks() {
+    let mut dev = TestDevice::new(Medium::Ip);
+    assert!(
+        Interface::try_new(Config::new(HardwareAddress::Ip), &mut dev, Instant::ZERO).is_some()
+    );
+
+    #[cfg(feature = "socket-tcp")]
+    {
+        use moto_netstack::iface::TcpListenConfig;
+        use moto_netstack::socket::tcp::ListenError;
+
+        let mut zero_cfg = Config::new(HardwareAddress::Ip);
+        zero_cfg.time_wait_capacity = 0;
+        zero_cfg.tcp_max_half_open_global = 0;
+        zero_cfg.tcp_max_backlog_global = 0;
+        let mut iface = Interface::try_new(zero_cfg, &mut dev, Instant::ZERO)
+            .expect("zero-capacity tables must allocate cleanly");
+
+        let cfg = TcpListenConfig::new(4096, 4096);
+        assert_eq!(iface.tcp_listen(1, 0, cfg), Err(ListenError::Unaddressable));
+        assert_eq!(
+            iface.tcp_listen(1, 8080, TcpListenConfig::new((1 << 30) + 1, 4096)),
+            Err(ListenError::InvalidState)
+        );
+        iface.tcp_listen(1, 8080, cfg).unwrap();
+        assert_eq!(
+            iface.tcp_listen(2, 8080, cfg),
+            Err(ListenError::InvalidState)
+        );
+        assert_eq!(ListenError::OutOfMemory.to_string(), "out of memory");
+        assert!(iface.tcp_unlisten(1));
+        assert!(!iface.has_listen_local_port(8080));
+
+        for mutate in [
+            |c: &mut Config| c.time_wait_capacity = usize::MAX,
+            |c: &mut Config| c.tcp_max_half_open_global = usize::MAX,
+            |c: &mut Config| c.tcp_max_backlog_global = usize::MAX,
+        ] {
+            let mut bad = Config::new(HardwareAddress::Ip);
+            mutate(&mut bad);
+            assert!(Interface::try_new(bad, &mut dev, Instant::ZERO).is_none());
+        }
+    }
+}
+
 #[cfg(all(feature = "medium-ip", feature = "proto-ipv6"))]
 #[test]
 fn sub_minimum_mtu_rejects_ipv6_and_allows_ipv4() {

@@ -237,7 +237,12 @@ impl InterfaceInner {
                 from_syn_request,
                 params,
             } => {
-                let Some(socket) = Socket::try_new_accepted(self.now, params) else {
+                let Some(socket) = self
+                    .listen_table
+                    .try_reserve_accepted()
+                    .then(|| Socket::try_new_accepted(self.now, params))
+                    .flatten()
+                else {
                     self.tcp_passive_alloc_failed = self.tcp_passive_alloc_failed.wrapping_add(1);
                     if !from_syn_request {
                         self.tcp_cookie_restores_dropped =

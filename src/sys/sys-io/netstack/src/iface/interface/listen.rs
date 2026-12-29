@@ -343,13 +343,17 @@ pub(crate) struct ListenTable {
 }
 
 impl ListenTable {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         max_global: usize,
         max_per_listener: usize,
         accept_budget_global: usize,
         default_listener_accept_budget: usize,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        let mut requests = HashMap::new();
+        requests.try_reserve(max_global).ok()?;
+        let mut accepted = VecDeque::new();
+        accepted.try_reserve(accept_budget_global).ok()?;
+        Some(Self {
             max_global,
             max_per_listener,
             accept_budget_global,
@@ -358,11 +362,11 @@ impl ListenTable {
             listeners: HashMap::new(),
             listen_ports: HashMap::new(),
             listener_state: HashMap::new(),
-            requests: HashMap::with_capacity(max_global),
+            requests,
             next_expires_at: None,
             next_retransmit_at: None,
-            accepted: VecDeque::new(),
-        }
+            accepted,
+        })
     }
 
     pub(crate) fn set_accept_budget_global(&mut self, budget: usize) {
@@ -404,6 +408,19 @@ impl ListenTable {
         if self.listeners.contains_key(&endpoint) {
             return Err(ListenError::InvalidState);
         }
+        self.listeners
+            .try_reserve(1)
+            .map_err(|_| ListenError::OutOfMemory)?;
+        if !self.listen_ports.contains_key(&endpoint.port) {
+            self.listen_ports
+                .try_reserve(1)
+                .map_err(|_| ListenError::OutOfMemory)?;
+        }
+        if !self.listener_state.contains_key(&listener_id) {
+            self.listener_state
+                .try_reserve(1)
+                .map_err(|_| ListenError::OutOfMemory)?;
+        }
         self.listeners.insert(
             endpoint,
             ListenerEntry {
@@ -433,7 +450,7 @@ impl ListenTable {
         let Some(entry) = self.listeners.remove(&endpoint) else {
             return false;
         };
-        self.dec_listen_port(endpoint.port);
+        Self::dec_listen_port(&mut self.listen_ports, endpoint.port);
         let mut removed = 0usize;
         if !self.requests.is_empty() {
             self.requests.retain(|_, req| {
@@ -469,20 +486,19 @@ impl ListenTable {
     }
 
     pub(crate) fn unregister_listener(&mut self, listener_id: u64) -> bool {
-        let mut removed_ports = Vec::new();
+        let mut removed = false;
+        let listen_ports = &mut self.listen_ports;
         self.listeners.retain(|endpoint, entry| {
             if entry.listener_id == listener_id {
-                removed_ports.push(endpoint.port);
+                Self::dec_listen_port(listen_ports, endpoint.port);
+                removed = true;
                 false
             } else {
                 true
             }
         });
-        if removed_ports.is_empty() {
+        if !removed {
             return false;
-        }
-        for port in removed_ports {
-            self.dec_listen_port(port);
         }
         let before = self.requests.len();
         if before > 0 {
@@ -552,7 +568,12 @@ impl ListenTable {
             })
     }
 
+    pub(crate) fn try_reserve_accepted(&mut self) -> bool {
+        self.accepted.try_reserve(1).is_ok()
+    }
+
     pub(crate) fn push_accepted(&mut self, accepted: TcpAccepted) {
+        debug_assert!(self.accepted.len() < self.accepted.capacity());
         if let Some(state) = self.listener_state.get_mut(&accepted.listener_id) {
             state.queued_accepted += 1;
             if state.queued_accepted > state.waiting_accepts {
@@ -766,11 +787,11 @@ impl ListenTable {
         }
     }
 
-    fn dec_listen_port(&mut self, port: u16) {
-        match self.listen_ports.get_mut(&port) {
+    fn dec_listen_port(listen_ports: &mut HashMap<u16, u32>, port: u16) {
+        match listen_ports.get_mut(&port) {
             Some(count) if *count > 1 => *count -= 1,
             Some(_) => {
-                self.listen_ports.remove(&port);
+                listen_ports.remove(&port);
             }
             None => debug_assert!(false, "ListenTable missing listen_ports count"),
         }
@@ -873,7 +894,10 @@ impl ListenTable {
                 .get(&listener_id)
                 .map_or(0, |s| s.half_open);
 
-            if self.requests.len() < self.max_global && per_listener < self.max_per_listener {
+            if self.requests.len() < self.max_global
+                && per_listener < self.max_per_listener
+                && self.requests.try_reserve(1).is_ok()
+            {
                 let id = alloc_id();
                 let local_mss = (ip_mtu.saturating_sub(ip_repr.header_len() + TCP_HEADER_LEN))
                     .min(u16::MAX as usize) as u16;
