@@ -5380,3 +5380,163 @@ fn rx_shutdown_half_close_accounts_for_payload_and_fin_and_preserves_unread_clos
     assert_eq!(sb.get::<tcp::Socket>(s4).state(), tcp::State::Closed);
     assert!(sb.get::<tcp::Socket>(s4).reset_received());
 }
+
+#[test]
+fn time_wait_final_ack_survives_tx_buffer_oom_on_entry_and_duplicate_fin() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    ib.tcp_listen(1, 8080, TcpListenConfig::new(4096, 4096))
+        .unwrap();
+
+    // 1. Bare FIN transitioning FinWait2 -> TimeWait while TxToken::consume fails
+    //    (tx_buffer_oom) keeps pending_ack armed until submission succeeds.
+    let c1 = sa.add(1, tcp_sock(4096, 4096));
+    sa.tcp_connect(c1, ia.context(), (PEER_V4, 8080), 43_000)
+        .unwrap();
+    let t = secs(0);
+    let s1 = accept_one(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+
+    sa.tcp_close(c1);
+    let t = millis(10);
+    settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    assert_eq!(sa.get::<tcp::Socket>(c1).state(), tcp::State::FinWait2);
+    assert_eq!(sb.get::<tcp::Socket>(s1).state(), tcp::State::CloseWait);
+
+    sb.tcp_close(s1);
+    ib.poll(millis(20), &mut db, &mut sb);
+    let fin1 = db.drain_tx();
+    assert_eq!(fin1.len(), 1);
+    assert_eq!(parse_tcp_ip(&fin1[0]).1.control, TcpControl::Fin);
+
+    da.tx_buffer_oom = true;
+    da.push_rx(fin1[0].clone());
+    ia.poll(millis(20), &mut da, &mut sa);
+    assert_eq!(sa.get::<tcp::Socket>(c1).state(), tcp::State::TimeWait);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_at(millis(20), &sa), Some(Instant::ZERO));
+
+    // A duplicate FIN arriving while tx_buffer_oom is still active must not clear pending_ack.
+    da.push_rx(fin1[0].clone());
+    ia.poll(millis(21), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_at(millis(21), &sa), Some(Instant::ZERO));
+
+    // Once TX allocation recovers, poll() emits the deferred final ACK without
+    // waiting for peer FIN retransmission, retiring s1 from LastAck -> Closed.
+    da.tx_buffer_oom = false;
+    ia.poll(millis(22), &mut da, &mut sa);
+    let acks = da.drain_tx();
+    assert_eq!(acks.len(), 1);
+    assert_eq!(ia.poll_at(millis(22), &sa), Some(millis(10_020)));
+    db.push_rx(acks.into_iter().next().unwrap());
+    ib.poll(millis(22), &mut db, &mut sb);
+    assert_eq!(sb.get::<tcp::Socket>(s1).state(), tcp::State::Closed);
+
+    // Duplicate FIN on an already-committed TIME-WAIT entry under tx_buffer_oom
+    // also defers and flushes on recovery; RFC 5961 challenge ACKs do not.
+    da.tx_buffer_oom = true;
+    da.push_rx(fin1[0].clone());
+    ia.poll(millis(30), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_at(millis(30), &sa), Some(Instant::ZERO));
+
+    da.tx_buffer_oom = false;
+    ia.poll(millis(31), &mut da, &mut sa);
+    assert_eq!(da.drain_tx().len(), 1);
+    assert_eq!(ia.poll_at(millis(31), &sa), Some(millis(10_020)));
+
+    da.tx_buffer_oom = true;
+    da.push_rx(build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 8080,
+            dst_port: 43_000,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(777_777),
+            ack_number: None,
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: Some(1460),
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        },
+    ));
+    ia.poll(secs(2), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_at(secs(2), &sa), Some(millis(10_020)));
+    da.tx_buffer_oom = false;
+
+    // 2. Gap-filling payload + FIN entering TimeWait (Socket::process returns
+    //    Some(immediate_ack_reply)) under tx_buffer_oom also preserves pending_ack.
+    let c2 = sa.add(2, tcp_sock(4096, 4096));
+    sa.tcp_connect(c2, ia.context(), (PEER_V4, 8080), 43_001)
+        .unwrap();
+    let t = secs(20);
+    let s2 = accept_one(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    assert!(sb.get_mut::<tcp::Socket>(s2).admit_accepted_rings());
+    sb.get_mut::<tcp::Socket>(s2).set_nagle_enabled(false);
+
+    sa.tcp_close(c2);
+    let t = millis(20_010);
+    settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::FinWait2);
+
+    // Emit [0..4] and [4..8]+FIN separately; drop [0..4] and c2's SACK so s2's
+    // RTO coalesces [0..8]+FIN against c2's non-empty out-of-order assembler.
+    sb.get_mut::<tcp::Socket>(s2).send_slice(b"1234").unwrap();
+    ib.poll(millis(20_020), &mut db, &mut sb);
+    assert_eq!(db.drain_tx().len(), 1);
+
+    sb.get_mut::<tcp::Socket>(s2).send_slice(b"5678").unwrap();
+    sb.tcp_close(s2);
+    ib.poll(millis(20_021), &mut db, &mut sb);
+    let ooo_fin = db.drain_tx();
+    assert_eq!(ooo_fin.len(), 1);
+    da.push_rx(ooo_fin.into_iter().next().unwrap());
+    ia.poll(millis(20_021), &mut da, &mut sa);
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::FinWait2);
+    assert_eq!(da.drain_tx().len(), 1); // drop SACK ACK
+
+    let rto_at = ib.poll_at(millis(20_021), &sb).unwrap();
+    ib.poll(rto_at, &mut db, &mut sb);
+    let coalesced = db.drain_tx();
+    assert_eq!(coalesced.len(), 1);
+    let (_, seg) = parse_tcp_ip(&coalesced[0]);
+    assert_eq!(
+        (seg.payload, seg.control),
+        (&b"12345678"[..], TcpControl::Fin)
+    );
+
+    da.tx_buffer_oom = true;
+    da.push_rx(coalesced.into_iter().next().unwrap());
+    ia.poll(rto_at, &mut da, &mut sa);
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::TimeWait);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_at(rto_at, &sa), Some(Instant::ZERO));
+
+    da.tx_buffer_oom = false;
+    let t_recover = rto_at + Duration::from_millis(1);
+    ia.poll(t_recover, &mut da, &mut sa);
+    let acks2 = da.drain_tx();
+    assert_eq!(acks2.len(), 1);
+    assert_eq!(
+        ia.poll_at(t_recover, &sa),
+        Some(rto_at + Duration::from_secs(10))
+    );
+    db.push_rx(acks2.into_iter().next().unwrap());
+    ib.poll(t_recover, &mut db, &mut sb);
+    assert_eq!(sb.get::<tcp::Socket>(s2).state(), tcp::State::Closed);
+
+    let mut buf = [0u8; 16];
+    assert_eq!(sa.get_mut::<tcp::Socket>(c2).recv_slice(&mut buf), Ok(8));
+    assert_eq!(&buf[..8], b"12345678");
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(c2).recv_slice(&mut buf),
+        Err(tcp::RecvError::Finished)
+    );
+}

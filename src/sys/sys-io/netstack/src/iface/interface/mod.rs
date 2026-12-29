@@ -371,7 +371,8 @@ pub struct InterfaceInner {
 }
 
 // A TX token allows an attempt. Only successful dispatch commits a socket's
-// response, since neighbor discovery or an unfinished datagram can block it.
+// or TIME-WAIT entry's response, since buffer OOM or neighbor discovery can
+// block it.
 enum IngressReply {
     Unavailable,
     Available,
@@ -381,6 +382,8 @@ enum IngressReply {
         crate::wire::TcpControl,
         crate::socket::tcp::WireSackRanges,
     ),
+    #[cfg(feature = "socket-tcp")]
+    TimeWaitAck(u32),
 }
 
 /// Configuration structure used for creating a network interface.
@@ -2082,13 +2085,17 @@ impl Interface {
             };
             match dispatched {
                 #[cfg(feature = "socket-tcp")]
-                Some(Ok(())) => {
-                    if let IngressReply::Tcp(handle, control, sacks) = self.inner.ingress_reply {
+                Some(Ok(())) => match self.inner.ingress_reply {
+                    IngressReply::Tcp(handle, control, sacks) => {
                         sockets
                             .get_mut::<crate::socket::tcp::Socket>(handle)
                             .commit_ingress_reply(control, sacks);
                     }
-                }
+                    IngressReply::TimeWaitAck(slot_idx) => {
+                        self.inner.time_wait.clear_pending_ack(slot_idx);
+                    }
+                    IngressReply::Unavailable | IngressReply::Available => {}
+                },
                 Some(Err(err)) => {
                     Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err)
                 }

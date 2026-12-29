@@ -23,6 +23,11 @@ pub struct TimeWaitInfo {
     pub remote: IpEndpoint,
 }
 
+pub(crate) struct TimeWaitOutcome {
+    pub(crate) reply: Option<(IpRepr, TcpRepr<'static>)>,
+    pub(crate) commit_slot: Option<u32>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TimeWaitEntry {
     pub(crate) id: u64,
@@ -150,9 +155,9 @@ impl TimeWaitTable {
         })
     }
 
-    pub(crate) fn insert(&mut self, entry: TimeWaitEntry) {
+    pub(crate) fn insert(&mut self, entry: TimeWaitEntry) -> Option<u32> {
         if self.capacity == 0 {
-            return;
+            return None;
         }
         if let Some(&existing) = self.by_tuple.get(&(entry.local, entry.remote)) {
             self.remove_slot(existing);
@@ -180,6 +185,7 @@ impl TimeWaitTable {
         debug_assert!(evicted.is_none());
         *self.local_ports.entry(entry.local.port).or_insert(0) += 1;
         self.len += 1;
+        Some(idx)
     }
 
     fn remove_slot(&mut self, idx: u32) {
@@ -313,9 +319,9 @@ impl TimeWaitTable {
 
     /// Process a segment matching `(local, remote)` if held in `TIME-WAIT`.
     ///
-    /// Returns `None` when `(local, remote)` is not in the table, `Some(None)`
-    /// when handled silently (or retired by an exact-sequence `RST`), and
-    /// `Some(Some(reply))` when an ACK / challenge-ACK reply should be emitted.
+    /// Returns `None` when `(local, remote)` is not in the table, or
+    /// `Some(outcome)` when handled (`commit_slot` names the slot whose
+    /// `pending_ack` clears once `reply` is successfully dispatched).
     pub(crate) fn process(
         &mut self,
         local: IpEndpoint,
@@ -323,7 +329,7 @@ impl TimeWaitTable {
         now: Instant,
         can_reply: bool,
         repr: &TcpRepr,
-    ) -> Option<Option<(IpRepr, TcpRepr<'static>)>> {
+    ) -> Option<TimeWaitOutcome> {
         let &idx = self.by_tuple.get(&(local, remote))?;
         if self.slots[idx as usize].as_ref().unwrap().entry.expires_at <= now {
             self.remove_slot(idx);
@@ -332,80 +338,70 @@ impl TimeWaitTable {
 
         let entry = &mut self.slots[idx as usize].as_mut().unwrap().entry;
 
-        // RFC 5961 §3: RST at exact RCV.NXT retires TIME-WAIT; in-window RST
-        // gets a rate-limited challenge ACK; out-of-window RST drops silently.
-        if repr.control == TcpControl::Rst {
+        let reply = if repr.control == TcpControl::Rst {
+            // RFC 5961 §3: RST at exact RCV.NXT retires TIME-WAIT; in-window RST
+            // gets a rate-limited challenge ACK; out-of-window RST drops silently.
             if repr.seq_number == entry.rcv_nxt {
                 self.remove_slot(idx);
-                return Some(None);
+                return Some(TimeWaitOutcome {
+                    reply: None,
+                    commit_slot: None,
+                });
             }
             let in_window = entry.rcv_nxt < repr.seq_number
                 && repr.seq_number < entry.rcv_nxt + entry.rcv_wnd as usize;
-            return Some(if in_window {
+            if in_window {
                 entry.challenge_ack(now, can_reply, repr)
             } else {
                 None
-            });
-        }
-
-        // RFC 5961 §4.2: SYN matching an active TIME-WAIT tuple draws a
-        // rate-limited challenge ACK rather than reaching a listener.
-        if repr.control == TcpControl::Syn {
-            return Some(entry.challenge_ack(now, can_reply, repr));
-        }
-
-        // RFC 7323 §5.3 R1 (PAWS): drop stale-timestamp segments with a
-        // rate-limited challenge ACK.
-        if let (Some(ts_recent), Some(ts)) = (entry.ts_recent, repr.timestamp)
+            }
+        } else if repr.control == TcpControl::Syn {
+            // RFC 5961 §4.2: SYN matching an active TIME-WAIT tuple draws a
+            // rate-limited challenge ACK rather than reaching a listener.
+            entry.challenge_ack(now, can_reply, repr)
+        } else if let (Some(ts_recent), Some(ts)) = (entry.ts_recent, repr.timestamp)
             && (ts.tsval.wrapping_sub(ts_recent) as i32) < 0
         {
-            return Some(entry.challenge_ack(now, can_reply, repr));
-        }
-
-        let Some(ack_number) = repr.ack_number else {
-            return Some(None);
+            // RFC 7323 §5.3 R1 (PAWS): drop stale-timestamp segments with a
+            // rate-limited challenge ACK.
+            entry.challenge_ack(now, can_reply, repr)
+        } else {
+            let Some(ack_number) = repr.ack_number else {
+                return Some(TimeWaitOutcome {
+                    reply: None,
+                    commit_slot: None,
+                });
+            };
+            if ack_number > entry.snd_nxt {
+                // RFC 5961 §5.2: ACK past SND.NXT draws a rate-limited challenge ACK.
+                entry.challenge_ack(now, can_reply, repr)
+            } else if repr.control == TcpControl::Fin
+                && repr.seq_number + repr.segment_len() == entry.rcv_nxt
+                && (ack_number == entry.snd_nxt || ack_number + 1 == entry.snd_nxt)
+            {
+                // Exact retransmitted peer FIN (bare or coalesced with final
+                // data, acknowledging our FIN or from CLOSING): re-ACK
+                // immediately without extending the fixed 10 s expiry deadline.
+                if entry.ts_recent.is_some()
+                    && let Some(ts) = repr.timestamp
+                {
+                    entry.ts_recent = Some(ts.tsval);
+                }
+                if !entry.pending_ack {
+                    entry.pending_ack = true;
+                    self.pending_acks += 1;
+                }
+                can_reply.then(|| entry.build_ack(repr))
+            } else if repr.payload.is_empty() && repr.seq_number == entry.rcv_nxt {
+                // Pure duplicate ACK at RCV.NXT: drop silently to avoid ACK loops.
+                None
+            } else {
+                // Retransmitted old data or out-of-window segment: rate-limited ACK.
+                entry.challenge_ack(now, can_reply, repr)
+            }
         };
 
-        // RFC 5961 §5.2: ACK past SND.NXT draws a rate-limited challenge ACK.
-        if ack_number > entry.snd_nxt {
-            return Some(entry.challenge_ack(now, can_reply, repr));
-        }
-
-        // Exact retransmitted peer FIN (bare or coalesced with final data,
-        // acknowledging our FIN or from simultaneous-close CLOSING): re-ACK
-        // immediately without extending the fixed 10 s expiry deadline. Other
-        // FINs fall through to rate-limited challenge ACK without updating
-        // ts_recent so blind off-path packets cannot bypass rate limiting or
-        // poison PAWS.
-        if repr.control == TcpControl::Fin
-            && repr.seq_number + repr.segment_len() == entry.rcv_nxt
-            && (ack_number == entry.snd_nxt || ack_number + 1 == entry.snd_nxt)
-        {
-            if entry.ts_recent.is_some()
-                && let Some(ts) = repr.timestamp
-            {
-                entry.ts_recent = Some(ts.tsval);
-            }
-            if can_reply {
-                if entry.pending_ack {
-                    entry.pending_ack = false;
-                    self.pending_acks -= 1;
-                }
-                return Some(Some(entry.build_ack(repr)));
-            }
-            if !entry.pending_ack {
-                entry.pending_ack = true;
-                self.pending_acks += 1;
-            }
-            return Some(None);
-        }
-
-        // Pure duplicate ACK at RCV.NXT: drop silently to avoid ACK loops.
-        if repr.payload.is_empty() && repr.seq_number == entry.rcv_nxt {
-            return Some(None);
-        }
-
-        // Retransmitted old data or out-of-window segment: rate-limited ACK.
-        Some(entry.challenge_ack(now, can_reply, repr))
+        let commit_slot = (reply.is_some() && entry.pending_ack).then_some(idx);
+        Some(TimeWaitOutcome { reply, commit_slot })
     }
 }

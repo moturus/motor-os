@@ -153,11 +153,16 @@ impl InterfaceInner {
         }
 
         // 2. Per-interface TIME-WAIT table.
-        if let Some(reply) =
+        if let Some(outcome) =
             self.time_wait
                 .process(local, remote, self.now, self.ingress_can_reply(), &tcp_repr)
         {
-            return reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+            if let Some(slot_idx) = outcome.commit_slot {
+                self.ingress_reply = IngressReply::TimeWaitAck(slot_idx);
+            }
+            return outcome
+                .reply
+                .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
         }
 
         // 3. Per-interface ListenTable (existing SynRequests + registered
@@ -316,10 +321,13 @@ impl InterfaceInner {
                 let ack = reply.or_else(|| {
                     (need_ack && self.ingress_can_reply()).then(|| entry.build_ack(tcp_repr))
                 });
-                if need_ack && ack.is_none() {
-                    entry.pending_ack = true;
+                entry.pending_ack = need_ack;
+                if let Some(slot_idx) = self.time_wait.insert(entry)
+                    && need_ack
+                    && ack.is_some()
+                {
+                    self.ingress_reply = IngressReply::TimeWaitAck(slot_idx);
                 }
-                self.time_wait.insert(entry);
                 ack
             } else {
                 reply
