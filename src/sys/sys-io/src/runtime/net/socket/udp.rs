@@ -21,6 +21,89 @@ pub struct UdpState {
     cancel_rx: Option<moto_sdk::async_runtime::oneshot::Sender<()>>,
 }
 
+enum UdpPeerRoute {
+    InvalidPeer,
+    BoundaryBlocked,
+    NoSource,
+    Selected {
+        src_ip: std::net::IpAddr,
+        local_device: Option<usize>,
+    },
+}
+
+fn resolve_udp_peer_source(
+    inner: &super::super::NetRuntimeInner,
+    device_idx: usize,
+    bind_addr: SocketAddr,
+    physical_transport: bool,
+    peer_addr: SocketAddr,
+) -> UdpPeerRoute {
+    let dst_ip = peer_addr.ip();
+    if peer_addr.is_ipv4() != bind_addr.is_ipv4()
+        || dst_ip.is_unspecified()
+        || peer_addr.port() == 0
+    {
+        return UdpPeerRoute::InvalidPeer;
+    }
+
+    // A binding keeps its source and device. Only explicit physical transports
+    // bypass packet-device routes, including default routes.
+    if !physical_transport && !inner.udp_route_allowed(device_idx, &dst_ip) {
+        return UdpPeerRoute::BoundaryBlocked;
+    }
+
+    // Local delivery follows boundary policy. Physical transports must also
+    // bypass local packet-device addresses, not just their routes.
+    let local_device = inner
+        .ip_addresses
+        .get(&dst_ip)
+        .copied()
+        .filter(|&index| !physical_transport || !inner.devices[index].is_packet());
+    let src_ip = if !bind_addr.ip().is_unspecified() {
+        bind_addr.ip()
+    } else {
+        let Some(src_ip) = inner
+            .devices
+            .get(device_idx)
+            .and_then(|dev| dev.select_udp_source(dst_ip, local_device.is_some()))
+        else {
+            return UdpPeerRoute::NoSource;
+        };
+        src_ip
+    };
+    UdpPeerRoute::Selected {
+        src_ip,
+        local_device,
+    }
+}
+
+fn resolve_udp_local_addr(
+    inner: &super::super::NetRuntimeInner,
+    device_idx: usize,
+    bind_addr: SocketAddr,
+    physical_transport: bool,
+    peer_addr: Option<SocketAddr>,
+) -> SocketAddr {
+    if !bind_addr.ip().is_unspecified() {
+        return bind_addr;
+    }
+    let ip = match peer_addr {
+        Some(peer) => {
+            match resolve_udp_peer_source(inner, device_idx, bind_addr, physical_transport, peer) {
+                UdpPeerRoute::Selected { src_ip, .. } => Some(src_ip),
+                _ => None,
+            }
+        }
+        None => inner
+            .devices
+            .get(device_idx)
+            .and_then(|dev| dev.representative_udp_ip(bind_addr.is_ipv4()))
+            .map(|(_, ip)| ip),
+    }
+    .unwrap_or(bind_addr.ip());
+    SocketAddr::new(ip, bind_addr.port())
+}
+
 impl MotoSocket {
     pub(super) fn with_udp_netstack_socket<F, T>(socket: &Rc<RefCell<Self>>, f: F) -> T
     where
@@ -539,43 +622,30 @@ impl MotoSocket {
                 break;
             };
 
-            let dst_ip = datagram.addr.ip();
-            if datagram.addr.is_ipv4() != bind_addr.is_ipv4()
-                || dst_ip.is_unspecified()
-                || datagram.addr.port() == 0
-            {
-                need_udp_tx_ack |= !datagram.slice().is_empty();
-                log::debug!("Cannot send UDP packet to {:?}.", datagram.addr);
-                continue;
-            }
-
-            // A binding keeps its source and device. Only explicit physical
-            // transports bypass packet-device routes, including default routes.
-            if !udp_state.physical_transport && !inner.udp_route_allowed(device_idx, &dst_ip) {
-                need_udp_tx_ack |= !datagram.slice().is_empty();
-                runtime
-                    .stats
-                    .udp_tx_boundary_drops
-                    .set(runtime.stats.udp_tx_boundary_drops.get() + 1);
-                continue;
-            }
-
-            // Local delivery follows boundary policy. Physical transports must
-            // also bypass local packet-device addresses, not just their routes.
-            let local_device = inner.ip_addresses.get(&dst_ip).copied().filter(|&index| {
-                !udp_state.physical_transport || !inner.devices[index].is_packet()
-            });
-            let src_ip = if !bind_addr.ip().is_unspecified() {
-                bind_addr.ip()
-            } else {
-                let Some(src_ip) =
-                    inner.devices[device_idx].select_udp_source(dst_ip, local_device.is_some())
-                else {
+            let (src_ip, local_device) = match resolve_udp_peer_source(
+                inner,
+                device_idx,
+                bind_addr,
+                udp_state.physical_transport,
+                datagram.addr,
+            ) {
+                UdpPeerRoute::Selected {
+                    src_ip,
+                    local_device,
+                } => (src_ip, local_device),
+                UdpPeerRoute::BoundaryBlocked => {
                     need_udp_tx_ack |= !datagram.slice().is_empty();
-                    log::debug!("Cannot select UDP source for {:?}.", datagram.addr);
+                    runtime
+                        .stats
+                        .udp_tx_boundary_drops
+                        .set(runtime.stats.udp_tx_boundary_drops.get() + 1);
                     continue;
-                };
-                src_ip
+                }
+                UdpPeerRoute::InvalidPeer | UdpPeerRoute::NoSource => {
+                    need_udp_tx_ack |= !datagram.slice().is_empty();
+                    log::debug!("Cannot send UDP packet to {:?}.", datagram.addr);
+                    continue;
+                }
             };
             let result = if let Some(index) = local_device {
                 inner.devices[index].sockets.udp_deliver_local(
@@ -635,33 +705,57 @@ impl MotoSocket {
         msg: moto_sdk::ipc::io_channel::Msg,
         sender: &moto_sdk::ipc::io_channel::Sender,
     ) -> std::io::Result<()> {
-        let socket_id = msg.handle;
-        let Some(moto_socket) = runtime.inner.borrow().sockets.get(&socket_id).cloned() else {
-            return Err(ErrorKind::NotFound.into());
-        };
-
-        {
-            let socket_ref = moto_socket.borrow();
-            if socket_ref.base.client_handle() != sender.remote_handle() {
+        let resp = {
+            let socket_id = msg.handle;
+            let Some(moto_socket) = runtime.inner.borrow().sockets.get(&socket_id).cloned() else {
                 return Err(ErrorKind::NotFound.into());
-            }
-            if !matches!(socket_ref.state, SocketState::Udp(_)) {
-                return Err(ErrorKind::InvalidData.into());
-            }
-        }
+            };
 
-        if msg.payload.args_64()[0] != api_net::UDP_OPTION_TTL {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+            let (device_idx, bind_addr, physical_transport) = {
+                let socket_ref = moto_socket.borrow();
+                if socket_ref.base.client_handle() != sender.remote_handle() {
+                    return Err(ErrorKind::NotFound.into());
+                }
+                let SocketState::Udp(udp_state) = &socket_ref.state else {
+                    return Err(ErrorKind::InvalidData.into());
+                };
+                (
+                    socket_ref.base.ip_backend().device_idx,
+                    socket_ref.base.ip_backend().local_addr,
+                    udp_state.physical_transport,
+                )
+            };
 
-        let ttl =
-            Self::with_udp_netstack_socket(&moto_socket, |_socket_id, netstack_socket, _state| {
-                netstack_socket.hop_limit().unwrap_or(64)
-            });
-        let mut resp = msg;
-        resp.payload.args_32_mut()[0] = ttl as u32;
-        resp.status = moto_rt::E_OK;
-        core::mem::drop(moto_socket); // Not held across the await; see `udp_rx`.
+            let mut resp = msg;
+            match msg.payload.args_64()[0] {
+                api_net::UDP_OPTION_TTL => {
+                    let ttl = Self::with_udp_netstack_socket(
+                        &moto_socket,
+                        |_socket_id, netstack_socket, _state| {
+                            netstack_socket.hop_limit().unwrap_or(64)
+                        },
+                    );
+                    resp.payload.args_32_mut()[0] = ttl as u32;
+                }
+                api_net::UDP_OPTION_LOCAL_ADDR => {
+                    let peer = api_net::decode_udp_get_local_addr_peer(&msg)
+                        .map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
+                    let resolved = resolve_udp_local_addr(
+                        &runtime.inner.borrow(),
+                        device_idx,
+                        bind_addr,
+                        physical_transport,
+                        peer,
+                    );
+                    resp.flags = 0;
+                    resp.payload = moto_sdk::ipc::io_channel::Payload::new_zeroed();
+                    api_net::put_socket_addr(&mut resp.payload, &resolved);
+                }
+                _ => return Err(ErrorKind::InvalidInput.into()),
+            }
+            resp.status = moto_rt::E_OK;
+            resp
+        };
         let _ = sender.send(resp).await;
         Ok(())
     }

@@ -32,6 +32,13 @@ impl RtUdpSocket {
         &self.inner
     }
 
+    pub fn socket_addr(&self) -> Result<SocketAddr, ErrorCode> {
+        if !self.inner.is_wildcard_bind() {
+            return Ok(*self.inner.local_addr());
+        }
+        moto_sdk::async_runtime::block_on_sync(self.inner.resolve_local_addr_async())
+    }
+
     pub fn recv_from(&self, buf: &mut [u8], peek: bool) -> Result<(usize, SocketAddr), ErrorCode> {
         self.desc
             .block_io(true, self.inner.try_recv_from(buf, peek), || {

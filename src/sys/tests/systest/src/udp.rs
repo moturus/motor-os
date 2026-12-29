@@ -52,6 +52,83 @@ fn test_udp_wildcard_bind_selects_address() {
     assert!(!v6_addr.ip().is_unspecified());
     assert!(!v6_addr.ip().is_loopback());
     assert_ne!(v6_addr.port(), 0);
+    let v6_unspec = std::net::SocketAddr::new(
+        std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        v6_addr.port(),
+    );
+
+    // Connecting to an unselectable peer (port 0) resolves `local_addr()` to
+    // `[::]:port` via `sys-io` rather than returning the cached `v6_addr`.
+    v6.connect("[2001:db8::1]:0").unwrap();
+    assert_eq!(v6.local_addr().unwrap(), v6_unspec);
+
+    // Reconnecting to a valid IPv6 peer restores the selected source and
+    // matches the delivered `recv_from` source endpoint.
+    let v6_peer = std::net::UdpSocket::bind(std::net::SocketAddr::new(v6_addr.ip(), 0)).unwrap();
+    let v6_peer_addr = v6_peer.local_addr().unwrap();
+    v6.connect(v6_peer_addr).unwrap();
+    assert_eq!(v6.local_addr().unwrap(), v6_addr);
+    assert_eq!(v6.send(b"ping6").unwrap(), 5);
+    let mut buf = [0u8; 8];
+    let (n, from6) = v6_peer.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"ping6");
+    assert_eq!(from6, v6_addr);
+
+    // Connected IPv4 wildcard `local_addr()` matches the delivered source.
+    let v4_peer = std::net::UdpSocket::bind(std::net::SocketAddr::new(v4_addr.ip(), 0)).unwrap();
+    let v4_peer_addr = v4_peer.local_addr().unwrap();
+    v4.connect(v4_peer_addr).unwrap();
+    let v4_connected = v4.local_addr().unwrap();
+    assert_eq!(v4.send(b"ping").unwrap(), 4);
+    let (n, from) = v4_peer.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"ping");
+    assert_eq!(from, v4_connected);
+
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        if crate::has_interactive() {
+            v6.connect("[fd42:e::2]:9000").unwrap();
+            assert_eq!(v6.local_addr().unwrap(), v6_addr);
+            let device =
+                moto_sdk::io::ip_device::IpDevice::register(&crate::ip_device_live::config(14))
+                    .await
+                    .unwrap();
+            assert_eq!(v6.local_addr().unwrap(), v6_unspec);
+            device.unregister().await.unwrap();
+            assert_eq!(v6.local_addr().unwrap(), v6_addr);
+        }
+
+        let (client, driver_task) = crate::net_harness::host_channel().await;
+        {
+            let wild = NativeUdpSocket::bind_reserved(
+                client.try_reserve().unwrap(),
+                &"[::]:0".parse().unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(wild.is_wildcard_bind());
+            let port = wild.local_addr().port();
+            wild.connect(&"[2001:db8::1]:0".parse().unwrap());
+            assert_eq!(
+                wild.resolve_local_addr_async().await.unwrap(),
+                std::net::SocketAddr::new(
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                    port,
+                )
+            );
+            wild.connect(&"[2001:db8::1]:53".parse().unwrap());
+            assert_eq!(
+                wild.resolve_local_addr_async().await.unwrap(),
+                std::net::SocketAddr::new(v6_addr.ip(), port)
+            );
+            wild.close();
+            assert_eq!(
+                wild.resolve_local_addr_async().await,
+                Err(moto_rt::E_NOT_CONNECTED)
+            );
+        }
+        crate::net_harness::drain_host_channel(client, driver_task).await;
+    });
 
     println!("-- test_udp_wildcard_bind_selects_address() PASS");
 }

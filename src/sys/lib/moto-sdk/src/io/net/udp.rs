@@ -33,6 +33,7 @@ pub struct UdpSocket {
     // the socket's release; the channel stays alive through `channel` above.
     channel_reservation: Mutex<Option<ChannelReservation>>,
     local_addr: SocketAddr,
+    wildcard_bind: bool,
     handle: u64,
     // Where state-machine edges are emitted (raise_readiness), if a host
     // asked for push delivery. None for a native owner, which reads the
@@ -152,8 +153,21 @@ impl UdpSocket {
         &self.channel
     }
 
+    /// Return the bound local address (or, for `0.0.0.0` / `[::]` wildcard
+    /// binds, the representative interface address chosen at bind time).
+    ///
+    /// On wildcard binds the bind-time representative address can outlive
+    /// address withdrawal or differ from per-destination / connected source
+    /// selection; use [`Self::resolve_local_addr_async`] to query the current
+    /// representative or connected local endpoint.
     pub fn local_addr(&self) -> &SocketAddr {
         &self.local_addr
+    }
+
+    /// Whether this socket was bound to an unspecified (`0.0.0.0` / `[::]`)
+    /// wildcard address rather than a concrete local IP.
+    pub fn is_wildcard_bind(&self) -> bool {
+        self.wildcard_bind
     }
 
     pub fn peer_addr(&self) -> Option<SocketAddr> {
@@ -250,6 +264,7 @@ impl UdpSocket {
         resp.status()?;
         let requested_addr = api_net::get_socket_addr(&request.payload);
         let select_route = request.command == api_net::NetCmd::UdpSocketBindForRemote as u16;
+        let wildcard_bind = !select_route && requested_addr.ip().is_unspecified();
         let subchannel_mask = channel_reservation.subchannel_mask();
         let socket_addr = api_net::get_socket_addr(&resp.payload);
         assert_ne!(0, socket_addr.port());
@@ -270,6 +285,7 @@ impl UdpSocket {
         let slot_idx = channel_reservation.slot_idx();
         let udp_socket = Arc::new_cyclic(|me| UdpSocket {
             local_addr: socket_addr,
+            wildcard_bind,
             channel: channel_reservation.channel().clone(),
             channel_reservation: Mutex::new(Some(channel_reservation)),
             handle: resp.handle,
@@ -577,6 +593,32 @@ impl UdpSocket {
         let resp = self.channel().rpc(req).await;
         if resp.status().is_ok() {
             Ok(resp.payload.args_32()[0])
+        } else {
+            Err(resp.status)
+        }
+    }
+
+    /// Resolve the socket's current local endpoint without blocking the
+    /// polling thread.
+    ///
+    /// Concrete bindings return [`Self::local_addr`] without IPC. Wildcard
+    /// bindings query `sys-io` for the connected peer's selected source
+    /// address (falling back to the unspecified bind address if no source is
+    /// selectable for that peer), or, when unconnected, the bound interface's
+    /// live representative address (falling back to the unspecified address if
+    /// all addresses of that family have been withdrawn).
+    pub async fn resolve_local_addr_async(&self) -> Result<SocketAddr, ErrorCode> {
+        if self.is_closed() {
+            return Err(moto_rt::E_NOT_CONNECTED);
+        }
+        if !self.wildcard_bind {
+            return Ok(self.local_addr);
+        }
+        let peer = self.peer_addr();
+        let req = api_net::udp_get_local_addr_request(self.handle, peer.as_ref());
+        let resp = self.channel().rpc(req).await;
+        if resp.status().is_ok() {
+            Ok(api_net::get_socket_addr(&resp.payload))
         } else {
             Err(resp.status)
         }

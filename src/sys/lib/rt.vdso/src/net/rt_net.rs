@@ -355,7 +355,10 @@ pub unsafe extern "C" fn socket_addr(rt_fd: RtFd, addr: *mut netc::sockaddr) -> 
         };
         a
     } else if let Some(u) = downcast::<RtUdpSocket>(&file) {
-        *u.inner().local_addr()
+        match u.socket_addr() {
+            Ok(a) => a,
+            Err(err) => return err,
+        }
     } else if let Some(l) = downcast::<RtTcpListener>(&file) {
         *l.inner().socket_addr()
     } else {

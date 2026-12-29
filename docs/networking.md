@@ -198,10 +198,12 @@ rejected; omit a key to use its compiled default.
   per-connection linger on close, and family-correct wildcard listeners.
   `SO_KEEPALIVE` is always on and not yet configurable.
 - **UDP:** Unicast, connected and unconnected, IPv4 and IPv6, with bounded
-  receive queues; unconnected wildcard bindings (`0.0.0.0` / `[::]`) receive
-  across all addresses of their family on the bound interface and perform
-  per-destination route and RFC 6724 source selection on send. Multicast and
-  broadcast are not supported yet.
+  receive queues; wildcard bindings (`0.0.0.0` / `[::]`) receive across all
+  addresses of their family on the bound interface, perform per-destination
+  route and RFC 6724 source selection on send, and report the connected peer's
+  selected source (or the interface's current representative address when
+  unconnected) when `local_addr()` is queried. Multicast and broadcast are not
+  supported yet.
 - **ICMP:** Echo request and reply (`ping`), with configurable automatic
   replies; incoming errors are validated before affecting a flow. Raw sockets
   are not supported.

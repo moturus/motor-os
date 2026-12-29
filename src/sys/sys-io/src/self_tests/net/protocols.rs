@@ -905,6 +905,27 @@ fn wildcard_representative_addr_demux_and_per_destination_source() -> Result<(),
             api_net::get_socket_addr(&early_v6.payload),
             SocketAddr::new(IpAddr::V6(ll), 5300)
         );
+        for (peer, expected_ip) in [
+            (None, ll),
+            (Some("[fe80::99]:9000".parse().unwrap()), ll),
+            (
+                Some("[2001:db8:99::1]:9000".parse().unwrap()),
+                Ipv6Addr::UNSPECIFIED,
+            ),
+        ] {
+            let mut req = api_net::udp_get_local_addr_request(early_v6.handle, peer.as_ref());
+            req.id = 1;
+            MotoSocket::udp_getsockopt(&runtime, req, &sender)
+                .await
+                .unwrap();
+            let resp = receiver.recv().await.unwrap();
+            st_assert_eq!(resp.command, api_net::NetCmd::UdpSocketGetOption as u16);
+            st_assert_eq!(resp.flags, 0);
+            st_assert_eq!(
+                api_net::get_socket_addr(&resp.payload),
+                SocketAddr::new(IpAddr::V6(expected_ip), 5300)
+            );
+        }
         udp_send_and_ack(
             &runtime,
             &sender,
@@ -940,6 +961,25 @@ fn wildcard_representative_addr_demux_and_per_destination_source() -> Result<(),
             });
         }
         runtime.rebuild_ip_addresses();
+
+        for (peer, expected_ip) in [
+            (None, pref_global),
+            (Some("[fe80::99]:9000".parse().unwrap()), ll),
+            (Some("[2001:db8:99::1]:9000".parse().unwrap()), pref_global),
+        ] {
+            let mut req = api_net::udp_get_local_addr_request(early_v6.handle, peer.as_ref());
+            req.id = 1;
+            MotoSocket::udp_getsockopt(&runtime, req, &sender)
+                .await
+                .unwrap();
+            let resp = receiver.recv().await.unwrap();
+            st_assert_eq!(resp.command, api_net::NetCmd::UdpSocketGetOption as u16);
+            st_assert_eq!(resp.flags, 0);
+            st_assert_eq!(
+                api_net::get_socket_addr(&resp.payload),
+                SocketAddr::new(IpAddr::V6(expected_ip), 5300)
+            );
+        }
 
         udp_send_and_ack(
             &runtime,
@@ -1025,7 +1065,22 @@ fn wildcard_representative_addr_demux_and_per_destination_source() -> Result<(),
         for (remote, expected_src) in [
             ("[fe80::99]:9001", ll),
             ("[2001:db8:99::1]:9002", pref_global),
+            ("[2001:db8:3::99]:9002", late_global),
         ] {
+            let peer: SocketAddr = remote.parse().unwrap();
+            let mut req = api_net::udp_get_local_addr_request(wild_v6.handle, Some(&peer));
+            req.id = 1;
+            MotoSocket::udp_getsockopt(&runtime, req, &sender)
+                .await
+                .unwrap();
+            let resp = receiver.recv().await.unwrap();
+            st_assert_eq!(resp.command, api_net::NetCmd::UdpSocketGetOption as u16);
+            st_assert_eq!(resp.flags, 0);
+            st_assert_eq!(
+                api_net::get_socket_addr(&resp.payload),
+                SocketAddr::new(IpAddr::V6(expected_src), 5301)
+            );
+
             udp_send_and_ack(
                 &runtime,
                 &sender,
@@ -1078,6 +1133,34 @@ fn wildcard_representative_addr_demux_and_per_destination_source() -> Result<(),
             st_assert_eq!(pkt.src_addr(), pinned_src);
         }
         let _ = wild_v4;
+
+        // Withdrawing every IPv6 address on the bound device invalidates the
+        // concrete physical transport and never reports a dead bind-time IP for
+        // `wild_v6`.
+        runtime.inner.borrow_mut().devices[index]
+            .iface
+            .update_ip_addrs(|addrs| addrs.retain(|c| matches!(c, IpCidr::Ipv4(_))));
+        runtime.rebuild_ip_addresses();
+        let notice = receiver.recv().await.unwrap();
+        st_assert_eq!(
+            notice.command,
+            api_net::NetCmd::EvtUdpSocketInvalidated as u16
+        );
+        st_assert_eq!(notice.handle, transport.handle);
+        for peer in [None, Some("[2001:db8:99::1]:9002".parse().unwrap())] {
+            let mut req = api_net::udp_get_local_addr_request(wild_v6.handle, peer.as_ref());
+            req.id = 1;
+            MotoSocket::udp_getsockopt(&runtime, req, &sender)
+                .await
+                .unwrap();
+            let resp = receiver.recv().await.unwrap();
+            st_assert_eq!(resp.command, api_net::NetCmd::UdpSocketGetOption as u16);
+            st_assert_eq!(resp.flags, 0);
+            st_assert_eq!(
+                api_net::get_socket_addr(&resp.payload),
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 5301)
+            );
+        }
 
         runtime.on_connection_done(sender.remote_handle()).await;
         runtime.remove_device(index).await;

@@ -109,6 +109,9 @@ pub const TCP_OPTION_SNDBUF: u64 = 1 << 6;
 pub const TCP_OPTION_ONLY_V6: u64 = 1 << 7;
 
 pub const UDP_OPTION_TTL: u64 = 1 << 0;
+pub const UDP_OPTION_LOCAL_ADDR: u64 = 1 << 1;
+
+const UDP_LOCAL_ADDR_HAS_PEER: u32 = 1 << 16;
 
 pub const ICMP_ECHO_MAX_TIMEOUT_MS: u32 = 60_000;
 pub const ICMP_ECHO_MAX_DATA_LEN: u16 = 65_507;
@@ -621,4 +624,49 @@ pub fn bind_udp_socket_for_remote_request(
     put_socket_addr(&mut msg.payload, remote_addr);
 
     msg
+}
+
+/// Build a `UdpSocketGetOption` (`UDP_OPTION_LOCAL_ADDR`) request carrying the
+/// client's optional connected `peer` (`msg.flags` + `args_8[8..24]`).
+pub fn udp_get_local_addr_request(handle: u64, peer: Option<&SocketAddr>) -> io_channel::Msg {
+    let mut msg = io_channel::Msg::new();
+    msg.command = NetCmd::UdpSocketGetOption as u16;
+    msg.handle = handle;
+    msg.payload.args_64_mut()[0] = UDP_OPTION_LOCAL_ADDR;
+    if let Some(peer) = peer {
+        let octets = match peer.ip() {
+            IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+            IpAddr::V6(v6) => v6.octets(),
+        };
+        msg.flags = UDP_LOCAL_ADDR_HAS_PEER | u32::from(peer.port());
+        msg.payload.args_8_mut()[8..24].copy_from_slice(&octets);
+    }
+    msg
+}
+
+/// Decode the optional connected `peer` from a `UDP_OPTION_LOCAL_ADDR` request.
+pub fn decode_udp_get_local_addr_peer(
+    msg: &io_channel::Msg,
+) -> moto_rt::Result<Option<SocketAddr>> {
+    if msg.command != NetCmd::UdpSocketGetOption as u16
+        || msg.payload.args_64()[0] != UDP_OPTION_LOCAL_ADDR
+    {
+        return Err(moto_rt::Error::InvalidArgument);
+    }
+    if msg.flags == 0 {
+        if msg.payload.args_8()[8..24] != [0; 16] {
+            return Err(moto_rt::Error::InvalidArgument);
+        }
+        return Ok(None);
+    }
+    if msg.flags & !(UDP_LOCAL_ADDR_HAS_PEER | 0xffff) != 0
+        || msg.flags & UDP_LOCAL_ADDR_HAS_PEER == 0
+    {
+        return Err(moto_rt::Error::InvalidArgument);
+    }
+    let port = (msg.flags & 0xffff) as u16;
+    let octets: [u8; 16] = msg.payload.args_8()[8..24].try_into().unwrap();
+    let ipv6 = Ipv6Addr::from(octets);
+    let ip = ipv6.to_ipv4_mapped().map_or(IpAddr::V6(ipv6), IpAddr::V4);
+    Ok(Some(SocketAddr::new(ip, port)))
 }
