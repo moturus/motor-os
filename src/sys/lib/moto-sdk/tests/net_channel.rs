@@ -311,6 +311,17 @@ fn tcp_stream_ignores_id_zero_rx_ack_error_echo() {
         let writer = writer.unwrap();
         let (reader, _) = accepted.unwrap();
 
+        // Empty read/peek on an idle stream returns Ok(0) immediately without
+        // blocking or returning E_NOT_READY.
+        assert_eq!(reader.try_read(&mut [], false), Ok(0));
+        assert_eq!(reader.try_read(&mut [&mut []], false), Ok(0));
+        assert_eq!(reader.try_read(&mut [&mut []], true), Ok(0));
+        assert_eq!(reader.read_future(&mut [&mut []], false).await, Ok(0));
+        assert_eq!(
+            reader.try_read(&mut [&mut [0u8; 1]], false),
+            Err(moto_rt::E_NOT_READY)
+        );
+
         let mut rx_ack_err = Msg::new();
         rx_ack_err.command = NetCmd::TcpStreamRxAck as u16;
         rx_ack_err.handle = reader.handle();

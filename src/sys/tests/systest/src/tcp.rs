@@ -1978,6 +1978,56 @@ fn test_peek() {
     std::thread::sleep(std::time::Duration::from_millis(10));
 }
 
+fn test_empty_reads() {
+    use std::io::{ErrorKind, IoSliceMut};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = std::net::TcpStream::connect(addr).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+
+    // Blocking idle stream: zero-length read, peek, and vectored reads must
+    // return Ok(0) immediately instead of parking until SO_RCVTIMEO.
+    client
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    assert_eq!(client.read(&mut []).unwrap(), 0);
+    assert_eq!(client.peek(&mut []).unwrap(), 0);
+    assert_eq!(client.read_vectored(&mut []).unwrap(), 0);
+    let (mut e0, mut e1) = ([], []);
+    let mut empty_vecs = [IoSliceMut::new(&mut e0), IoSliceMut::new(&mut e1)];
+    assert_eq!(client.read_vectored(&mut empty_vecs).unwrap(), 0);
+
+    // Nonblocking idle stream: zero-length reads return Ok(0) rather than
+    // WouldBlock, while a non-empty read still reports WouldBlock.
+    client.set_nonblocking(true).unwrap();
+    assert_eq!(client.read(&mut []).unwrap(), 0);
+    assert_eq!(client.peek(&mut []).unwrap(), 0);
+    assert_eq!(client.read_vectored(&mut []).unwrap(), 0);
+    assert_eq!(client.read_vectored(&mut empty_vecs).unwrap(), 0);
+    assert_eq!(
+        client.read(&mut [0u8; 1]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        client.peek(&mut [0u8; 1]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+
+    // With payload queued, zero-length reads/peeks must leave every byte intact.
+    client.set_nonblocking(false).unwrap();
+    server.write_all(b"abc").unwrap();
+    let mut probe = [0u8; 3];
+    assert_eq!(client.peek(&mut probe[..1]).unwrap(), 1);
+    assert_eq!(client.read(&mut []).unwrap(), 0);
+    assert_eq!(client.peek(&mut []).unwrap(), 0);
+    assert_eq!(client.read_vectored(&mut empty_vecs).unwrap(), 0);
+    client.read_exact(&mut probe).unwrap();
+    assert_eq!(&probe, b"abc");
+
+    println!("test_empty_reads() PASS");
+}
+
 pub(crate) fn test_ipv6() {
     const N: usize = 1024 * 1024 * 3 + 1001;
 
@@ -3134,6 +3184,7 @@ pub fn run_all_tests() {
     test_unconnected_native_options_return_errors();
     test_tcp_linger();
     test_peek();
+    test_empty_reads();
     test_read_timeout_early_data();
     test_write_timeout();
     test_write_backpressure_integrity();

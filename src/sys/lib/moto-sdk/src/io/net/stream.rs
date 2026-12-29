@@ -617,7 +617,7 @@ impl StreamCore {
     }
 
     pub(super) fn poll_rx(&self, bufs: &mut [&mut [u8]], peek: bool) -> Result<usize, ErrorCode> {
-        if self.kind == StreamKind::Vsock && bufs.iter().all(|b| b.is_empty()) {
+        if bufs.iter().all(|b| b.is_empty()) {
             return self.zero_io_result();
         }
         let mut recv_q = self.recv_queue.lock();

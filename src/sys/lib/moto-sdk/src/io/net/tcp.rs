@@ -1052,7 +1052,8 @@ impl TcpStream {
     // ---------------------- async-first data-path API ---------------------- //
 
     /// Nonblocking read or peek: `Ok(n)` when bytes are copied, `Ok(0)` at
-    /// EOF, `E_NOT_READY` when the socket would block.
+    /// EOF or for empty destination buffers, `E_NOT_READY` when the socket
+    /// would block.
     pub fn try_read(&self, bufs: &mut [&mut [u8]], peek: bool) -> Result<usize, ErrorCode> {
         self.core.poll_rx(bufs, peek)
     }
