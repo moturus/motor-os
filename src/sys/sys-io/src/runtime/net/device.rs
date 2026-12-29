@@ -1042,6 +1042,7 @@ pub(crate) struct DhcpLease {
 pub(crate) struct PollResult {
     pub activity: moto_netstack::iface::PollResult,
     pub addresses_changed: bool,
+    pub addresses_renewed: bool,
     pub dhcp_changed: bool,
     pub tx_exhausted: bool,
     pub tx_alloc_oom: bool,
@@ -1139,12 +1140,21 @@ pub(crate) fn sync_ipv6_autoconf(
     config: &mut config::DeviceCfg,
     iface: &mut moto_netstack::iface::Interface,
 ) -> bool {
+    sync_ipv6_autoconf_full(name, config, iface).0
+}
+
+fn sync_ipv6_autoconf_full(
+    name: &str,
+    config: &mut config::DeviceCfg,
+    iface: &mut moto_netstack::iface::Interface,
+) -> (bool, bool) {
     if !config.ipv6_autoconf {
-        return false;
+        return (false, false);
     }
+    let slaac_synced = iface.take_slaac_synced();
     let changes = iface.take_ipv6_autoconf_changes();
     if changes == moto_netstack::iface::Ipv6AutoconfChanges::default() {
-        return false;
+        return (false, slaac_synced);
     }
 
     if changes.cidrs || changes.addrs {
@@ -1210,7 +1220,7 @@ pub(crate) fn sync_ipv6_autoconf(
         config.routes.extend(live_routes);
     }
 
-    changes.addrs
+    (changes.addrs, true)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -1334,6 +1344,7 @@ impl NetDev {
         );
         iface.routes_mut().update(|storage| *storage = routes);
         let _ = iface.take_ipv6_autoconf_changes();
+        let _ = iface.take_slaac_synced();
         if ipv6_autoconf_eth {
             let ll_cidr = moto_netstack::wire::Ipv6Cidr::from_eui64_link_local(hardware_addr)
                 .expect("Ethernet EUI-64 link-local address");
@@ -1604,8 +1615,10 @@ impl NetDev {
         let dhcp_changed = dhcp_update.is_some() || dhcpv6_changed;
         let v4_addresses_changed = dhcp_update
             .is_some_and(|update| apply_dhcp_update(name, config, iface, dhcp_lease, update));
-        let v6_addresses_changed = sync_ipv6_autoconf(name, config, iface);
+        let (v6_addresses_changed, v6_autoconf_touched) =
+            sync_ipv6_autoconf_full(name, config, iface);
         let addresses_changed = v4_addresses_changed || v6_addresses_changed;
+        let addresses_renewed = dhcp_changed || v6_autoconf_touched;
 
         // One poll drains the whole receive queue, so a batch of dropped
         // frames costs one counter update here rather than one per frame.
@@ -1740,6 +1753,7 @@ impl NetDev {
         PollResult {
             activity: result,
             addresses_changed,
+            addresses_renewed,
             dhcp_changed,
             tx_exhausted,
             tx_alloc_oom,

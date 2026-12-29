@@ -46,6 +46,7 @@ pub(crate) struct TcpListener {
 
     // All specific IPs this listener listens on, with their devices and `ss` ids.
     listening_on: Vec<BoundEndpoint>,
+    unreconciled: bool,
 
     // Will be applied to all new handshakes via TcpListenConfig.
     ttl: u8,
@@ -166,63 +167,89 @@ impl TcpListener {
         }
     }
 
+    pub(super) fn is_retryable_add_error(err: &std::io::Error) -> bool {
+        !matches!(
+            err.kind(),
+            ErrorKind::NotConnected | ErrorKind::InvalidInput
+        )
+    }
+
+    pub(super) fn is_unreconciled(&self) -> bool {
+        self.unreconciled
+    }
+
+    pub(super) fn set_unreconciled(&mut self, unreconciled: bool) {
+        self.unreconciled = unreconciled;
+    }
+
+    pub(super) fn try_add_address_locked(
+        &mut self,
+        address: IpAddr,
+        device_idx: usize,
+        devices: &mut super::devices::Devices,
+        clients: &std::collections::HashMap<SysHandle, super::ClientConnection>,
+        id_counter: &std::sync::atomic::AtomicU64,
+    ) -> std::io::Result<()> {
+        if !self.accepts_address(address) {
+            return Ok(());
+        }
+        if !clients
+            .get(&self.client_sender.remote_handle())
+            .is_some_and(|client| !client.shutting_down)
+        {
+            return Err(ErrorKind::NotConnected.into());
+        }
+        let endpoint = SocketAddr::new(address, self.socket_addr.port());
+        if self.listens_on(endpoint, device_idx) {
+            return Ok(());
+        }
+        self.listening_on
+            .try_reserve(1)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
+        let cfg = self.listen_config();
+        let waiting = self.pending_accepts.len();
+        let rem = self
+            .runtime
+            .completed
+            .remaining_for_listener(self.listener_id);
+        let device = devices.get_mut(device_idx).ok_or(ErrorKind::NotConnected)?;
+        device
+            .iface
+            .tcp_listen(self.listener_id, endpoint, cfg)
+            .map_err(Self::map_listen_error)?;
+        device
+            .iface
+            .set_tcp_listener_accept_budgets(self.listener_id, waiting, rem);
+        let stats_id = id_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.listening_on.push(BoundEndpoint {
+            endpoint,
+            device_idx,
+            stats_id,
+        });
+        self.runtime
+            .stats
+            .tcp_listening_sockets
+            .set(self.runtime.stats.tcp_listening_sockets.get() + 1);
+        Ok(())
+    }
+
     /// Registration must fail if an expanded endpoint cannot be constructed;
-    /// dynamic address sync ignores failures on retired or pressured endpoints.
+    /// dynamic address sync tracks transient failures until reconciled.
     pub(super) fn try_add_address(
         this: &Rc<RefCell<Self>>,
         address: IpAddr,
         device_idx: usize,
     ) -> std::io::Result<()> {
         let mut listener = this.borrow_mut();
-        if !listener.accepts_address(address) {
-            return Ok(());
-        }
-        if !listener
-            .runtime
-            .client_is_active(listener.client_sender.remote_handle())
-        {
-            return Err(ErrorKind::NotConnected.into());
-        }
-        let endpoint = SocketAddr::new(address, listener.socket_addr.port());
-        if listener.listens_on(endpoint, device_idx) {
-            return Ok(());
-        }
-        listener
-            .listening_on
-            .try_reserve(1)
-            .map_err(|_| ErrorKind::OutOfMemory)?;
-        let cfg = listener.listen_config();
-        let waiting = listener.pending_accepts.len();
-        let rem = listener
-            .runtime
-            .completed
-            .remaining_for_listener(listener.listener_id);
-        let stats_id = {
-            let mut inner = listener.runtime.inner.borrow_mut();
-            let device = inner
-                .devices
-                .get_mut(device_idx)
-                .ok_or(ErrorKind::NotConnected)?;
-            device
-                .iface
-                .tcp_listen(listener.listener_id, endpoint, cfg)
-                .map_err(Self::map_listen_error)?;
-            device
-                .iface
-                .set_tcp_listener_accept_budgets(listener.listener_id, waiting, rem);
-            inner.next_socket_id()
-        };
-        listener.listening_on.push(BoundEndpoint {
-            endpoint,
-            device_idx,
-            stats_id,
-        });
-        listener
-            .runtime
-            .stats
-            .tcp_listening_sockets
-            .set(listener.runtime.stats.tcp_listening_sockets.get() + 1);
-        Ok(())
+        let runtime = listener.runtime.clone();
+        let mut inner = runtime.inner.borrow_mut();
+        let super::NetRuntimeInner {
+            id_counter,
+            devices,
+            clients,
+            ..
+        } = &mut *inner;
+        listener.try_add_address_locked(address, device_idx, devices, clients, id_counter)
     }
 
     pub(super) fn remove_address(this: &Rc<RefCell<Self>>, address: IpAddr, device_idx: usize) {
@@ -308,6 +335,7 @@ impl TcpListener {
             (runtime, socket_ids, pending_accepts)
         };
         drop(this);
+        runtime.reconcile_listeners();
         for socket_id in socket_ids {
             let maybe_socket = runtime.inner.borrow().sockets.get(&socket_id).cloned();
             if let Some(moto_socket) = maybe_socket {
@@ -657,6 +685,7 @@ impl TcpListener {
                 pending_sockets: Default::default(),
                 ephemeral_tcp_port,
                 listening_on: bound_endpoints,
+                unreconciled: false,
                 ttl,
                 buffer_sizes,
             }));

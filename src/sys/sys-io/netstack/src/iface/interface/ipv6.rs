@@ -1357,7 +1357,8 @@ impl InterfaceInner {
                         router_lifetime,
                         &prefix_info,
                         self.now,
-                    )
+                    );
+                    self.slaac_synced = true;
                 }
                 None
             }
@@ -1658,6 +1659,7 @@ impl Interface {
             self.inner.mark_neighbor_learned();
         }
         self.inner.slaac.update_slaac_state(timestamp);
+        self.inner.slaac_synced = true;
     }
 
     /// Retrieve the timestamp at which the slaac state was last updated.

@@ -1576,6 +1576,18 @@ fn coincident_slaac_sync_and_deprecation_publishes_both_and_switches_source() {
                     routes: false,
                 }
             );
+
+            // An unchanged periodic RA on PREFIX_B leaves `Ipv6AutoconfChanges` empty
+            // while signaling `take_slaac_synced()`.
+            let _ = iface.take_slaac_synced();
+            dev.push_rx(ra(600, Some(pio_for(PREFIX_B, both, 60, 120))));
+            iface.poll(secs(25), &mut dev, &mut sockets);
+            assert_eq!(
+                iface.take_ipv6_autoconf_changes(),
+                Ipv6AutoconfChanges::default()
+            );
+            assert!(iface.take_slaac_synced());
+            assert!(!iface.take_slaac_synced());
         }
     }
 }

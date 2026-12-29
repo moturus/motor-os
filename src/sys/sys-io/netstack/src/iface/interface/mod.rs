@@ -224,6 +224,8 @@ pub struct InterfaceInner {
     slaac: Slaac,
     #[cfg(feature = "proto-ipv6-slaac")]
     slaac_updated: Instant,
+    #[cfg(feature = "proto-ipv6-slaac")]
+    slaac_synced: bool,
     routes: Routes,
 
     auto_icmp_echo_reply: bool,
@@ -638,6 +640,8 @@ impl Interface {
                 slaac: Slaac::new(),
                 #[cfg(feature = "proto-ipv6-slaac")]
                 slaac_updated: Instant::from_millis(0),
+                #[cfg(feature = "proto-ipv6-slaac")]
+                slaac_synced: false,
                 rand,
                 auto_icmp_echo_reply: config.auto_icmp_echo_reply,
                 discovery_silent_time: config.discovery_silent_time,
@@ -721,6 +725,13 @@ impl Interface {
         let mut changes = core::mem::take(&mut self.inner.ipv6_autoconf_changes);
         changes.routes |= self.inner.routes.take_ipv6_changed();
         changes
+    }
+
+    /// Whether SLAAC processed a Router Advertisement or synchronized prefix/route
+    /// state since the last drain, including unchanged lifetime renewals.
+    #[cfg(feature = "proto-ipv6-slaac")]
+    pub fn take_slaac_synced(&mut self) -> bool {
+        core::mem::take(&mut self.inner.slaac_synced)
     }
 
     /// ICMP error replies [`Config::icmp_error_rate_limit`] suppressed.

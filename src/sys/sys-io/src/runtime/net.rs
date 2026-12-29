@@ -161,6 +161,7 @@ pub(crate) struct NetRuntimeInner {
 
     // IP => Dev idx.
     pub(crate) ip_addresses: HashMap<IpAddr, usize>,
+    pub(crate) unreconciled_listeners: bool,
 
     pub(crate) vsock: vsock::VsockRuntime,
 
@@ -463,6 +464,8 @@ impl NetRuntime {
                 }
                 if outcome.addresses_changed {
                     this.rebuild_ip_addresses();
+                } else if outcome.addresses_renewed {
+                    this.reconcile_listeners();
                 }
                 if outcome.dhcp_changed {
                     this.publish_dhcp();
@@ -978,6 +981,58 @@ impl NetRuntime {
         self.inner.borrow().find_route(ip_addr)
     }
 
+    fn has_unreconciled_listeners(&self) -> bool {
+        self.inner.borrow().unreconciled_listeners
+    }
+
+    /// Retry previously failed dynamic listener additions against the live
+    /// address table without allocating.
+    pub(crate) fn reconcile_listeners(&self) {
+        if !self.has_unreconciled_listeners() {
+            return;
+        }
+        for attempt in 0..2 {
+            let mut saw_oom = false;
+            let still_pending = {
+                let mut inner = self.inner.borrow_mut();
+                let NetRuntimeInner {
+                    id_counter,
+                    tcp_listeners,
+                    devices,
+                    ip_addresses,
+                    clients,
+                    unreconciled_listeners,
+                    ..
+                } = &mut *inner;
+                *unreconciled_listeners = false;
+                for listener in tcp_listeners.values() {
+                    let mut listener = listener.borrow_mut();
+                    if !listener.is_unreconciled() {
+                        continue;
+                    }
+                    let mut listener_pending = false;
+                    for (&address, &device_idx) in ip_addresses.iter() {
+                        if let Err(err) = listener.try_add_address_locked(
+                            address, device_idx, devices, clients, id_counter,
+                        ) && tcp_listener::TcpListener::is_retryable_add_error(&err)
+                        {
+                            listener_pending = true;
+                            saw_oom |= err.kind() == ErrorKind::OutOfMemory;
+                        }
+                    }
+                    listener.set_unreconciled(listener_pending);
+                    *unreconciled_listeners |= listener_pending;
+                }
+                *unreconciled_listeners
+            };
+            if !still_pending || !saw_oom || attempt > 0 {
+                break;
+            }
+            self.free_caches.reclaim();
+            let _ = self.evict_detached_for_pressure();
+        }
+    }
+
     pub(crate) fn rebuild_ip_addresses(&self) {
         let (removed, added, listeners) = {
             let mut inner = self.inner.borrow_mut();
@@ -1030,9 +1085,30 @@ impl NetRuntime {
                 }
             }
         }
+        let had_unreconciled = self.has_unreconciled_listeners();
+        if had_unreconciled {
+            self.reconcile_listeners();
+        }
+        let mut new_failure = false;
+        let mut saw_oom = false;
         for (address, device_idx) in added {
             for listener in &listeners {
-                let _ = tcp_listener::TcpListener::try_add_address(listener, address, device_idx);
+                if let Err(err) =
+                    tcp_listener::TcpListener::try_add_address(listener, address, device_idx)
+                    && tcp_listener::TcpListener::is_retryable_add_error(&err)
+                {
+                    listener.borrow_mut().set_unreconciled(true);
+                    new_failure = true;
+                    saw_oom |= err.kind() == ErrorKind::OutOfMemory;
+                }
+            }
+        }
+        if new_failure {
+            self.inner.borrow_mut().unreconciled_listeners = true;
+            if saw_oom {
+                self.free_caches.reclaim();
+                let _ = self.evict_detached_for_pressure();
+                self.reconcile_listeners();
             }
         }
     }
@@ -1347,6 +1423,7 @@ pub(super) async fn init(
             tcp_listeners: HashMap::new(),
             devices,
             ip_addresses,
+            unreconciled_listeners: false,
             vsock: vsock::VsockRuntime::new(vsock_device),
             clients: HashMap::new(),
         })),

@@ -93,6 +93,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             "net::wildcard_accept_reports_concrete_local_addr",
             wildcard_accept_reports_concrete_local_addr,
         ),
+        (
+            "net::wildcard_listener_recovers_after_transient_add_failure",
+            wildcard_listener_recovers_after_transient_add_failure,
+        ),
     ],
 ];
 
@@ -109,6 +113,7 @@ pub(super) fn runtime() -> Result<NetRuntime, String> {
             tcp_listeners: HashMap::new(),
             devices: Default::default(),
             ip_addresses: HashMap::new(),
+            unreconciled_listeners: false,
             vsock: vsock::VsockRuntime::new(None),
             clients: HashMap::new(),
         })),
@@ -3099,6 +3104,226 @@ fn tcp_multi_page_staged_orphan_close_and_batch_reap() -> Result<(), String> {
         st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
         st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
         st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn wildcard_listener_recovers_after_transient_add_failure() -> Result<(), String> {
+    use ipnetwork::IpNetwork;
+    use moto_netstack::iface::TcpListenConfig;
+    use moto_netstack::wire::{IpCidr, Ipv6Address, Ipv6Cidr};
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now};
+    use std::net::IpAddr;
+
+    let dummy_listen_cfg = TcpListenConfig {
+        rx_capacity: 16_384,
+        tx_capacity: 16_384,
+        hop_limit: 64,
+        nagle: false,
+        ack_delay: None,
+        keep_alive: None,
+        timeout: None,
+    };
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let nic = add_device_cidrs(&runtime, "nic_rec", &["10.88.0.1/24", "fe80::2/64"]);
+        let (sender_1, client_1, mut replies_1, _req_1) = channel(&runtime).await;
+
+        tcp_listener::TcpListener::bind(
+            &runtime,
+            api_net::bind_tcp_listener_request(&"0.0.0.0:8080".parse().unwrap(), Some(2)),
+            &sender_1,
+        )
+        .await
+        .unwrap();
+        let v4_listener = replies_1.recv().await.unwrap().handle;
+
+        tcp_listener::TcpListener::bind(
+            &runtime,
+            api_net::bind_tcp_listener_request(&"[::]:8080".parse().unwrap(), Some(2)),
+            &sender_1,
+        )
+        .await
+        .unwrap();
+        let v6_listener = replies_1.recv().await.unwrap().handle;
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 2);
+        st_assert!(!runtime.inner.borrow().unreconciled_listeners);
+
+        let mut next_id = 100u64;
+        let mut check_handshake = async |replies: &mut io_channel::Receiver,
+                                         listener_id: u64,
+                                         target: SocketAddr|
+               -> Result<(), String> {
+            let (accept_id, connect_id) = (next_id, next_id + 1);
+            next_id += 2;
+            let mut accept_req =
+                api_net::accept_tcp_listener_request(listener_id, api_net::io_subchannel_mask(1));
+            accept_req.id = accept_id;
+            tcp_listener::TcpListener::accept(&runtime, accept_req, &sender_1)
+                .await
+                .unwrap();
+            let mut connect_req = api_net::tcp_stream_connect_request(&target, 0);
+            connect_req.id = connect_id;
+            MotoSocket::tcp_connect(&runtime, connect_req, &sender_1)
+                .await
+                .unwrap();
+
+            let mut handles = Vec::with_capacity(2);
+            let mut accepted_local = None;
+            for _ in 0..2 {
+                let reply = replies.recv().await.unwrap();
+                st_assert_eq!(reply.status, moto_rt::E_OK);
+                handles.push(reply.handle);
+                if reply.id == accept_id {
+                    accepted_local = api_net::get_accepted_local_addr(&reply);
+                }
+            }
+            st_assert_eq!(accepted_local, Some(target));
+            for h in handles {
+                let mut close = Msg::new();
+                close.command = NetCmd::TcpStreamClose as u16;
+                close.handle = h;
+                MotoSocket::tcp_close(&runtime, &close, &sender_1);
+            }
+            while !runtime.orphans.is_empty() {
+                yield_now().await;
+            }
+            Ok(())
+        };
+
+        // 1. Transient ListenTable failure during DHCPv4 addition records the live IP in
+        //    `ip_addresses`, keeps the listener marked unreconciled, and recovers on an
+        //    unchanged `rebuild_ip_addresses()` reconciliation.
+        let v4_new: IpAddr = "10.88.1.10".parse().unwrap();
+        let v4_new_ep = SocketAddr::new(v4_new, 8080);
+        {
+            let mut inner = runtime.inner.borrow_mut();
+            let dev = &mut inner.devices[nic];
+            dev.iface
+                .tcp_listen(999_001, v4_new_ep, dummy_listen_cfg)
+                .unwrap();
+            st_assert!(net_device::apply_dhcp_update(
+                "nic_rec",
+                &mut dev.config,
+                &mut dev.iface,
+                &mut dev.dhcp_lease,
+                net_device::DhcpUpdate::Configured {
+                    address: "10.88.1.10/24".parse().unwrap(),
+                    router: None,
+                },
+            ));
+        }
+        runtime.rebuild_ip_addresses();
+        st_assert_eq!(
+            runtime.inner.borrow().ip_addresses.get(&v4_new).copied(),
+            Some(nic)
+        );
+        st_assert!(runtime.inner.borrow().unreconciled_listeners);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 2);
+
+        runtime.rebuild_ip_addresses();
+        st_assert!(runtime.inner.borrow().unreconciled_listeners);
+
+        runtime.inner.borrow_mut().devices[nic]
+            .iface
+            .tcp_unlisten_endpoint(v4_new_ep);
+        runtime.rebuild_ip_addresses();
+        st_assert!(!runtime.inner.borrow().unreconciled_listeners);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 3);
+        check_handshake(&mut replies_1, v4_listener, v4_new_ep).await?;
+
+        // 2. Transient failure during IPv6 addition recovers on an unchanged IPv6 autoconf
+        //    renewal (`addresses_changed == false && addresses_renewed == true`) in `device.poll`.
+        let v6_raw = Ipv6Address::new(0x2001, 0xdb8, 0x88, 0, 0, 0, 0, 1);
+        let v6_new = IpAddr::V6(v6_raw);
+        let v6_new_ep = SocketAddr::new(v6_new, 8080);
+        {
+            let mut inner = runtime.inner.borrow_mut();
+            let dev = &mut inner.devices[nic];
+            dev.config.ipv6_autoconf = true;
+            dev.config.cidrs.push(IpNetwork::new(v6_new, 64).unwrap());
+            dev.iface
+                .update_ip_addrs(|addrs| addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(v6_raw, 64))));
+            let _ = dev.iface.take_ipv6_autoconf_changes();
+            dev.iface
+                .tcp_listen(999_002, v6_new_ep, dummy_listen_cfg)
+                .unwrap();
+        }
+        runtime.rebuild_ip_addresses();
+        st_assert_eq!(
+            runtime.inner.borrow().ip_addresses.get(&v6_new).copied(),
+            Some(nic)
+        );
+        st_assert!(runtime.inner.borrow().unreconciled_listeners);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 3);
+
+        let notify = {
+            let mut inner = runtime.inner.borrow_mut();
+            let dev = &mut inner.devices[nic];
+            dev.iface.tcp_unlisten_endpoint(v6_new_ep);
+            dev.iface
+                .routes_mut()
+                .add_default_ipv6_route(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+            dev.device_runtime_notify.clone()
+        };
+        notify.notify_one();
+        while runtime.inner.borrow().unreconciled_listeners {
+            yield_now().await;
+        }
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 4);
+        check_handshake(&mut replies_1, v6_listener, v6_new_ep).await?;
+
+        // 3. Coexisting withdrawn explicit listener + wildcard listener conflict on a
+        //    returning IP: closing the explicit listener reconciles the wildcard immediately.
+        let old = add_device(&runtime, "old_rec", "10.88.2.1/32");
+        let (sender_2, client_2, mut replies_2, _req_2) = channel(&runtime).await;
+        let shared_ep: SocketAddr = "10.88.2.1:9090".parse().unwrap();
+        tcp_listener::TcpListener::bind(
+            &runtime,
+            api_net::bind_tcp_listener_request(&shared_ep, Some(1)),
+            &sender_2,
+        )
+        .await
+        .unwrap();
+        let _ = replies_2.recv().await.unwrap();
+        runtime.remove_device_inner(old, false).await;
+
+        tcp_listener::TcpListener::bind(
+            &runtime,
+            api_net::bind_tcp_listener_request(&"0.0.0.0:9090".parse().unwrap(), Some(2)),
+            &sender_1,
+        )
+        .await
+        .unwrap();
+        let wildcard_9090 = replies_1.recv().await.unwrap().handle;
+
+        {
+            let mut inner = runtime.inner.borrow_mut();
+            let dev = &mut inner.devices[nic];
+            st_assert!(net_device::apply_dhcp_update(
+                "nic_rec",
+                &mut dev.config,
+                &mut dev.iface,
+                &mut dev.dhcp_lease,
+                net_device::DhcpUpdate::Configured {
+                    address: "10.88.2.1/24".parse().unwrap(),
+                    router: None,
+                },
+            ));
+        }
+        runtime.rebuild_ip_addresses();
+        st_assert!(runtime.inner.borrow().unreconciled_listeners);
+
+        runtime.on_connection_done(sender_2.remote_handle()).await;
+        drop((client_2, replies_2, sender_2));
+        st_assert!(!runtime.inner.borrow().unreconciled_listeners);
+        check_handshake(&mut replies_1, wildcard_9090, shared_ep).await?;
+
+        runtime.on_connection_done(sender_1.remote_handle()).await;
+        drop((client_1, replies_1, sender_1));
+        runtime.remove_device(nic).await;
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
         Ok(())
     })
 }
