@@ -113,10 +113,10 @@ impl Socket {
 
     /// Earliest non-TX expiry deadline this socket can advance in
     /// [`Socket::maintain`] without transmitting any packet.
-    pub(crate) fn maintenance_poll_at(&self) -> Option<Instant> {
+    pub(crate) fn maintenance_poll_at(&self, _cx: &Context) -> Option<Instant> {
         match self {
             #[cfg(feature = "socket-tcp")]
-            Socket::Tcp(s) => s.maintenance_poll_at(),
+            Socket::Tcp(s) => s.maintenance_poll_at(_cx),
             #[cfg(feature = "socket-dhcpv4")]
             Socket::Dhcpv4(s) => s.maintenance_poll_at(),
             #[cfg(feature = "socket-dhcpv6")]

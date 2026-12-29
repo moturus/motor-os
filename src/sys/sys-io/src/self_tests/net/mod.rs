@@ -69,6 +69,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             "net::time_wait_stats_do_not_outlive_table_entry",
             time_wait_stats_do_not_outlive_table_entry,
         ),
+        (
+            "net::tcp_address_loss_preserves_rx_and_reports_reset",
+            tcp_address_loss_preserves_rx_and_reports_reset,
+        ),
     ],
 ];
 
@@ -1567,6 +1571,176 @@ fn time_wait_stats_do_not_outlive_table_entry() -> Result<(), String> {
                 .iter()
                 .all(|s| s.id != client_id)
         );
+
+        runtime.on_connection_done(sender.remote_handle()).await;
+        drop((client, replies, sender));
+        runtime.remove_device(device).await;
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn tcp_address_loss_preserves_rx_and_reports_reset() -> Result<(), String> {
+    use moto_netstack::socket::tcp::{Socket as NetstackTcpSocket, State as TcpProtoState};
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now};
+
+    const RX_LEN: usize = 100;
+    const TX_PAYLOAD: &[u8] = b"0123456789";
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let device = add_device(&runtime, "nic0", "10.81.0.1/24");
+        let (sender, client, mut replies, _requests) = channel(&runtime).await;
+
+        let mut bind_req =
+            api_net::bind_tcp_listener_request(&"10.81.0.1:0".parse().unwrap(), Some(1));
+        bind_req.id = 1;
+        tcp_listener::TcpListener::bind(&runtime, bind_req, &sender)
+            .await
+            .unwrap();
+        let bound = replies.recv().await.unwrap();
+        st_assert_eq!(bound.status, moto_rt::E_OK);
+        let (listener_id, listen_addr) = (bound.handle, api_net::get_socket_addr(&bound.payload));
+
+        let mut accept_req =
+            api_net::accept_tcp_listener_request(listener_id, api_net::io_subchannel_mask(1));
+        accept_req.id = 2;
+        tcp_listener::TcpListener::accept(&runtime, accept_req, &sender)
+            .await
+            .unwrap();
+
+        let mut connect_req = api_net::tcp_stream_connect_request(&listen_addr, 0);
+        connect_req.id = 3;
+        MotoSocket::tcp_connect(&runtime, connect_req, &sender)
+            .await
+            .unwrap();
+
+        let (mut client_id, mut server_id) = (None, None);
+        for _ in 0..2 {
+            let reply = replies.recv().await.unwrap();
+            st_assert_eq!(reply.status, moto_rt::E_OK);
+            match reply.id {
+                2 => server_id = Some(reply.handle),
+                3 => client_id = Some(reply.handle),
+                _ => unreachable!(),
+            }
+        }
+        let (client_id, server_id) = (client_id.unwrap(), server_id.unwrap());
+
+        // Buffer 100 received bytes on client_id before enabling its RX pump.
+        let rx_expected: Vec<u8> = (0..RX_LEN as u8).map(|i| i ^ 0xa5).collect();
+        let rx_src = client
+            .alloc_page(api_net::io_subchannel_mask(1))
+            .await
+            .unwrap();
+        rx_src.bytes_mut()[..RX_LEN].copy_from_slice(&rx_expected);
+        MotoSocket::tcp_tx(
+            &runtime,
+            api_net::tcp_stream_tx_msg(server_id, rx_src, RX_LEN, 0),
+            &sender,
+        )
+        .unwrap();
+
+        loop {
+            let delivered = {
+                let inner = runtime.inner.borrow();
+                let c = inner.devices[device]
+                    .sockets
+                    .get::<NetstackTcpSocket>(client_id.into());
+                let s = inner.devices[device]
+                    .sockets
+                    .get::<NetstackTcpSocket>(server_id.into());
+                c.recv_queue() == RX_LEN && s.send_queue() == 0
+            };
+            if delivered {
+                break;
+            }
+            yield_now().await;
+        }
+
+        // Queue 10 outbound bytes on client_id synchronously, then deconfigure
+        // the local interface address before the device poll loop dispatches.
+        let tx_page = client
+            .alloc_page(api_net::io_subchannel_mask(0))
+            .await
+            .unwrap();
+        tx_page.bytes_mut()[..TX_PAYLOAD.len()].copy_from_slice(TX_PAYLOAD);
+        MotoSocket::tcp_tx(
+            &runtime,
+            api_net::tcp_stream_tx_msg(client_id, tx_page, TX_PAYLOAD.len(), 0),
+            &sender,
+        )
+        .unwrap();
+        runtime.inner.borrow_mut().devices[device]
+            .iface
+            .update_ip_addrs(|addrs| addrs.clear());
+        runtime.rebuild_ip_addresses();
+
+        loop {
+            let aborted = {
+                let inner = runtime.inner.borrow();
+                let c = inner.devices[device]
+                    .sockets
+                    .get::<NetstackTcpSocket>(client_id.into());
+                c.state() == TcpProtoState::Closed
+                    && c.closed_with_error()
+                    && c.send_queue() == 0
+                    && c.recv_queue() == RX_LEN
+            };
+            if aborted {
+                break;
+            }
+            yield_now().await;
+        }
+
+        // The idle peer half on the same interface stays Established (and got no RST).
+        st_assert_eq!(
+            runtime.inner.borrow().devices[device]
+                .sockets
+                .get::<NetstackTcpSocket>(server_id.into())
+                .state(),
+            TcpProtoState::Established
+        );
+
+        let mut rx_ack = Msg::new();
+        rx_ack.command = NetCmd::TcpStreamRxAck as u16;
+        rx_ack.handle = client_id;
+        MotoSocket::tcp_rx_ack_received(&runtime, &rx_ack, &sender);
+
+        let mut saw_rx = false;
+        let mut saw_read_only = false;
+        let mut saw_write_only = false;
+        for _ in 0..3 {
+            let msg = replies.recv().await.unwrap();
+            st_assert_eq!(msg.handle, client_id);
+            if msg.command == NetCmd::TcpStreamRx as u16 {
+                st_assert!(!saw_rx);
+                saw_rx = true;
+                let sz = msg.payload.args_64()[1] as usize;
+                let page = client
+                    .get_remote_page(msg.payload.shared_pages()[0])
+                    .unwrap();
+                st_assert_eq!(&page.bytes()[..sz], &rx_expected[..]);
+            } else {
+                st_assert_eq!(msg.command, NetCmd::EvtTcpStreamStateChanged as u16);
+                // Already-received bytes must already be queued ahead of WriteOnly.
+                if msg.payload.args_32()[0] == api_net::TcpState::WriteOnly as u32 {
+                    st_assert!(saw_rx);
+                    saw_write_only = true;
+                } else {
+                    st_assert_eq!(msg.payload.args_32()[0], api_net::TcpState::ReadOnly as u32);
+                    saw_read_only = true;
+                }
+                st_assert_eq!(
+                    msg.payload.args_32()[1],
+                    api_net::TCP_STATE_CHANGE_CAUSE_RESET
+                );
+            }
+        }
+        st_assert!(saw_rx && saw_read_only && saw_write_only);
+        st_assert!(replies.recv().now_or_never().is_none());
 
         runtime.on_connection_done(sender.remote_handle()).await;
         drop((client, replies, sender));

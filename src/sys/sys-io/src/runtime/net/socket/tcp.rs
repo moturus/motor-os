@@ -1050,7 +1050,7 @@ impl MotoSocket {
         // The cause rides with the state so the client can report
         // ECONNRESET faithfully; every non-reset death leaves it zero.
         let cause_reset = Self::with_tcp_netstack_socket(&moto_socket, |_, netstack_socket, _| {
-            netstack_socket.reset_received()
+            netstack_socket.closed_with_error()
         });
 
         let (socket_id, sender) = {

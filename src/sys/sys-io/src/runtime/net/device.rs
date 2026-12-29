@@ -1828,8 +1828,8 @@ impl NetDev {
     pub(super) fn discard_queued_source(&mut self, address: IpAddr) {
         if let NetstackDevice::VirtIo(device) = &mut self.device {
             device.tx_queue.borrow_mut().discard_source(address);
-            self.device_runtime_notify.notify_one();
         }
+        self.device_runtime_notify.notify_one();
     }
 
     pub(super) fn get_ephemeral_udp_port(&mut self, _local_ip_addr: &IpAddr) -> Option<u16> {

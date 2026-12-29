@@ -185,9 +185,7 @@ pub struct InterfaceInner {
 
     #[cfg(feature = "medium-ethernet")]
     neighbor_cache: NeighborCache,
-    /// A neighbor was learned this poll; sockets silenced waiting on one
-    /// must have their poll caches recomputed.
-    #[cfg(feature = "medium-ethernet")]
+    /// A neighbor or local address changed; socket poll caches must refresh.
     neighbor_learned: bool,
     hardware_addr: HardwareAddress,
     #[cfg(feature = "proto-ipv4-fragmentation")]
@@ -577,7 +575,6 @@ impl Interface {
                 routes,
                 #[cfg(feature = "medium-ethernet")]
                 neighbor_cache: NeighborCache::new(),
-                #[cfg(feature = "medium-ethernet")]
                 neighbor_learned: false,
                 #[cfg(feature = "proto-ipv4-fragmentation")]
                 ipv4_fragment_ids: ipv4::Ipv4FragmentIds::new(config.ipv4_fragment_id_key),
@@ -1059,7 +1056,6 @@ impl Interface {
         InterfaceInner::check_ip_addrs(&self.inner.ip_addrs);
         #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
         self.inner.ipv6_dad.reconcile_ip_addrs(&self.inner.ip_addrs);
-        #[cfg(feature = "medium-ethernet")]
         self.inner.mark_neighbor_learned();
         self.reset_stale_fragmenter();
     }
@@ -1102,7 +1098,10 @@ impl Interface {
     /// the interface's [`ip_addrs`](Self::ip_addrs) as its gateway, the interface will accept
     /// packets addressed to that prefix.
     pub fn set_any_ip(&mut self, any_ip: bool) {
-        self.inner.any_ip = any_ip;
+        if self.inner.any_ip != any_ip {
+            self.inner.any_ip = any_ip;
+            self.inner.mark_neighbor_learned();
+        }
     }
 
     /// Get whether AnyIP is enabled.
@@ -1645,7 +1644,7 @@ impl Interface {
 
         let socket_expiry = sockets
             .items()
-            .filter_map(|item| item.socket.maintenance_poll_at())
+            .filter_map(|item| item.socket.maintenance_poll_at(&self.inner))
             .min();
         earlier_instant(res, socket_expiry)
     }
@@ -2027,6 +2026,15 @@ impl Interface {
                     continue;
                 }
 
+                let now = self.inner.now;
+                if item.socket.maintain(&mut self.inner, now) {
+                    item.meta.reset_egress();
+                    demux.resync(item);
+                    refresh_poll_at(&mut self.inner, poll_index, item);
+                    result = PollResult::SocketStateChanged;
+                    continue;
+                }
+
                 item.meta
                     .neighbor_hold_down(self.inner.now, NEIGHBOR_FAILURE_HOLD_DOWN);
                 refresh_poll_at(&mut self.inner, poll_index, item);
@@ -2238,7 +2246,7 @@ fn item_poll_at(
     timestamp: Instant,
 ) -> PollAt {
     let socket_poll_at = item.socket.poll_at(inner);
-    let maintenance_at = item.socket.maintenance_poll_at();
+    let maintenance_at = item.socket.maintenance_poll_at(inner);
     item.meta.poll_at(
         socket_poll_at,
         maintenance_at,
@@ -2273,30 +2281,15 @@ impl InterfaceInner {
         self.listen_table.contains_syn_request(local, remote)
     }
     fn has_neighbor_learned(&self) -> bool {
-        #[cfg(feature = "medium-ethernet")]
-        {
-            self.neighbor_learned
-        }
-        #[cfg(not(feature = "medium-ethernet"))]
-        {
-            false
-        }
+        self.neighbor_learned
     }
 
-    #[cfg(feature = "medium-ethernet")]
     pub(super) fn mark_neighbor_learned(&mut self) {
         self.neighbor_learned = true;
     }
 
     fn take_neighbor_learned(&mut self) -> bool {
-        #[cfg(feature = "medium-ethernet")]
-        {
-            core::mem::take(&mut self.neighbor_learned)
-        }
-        #[cfg(not(feature = "medium-ethernet"))]
-        {
-            false
-        }
+        core::mem::take(&mut self.neighbor_learned)
     }
 
     #[allow(unused)] // unused depending on which sockets are enabled

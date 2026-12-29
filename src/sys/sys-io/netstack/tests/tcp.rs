@@ -239,6 +239,7 @@ fn three_way_handshake_data_transfer_and_graceful_close_v4_and_v6() {
         );
         assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::TimeWait);
         assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::Closed);
+        assert!(!sb.get::<tcp::Socket>(server).closed_with_error());
         let tw_local = IpEndpoint::new(a_cidr.address(), 40000);
         let tw_remote = IpEndpoint::new(b_cidr.address(), 8080);
         assert!(ia.has_time_wait_tuple(tw_local, tw_remote));
@@ -4169,6 +4170,7 @@ fn established_timeout_advances_under_tx_exhaustion_and_defers_rst() {
     assert!(!sa.get::<tcp::Socket>(c1).is_open());
     assert!(!sa.get::<tcp::Socket>(c1).connect_timed_out());
     assert!(!sa.get::<tcp::Socket>(c1).reset_received());
+    assert!(sa.get::<tcp::Socket>(c1).closed_with_error());
     assert!(da.drain_tx().is_empty());
     assert_eq!(ia.poll_maintenance_at(secs(6), &sa), None);
     assert_eq!(ia.poll(secs(11), &mut da, &mut sa), PollResult::None);
@@ -4245,6 +4247,8 @@ fn established_timeout_advances_under_tx_exhaustion_and_defers_rst() {
         PollResult::SocketStateChanged
     );
     assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::Closed);
+    assert!(!sa.get::<tcp::Socket>(c2).reset_received());
+    assert!(sa.get::<tcp::Socket>(c2).closed_with_error());
     assert!(da.drain_tx().is_empty());
     assert_eq!(ia.poll_maintenance_at(secs(35), &sa), None);
     assert!(ia.tcp_abort_and_remove(&mut sa, c2));
@@ -4267,4 +4271,316 @@ fn established_timeout_advances_under_tx_exhaustion_and_defers_rst() {
     );
     assert_eq!(sb.get::<tcp::Socket>(s2).state(), tcp::State::Closed);
     assert!(sb.get::<tcp::Socket>(s2).reset_received());
+    assert!(sb.get::<tcp::Socket>(s2).closed_with_error());
+}
+
+#[test]
+fn local_address_loss_preserves_rx_aborts_active_tx_and_keeps_idle_flows() {
+    const OTHER_LOCAL_V4: Ipv4Address = Ipv4Address::new(192, 0, 2, 11);
+
+    // 1. Active TX flow (normal polling and genuine TX-exhaustion maintenance):
+    //    100 unread RX bytes stay readable, 10 queued TX bytes are dropped,
+    //    zero packets/RSTs leave the missing source, and closed_with_error() latches.
+    for exhausted in [false, true] {
+        let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+            IpCidr::new(LOCAL_V4.into(), 24),
+            IpCidr::new(PEER_V4.into(), 24),
+        );
+        ia.update_ip_addrs(|addrs| addrs.push(IpCidr::new(OTHER_LOCAL_V4.into(), 24)));
+        ib.tcp_listen(1, 8080, TcpListenConfig::new(4096, 4096))
+            .unwrap();
+
+        let blocker = if exhausted {
+            let h = sa.add(1, tcp_sock(1024, 1024));
+            sa.tcp_connect(h, ia.context(), (PEER_V4, 8080), (OTHER_LOCAL_V4, 49_100))
+                .unwrap();
+            let _ = accept_one(
+                secs(0),
+                &mut ia,
+                &mut sa,
+                &mut da,
+                &mut ib,
+                &mut sb,
+                &mut db,
+            );
+            Some(h)
+        } else {
+            None
+        };
+
+        let client = sa.add(2, tcp_sock(4096, 4096));
+        sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), (LOCAL_V4, 49_101))
+            .unwrap();
+        let server = accept_one(
+            secs(0),
+            &mut ia,
+            &mut sa,
+            &mut da,
+            &mut ib,
+            &mut sb,
+            &mut db,
+        );
+        assert!(sb.get_mut::<tcp::Socket>(server).admit_accepted_rings());
+
+        let rx_payload: Vec<u8> = (0..100u8).collect();
+        assert_eq!(
+            sb.get_mut::<tcp::Socket>(server).send_slice(&rx_payload),
+            Ok(100)
+        );
+        for t in [millis(10), millis(30)] {
+            settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+        }
+        assert_eq!(sa.get::<tcp::Socket>(client).recv_queue(), 100);
+
+        assert_eq!(
+            sa.get_mut::<tcp::Socket>(client).send_slice(&[0x5a; 10]),
+            Ok(10)
+        );
+        assert_eq!(sa.get::<tcp::Socket>(client).send_queue(), 10);
+
+        if let Some(blocker) = blocker {
+            // Queue an RstOutbox reset on OTHER_LOCAL_V4 so poll_egress stops on
+            // tx_capacity == 0 and drives client via poll_socket_maintenance.
+            assert!(ia.tcp_abort_and_remove(&mut sa, blocker));
+            da.tx_capacity = Some(0);
+        }
+
+        ia.update_ip_addrs(|addrs| addrs.retain(|c| c.address() != IpAddress::Ipv4(LOCAL_V4)));
+        assert_eq!(ia.poll_at(millis(40), &sa), Some(Instant::ZERO));
+        if exhausted {
+            assert_eq!(ia.poll_maintenance_at(millis(40), &sa), Some(Instant::ZERO));
+        }
+
+        assert_eq!(
+            ia.poll(millis(40), &mut da, &mut sa),
+            PollResult::SocketStateChanged
+        );
+        assert!(da.drain_tx().is_empty());
+
+        let sock = sa.get::<tcp::Socket>(client);
+        assert_eq!(sock.state(), tcp::State::Closed);
+        assert!(!sock.is_open());
+        assert_eq!(sock.recv_queue(), 100);
+        assert_eq!(sock.send_queue(), 0);
+        assert!(!sock.reset_received());
+        assert!(sock.closed_with_error());
+        assert_eq!(ia.poll_maintenance_at(millis(40), &sa), None);
+
+        let mut out = [0u8; 128];
+        assert_eq!(
+            sa.get_mut::<tcp::Socket>(client).recv_slice(&mut out),
+            Ok(100)
+        );
+        assert_eq!(&out[..100], &rx_payload[..]);
+        assert_eq!(
+            sa.get_mut::<tcp::Socket>(client).recv_slice(&mut out),
+            Err(tcp::RecvError::InvalidState)
+        );
+
+        // Even after TX recovers, client emits zero packets; only blocker's RST goes out.
+        da.tx_capacity = None;
+        ia.poll(millis(50), &mut da, &mut sa);
+        let emitted = da.drain_tx();
+        assert_eq!(emitted.len(), usize::from(exhausted));
+        for pkt in &emitted {
+            let (ip, tcp) = parse_tcp_ip(pkt);
+            assert_eq!(ip.src_addr(), IpAddress::Ipv4(OTHER_LOCAL_V4));
+            assert_eq!(tcp.control, TcpControl::Rst);
+        }
+        assert_eq!(ia.poll_at(millis(50), &sa), None);
+
+        // Socket reuse via connect() wipes the latched error state.
+        ia.update_ip_addrs(|addrs| addrs.push(IpCidr::new(LOCAL_V4.into(), 24)));
+        sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), (LOCAL_V4, 49_102))
+            .unwrap();
+        assert!(!sa.get::<tcp::Socket>(client).closed_with_error());
+    }
+
+    // 2. Idle Established flow with unread RX bytes, pending delayed ACK, and
+    //    significant window update survives transient address loss without
+    //    emitting packets or spinning poll_at, then resumes once restored.
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    ia.update_ip_addrs(|addrs| addrs.push(IpCidr::new(OTHER_LOCAL_V4.into(), 24)));
+    ib.tcp_listen(1, 8080, TcpListenConfig::new(4096, 4096))
+        .unwrap();
+
+    let blocker = sa.add(1, tcp_sock(1024, 1024));
+    sa.tcp_connect(
+        blocker,
+        ia.context(),
+        (PEER_V4, 8080),
+        (OTHER_LOCAL_V4, 49_200),
+    )
+    .unwrap();
+    let _ = accept_one(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    // Small 256-byte RX buffer so partial reads trigger window_to_update().
+    let idle = sa.add(2, tcp_sock(256, 1024));
+    sa.tcp_connect(idle, ia.context(), (PEER_V4, 8080), (LOCAL_V4, 49_201))
+        .unwrap();
+    let server = accept_one(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert!(sb.get_mut::<tcp::Socket>(server).admit_accepted_rings());
+
+    // Deliver 150 RX bytes to idle without letting its delayed ACK fire yet.
+    let payload: Vec<u8> = (0..150u8).map(|i| i.wrapping_mul(3)).collect();
+    assert_eq!(
+        sb.get_mut::<tcp::Socket>(server).send_slice(&payload),
+        Ok(150)
+    );
+    ib.poll(millis(10), &mut db, &mut sb);
+    for pkt in db.drain_tx() {
+        da.push_rx(pkt);
+    }
+    ia.poll(millis(10), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(sa.get::<tcp::Socket>(idle).recv_queue(), 150);
+    assert_eq!(ia.poll_at(millis(10), &sa), Some(millis(20)));
+
+    // Withdraw LOCAL_V4 while delayed ACK is pending, then read 140 bytes to
+    // also trigger window_to_update() while LOCAL_V4 is absent.
+    ia.update_ip_addrs(|addrs| addrs.retain(|c| c.address() != IpAddress::Ipv4(LOCAL_V4)));
+    assert_eq!(ia.poll_at(millis(12), &sa), None);
+    assert_eq!(ia.poll_maintenance_at(millis(12), &sa), None);
+
+    let mut rx_buf = [0u8; 140];
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(idle).recv_slice(&mut rx_buf),
+        Ok(140)
+    );
+    assert_eq!(&rx_buf[..], &payload[..140]);
+    assert_eq!(ia.poll_at(millis(15), &sa), None);
+
+    // Poll past the delayed-ACK deadline normally and under TX exhaustion:
+    // idle stays Established, emits nothing, and poll_at stays None.
+    assert_eq!(ia.poll(millis(25), &mut da, &mut sa), PollResult::None);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_at(millis(25), &sa), None);
+
+    assert!(ia.tcp_abort_and_remove(&mut sa, blocker));
+    da.tx_capacity = Some(0);
+    assert_eq!(ia.poll(millis(30), &mut da, &mut sa), PollResult::None);
+    assert_eq!(sa.get::<tcp::Socket>(idle).state(), tcp::State::Established);
+    assert!(!sa.get::<tcp::Socket>(idle).closed_with_error());
+    assert_eq!(sa.get::<tcp::Socket>(idle).recv_queue(), 10);
+
+    da.tx_capacity = None;
+    ia.poll(millis(31), &mut da, &mut sa);
+    let rst_only = da.drain_tx();
+    assert_eq!(rst_only.len(), 1);
+    assert_eq!(
+        parse_tcp_ip(&rst_only[0]).0.src_addr(),
+        IpAddress::Ipv4(OTHER_LOCAL_V4)
+    );
+    assert_eq!(ia.poll_at(millis(31), &sa), None);
+
+    // Restore LOCAL_V4: poll_at immediately wakes to flush the deferred ACK +
+    // window update, remaining unread bytes drain, and bidirectional I/O resumes.
+    ia.update_ip_addrs(|addrs| addrs.push(IpCidr::new(LOCAL_V4.into(), 24)));
+    assert_eq!(ia.poll_at(millis(40), &sa), Some(Instant::ZERO));
+    settle(
+        millis(40),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    let mut tail = [0u8; 10];
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(idle).recv_slice(&mut tail),
+        Ok(10)
+    );
+    assert_eq!(&tail[..], &payload[140..]);
+
+    sa.get_mut::<tcp::Socket>(idle)
+        .send_slice(b"resumed-c2s")
+        .unwrap();
+    sb.get_mut::<tcp::Socket>(server)
+        .send_slice(b"resumed-s2c")
+        .unwrap();
+    settle(
+        millis(50),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    let mut check = [0u8; 32];
+    let n = sb
+        .get_mut::<tcp::Socket>(server)
+        .recv_slice(&mut check)
+        .unwrap();
+    assert_eq!(&check[..n], b"resumed-c2s");
+    let n = sa
+        .get_mut::<tcp::Socket>(idle)
+        .recv_slice(&mut check)
+        .unwrap();
+    assert_eq!(&check[..n], b"resumed-s2c");
+
+    // 3. In-flight unacknowledged data survives before TLP/RTO when the source
+    //    disappears, then aborts without wire output once the timer expires.
+    sb.get_mut::<tcp::Socket>(server)
+        .send_slice(b"keep-me")
+        .unwrap();
+    settle(
+        millis(60),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sa.get_mut::<tcp::Socket>(idle)
+        .send_slice(b"in-flight")
+        .unwrap();
+    ia.poll(millis(70), &mut da, &mut sa);
+    assert_eq!(da.drain_tx().len(), 1);
+
+    ia.update_ip_addrs(|addrs| addrs.retain(|c| c.address() != IpAddress::Ipv4(LOCAL_V4)));
+    let due = ia.poll_at(millis(71), &sa).expect("expected TLP/RTO wake");
+    assert!(due > millis(71));
+    assert_eq!(ia.poll(millis(71), &mut da, &mut sa), PollResult::None);
+    assert_eq!(sa.get::<tcp::Socket>(idle).state(), tcp::State::Established);
+
+    assert_eq!(
+        ia.poll(due, &mut da, &mut sa),
+        PollResult::SocketStateChanged
+    );
+    assert!(da.drain_tx().is_empty());
+    let sock = sa.get::<tcp::Socket>(idle);
+    assert_eq!(sock.state(), tcp::State::Closed);
+    assert!(sock.closed_with_error());
+    assert!(!sock.reset_received());
+    assert_eq!(sock.send_queue(), 0);
+    assert_eq!(sock.recv_queue(), 7);
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(idle).recv_slice(&mut check),
+        Ok(7)
+    );
+    assert_eq!(&check[..7], b"keep-me");
 }

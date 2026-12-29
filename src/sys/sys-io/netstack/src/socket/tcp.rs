@@ -592,9 +592,11 @@ pub struct Socket {
     rx_buffer: SocketBuffer,
     rx_fin_received: bool,
     /// The peer tore the connection down with an RST, as opposed to every
-    /// other way a socket reaches Closed. The owner reads it through
-    /// [`Socket::reset_received`] to report ECONNRESET faithfully.
+    /// other way a socket reaches Closed.
     rst_received: bool,
+    /// The connection terminated abnormally on the local side (timeout, abort,
+    /// or missing source IP).
+    aborted: bool,
     /// The most recent active open ended because its deadline or retry budget
     /// expired, rather than because a peer refused it.
     connect_timed_out: bool,
@@ -796,6 +798,7 @@ impl Socket {
             rx_buffer,
             rx_fin_received: false,
             rst_received: false,
+            aborted: false,
             connect_timed_out: false,
             syn_retransmits: 0,
             rx_closure: RxClosure::Open,
@@ -1129,12 +1132,18 @@ impl Socket {
         self.state
     }
 
-    /// Whether the peer tore this connection down with an RST -- the one
-    /// road to Closed that owes the owner ECONNRESET rather than a plain
-    /// not-connected. Sticky until the socket is reused.
+    /// Whether the peer tore this connection down with an RST. Sticky until the
+    /// socket is reused.
     #[inline]
     pub fn reset_received(&self) -> bool {
         self.rst_received
+    }
+
+    /// Whether this connection terminated abnormally (peer `RST` or local
+    /// timeout / abort / missing source IP) rather than via a clean close.
+    #[inline]
+    pub fn closed_with_error(&self) -> bool {
+        self.rst_received || self.aborted
     }
 
     /// Whether the current active open ended by exhausting a local bound.
@@ -1170,6 +1179,7 @@ impl Socket {
             rx_buffer,
             rx_fin_received,
             rst_received,
+            aborted,
             connect_timed_out,
             syn_retransmits,
             rx_closure,
@@ -1220,6 +1230,7 @@ impl Socket {
         rx_buffer.clear();
         *rx_fin_received = false;
         *rst_received = false;
+        *aborted = false;
         *connect_timed_out = false;
         *syn_retransmits = 0;
         *rx_closure = RxClosure::Open;
@@ -1521,7 +1532,106 @@ impl Socket {
             | State::FinWait2
             | State::CloseWait
             | State::Closing
-            | State::LastAck => self.set_state(State::Closed),
+            | State::LastAck => {
+                self.aborted = true;
+                self.set_state(State::Closed);
+            }
+        }
+    }
+
+    fn abort_missing_source(&mut self) {
+        self.finish_staged_retransmit();
+        match self.state {
+            State::Closed => {
+                if self.tuple.take().is_some() {
+                    #[cfg(feature = "async")]
+                    self.tx_waker.wake();
+                }
+            }
+            State::Listen | State::SynSent | State::TimeWait => self.reset(),
+            State::SynReceived
+            | State::Established
+            | State::FinWait1
+            | State::FinWait2
+            | State::CloseWait
+            | State::Closing
+            | State::LastAck => {
+                self.tx_buffer.clear();
+                self.tx_scoreboard.clear();
+                self.pending_tx_capacity = None;
+                self.pending_rx_capacity = None;
+                self.assembler = Assembler::new();
+                self.recent_sacks = [None; 3];
+                self.pending_dsack = None;
+                self.timer = Timer::new();
+                self.ack_delay_timer = AckDelayTimer::Idle;
+                self.tlp_pto = None;
+                self.tlp_high_seq = None;
+                self.rack_reo_timeout = None;
+                self.recovery_point = None;
+                self.orphan_deadline = None;
+                self.tuple = None;
+                self.aborted = true;
+                self.set_state(State::Closed);
+            }
+        }
+    }
+
+    fn missing_source_poll_at(&self) -> PollAt {
+        match self.state {
+            State::Closed | State::Listen | State::SynSent | State::TimeWait => PollAt::Now,
+            State::SynReceived
+            | State::Established
+            | State::FinWait1
+            | State::FinWait2
+            | State::CloseWait
+            | State::Closing
+            | State::LastAck => {
+                let sent_edge = self.retransmit_resume.unwrap_or(self.remote_last_seq);
+                let queued_edge = match self.state {
+                    State::SynReceived => self.local_seq_no + 1,
+                    State::Established | State::CloseWait => {
+                        self.local_seq_no + self.tx_buffer.len()
+                    }
+                    State::FinWait1 | State::Closing | State::LastAck => {
+                        self.local_seq_no + self.tx_buffer.len() + 1
+                    }
+                    State::FinWait2 => self.local_seq_no,
+                    _ => unreachable!(),
+                };
+                if sent_edge < queued_edge
+                    || self.retransmit_resume.is_some()
+                    || self.tx_scoreboard.has_lost()
+                {
+                    return PollAt::Now;
+                }
+                let timeout_poll_at = match (self.timeout, self.remote_last_ts) {
+                    (Some(timeout), Some(ts)) => PollAt::Time(ts.saturating_add(timeout)),
+                    (Some(Duration::ZERO), None) => PollAt::Now,
+                    _ => PollAt::Ingress,
+                };
+                let rack_poll_at = self.rack_reo_timeout.map_or(PollAt::Ingress, PollAt::Time);
+                let tlp_poll_at = self.tlp_pto.map_or(PollAt::Ingress, PollAt::Time);
+                let orphan_poll_at = self.orphan_deadline.map_or(PollAt::Ingress, PollAt::Time);
+                *[
+                    self.timer.poll_at(),
+                    timeout_poll_at,
+                    rack_poll_at,
+                    tlp_poll_at,
+                    orphan_poll_at,
+                ]
+                .iter()
+                .min()
+                .unwrap_or(&PollAt::Ingress)
+            }
+        }
+    }
+
+    fn missing_source_due(&self, now: Instant) -> bool {
+        match self.missing_source_poll_at() {
+            PollAt::Now => true,
+            PollAt::Time(at) => now >= at,
+            PollAt::Ingress => false,
         }
     }
 
@@ -3856,13 +3966,16 @@ impl Socket {
     fn prepare_transmit(&mut self, cx: &mut Context) -> Option<Tuple> {
         let tuple = self.tuple?;
 
-        // Check if the interface still has our source IP address.
-        // If not (e.g. the interface's IP changed), reset the socket.
-        // We use reset() instead of set_state(Closed) to avoid sending
-        // an RST packet with the now-invalid source IP.
+        // Suppress opportunistic pure ACKs/window updates across transient
+        // address loss; abort without emitting an invalid-source RST once the
+        // flow has unsent sequence data or an expired timer.
         if !cx.has_ip_addr(tuple.local.addr) {
-            net_debug!("source IP address no longer available, closing socket");
-            self.reset();
+            if self.missing_source_due(cx.now()) {
+                net_debug!("source IP address no longer available, closing socket");
+                self.abort_missing_source();
+            } else if self.remote_last_ts.is_none() {
+                self.remote_last_ts = Some(cx.now());
+            }
             return None;
         }
 
@@ -4480,8 +4593,18 @@ impl Socket {
         Ok(())
     }
 
-    /// Earliest non-TX expiry deadline (connection/SYN timeout or orphan deadline).
-    pub(crate) fn maintenance_poll_at(&self) -> Option<Instant> {
+    /// Earliest non-TX expiry deadline (connection/SYN timeout, orphan deadline,
+    /// or missing-source termination).
+    pub(crate) fn maintenance_poll_at(&self, cx: &Context) -> Option<Instant> {
+        if let Some(tuple) = self.tuple
+            && !cx.has_ip_addr(tuple.local.addr)
+        {
+            return match self.missing_source_poll_at() {
+                PollAt::Now => Some(Instant::ZERO.min(cx.now())),
+                PollAt::Time(at) => Some(at),
+                PollAt::Ingress => None,
+            };
+        }
         if !self.is_open() {
             return None;
         }
@@ -4501,14 +4624,21 @@ impl Socket {
 
     /// Advance non-TX expiry transitions when egress is blocked on TX capacity.
     pub(crate) fn maintain(&mut self, cx: &Context, now: Instant) -> bool {
-        if let Some(tuple) = self.tuple
-            && !cx.has_ip_addr(tuple.local.addr)
-        {
-            net_debug!("source IP address no longer available, closing socket");
-            self.reset();
-            return true;
+        let Some(tuple) = self.tuple else {
+            return false;
+        };
+        if !cx.has_ip_addr(tuple.local.addr) {
+            if self.missing_source_due(now) {
+                net_debug!("source IP address no longer available, closing socket");
+                self.abort_missing_source();
+                return true;
+            }
+            if self.remote_last_ts.is_none() {
+                self.remote_last_ts = Some(now);
+            }
+            return false;
         }
-        if !self.is_open() || self.tuple.is_none() {
+        if !self.is_open() {
             return false;
         }
         self.advance_timeout(now)
@@ -4517,10 +4647,14 @@ impl Socket {
     #[allow(clippy::if_same_then_else)]
     pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
         // The logic here mirrors the beginning of dispatch() closely.
-        if self.tuple.is_none() {
+        let Some(tuple) = self.tuple else {
             // No one to talk to, nothing to transmit.
-            PollAt::Ingress
-        } else if self.remote_last_ts.is_none() {
+            return PollAt::Ingress;
+        };
+        if !cx.has_ip_addr(tuple.local.addr) {
+            return self.missing_source_poll_at();
+        }
+        if self.remote_last_ts.is_none() {
             // Socket stopped being quiet recently, we need to acquire a timestamp.
             PollAt::Now
         } else if self.state == State::Closed {
