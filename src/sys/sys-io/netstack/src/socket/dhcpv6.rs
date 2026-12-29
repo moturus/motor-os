@@ -12,10 +12,11 @@ use crate::wire::NdiscRouterFlags;
 use crate::wire::dhcpv6::{IRT_DEFAULT, IRT_MINIMUM};
 use crate::wire::{
     DHCPV6_CLIENT_PORT, DHCPV6_OPT_DNS_SERVERS, DHCPV6_OPT_INF_MAX_RT,
-    DHCPV6_OPT_INFO_REFRESH_TIME, DHCPV6_OPT_SOL_MAX_RT, DHCPV6_SERVER_PORT, Dhcpv6Duid,
-    Dhcpv6IaAddr, Dhcpv6IaNa, Dhcpv6MessageType, Dhcpv6Packet, Dhcpv6Repr, Dhcpv6StatusCode,
-    EthernetAddress, HardwareAddress, IPV6_ALL_DHCP_RELAY_AGENTS_AND_SERVERS, IpProtocol,
-    Ipv6Address, Ipv6AddressExt, Ipv6Cidr, Ipv6Repr, UdpRepr,
+    DHCPV6_OPT_INFO_REFRESH_TIME, DHCPV6_OPT_SOL_MAX_RT, DHCPV6_SERVER_PORT,
+    Dhcpv6CurrentAddrUpdate, Dhcpv6Duid, Dhcpv6IaAddr, Dhcpv6IaNa, Dhcpv6IaNaMatch,
+    Dhcpv6MessageType, Dhcpv6Packet, Dhcpv6Repr, Dhcpv6StatusCode, EthernetAddress,
+    HardwareAddress, IPV6_ALL_DHCP_RELAY_AGENTS_AND_SERVERS, IpProtocol, Ipv6Address,
+    Ipv6AddressExt, Ipv6Cidr, Ipv6Repr, UdpRepr,
 };
 
 use super::PollAt;
@@ -178,23 +179,18 @@ fn compute_info_refresh_at(now: Instant, irt: Option<u32>) -> Option<Instant> {
 }
 
 fn ia_na_opt(iaid: u32, addr: Option<Ipv6Address>) -> Dhcpv6IaNa {
-    Dhcpv6IaNa {
-        iaid,
-        t1: 0,
-        t2: 0,
-        addr: addr.map(|addr| Dhcpv6IaAddr {
-            addr,
-            preferred_lifetime: 0,
-            valid_lifetime: 0,
-            status: Dhcpv6StatusCode::Success,
-        }),
+    let entry = addr.map(|addr| Dhcpv6IaAddr {
+        addr,
+        preferred_lifetime: 0,
+        valid_lifetime: 0,
         status: Dhcpv6StatusCode::Success,
-    }
+    });
+    Dhcpv6IaNa::with_addrs(iaid, 0, 0, entry.as_slice(), Dhcpv6StatusCode::Success)
 }
 
 fn compute_lease_times(
     now: Instant,
-    ia_na: &Dhcpv6IaNa,
+    ia_na: &Dhcpv6IaNaMatch,
     ia_addr: &Dhcpv6IaAddr,
 ) -> (LeaseTimes, Option<Instant>) {
     debug_assert!(ia_na.has_valid_timers());
@@ -667,11 +663,9 @@ impl Socket {
                 if let Some(v) = repr.sol_max_rt {
                     self.sol_max_rt = clamp_max_rt(v);
                 }
-                if let Some(ia) = repr.ia_na.filter(|ia| {
-                    ia.iaid == iaid
-                        && ia.has_valid_timers()
-                        && ia.status == Dhcpv6StatusCode::Success
-                }) && let Some(ia_addr) = ia.addr.filter(Dhcpv6IaAddr::is_usable)
+                if let Ok(Some(ia)) = pkt.scan_ia_na(iaid, None, None)
+                    && ia.status == Dhcpv6StatusCode::Success
+                    && let Some(ia_addr) = ia.candidate
                 {
                     self.state = State::Requesting {
                         exchange: Exchange::new(now, REQ_TIMEOUT),
@@ -692,7 +686,7 @@ impl Socket {
                 && repr.transaction_id == self.xid
                 && server_id == *expected_sid =>
             {
-                self.handle_stateful_reply(cx, now, &repr, server_id, iaid);
+                self.handle_stateful_reply(cx, now, &repr, &pkt, server_id, iaid);
             }
             (
                 State::Bound {
@@ -704,7 +698,7 @@ impl Socket {
                 && repr.transaction_id == self.xid
                 && (r.rebinding || server_id == lease.config.server_id) =>
             {
-                self.handle_stateful_reply(cx, now, &repr, server_id, iaid);
+                self.handle_stateful_reply(cx, now, &repr, &pkt, server_id, iaid);
             }
             _ => {}
         }
@@ -715,6 +709,7 @@ impl Socket {
         cx: &mut Context,
         now: Instant,
         repr: &Dhcpv6Repr,
+        pkt: &Dhcpv6Packet<&[u8]>,
         server_id: Dhcpv6Duid,
         iaid: u32,
     ) {
@@ -722,12 +717,16 @@ impl Socket {
             self.sol_max_rt = clamp_max_rt(v);
         }
         let top_status = repr.status.unwrap_or(Dhcpv6StatusCode::Success);
-        let ia_na = repr
-            .ia_na
-            .filter(|ia| ia.iaid == iaid && ia.has_valid_timers());
-        let prev_addr = match &self.state {
-            State::Bound { lease, .. } => Some(lease.addr()),
-            _ => None,
+        let (prev_addr, keep_addr) = match &self.state {
+            State::Bound { lease, .. } => {
+                let addr = lease.addr();
+                (Some(addr), Some(addr))
+            }
+            State::Requesting { offered_addr, .. } => (None, Some(*offered_addr)),
+            _ => return,
+        };
+        let Ok(ia_na) = pkt.scan_ia_na(iaid, prev_addr, keep_addr) else {
+            return;
         };
 
         if let Some(prev) = prev_addr {
@@ -744,16 +743,9 @@ impl Socket {
                 };
                 return;
             }
-            let explicit_withdraw = top_status == Dhcpv6StatusCode::NotOnLink
-                || ia_na.is_some_and(|ia| {
-                    ia.status == Dhcpv6StatusCode::NotOnLink
-                        || ia.addr.is_some_and(|a| {
-                            a.addr == prev
-                                && (a.valid_lifetime == 0
-                                    || a.status == Dhcpv6StatusCode::NotOnLink)
-                        })
-                });
-            if explicit_withdraw {
+            if top_status == Dhcpv6StatusCode::NotOnLink
+                || ia_na.is_some_and(|ia| ia.status == Dhcpv6StatusCode::NotOnLink)
+            {
                 cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
                 self.deconfigure();
                 self.restart(cx, now);
@@ -770,25 +762,73 @@ impl Socket {
         let Some(ia_na) = ia_na else {
             return;
         };
-        let Some(ia_addr) = ia_na
-            .addr
-            .filter(|a| ia_na.status == Dhcpv6StatusCode::Success && a.is_usable())
-        else {
-            if prev_addr.is_none() {
+        if ia_na.status != Dhcpv6StatusCode::Success {
+            if let Some(prev) = prev_addr {
+                if ia_na.current == Dhcpv6CurrentAddrUpdate::Withdrawn {
+                    cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
+                    self.deconfigure();
+                    self.restart(cx, now);
+                }
+            } else {
+                self.restart(cx, now);
+            }
+            return;
+        }
+
+        // Apply updates or withdrawals to `prev_addr` independently of candidate selection.
+        let (mut fallback, mut prev_updated) = (None, false);
+        if let Some(prev) = prev_addr
+            && ia_na.candidate.map(|a| a.addr) != Some(prev)
+        {
+            match ia_na.current {
+                Dhcpv6CurrentAddrUpdate::Withdrawn => {
+                    cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
+                }
+                Dhcpv6CurrentAddrUpdate::Updated(cur_addr) => {
+                    let (cur_times, cur_pref) = compute_lease_times(now, &ia_na, &cur_addr);
+                    if cur_times.expires_at.is_none_or(|exp| exp > now)
+                        && cx.ipv6_dad_state(prev) == Ipv6DadState::Assigned
+                    {
+                        cx.add_autoconf_ipv6_cidr(
+                            AutoconfSource::Dhcpv6,
+                            Ipv6Cidr::new(prev, 128),
+                            cur_pref,
+                        );
+                        fallback = Some(ActiveLease {
+                            config: Config {
+                                address: Some(Ipv6Cidr::new(prev, 128)),
+                                dns_servers: repr.dns_servers_slice().to_vec(),
+                                server_id,
+                            },
+                            times: cur_times,
+                        });
+                        prev_updated = true;
+                    } else {
+                        cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
+                    }
+                }
+                Dhcpv6CurrentAddrUpdate::Omitted => {
+                    if let State::Bound { lease, .. } = &self.state
+                        && lease.times.expires_at.is_none_or(|exp| exp > now)
+                        && cx.ipv6_dad_state(prev) == Ipv6DadState::Assigned
+                    {
+                        fallback = Some(lease.clone());
+                    } else {
+                        cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
+                    }
+                }
+            }
+        }
+
+        let Some(ia_addr) = ia_na.candidate else {
+            if fallback.is_none() {
+                if prev_addr.is_some() {
+                    self.deconfigure();
+                }
                 self.restart(cx, now);
             }
             return;
         };
-
-        if let State::Bound { lease, .. } = &self.state
-            && ia_addr.addr != lease.addr()
-            && (lease.times.expires_at.is_some_and(|exp| exp <= now)
-                || cx.ipv6_dad_state(lease.addr()) != Ipv6DadState::Assigned)
-        {
-            let old_addr = lease.addr();
-            cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, old_addr);
-            self.state = State::Idle;
-        }
 
         let (times, preferred_until) = compute_lease_times(now, &ia_na, &ia_addr);
         let cidr = Ipv6Cidr::new(ia_addr.addr, 128);
@@ -797,7 +837,17 @@ impl Socket {
             .0
             && cx.ipv6_dad_state(ia_addr.addr) != Ipv6DadState::Duplicate
         {
-            if !matches!(self.state, State::Bound { .. }) {
+            if let Some(fb) = fallback {
+                if prev_updated {
+                    let config = fb.config.clone();
+                    self.state = State::Bound {
+                        lease: fb,
+                        renewal: None,
+                    };
+                    self.configured = true;
+                    self.emit_event(Event::Configured(config));
+                }
+            } else {
                 if prev_addr.is_some() {
                     self.deconfigure();
                 }
@@ -806,10 +856,6 @@ impl Socket {
             return;
         }
 
-        let fallback = match core::mem::replace(&mut self.state, State::Idle) {
-            State::Bound { lease, .. } if lease.addr() != ia_addr.addr => Some(lease),
-            _ => None,
-        };
         let candidate = ActiveLease {
             config: Config {
                 address: Some(cidr),
@@ -832,7 +878,12 @@ impl Socket {
                 self.emit_event(Event::Configured(config));
             }
             Ipv6DadState::Tentative | Ipv6DadState::Duplicate => {
-                if prev_addr.is_some() && fallback.is_none() {
+                if let Some(ref fb) = fallback {
+                    if prev_updated {
+                        self.configured = true;
+                        self.emit_event(Event::Configured(fb.config.clone()));
+                    }
+                } else if prev_addr.is_some() {
                     self.deconfigure();
                 }
                 self.state = State::VerifyingDad {
@@ -841,6 +892,12 @@ impl Socket {
                 };
             }
             Ipv6DadState::Unconfigured => {
+                if let Some(ref fb) = fallback
+                    && prev_updated
+                {
+                    self.configured = true;
+                    self.emit_event(Event::Configured(fb.config.clone()));
+                }
                 self.state = State::VerifyingDad {
                     candidate,
                     fallback,
@@ -924,7 +981,7 @@ impl Socket {
             let mut repr = Dhcpv6Repr::new(Dhcpv6MessageType::Decline, xid);
             repr.client_id = Some(duid);
             repr.server_id = Some(candidate.config.server_id);
-            repr.ia_na = Some(ia_na_opt(iaid, Some(candidate.addr())));
+            repr.set_ia_nas(&[ia_na_opt(iaid, Some(candidate.addr()))]);
             repr.elapsed_time = Some(0);
             send(cx, repr, emit)?;
             self.xid = xid;
@@ -1032,7 +1089,7 @@ impl Socket {
         let mut repr = Dhcpv6Repr::new(msg_type, xid);
         repr.client_id = Some(duid);
         repr.server_id = server_id;
-        repr.ia_na = ia_na;
+        repr.set_ia_nas(ia_na.as_slice());
         repr.elapsed_time = Some(ex.elapsed_hundredths(now));
         repr.set_oro(oro);
         send(cx, repr, emit)?;

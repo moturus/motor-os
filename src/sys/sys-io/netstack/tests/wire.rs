@@ -844,31 +844,48 @@ fn dhcpv6_roundtrip_and_malformed_rejection() {
     // 1. Roundtrip Solicit, Reply (full options + nested statuses), and InformationRequest.
     let mut solicit = Dhcpv6Repr::new(Dhcpv6MessageType::Solicit, 0x12_3456);
     solicit.client_id = Some(client_id);
-    solicit.ia_na = Some(Dhcpv6IaNa {
-        iaid: 1,
-        t1: 0,
-        t2: 0,
-        addr: None,
-        status: Dhcpv6StatusCode::Success,
-    });
+    solicit.set_ia_nas(&[Dhcpv6IaNa::new(1, 0, 0)]);
     solicit.set_oro(&[DHCPV6_OPT_DNS_SERVERS, DHCPV6_OPT_SOL_MAX_RT]);
     solicit.elapsed_time = Some(25);
 
+    let alt_ip = Ipv6Address::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0x43);
     let mut reply = Dhcpv6Repr::new(Dhcpv6MessageType::Reply, 0xab_cdef);
     reply.client_id = Some(client_id);
     reply.server_id = Some(server_id);
-    reply.ia_na = Some(Dhcpv6IaNa {
-        iaid: 7,
-        t1: 1800,
-        t2: 2880,
-        addr: Some(Dhcpv6IaAddr {
-            addr: lease_ip,
-            preferred_lifetime: 3600,
-            valid_lifetime: 7200,
-            status: Dhcpv6StatusCode::NotOnLink,
-        }),
-        status: Dhcpv6StatusCode::NoAddrsAvail,
-    });
+    reply.set_ia_nas(&[
+        Dhcpv6IaNa::with_addrs(
+            99,
+            600,
+            960,
+            &[Dhcpv6IaAddr {
+                addr: alt_ip,
+                preferred_lifetime: 1200,
+                valid_lifetime: 2400,
+                status: Dhcpv6StatusCode::Success,
+            }],
+            Dhcpv6StatusCode::Success,
+        ),
+        Dhcpv6IaNa::with_addrs(
+            7,
+            1800,
+            2880,
+            &[
+                Dhcpv6IaAddr {
+                    addr: lease_ip,
+                    preferred_lifetime: 3600,
+                    valid_lifetime: 7200,
+                    status: Dhcpv6StatusCode::NotOnLink,
+                },
+                Dhcpv6IaAddr {
+                    addr: alt_ip,
+                    preferred_lifetime: 1800,
+                    valid_lifetime: 3600,
+                    status: Dhcpv6StatusCode::Success,
+                },
+            ],
+            Dhcpv6StatusCode::NoAddrsAvail,
+        ),
+    ]);
     reply.preference = Some(255);
     reply.status = Some(Dhcpv6StatusCode::Success);
     reply.set_dns_servers(&[dns1, dns2]);
@@ -933,14 +950,23 @@ fn dhcpv6_roundtrip_and_malformed_rejection() {
 
     let parsed = Dhcpv6Repr::parse(&Dhcpv6Packet::new_checked(&raw).unwrap()).unwrap();
     assert_eq!(parsed.status, Some(Dhcpv6StatusCode::NoAddrsAvail));
+    assert_eq!(parsed.ia_nas_slice().len(), 1);
     assert_eq!(
-        parsed.ia_na.and_then(|ia| ia.addr),
-        Some(Dhcpv6IaAddr {
-            addr: lease_ip,
-            preferred_lifetime: 1800,
-            valid_lifetime: 3600,
-            status: Dhcpv6StatusCode::Success,
-        })
+        parsed.ia_nas_slice()[0].addrs_slice(),
+        &[
+            Dhcpv6IaAddr {
+                addr: old_ip,
+                preferred_lifetime: 0,
+                valid_lifetime: 0,
+                status: Dhcpv6StatusCode::Success,
+            },
+            Dhcpv6IaAddr {
+                addr: lease_ip,
+                preferred_lifetime: 1800,
+                valid_lifetime: 3600,
+                status: Dhcpv6StatusCode::Success,
+            },
+        ]
     );
     assert_eq!(
         parsed.dns_servers_slice(),
@@ -952,21 +978,108 @@ fn dhcpv6_roundtrip_and_malformed_rejection() {
         ]
     );
 
-    // Sole valid_lifetime=0 IAADDR withdrawal is preserved when no usable IAADDR follows.
-    let mut withdraw = vec![7, 0x01, 0x02, 0x04];
-    let mut w_ia = vec![0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0];
-    push_tlv(&mut w_ia, DHCPV6_OPT_IAADDR, &old_iaaddr);
-    push_tlv(&mut withdraw, DHCPV6_OPT_IA_NA, &w_ia);
-    let parsed_w = Dhcpv6Repr::parse(&Dhcpv6Packet::new_checked(&withdraw).unwrap()).unwrap();
-    assert_eq!(
-        parsed_w.ia_na.and_then(|ia| ia.addr),
-        Some(Dhcpv6IaAddr {
-            addr: old_ip,
-            preferred_lifetime: 0,
-            valid_lifetime: 0,
-            status: Dhcpv6StatusCode::Success,
-        })
-    );
+    // Zero-copy `scan_ia_na`: skips > MAX_IA_NA_COUNT preceding foreign IA_NAs (with valid
+    // timers) and invalid-timer matching IA_NAs, and processes `(A: valid=0, B: valid>0)` and
+    // `(A: pref=0, B: pref>0)` identically in both `(A, B)` and `(B, A)` orders (even past
+    // MAX_IAADDR_COUNT).
+    let mk_iaaddr = |ip: Ipv6Address, pref: u32, valid: u32| {
+        let mut b = ip.octets().to_vec();
+        b.extend_from_slice(&pref.to_be_bytes());
+        b.extend_from_slice(&valid.to_be_bytes());
+        b
+    };
+    let mk_ia_na = |iaid: u32, t1: u32, t2: u32, addrs: &[Vec<u8>]| {
+        let mut b = Vec::new();
+        b.extend_from_slice(&iaid.to_be_bytes());
+        b.extend_from_slice(&t1.to_be_bytes());
+        b.extend_from_slice(&t2.to_be_bytes());
+        for a in addrs {
+            push_tlv(&mut b, DHCPV6_OPT_IAADDR, a);
+        }
+        b
+    };
+    let foreign_ip = Ipv6Address::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0x99);
+    for rev in [false, true] {
+        let mut addrs = vec![
+            mk_iaaddr(old_ip, 0, 0),
+            mk_iaaddr(lease_ip, 1800, 3600),
+            mk_iaaddr(old_ip, 999, 100), // malformed pref > valid ignored per RFC 9915 §21.6
+        ];
+        if rev {
+            addrs.reverse();
+            // Pad ahead of `(old_ip: valid=0)` past DHCPV6_MAX_IAADDR_COUNT to verify zero-copy scan.
+            for k in 0..DHCPV6_MAX_IAADDR_COUNT {
+                addrs.insert(
+                    0,
+                    mk_iaaddr(
+                        Ipv6Address::new(0x2001, 0xdb8, 9, 0, 0, 0, 0, (k + 1) as u16),
+                        0,
+                        30,
+                    ),
+                );
+            }
+        }
+        let mut pkt_bytes = vec![7, 0x01, 0x02, 0x05];
+        for fid in 0..(DHCPV6_MAX_IA_NA_COUNT as u32 + 1) {
+            push_tlv(
+                &mut pkt_bytes,
+                DHCPV6_OPT_IA_NA,
+                &mk_ia_na(100 + fid, 10, 20, &[mk_iaaddr(foreign_ip, 600, 1200)]),
+            );
+        }
+        push_tlv(&mut pkt_bytes, DHCPV6_OPT_IA_NA, &bad_t_ia);
+        push_tlv(
+            &mut pkt_bytes,
+            DHCPV6_OPT_IA_NA,
+            &mk_ia_na(7, 1800, 2880, &addrs),
+        );
+
+        let pkt = Dhcpv6Packet::new_checked(&pkt_bytes).unwrap();
+        assert!(Dhcpv6Repr::parse(&pkt).is_ok());
+        let m = pkt
+            .scan_ia_na(7, Some(old_ip), Some(old_ip))
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.iaid, 7);
+        assert_eq!(m.current, Dhcpv6CurrentAddrUpdate::Withdrawn);
+        assert_eq!(
+            m.candidate,
+            Some(Dhcpv6IaAddr {
+                addr: lease_ip,
+                preferred_lifetime: 1800,
+                valid_lifetime: 3600,
+                status: Dhcpv6StatusCode::Success,
+            })
+        );
+
+        // Graceful renumbering `(old_ip: pref=0, valid=60)` + `(lease_ip: pref=300, valid=600)`
+        // in both orders updates `old_ip` and selects preferred `lease_ip`.
+        let mut renum = vec![mk_iaaddr(old_ip, 0, 60), mk_iaaddr(lease_ip, 300, 600)];
+        if rev {
+            renum.reverse();
+        }
+        let mut renum_bytes = vec![7, 0x01, 0x02, 0x06];
+        push_tlv(
+            &mut renum_bytes,
+            DHCPV6_OPT_IA_NA,
+            &mk_ia_na(7, 150, 240, &renum),
+        );
+        let rm = Dhcpv6Packet::new_checked(&renum_bytes)
+            .unwrap()
+            .scan_ia_na(7, Some(old_ip), Some(old_ip))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rm.current,
+            Dhcpv6CurrentAddrUpdate::Updated(Dhcpv6IaAddr {
+                addr: old_ip,
+                preferred_lifetime: 0,
+                valid_lifetime: 60,
+                status: Dhcpv6StatusCode::Success,
+            })
+        );
+        assert_eq!(rm.candidate.unwrap().addr, lease_ip);
+    }
 
     // 3. Strict validation rejections.
     assert!(Dhcpv6Packet::new_checked(&[1, 0, 0]).is_err());

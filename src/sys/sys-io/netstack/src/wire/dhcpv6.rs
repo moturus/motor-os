@@ -16,6 +16,8 @@ pub const ALL_DHCP_RELAY_AGENTS_AND_SERVERS: Ipv6Address =
 pub const MAX_DNS_SERVER_COUNT: usize = 4;
 /// RFC 9915 §11.1: 2-octet DUID type + 1..=128 octets = 3..=130 bytes total.
 pub const MAX_DUID_LEN: usize = 130;
+pub const MAX_IA_NA_COUNT: usize = 2;
+pub const MAX_IAADDR_COUNT: usize = 4;
 pub const MAX_ORO_COUNT: usize = 8;
 
 pub const OPT_CLIENTID: u16 = 1;
@@ -139,6 +141,13 @@ pub struct IaAddr {
 }
 
 impl IaAddr {
+    pub const EMPTY: Self = Self {
+        addr: Ipv6Address::UNSPECIFIED,
+        preferred_lifetime: 0,
+        valid_lifetime: 0,
+        status: StatusCode::Success,
+    };
+
     /// Whether this `IAADDR` carries a usable non-zero-lifetime unicast lease address.
     pub fn is_usable(&self) -> bool {
         self.status == StatusCode::Success
@@ -150,20 +159,91 @@ impl IaAddr {
     }
 }
 
+const fn has_valid_ia_timers(t1: u32, t2: u32) -> bool {
+    t1 == 0 || t2 == 0 || t1 <= t2
+}
+
 /// RFC 9915 §21.4 Identity Association for Non-temporary Addresses (`OPT_IA_NA`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IaNa {
     pub iaid: u32,
     pub t1: u32,
     pub t2: u32,
-    pub addr: Option<IaAddr>,
+    pub addrs: [IaAddr; MAX_IAADDR_COUNT],
+    pub addrs_len: u8,
     pub status: StatusCode,
 }
 
 impl IaNa {
+    pub const EMPTY: Self = Self {
+        iaid: 0,
+        t1: 0,
+        t2: 0,
+        addrs: [IaAddr::EMPTY; MAX_IAADDR_COUNT],
+        addrs_len: 0,
+        status: StatusCode::Success,
+    };
+
+    pub const fn new(iaid: u32, t1: u32, t2: u32) -> Self {
+        Self {
+            iaid,
+            t1,
+            t2,
+            ..Self::EMPTY
+        }
+    }
+
+    pub fn with_addrs(iaid: u32, t1: u32, t2: u32, addrs: &[IaAddr], status: StatusCode) -> Self {
+        let mut ia = Self {
+            iaid,
+            t1,
+            t2,
+            status,
+            ..Self::EMPTY
+        };
+        ia.set_addrs(addrs);
+        ia
+    }
+
+    pub fn addrs_slice(&self) -> &[IaAddr] {
+        &self.addrs[..usize::from(self.addrs_len).min(MAX_IAADDR_COUNT)]
+    }
+
+    pub fn set_addrs(&mut self, addrs: &[IaAddr]) {
+        self.addrs = [IaAddr::EMPTY; MAX_IAADDR_COUNT];
+        let n = addrs.len().min(MAX_IAADDR_COUNT);
+        self.addrs[..n].copy_from_slice(&addrs[..n]);
+        self.addrs_len = n as u8;
+    }
+
     /// RFC 9915 §21.4: an `IA_NA` with `T1 > T2` when both are nonzero MUST be discarded.
     pub const fn has_valid_timers(&self) -> bool {
-        self.t1 == 0 || self.t2 == 0 || self.t1 <= self.t2
+        has_valid_ia_timers(self.t1, self.t2)
+    }
+}
+
+/// Disposition of a client's active address across all `OPT_IAADDR`s in a matching `IA_NA`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurrentAddrUpdate {
+    Omitted,
+    Withdrawn,
+    Updated(IaAddr),
+}
+
+/// Zero-copy summary of a target `IAID` scanned across all `OPT_IA_NA`s and `OPT_IAADDR`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IaNaMatch {
+    pub iaid: u32,
+    pub t1: u32,
+    pub t2: u32,
+    pub status: StatusCode,
+    pub current: CurrentAddrUpdate,
+    pub candidate: Option<IaAddr>,
+}
+
+impl IaNaMatch {
+    pub const fn has_valid_timers(&self) -> bool {
+        has_valid_ia_timers(self.t1, self.t2)
     }
 }
 
@@ -207,6 +287,81 @@ impl<T: AsRef<[u8]>> Packet<T> {
     pub fn options(&self) -> &[u8] {
         &self.buffer.as_ref()[HEADER_LEN..]
     }
+
+    /// Match `target_iaid` across all `OPT_IA_NA` options (ignoring invalid `T1 > T2` timers per
+    /// RFC 9915 §21.4), evaluating `current_addr` updates/withdrawals independently of selecting
+    /// the best usable `candidate` (preferred over deprecated, ties broken by `keep_addr` then
+    /// wire order).
+    pub fn scan_ia_na(
+        &self,
+        target_iaid: u32,
+        current_addr: Option<Ipv6Address>,
+        keep_addr: Option<Ipv6Address>,
+    ) -> Result<Option<IaNaMatch>> {
+        self.check_len()?;
+        let rank = |a: &IaAddr| (a.preferred_lifetime > 0, Some(a.addr) == keep_addr);
+        let wins = |new: &IaAddr, new_i: usize, old: &IaAddr, old_i: usize| {
+            let (rn, ro) = (rank(new), rank(old));
+            rn > ro || (rn == ro && new_i < old_i)
+        };
+
+        let mut matched = None;
+        let mut rest = self.options();
+        while let Some((code, val)) = next_tlv(&mut rest)? {
+            if code != OPT_IA_NA {
+                continue;
+            }
+            let mut current = CurrentAddrUpdate::Omitted;
+            let mut current_idx = 0usize;
+            let mut best_other: Option<(IaAddr, usize)> = None;
+            let mut idx = 0usize;
+            let (iaid, t1, t2, status) = walk_ia_na(val, |a| {
+                let i = idx;
+                idx += 1;
+                if Some(a.addr) == current_addr {
+                    let withdrawn = a.status == StatusCode::NotOnLink
+                        || (a.valid_lifetime == 0 && a.preferred_lifetime == 0);
+                    if withdrawn {
+                        current = CurrentAddrUpdate::Withdrawn;
+                    } else if a.is_usable() {
+                        match current {
+                            CurrentAddrUpdate::Withdrawn => {}
+                            CurrentAddrUpdate::Updated(prev)
+                                if !wins(&a, i, &prev, current_idx) => {}
+                            CurrentAddrUpdate::Omitted | CurrentAddrUpdate::Updated(_) => {
+                                current = CurrentAddrUpdate::Updated(a);
+                                current_idx = i;
+                            }
+                        }
+                    }
+                } else if a.is_usable()
+                    && best_other.is_none_or(|(prev, pi)| wins(&a, i, &prev, pi))
+                {
+                    best_other = Some((a, i));
+                }
+            })?;
+            if matched.is_none() && iaid == target_iaid && has_valid_ia_timers(t1, t2) {
+                let candidate = match (current, best_other) {
+                    (CurrentAddrUpdate::Updated(cur), Some((other, oi)))
+                        if wins(&other, oi, &cur, current_idx) =>
+                    {
+                        Some(other)
+                    }
+                    (CurrentAddrUpdate::Updated(cur), _) => Some(cur),
+                    (_, other) => other.map(|(a, _)| a),
+                };
+                matched = Some(IaNaMatch {
+                    iaid,
+                    t1,
+                    t2,
+                    status,
+                    current,
+                    candidate,
+                });
+            }
+        }
+        Ok(matched)
+    }
 }
 
 impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
@@ -231,7 +386,8 @@ pub struct Repr {
     pub transaction_id: u32,
     pub client_id: Option<Duid>,
     pub server_id: Option<Duid>,
-    pub ia_na: Option<IaNa>,
+    pub ia_nas: [IaNa; MAX_IA_NA_COUNT],
+    pub ia_nas_len: u8,
     pub oro: [u16; MAX_ORO_COUNT],
     pub oro_len: u8,
     pub preference: Option<u8>,
@@ -293,24 +449,18 @@ fn parse_iaaddr(val: &[u8]) -> Result<IaAddr> {
     })
 }
 
-fn parse_ia_na(val: &[u8]) -> Result<IaNa> {
+fn walk_ia_na(val: &[u8], mut on_addr: impl FnMut(IaAddr)) -> Result<(u32, u32, u32, StatusCode)> {
     if val.len() < IA_NA_HDR_LEN {
         return Err(Error);
     }
     let iaid = NetworkEndian::read_u32(&val[0..4]);
     let t1 = NetworkEndian::read_u32(&val[4..8]);
     let t2 = NetworkEndian::read_u32(&val[8..12]);
-    let mut addr = None;
     let mut status = None;
     let mut sub = &val[IA_NA_HDR_LEN..];
     while let Some((code, sval)) = next_tlv(&mut sub)? {
         match code {
-            OPT_IAADDR => {
-                let parsed = parse_iaaddr(sval)?;
-                if addr.is_none_or(|prev: IaAddr| parsed.is_usable() && !prev.is_usable()) {
-                    addr = Some(parsed);
-                }
-            }
+            OPT_IAADDR => on_addr(parse_iaaddr(sval)?),
             OPT_STATUS_CODE => {
                 if status.is_some() {
                     return Err(Error);
@@ -320,12 +470,25 @@ fn parse_ia_na(val: &[u8]) -> Result<IaNa> {
             _ => {}
         }
     }
+    Ok((iaid, t1, t2, status.unwrap_or(StatusCode::Success)))
+}
+
+fn parse_ia_na(val: &[u8]) -> Result<IaNa> {
+    let mut addrs = [IaAddr::EMPTY; MAX_IAADDR_COUNT];
+    let mut n = 0;
+    let (iaid, t1, t2, status) = walk_ia_na(val, |addr| {
+        if n < MAX_IAADDR_COUNT {
+            addrs[n] = addr;
+            n += 1;
+        }
+    })?;
     Ok(IaNa {
         iaid,
         t1,
         t2,
-        addr,
-        status: status.unwrap_or(StatusCode::Success),
+        addrs,
+        addrs_len: n as u8,
+        status,
     })
 }
 
@@ -354,7 +517,8 @@ impl Repr {
             transaction_id,
             client_id: None,
             server_id: None,
-            ia_na: None,
+            ia_nas: [IaNa::EMPTY; MAX_IA_NA_COUNT],
+            ia_nas_len: 0,
             oro: [0; MAX_ORO_COUNT],
             oro_len: 0,
             preference: None,
@@ -366,6 +530,17 @@ impl Repr {
             sol_max_rt: None,
             inf_max_rt: None,
         }
+    }
+
+    pub fn ia_nas_slice(&self) -> &[IaNa] {
+        &self.ia_nas[..usize::from(self.ia_nas_len).min(MAX_IA_NA_COUNT)]
+    }
+
+    pub fn set_ia_nas(&mut self, ia_nas: &[IaNa]) {
+        self.ia_nas = [IaNa::EMPTY; MAX_IA_NA_COUNT];
+        let n = ia_nas.len().min(MAX_IA_NA_COUNT);
+        self.ia_nas[..n].copy_from_slice(&ia_nas[..n]);
+        self.ia_nas_len = n as u8;
     }
 
     pub fn oro_slice(&self) -> &[u16] {
@@ -418,11 +593,10 @@ impl Repr {
                 }
                 OPT_IA_NA => {
                     let parsed = parse_ia_na(val)?;
-                    if repr
-                        .ia_na
-                        .is_none_or(|prev| parsed.has_valid_timers() && !prev.has_valid_timers())
-                    {
-                        repr.ia_na = Some(parsed);
+                    let slot = usize::from(repr.ia_nas_len);
+                    if parsed.has_valid_timers() && slot < MAX_IA_NA_COUNT {
+                        repr.ia_nas[slot] = parsed;
+                        repr.ia_nas_len += 1;
                     }
                 }
                 OPT_ORO => {
@@ -499,7 +673,7 @@ impl Repr {
 
     fn ia_na_payload_len(ia: &IaNa) -> usize {
         let mut len = IA_NA_HDR_LEN;
-        if let Some(addr) = ia.addr {
+        for addr in ia.addrs_slice() {
             len += OPT_HDR_LEN + IAADDR_HDR_LEN;
             if addr.status != StatusCode::Success {
                 len += OPT_HDR_LEN + 2;
@@ -520,7 +694,7 @@ impl Repr {
         if let Some(duid) = self.server_id {
             len += OPT_HDR_LEN + duid.len();
         }
-        if let Some(ia) = &self.ia_na {
+        for ia in self.ia_nas_slice() {
             len += OPT_HDR_LEN + Self::ia_na_payload_len(ia);
         }
         let oro_n = usize::from(self.oro_len).min(MAX_ORO_COUNT);
@@ -566,13 +740,13 @@ impl Repr {
         if let Some(duid) = self.server_id {
             write_tlv(out, &mut pos, OPT_SERVERID, duid.as_bytes());
         }
-        if let Some(ia) = &self.ia_na {
+        for ia in self.ia_nas_slice() {
             write_tlv_hdr(out, &mut pos, OPT_IA_NA, Self::ia_na_payload_len(ia));
             NetworkEndian::write_u32(&mut out[pos..pos + 4], ia.iaid);
             NetworkEndian::write_u32(&mut out[pos + 4..pos + 8], ia.t1);
             NetworkEndian::write_u32(&mut out[pos + 8..pos + 12], ia.t2);
             pos += IA_NA_HDR_LEN;
-            if let Some(addr) = ia.addr {
+            for addr in ia.addrs_slice() {
                 let addr_len = IAADDR_HDR_LEN + usize::from(addr.status != StatusCode::Success) * 6;
                 write_tlv_hdr(out, &mut pos, OPT_IAADDR, addr_len);
                 out[pos..pos + 16].copy_from_slice(&addr.addr.octets());
