@@ -110,18 +110,15 @@ impl DadEntry {
     fn sync_after_claim_change(
         &mut self,
         prev_cidr: Option<Ipv6Cidr>,
-        prev_deprecated: bool,
         now: Instant,
         ip_addrs: &mut [IpCidr],
     ) -> Ipv6AutoconfChanges {
-        let next_cidr = self
-            .effective_cidr()
-            .expect("active claim yields an effective CIDR");
-        let next_deprecated = self.is_deprecated_at(now);
-        self.deprecated_observed = next_deprecated;
         if self.state != DadEntryState::Assigned {
             return Ipv6AutoconfChanges::default();
         }
+        let next_cidr = self
+            .effective_cidr()
+            .expect("active claim yields an effective CIDR");
         let cidrs = prev_cidr != Some(next_cidr);
         if cidrs {
             for slot in ip_addrs.iter_mut() {
@@ -130,10 +127,12 @@ impl DadEntry {
                 }
             }
         }
+        let next_deprecated = self.is_deprecated_at(now);
+        let prev_observed = core::mem::replace(&mut self.deprecated_observed, next_deprecated);
         Ipv6AutoconfChanges {
             addrs: false,
             cidrs,
-            deprecated: prev_deprecated != next_deprecated,
+            deprecated: prev_observed != next_deprecated,
             routes: false,
         }
     }
@@ -193,11 +192,11 @@ impl Ipv6Dad {
             if entry.state == DadEntryState::Duplicate {
                 return (false, Ipv6AutoconfChanges::default());
             }
-            let (prev_cidr, prev_dep) = (entry.effective_cidr(), entry.is_deprecated_at(now));
+            let prev_cidr = entry.effective_cidr();
             entry.claims[source as usize] = Some(claim);
             return (
                 true,
-                entry.sync_after_claim_change(prev_cidr, prev_dep, now, ip_addrs),
+                entry.sync_after_claim_change(prev_cidr, now, ip_addrs),
             );
         }
         if self.entries.len() >= crate::config::IFACE_MAX_AUTOCONF_IPV6_ADDRS {
@@ -230,10 +229,7 @@ impl Ipv6Dad {
         let Some(idx) = self.entries.iter().position(|e| e.addr == addr) else {
             return DadRemove::default();
         };
-        let (prev_cidr, prev_dep) = (
-            self.entries[idx].effective_cidr(),
-            self.entries[idx].is_deprecated_at(now),
-        );
+        let prev_cidr = self.entries[idx].effective_cidr();
         if self.entries[idx].claims[source as usize].take().is_none() {
             return DadRemove::default();
         }
@@ -256,7 +252,7 @@ impl Ipv6Dad {
                 addr_unassigned,
             };
         }
-        let changes = self.entries[idx].sync_after_claim_change(prev_cidr, prev_dep, now, ip_addrs);
+        let changes = self.entries[idx].sync_after_claim_change(prev_cidr, now, ip_addrs);
         DadRemove {
             claim_removed: true,
             changes,

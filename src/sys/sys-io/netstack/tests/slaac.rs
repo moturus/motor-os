@@ -1452,3 +1452,130 @@ fn ipv6_autoconf_changes_distinguish_addrs_cidrs_deprecation_and_routes() {
         }
     );
 }
+
+#[test]
+fn coincident_slaac_sync_and_deprecation_publishes_both_and_switches_source() {
+    use moto_netstack::iface::Ipv6AutoconfChanges;
+
+    let both = NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF;
+    let dst_a = Ipv6Address::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0x99);
+    let pio_for = |prefix: Ipv6Address, flags: NdiscPrefixInfoFlags, pref_s: u64, valid_s: u64| {
+        NdiscPrefixInformation {
+            prefix_len: 64,
+            flags,
+            valid_lifetime: Duration::from_secs(valid_s),
+            preferred_lifetime: Duration::from_secs(pref_s),
+            prefix,
+        }
+    };
+
+    // 1. Coincident default-route expiry and SLAAC address deprecation (via both
+    //    `poll` and `poll_maintenance`) reports both `routes` and `deprecated`
+    //    and switches source selection to the preferred alternative.
+    for maintenance_only in [false, true] {
+        let mut dev = TestDevice::new(Medium::Ethernet);
+        let mut iface = slaac_iface(&mut dev, true, false);
+        let mut sockets = SocketSet::new();
+
+        dev.push_rx(ra_raw(
+            ROUTER_LL,
+            IPV6_LINK_LOCAL_ALL_NODES,
+            255,
+            NdiscRouterFlags::empty(),
+            10,
+            &[
+                pio_for(PREFIX_A, both, 10, 120),
+                pio_for(PREFIX_B, both, 60, 120),
+            ],
+        ));
+        iface.poll(secs(1), &mut dev, &mut sockets);
+        dev.drain_tx();
+        iface.poll(secs(2), &mut dev, &mut sockets);
+        let _ = iface.take_ipv6_autoconf_changes();
+        assert_eq!(iface.get_source_address_ipv6(&dst_a), LOCAL_A);
+
+        if maintenance_only {
+            iface.poll_maintenance(secs(11));
+        } else {
+            iface.poll(secs(11), &mut dev, &mut sockets);
+        }
+        assert!(iface.routes().get_default_ipv6_route().is_none());
+        assert!(iface.is_ipv6_addr_deprecated(LOCAL_A) && !iface.is_ipv6_addr_deprecated(LOCAL_B));
+        assert_eq!(iface.get_source_address_ipv6(&dst_a), LOCAL_B);
+        assert_eq!(
+            iface.take_ipv6_autoconf_changes(),
+            Ipv6AutoconfChanges {
+                addrs: false,
+                cidrs: false,
+                deprecated: true,
+                routes: true,
+            }
+        );
+
+        if !maintenance_only {
+            // Re-preferring LOCAL_A with coincident 10s L=1 on-link + preferred lifetime:
+            // at t=22s, L=1 expiry (/64 -> /128) and deprecation both publish together.
+            dev.push_rx(ra_raw(
+                ROUTER_LL,
+                IPV6_LINK_LOCAL_ALL_NODES,
+                255,
+                NdiscRouterFlags::empty(),
+                600,
+                &[
+                    pio_for(PREFIX_A, NdiscPrefixInfoFlags::ON_LINK, 0, 10),
+                    pio_for(PREFIX_A, NdiscPrefixInfoFlags::ADDRCONF, 10, 120),
+                ],
+            ));
+            iface.poll(secs(12), &mut dev, &mut sockets);
+            assert!(!iface.is_ipv6_addr_deprecated(LOCAL_A));
+            assert_eq!(iface.get_source_address_ipv6(&dst_a), LOCAL_A);
+            assert_eq!(
+                iface.take_ipv6_autoconf_changes(),
+                Ipv6AutoconfChanges {
+                    addrs: false,
+                    cidrs: false,
+                    deprecated: true,
+                    routes: true,
+                }
+            );
+
+            iface.poll(secs(22), &mut dev, &mut sockets);
+            assert!(iface.is_ipv6_addr_deprecated(LOCAL_A));
+            assert_eq!(iface.get_source_address_ipv6(&dst_a), LOCAL_B);
+            assert_eq!(
+                iface.take_ipv6_autoconf_changes(),
+                Ipv6AutoconfChanges {
+                    addrs: false,
+                    cidrs: true,
+                    deprecated: true,
+                    routes: true,
+                }
+            );
+
+            // Adding and then removing a preferred Manual claim on deprecated LOCAL_A
+            // toggles `deprecated` on both transitions.
+            assert!(iface.add_autoconf_ipv6_cidr(Ipv6Cidr::new(LOCAL_A, 128)));
+            assert!(!iface.is_ipv6_addr_deprecated(LOCAL_A));
+            assert_eq!(
+                iface.take_ipv6_autoconf_changes(),
+                Ipv6AutoconfChanges {
+                    addrs: false,
+                    cidrs: false,
+                    deprecated: true,
+                    routes: false,
+                }
+            );
+            assert!(iface.remove_autoconf_ipv6_addr(LOCAL_A));
+            assert!(iface.is_ipv6_addr_deprecated(LOCAL_A));
+            assert_eq!(
+                iface.take_ipv6_autoconf_changes(),
+                Ipv6AutoconfChanges {
+                    addrs: false,
+                    cidrs: false,
+                    deprecated: true,
+                    routes: false,
+                }
+            );
+        }
+    }
+}

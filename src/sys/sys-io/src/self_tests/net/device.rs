@@ -1,7 +1,7 @@
 //! Network device, device-table, and packet-device self-tests.
 
 use crate::runtime::net::{
-    config::{DeviceCfg, IpRoute, NetConfig},
+    config::{DeviceCfg, IpRoute, NetConfig, find_route},
     device::{
         BIG_BUF_SIZE, BufCache, DEFAULT_IP_MTU, DEFAULT_MAX_ICMP_ERROR_RATE, DEFAULT_MAX_RST_RATE,
         DEFAULT_MAX_SYN_COOKIE_RATE, DEFAULT_NEIGHBOR_SOLICIT_RATE,
@@ -794,10 +794,11 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
         Ipv6DadState::Assigned
     );
 
-    // RA with route + L=1/A=1 prefix: while SLAAC address is still tentative,
+    // RA with 10s route + L=1/A=1 prefix (10s preferred): while SLAAC address is tentative,
     // routes mirror into DeviceCfg without returning `addresses_changed = true`.
     let both = NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF;
-    inject_ra(&mut loopback, Instant::from_secs(3), 600, both, 10, 7_200);
+    let peer_a = IpAddr::V6("2001:db8:3::99".parse().unwrap());
+    inject_ra(&mut loopback, Instant::from_secs(3), 10, both, 10, 7_200);
     iface.poll(Instant::from_secs(3), &mut loopback, &mut sockets);
     st_assert_eq!(iface.ipv6_dad_state(slaac_ip), Ipv6DadState::Tentative);
     st_assert!(!sync_ipv6_autoconf("net0", &mut cfg, &mut iface));
@@ -811,11 +812,21 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
             .contains(&IpNetwork::new(IpAddr::V6(slaac_ip), 64).unwrap())
     );
     st_assert!(cfg.deprecated_ipv6.is_empty());
+    st_assert_eq!(
+        find_route([(0, &cfg)].into_iter(), peer_a),
+        Some((0, IpAddr::V6(slaac_ip)))
+    );
 
-    // Preference-only deprecation at t=13s updates `deprecated_ipv6` and returns `false`.
+    // Coincident route expiry and address deprecation at t=13s updates both `routes`
+    // and `deprecated_ipv6`, switching source selection to preferred `dhcp_v6`.
     iface.poll(Instant::from_secs(13), &mut loopback, &mut sockets);
     st_assert!(!sync_ipv6_autoconf("net0", &mut cfg, &mut iface));
+    st_assert_eq!(cfg.routes.len(), 1);
     st_assert_eq!(cfg.deprecated_ipv6.clone(), vec![slaac_ip]);
+    st_assert_eq!(
+        find_route([(0, &cfg)].into_iter(), peer_a),
+        Some((0, IpAddr::V6(dhcp_v6.address())))
+    );
 
     // Prefix-length downgrade (/64 -> /128) + on-link withdrawal + un-deprecation
     // updates `cidrs`, `deprecated_ipv6`, and `routes` while returning `false`.
@@ -843,6 +854,10 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
     );
     st_assert!(cfg.deprecated_ipv6.is_empty());
     st_assert_eq!(cfg.routes.len(), 1);
+    st_assert_eq!(
+        find_route([(0, &cfg)].into_iter(), peer_a),
+        Some((0, IpAddr::V6(slaac_ip)))
+    );
 
     // Withdrawing an assigned address returns `true` and purges it from `cidrs`.
     st_assert!(iface.remove_autoconf_ipv6_addr(dhcp_v6.address()));
