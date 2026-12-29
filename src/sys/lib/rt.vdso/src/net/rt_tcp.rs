@@ -200,6 +200,9 @@ impl RtTcpStream {
         if !state.can_write() {
             events |= moto_rt::poll::POLL_WRITE_CLOSED | moto_rt::poll::POLL_WRITABLE;
         }
+        if self.inner.pending_error() != moto_rt::E_OK {
+            events |= moto_rt::poll::POLL_ERROR;
+        }
         if events != 0 {
             self.desc.on_event(events);
         }

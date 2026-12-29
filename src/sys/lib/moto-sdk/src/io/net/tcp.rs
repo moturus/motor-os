@@ -1339,10 +1339,14 @@ impl TcpStream {
         .await
     }
 
+    /// Peek any pending `SO_ERROR` without consuming it (`E_OK` when none).
+    pub fn pending_error(&self) -> ErrorCode {
+        self.error.load(Ordering::Acquire)
+    }
+
     /// Take and clear the error an async operation left behind; this is what
     /// `SO_ERROR` reports, and reading it is what clears it.
     pub fn take_error(&self) -> ErrorCode {
-        let err = self.error.swap(moto_rt::E_OK, Ordering::Relaxed);
-        err as ErrorCode
+        self.error.swap(moto_rt::E_OK, Ordering::AcqRel)
     }
 }

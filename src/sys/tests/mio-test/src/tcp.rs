@@ -585,6 +585,72 @@ fn test_connect_error() {
     println!("tcp::test_connect_error PASS");
 }
 
+fn test_connect_error_late_register() {
+    let (mut poll, mut events) = init_with_poll();
+
+    let mut stream = match TcpStream::connect("127.0.0.1:58381".parse().unwrap()) {
+        Ok(s) => s,
+        Err(ref e) if e.kind() == io::ErrorKind::ConnectionRefused => return,
+        Err(e) => panic!("TcpStream::connect unexpected error {e:?}"),
+    };
+
+    // Wait for the failed connect to transition out of Connecting before
+    // registering with Poll, without consuming SO_ERROR.
+    assert_eq!(
+        crate::util::eventually(io::ErrorKind::WouldBlock, || stream.read(&mut [0u8; 1])).unwrap(),
+        0
+    );
+
+    poll.registry()
+        .register(&mut stream, Token(0), Interest::WRITABLE)
+        .unwrap();
+    poll.poll(&mut events, Some(Duration::from_secs(1)))
+        .unwrap();
+    let ev = events
+        .iter()
+        .find(|e| e.token() == Token(0))
+        .expect("expected readiness on late registration after failed connect");
+    assert!(ev.is_error());
+    assert!(ev.is_writable());
+    assert!(ev.is_write_closed());
+    assert!(ev.is_read_closed());
+
+    poll.registry()
+        .reregister(&mut stream, Token(1), Interest::READABLE)
+        .unwrap();
+    poll.poll(&mut events, Some(Duration::from_secs(1)))
+        .unwrap();
+    let ev = events
+        .iter()
+        .find(|e| e.token() == Token(1))
+        .expect("expected readiness on READABLE reregistration while SO_ERROR pending");
+    assert!(ev.is_error());
+    assert!(ev.is_readable());
+    assert!(ev.is_read_closed());
+    assert!(ev.is_write_closed());
+
+    let err = stream
+        .take_error()
+        .unwrap()
+        .expect("poll registration must not consume pending SO_ERROR");
+    assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    assert!(stream.take_error().unwrap().is_none());
+
+    poll.registry()
+        .reregister(&mut stream, Token(2), Interest::WRITABLE)
+        .unwrap();
+    poll.poll(&mut events, Some(Duration::from_secs(1)))
+        .unwrap();
+    let ev = events
+        .iter()
+        .find(|e| e.token() == Token(2))
+        .expect("expected closure readiness after SO_ERROR cleared");
+    assert!(!ev.is_error());
+    assert!(ev.is_write_closed());
+
+    println!("tcp::test_connect_error_late_register PASS");
+}
+
 fn test_write_error() {
     init();
 
@@ -990,6 +1056,7 @@ pub fn run_all_tests() {
     test_multiple_writes_immediate_success();
     test_connection_reset_by_peer();
     test_connect_error();
+    test_connect_error_late_register();
     test_write_error();
     test_write_shutdown();
     test_local_addr_ready();
