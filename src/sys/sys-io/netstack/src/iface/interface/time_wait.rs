@@ -121,6 +121,7 @@ pub(crate) struct TimeWaitTable {
     tail: u32,
     len: usize,
     pending_acks: usize,
+    pending_ack_cursor: u32,
 }
 
 impl TimeWaitTable {
@@ -152,6 +153,7 @@ impl TimeWaitTable {
             tail: NONE_IDX,
             len: 0,
             pending_acks: 0,
+            pending_ack_cursor: NONE_IDX,
         })
     }
 
@@ -174,6 +176,9 @@ impl TimeWaitTable {
         }
         self.tail = idx;
         if entry.pending_ack {
+            if self.pending_acks == 0 {
+                self.pending_ack_cursor = idx;
+            }
             self.pending_acks += 1;
         }
         self.slots[idx as usize] = Some(Slot {
@@ -216,6 +221,15 @@ impl TimeWaitTable {
             self.tail = slot.prev;
         }
         self.len -= 1;
+        if self.pending_acks == 0 {
+            self.pending_ack_cursor = NONE_IDX;
+        } else if self.pending_ack_cursor == idx {
+            self.pending_ack_cursor = if slot.next != NONE_IDX {
+                slot.next
+            } else {
+                self.head
+            };
+        }
         self.free.push(idx);
     }
 
@@ -273,29 +287,55 @@ impl TimeWaitTable {
 
     /// Inspect the next deferred FIN-ACK waiting for TX capacity without clearing it.
     pub(crate) fn peek_pending_ack(
-        &self,
+        &mut self,
     ) -> Option<(u32, crate::wire::IpAddress, IpRepr, TcpRepr<'static>)> {
         if self.pending_acks == 0 {
+            debug_assert_eq!(self.pending_ack_cursor, NONE_IDX);
             return None;
         }
-        let mut cur = self.head;
+        let start = self.pending_ack_cursor;
+        debug_assert_ne!(start, NONE_IDX);
+        let mut cur = start;
         while cur != NONE_IDX {
             let slot = self.slots[cur as usize].as_ref().unwrap();
             if slot.entry.pending_ack {
+                self.pending_ack_cursor = cur;
                 let (ip_repr, tcp_repr) = slot.entry.build_ack_with_tsecr(None);
                 return Some((cur, slot.entry.local.addr, ip_repr, tcp_repr));
             }
             cur = slot.next;
         }
+        cur = self.head;
+        while cur != start {
+            let slot = self.slots[cur as usize].as_ref().unwrap();
+            if slot.entry.pending_ack {
+                self.pending_ack_cursor = cur;
+                let (ip_repr, tcp_repr) = slot.entry.build_ack_with_tsecr(None);
+                return Some((cur, slot.entry.local.addr, ip_repr, tcp_repr));
+            }
+            cur = slot.next;
+        }
+        debug_assert!(false, "TimeWaitTable pending_acks > 0 without pending slot");
         None
     }
 
     pub(crate) fn clear_pending_ack(&mut self, idx: u32) {
+        let mut next = NONE_IDX;
+        let mut cleared = false;
         if let Some(slot) = self.slots.get_mut(idx as usize).and_then(Option::as_mut)
             && slot.entry.pending_ack
         {
             slot.entry.pending_ack = false;
+            next = slot.next;
             self.pending_acks -= 1;
+            cleared = true;
+        }
+        if cleared {
+            if self.pending_acks == 0 {
+                self.pending_ack_cursor = NONE_IDX;
+            } else if self.pending_ack_cursor == idx {
+                self.pending_ack_cursor = if next != NONE_IDX { next } else { self.head };
+            }
         }
     }
 
@@ -389,6 +429,9 @@ impl TimeWaitTable {
                 }
                 if !entry.pending_ack {
                     entry.pending_ack = true;
+                    if self.pending_acks == 0 {
+                        self.pending_ack_cursor = idx;
+                    }
                     self.pending_acks += 1;
                 }
                 can_reply.then(|| entry.build_ack(repr))

@@ -339,6 +339,7 @@ pub(crate) struct ListenTable {
     requests: HashMap<(IpEndpoint, IpEndpoint), SynRequest>,
     next_expires_at: Option<Instant>,
     next_retransmit_at: Option<Instant>,
+    deadlines_dirty: bool,
     accepted: VecDeque<TcpAccepted>,
 }
 
@@ -365,6 +366,7 @@ impl ListenTable {
             requests,
             next_expires_at: None,
             next_retransmit_at: None,
+            deadlines_dirty: false,
             accepted,
         })
     }
@@ -630,7 +632,14 @@ impl ListenTable {
         (req.next_retransmit_at < req.expires_at).then_some(req.next_retransmit_at)
     }
 
+    pub(crate) fn flush_deadlines(&mut self) {
+        if self.deadlines_dirty {
+            self.recompute_deadlines();
+        }
+    }
+
     fn recompute_deadlines(&mut self) {
+        self.deadlines_dirty = false;
         if self.requests.is_empty() {
             self.next_expires_at = None;
             self.next_retransmit_at = None;
@@ -658,8 +667,12 @@ impl ListenTable {
             self.requests.len()
         );
         if self.requests.is_empty() {
+            debug_assert!(!self.deadlines_dirty);
             debug_assert_eq!(self.next_expires_at, None);
             debug_assert_eq!(self.next_retransmit_at, None);
+            return;
+        }
+        if self.deadlines_dirty {
             return;
         }
         let mut exp = None;
@@ -678,10 +691,13 @@ impl ListenTable {
             if self.requests.is_empty() {
                 self.next_expires_at = None;
                 self.next_retransmit_at = None;
-            } else if self.next_expires_at == Some(req.expires_at)
-                || Self::req_retransmit_at(&req).is_some_and(|t| self.next_retransmit_at == Some(t))
+                self.deadlines_dirty = false;
+            } else if !self.deadlines_dirty
+                && (self.next_expires_at == Some(req.expires_at)
+                    || Self::req_retransmit_at(&req)
+                        .is_some_and(|t| self.next_retransmit_at == Some(t)))
             {
-                self.recompute_deadlines();
+                self.deadlines_dirty = true;
             }
         }
         #[cfg(debug_assertions)]
@@ -690,6 +706,7 @@ impl ListenTable {
 
     pub(crate) fn remove_expired(&mut self, now: Instant) -> bool {
         if !self.next_expires_at.is_some_and(|t| t <= now) {
+            self.flush_deadlines();
             return false;
         }
         let mut changed = false;
@@ -712,12 +729,17 @@ impl ListenTable {
         });
         self.next_expires_at = next_expires_at;
         self.next_retransmit_at = next_retransmit_at;
+        self.deadlines_dirty = false;
         #[cfg(debug_assertions)]
         self.assert_deadlines_coherent();
         changed
     }
 
-    pub(crate) fn has_due_retransmit(&self, now: Instant) -> bool {
+    pub(crate) fn has_due_retransmit(&mut self, now: Instant) -> bool {
+        if !self.next_retransmit_at.is_some_and(|t| t <= now) {
+            return false;
+        }
+        self.flush_deadlines();
         #[cfg(debug_assertions)]
         self.assert_deadlines_coherent();
         if !self.next_retransmit_at.is_some_and(|t| t <= now) {
@@ -732,12 +754,16 @@ impl ListenTable {
     }
 
     pub(crate) fn next_expiry(&self) -> Option<Instant> {
+        if self.deadlines_dirty {
+            return self.requests.values().map(|req| req.expires_at).min();
+        }
         #[cfg(debug_assertions)]
         self.assert_deadlines_coherent();
         self.next_expires_at
     }
 
-    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+    pub(crate) fn next_deadline(&mut self) -> Option<Instant> {
+        self.flush_deadlines();
         #[cfg(debug_assertions)]
         self.assert_deadlines_coherent();
         earlier_instant(self.next_retransmit_at, self.next_expires_at)
@@ -759,6 +785,11 @@ impl ListenTable {
     }
 
     pub(crate) fn take_due_retransmits(&mut self, now: Instant) -> Option<DueRetransmits> {
+        if !self.next_retransmit_at.is_some_and(|t| t <= now) {
+            self.flush_deadlines();
+            return None;
+        }
+        self.flush_deadlines();
         #[cfg(debug_assertions)]
         self.assert_deadlines_coherent();
         if !self.next_retransmit_at.is_some_and(|t| t <= now) {
@@ -780,6 +811,7 @@ impl ListenTable {
         self.listener_state = batch.listener_state;
         self.next_expires_at = batch.next_expires_at;
         self.next_retransmit_at = batch.next_retransmit_at;
+        self.deadlines_dirty = false;
         #[cfg(debug_assertions)]
         {
             self.assert_deadlines_coherent();
@@ -1061,7 +1093,7 @@ impl ListenTable {
                 }
                 let reply = req.build_syn_ack(tsval_generator);
                 if recompute {
-                    self.recompute_deadlines();
+                    self.deadlines_dirty = true;
                 }
                 return ListenIngress::Handled(Some(reply));
             }

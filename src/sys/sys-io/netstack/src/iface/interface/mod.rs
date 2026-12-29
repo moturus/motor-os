@@ -1349,6 +1349,8 @@ impl Interface {
                 PollIngressSingleResult::SocketStateChanged => res = PollResult::SocketStateChanged,
             }
         }
+        #[cfg(feature = "socket-tcp")]
+        self.inner.listen_table.flush_deadlines();
 
         // Complete DAD only after queued conflict NAs/NSes have been processed.
         #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
@@ -1634,6 +1636,10 @@ impl Interface {
     ) -> PollIngressSingleResult {
         self.poll_maintenance(timestamp);
         let res = self.socket_ingress(device, sockets);
+        #[cfg(feature = "socket-tcp")]
+        if res == PollIngressSingleResult::None {
+            self.inner.listen_table.flush_deadlines();
+        }
         #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
         if res == PollIngressSingleResult::None {
             self.poll_dad_maintenance(timestamp);

@@ -5540,3 +5540,251 @@ fn time_wait_final_ack_survives_tx_buffer_oom_on_entry_and_duplicate_fin() {
         Err(tcp::RecvError::Finished)
     );
 }
+
+#[test]
+fn batched_tied_handshake_deadlines_and_time_wait_pending_ack_cursor() {
+    // 1. ListenTable: completing a burst of tied-deadline handshakes in one poll
+    //    (and mid-batch via poll_ingress_single) updates cached deadlines coherently.
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |cfg| cfg.tcp_isn_key = [11; 16],
+    );
+    let mut sockets = SocketSet::new();
+    iface
+        .tcp_listen(1, (LOCAL_V4, 8080), TcpListenConfig::new(16_384, 16_384))
+        .unwrap();
+
+    let seg = |src_port, control, seq, ack| {
+        build_tcp_ip(
+            PEER_V4.into(),
+            LOCAL_V4.into(),
+            TcpRepr {
+                src_port,
+                dst_port: 8080,
+                control,
+                seq_number: seq,
+                ack_number: ack,
+                window_len: 8192,
+                window_scale: None,
+                max_seg_size: (control == TcpControl::Syn).then_some(1460),
+                sack_permitted: false,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload: &[],
+            },
+        )
+    };
+
+    // 4 tied SYNs at 100ms, 2 tied SYNs at 400ms.
+    for i in 0..4u16 {
+        dev.push_rx(seg(
+            42_000 + i,
+            TcpControl::Syn,
+            TcpSeqNumber(1000 * i32::from(i + 1)),
+            None,
+        ));
+    }
+    iface.poll(millis(100), &mut dev, &mut sockets);
+    let early_synacks = dev.drain_tx();
+    assert_eq!(early_synacks.len(), 4);
+    let early_iss: Vec<TcpSeqNumber> = early_synacks
+        .iter()
+        .map(|f| parse_tcp_ip(f).1.seq_number)
+        .collect();
+
+    for i in 4..6u16 {
+        dev.push_rx(seg(
+            42_000 + i,
+            TcpControl::Syn,
+            TcpSeqNumber(1000 * i32::from(i + 1)),
+            None,
+        ));
+    }
+    iface.poll(millis(400), &mut dev, &mut sockets);
+    let late_synacks = dev.drain_tx();
+    assert_eq!(late_synacks.len(), 2);
+    let late_iss: Vec<TcpSeqNumber> = late_synacks
+        .iter()
+        .map(|f| parse_tcp_ip(f).1.seq_number)
+        .collect();
+    assert_eq!(iface.poll_at(millis(400), &sockets), Some(millis(1_100)));
+
+    // Complete 3 of 4 tied 100ms handshakes in one poll: 4th keeps 1_100ms / 15_100ms.
+    for (i, &iss) in early_iss.iter().take(3).enumerate() {
+        dev.push_rx(seg(
+            42_000 + i as u16,
+            TcpControl::None,
+            TcpSeqNumber(1000 * (i as i32 + 1) + 1),
+            Some(iss + 1),
+        ));
+    }
+    iface.poll(millis(500), &mut dev, &mut sockets);
+    while let Some(acc) = iface.pop_tcp_accepted() {
+        let _ = sockets.remove(acc.handle);
+    }
+    assert_eq!(iface.tcp_half_open_len(), 3);
+    assert_eq!(iface.poll_at(millis(500), &sockets), Some(millis(1_100)));
+    assert_eq!(
+        iface.poll_maintenance_at(millis(500), &sockets),
+        Some(millis(15_100))
+    );
+
+    // Complete 4th 100ms handshake via a single `poll_ingress_single` (before draining
+    // RX to `None`) and query `poll_maintenance_at` + `poll_at` directly.
+    dev.push_rx(seg(
+        42_003,
+        TcpControl::None,
+        TcpSeqNumber(4_001),
+        Some(early_iss[3] + 1),
+    ));
+    assert_eq!(
+        iface.poll_ingress_single(millis(550), &mut dev, &mut sockets),
+        moto_netstack::iface::PollIngressSingleResult::SocketStateChanged
+    );
+    let acc4 = iface.pop_tcp_accepted().unwrap();
+    let _ = sockets.remove(acc4.handle);
+    assert_eq!(
+        iface.poll_maintenance_at(millis(550), &sockets),
+        Some(millis(15_400))
+    );
+    assert_eq!(iface.poll_at(millis(550), &sockets), Some(millis(1_400)));
+
+    // Complete remaining 2 tied 400ms handshakes in one poll -> empty deadlines.
+    for (i, &iss) in late_iss.iter().enumerate() {
+        dev.push_rx(seg(
+            42_004 + i as u16,
+            TcpControl::None,
+            TcpSeqNumber(1000 * (i as i32 + 5) + 1),
+            Some(iss + 1),
+        ));
+    }
+    iface.poll(millis(600), &mut dev, &mut sockets);
+    while let Some(acc) = iface.pop_tcp_accepted() {
+        let _ = sockets.remove(acc.handle);
+    }
+    assert_eq!(iface.tcp_half_open_len(), 0);
+    assert_eq!(iface.poll_at(millis(600), &sockets), None);
+    assert_eq!(iface.poll_maintenance_at(millis(600), &sockets), None);
+
+    // 2. TimeWaitTable pending-ACK cursor: consecutive deferred drain behind older
+    //    entries, wraparound to an older duplicate-FIN entry, and pending-head eviction.
+    let mut da = TestDevice::new(Medium::Ip);
+    let mut db = TestDevice::new(Medium::Ip);
+    let mut ia = make_iface(
+        &mut da,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |cfg| {
+            cfg.time_wait_capacity = 4;
+            cfg.tcp_isn_key = [12; 16];
+        },
+    );
+    let mut ib = make_iface(
+        &mut db,
+        HardwareAddress::Ip,
+        &[IpCidr::new(PEER_V4.into(), 24)],
+        secs(0),
+        |cfg| cfg.tcp_isn_key = [13; 16],
+    );
+    let (mut sa, mut sb) = (SocketSet::new(), SocketSet::new());
+    ib.tcp_listen(1, 8080, TcpListenConfig::new(4096, 4096))
+        .unwrap();
+
+    let mut fins = Vec::new();
+    for i in 0..5u16 {
+        let port = 45_000 + i;
+        let c = sa.add(u64::from(i + 1), tcp_sock(4096, 4096));
+        sa.tcp_connect(c, ia.context(), (PEER_V4, 8080), port)
+            .unwrap();
+        let s = accept_one(
+            secs(0),
+            &mut ia,
+            &mut sa,
+            &mut da,
+            &mut ib,
+            &mut sb,
+            &mut db,
+        );
+        sa.tcp_close(c);
+        settle(
+            secs(0),
+            &mut ia,
+            &mut sa,
+            &mut da,
+            &mut ib,
+            &mut sb,
+            &mut db,
+        );
+        sb.tcp_close(s);
+        ib.poll(secs(0), &mut db, &mut sb);
+        let fin = db.drain_tx().into_iter().next().unwrap();
+        let _ = sb.remove(s);
+        fins.push((c, port, fin));
+    }
+
+    // [0, 1] enter TimeWait with immediate ACK; [2, 3] enter under tx_capacity = 0.
+    for &(c, _, ref fin) in &fins[..2] {
+        da.push_rx(fin.clone());
+        ia.poll(secs(0), &mut da, &mut sa);
+        assert_eq!(da.drain_tx().len(), 1);
+        let _ = sa.remove(c);
+    }
+    da.tx_capacity = Some(0);
+    for &(c, _, ref fin) in &fins[2..4] {
+        da.push_rx(fin.clone());
+        ia.poll(millis(10), &mut da, &mut sa);
+        let _ = sa.remove(c);
+    }
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_at(millis(10), &sa), Some(Instant::ZERO));
+
+    // Partial drain (1 packet) emits [2] (45_002) and leaves cursor at [3] (45_003).
+    da.tx_capacity = Some(1);
+    ia.poll(millis(11), &mut da, &mut sa);
+    let tx1 = da.drain_tx();
+    assert_eq!(tx1.len(), 1);
+    assert_eq!(parse_tcp_ip(&tx1[0]).1.src_port, 45_002);
+    assert_eq!(ia.poll_at(millis(11), &sa), Some(Instant::ZERO));
+
+    // Duplicate FIN on older [0] (45_000, ahead of cursor [3]) under tx_capacity = 0,
+    // then full drain emits [3] followed by wrapped-around [0].
+    da.tx_capacity = Some(0);
+    da.push_rx(fins[0].2.clone());
+    ia.poll(millis(12), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+
+    da.tx_capacity = None;
+    ia.poll(millis(13), &mut da, &mut sa);
+    let tx2: Vec<u16> = da
+        .drain_tx()
+        .iter()
+        .map(|f| parse_tcp_ip(f).1.src_port)
+        .collect();
+    assert_eq!(tx2, vec![45_003, 45_000]);
+    assert_eq!(ia.poll_at(millis(13), &sa), Some(secs(10)));
+
+    // Re-arm head [0] (45_000) and [1] (45_001) under tx_capacity = 0, then insert 5th
+    // entry [4] (45_004) evicting pending head [0]: cursor advances cleanly to [1].
+    da.tx_capacity = Some(0);
+    da.push_rx(fins[0].2.clone());
+    da.push_rx(fins[1].2.clone());
+    da.push_rx(fins[4].2.clone());
+    ia.poll(millis(20), &mut da, &mut sa);
+    let _ = sa.remove(fins[4].0);
+    assert!(da.drain_tx().is_empty());
+
+    da.tx_capacity = None;
+    ia.poll(millis(21), &mut da, &mut sa);
+    let tx3: Vec<u16> = da
+        .drain_tx()
+        .iter()
+        .map(|f| parse_tcp_ip(f).1.src_port)
+        .collect();
+    assert_eq!(tx3, vec![45_001, 45_004]);
+    assert_eq!(ia.poll_at(millis(21), &sa), Some(secs(10)));
+}
