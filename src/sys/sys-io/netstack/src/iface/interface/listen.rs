@@ -100,6 +100,7 @@ struct ListenerState {
     endpoints: usize,
     half_open: usize,
     queued_accepted: usize,
+    waiting_accepts: usize,
     accept_budget: usize,
 }
 
@@ -245,6 +246,7 @@ pub(crate) struct ListenTable {
     max_per_listener: usize,
     accept_budget_global: usize,
     default_listener_accept_budget: usize,
+    shared_accepted: usize,
     listeners: HashMap<IpListenEndpoint, ListenerEntry>,
     listen_ports: HashMap<u16, u32>,
     listener_state: HashMap<u64, ListenerState>,
@@ -266,6 +268,7 @@ impl ListenTable {
             max_per_listener,
             accept_budget_global,
             default_listener_accept_budget,
+            shared_accepted: 0,
             listeners: HashMap::new(),
             listen_ports: HashMap::new(),
             listener_state: HashMap::new(),
@@ -280,10 +283,23 @@ impl ListenTable {
         self.accept_budget_global = budget;
     }
 
-    pub(crate) fn set_listener_accept_budget(&mut self, listener_id: u64, budget: usize) {
-        if let Some(state) = self.listener_state.get_mut(&listener_id) {
-            state.accept_budget = budget;
+    pub(crate) fn set_listener_accept_budgets(
+        &mut self,
+        listener_id: u64,
+        waiting_accepts: usize,
+        accept_budget: usize,
+    ) {
+        if let Some(state) = self.listener_state.get_mut(&listener_id)
+            && state.endpoints > 0
+        {
+            let old_shared = state.queued_accepted.saturating_sub(state.waiting_accepts);
+            state.waiting_accepts = waiting_accepts;
+            state.accept_budget = accept_budget;
+            let new_shared = state.queued_accepted.saturating_sub(state.waiting_accepts);
+            self.shared_accepted = (self.shared_accepted - old_shared) + new_shared;
         }
+        #[cfg(debug_assertions)]
+        self.assert_accepted_coherent();
     }
 
     pub(crate) fn register(
@@ -318,9 +334,12 @@ impl ListenTable {
                 endpoints: 0,
                 half_open: 0,
                 queued_accepted: 0,
+                waiting_accepts: 0,
                 accept_budget: self.default_listener_accept_budget,
             });
         state.endpoints += 1;
+        #[cfg(debug_assertions)]
+        self.assert_accepted_coherent();
         Ok(())
     }
 
@@ -343,15 +362,23 @@ impl ListenTable {
         if let Some(state) = self.listener_state.get_mut(&entry.listener_id) {
             state.endpoints = state.endpoints.saturating_sub(1);
             state.half_open = state.half_open.saturating_sub(removed);
-            if state.endpoints == 0 && state.queued_accepted == 0 {
-                self.listener_state.remove(&entry.listener_id);
+            if state.endpoints == 0 {
+                let old_shared = state.queued_accepted.saturating_sub(state.waiting_accepts);
+                state.waiting_accepts = 0;
+                self.shared_accepted = (self.shared_accepted - old_shared) + state.queued_accepted;
+                if state.queued_accepted == 0 {
+                    self.listener_state.remove(&entry.listener_id);
+                }
             }
         }
         if removed > 0 {
             self.recompute_deadlines();
         }
         #[cfg(debug_assertions)]
-        self.assert_deadlines_coherent();
+        {
+            self.assert_deadlines_coherent();
+            self.assert_accepted_coherent();
+        }
         true
     }
 
@@ -379,9 +406,21 @@ impl ListenTable {
                 self.recompute_deadlines();
             }
         }
-        self.listener_state.remove(&listener_id);
+        if let Some(state) = self.listener_state.get_mut(&listener_id) {
+            let old_shared = state.queued_accepted.saturating_sub(state.waiting_accepts);
+            state.endpoints = 0;
+            state.half_open = 0;
+            state.waiting_accepts = 0;
+            self.shared_accepted = (self.shared_accepted - old_shared) + state.queued_accepted;
+            if state.queued_accepted == 0 {
+                self.listener_state.remove(&listener_id);
+            }
+        }
         #[cfg(debug_assertions)]
-        self.assert_deadlines_coherent();
+        {
+            self.assert_deadlines_coherent();
+            self.assert_accepted_coherent();
+        }
         true
     }
 
@@ -424,19 +463,50 @@ impl ListenTable {
     pub(crate) fn push_accepted(&mut self, accepted: TcpAccepted) {
         if let Some(state) = self.listener_state.get_mut(&accepted.listener_id) {
             state.queued_accepted += 1;
+            if state.queued_accepted > state.waiting_accepts {
+                self.shared_accepted += 1;
+            }
+        } else {
+            debug_assert!(false, "promoted connection for unknown listener");
         }
         self.accepted.push_back(accepted);
+        #[cfg(debug_assertions)]
+        self.assert_accepted_coherent();
     }
 
     pub(crate) fn pop_accepted(&mut self) -> Option<TcpAccepted> {
         let accepted = self.accepted.pop_front()?;
         if let Some(state) = self.listener_state.get_mut(&accepted.listener_id) {
             state.queued_accepted = state.queued_accepted.saturating_sub(1);
+            if state.waiting_accepts > 0 {
+                state.waiting_accepts -= 1;
+            } else {
+                self.shared_accepted = self.shared_accepted.saturating_sub(1);
+            }
             if state.endpoints == 0 && state.queued_accepted == 0 {
                 self.listener_state.remove(&accepted.listener_id);
             }
         }
+        #[cfg(debug_assertions)]
+        self.assert_accepted_coherent();
         Some(accepted)
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_accepted_coherent(&self) {
+        let mut total_queued = 0usize;
+        let mut total_shared = 0usize;
+        for state in self.listener_state.values() {
+            debug_assert!(state.endpoints > 0 || state.queued_accepted > 0);
+            if state.endpoints == 0 {
+                debug_assert_eq!(state.half_open, 0);
+                debug_assert_eq!(state.waiting_accepts, 0);
+            }
+            total_queued += state.queued_accepted;
+            total_shared += state.queued_accepted.saturating_sub(state.waiting_accepts);
+        }
+        debug_assert_eq!(total_queued, self.accepted.len());
+        debug_assert_eq!(total_shared, self.shared_accepted);
     }
 
     pub(crate) fn has_accepted(&self) -> bool {
@@ -605,11 +675,14 @@ impl ListenTable {
     }
 
     fn can_promote(&self, listener_id: u64) -> bool {
-        self.accepted.len() < self.accept_budget_global
-            && self
-                .listener_state
-                .get(&listener_id)
-                .is_some_and(|s| s.queued_accepted < s.accept_budget)
+        let Some(s) = self.listener_state.get(&listener_id) else {
+            return false;
+        };
+        if s.queued_accepted < s.waiting_accepts {
+            return true;
+        }
+        (s.queued_accepted - s.waiting_accepts) < s.accept_budget
+            && self.shared_accepted < self.accept_budget_global
     }
 
     fn lookup_listener_key(&self, local: IpEndpoint) -> Option<IpListenEndpoint> {

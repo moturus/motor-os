@@ -90,18 +90,36 @@ impl TcpListener {
             .any(|bound| bound.device_idx == device_idx)
     }
 
-    pub(super) fn active_pending_accepts(
-        &self,
-        clients: &std::collections::HashMap<SysHandle, super::ClientConnection>,
-    ) -> usize {
+    pub(super) fn sync_accept_budgets(&self) {
+        if self.listening_on.is_empty() {
+            return;
+        }
+        let mut inner = self.runtime.inner.borrow_mut();
+        self.sync_accept_budgets_locked(&mut inner);
+    }
+
+    fn sync_accept_budgets_locked(&self, inner: &mut super::NetRuntimeInner) {
+        let waiting = self.pending_accepts.len();
+        let rem = self
+            .runtime
+            .completed
+            .remaining_for_listener(self.listener_id);
+        for bound in &self.listening_on {
+            if let Some(device) = inner.devices.get_mut(bound.device_idx) {
+                device
+                    .iface
+                    .set_tcp_listener_accept_budgets(self.listener_id, waiting, rem);
+            }
+        }
+    }
+
+    pub(super) fn purge_pending_accepts_for(&mut self, conn_id: SysHandle) {
+        let before = self.pending_accepts.len();
         self.pending_accepts
-            .iter()
-            .filter(|(_, sender)| {
-                clients
-                    .get(&sender.remote_handle())
-                    .is_some_and(|client| !client.shutting_down)
-            })
-            .count()
+            .retain(|(_, sender)| sender.remote_handle() != conn_id);
+        if self.pending_accepts.len() != before {
+            self.sync_accept_budgets();
+        }
     }
 
     pub(super) fn port(&self) -> u16 {
@@ -166,12 +184,21 @@ impl TcpListener {
             .try_reserve(1)
             .map_err(|_| ErrorKind::OutOfMemory)?;
         let cfg = listener.listen_config();
+        let waiting = listener.pending_accepts.len();
+        let rem = listener
+            .runtime
+            .completed
+            .remaining_for_listener(listener.listener_id);
         let stats_id = {
             let mut inner = listener.runtime.inner.borrow_mut();
-            inner.devices[device_idx]
+            let device = &mut inner.devices[device_idx];
+            device
                 .iface
                 .tcp_listen(listener.listener_id, endpoint, cfg)
                 .map_err(|_| ErrorKind::AddrInUse)?;
+            device
+                .iface
+                .set_tcp_listener_accept_budgets(listener.listener_id, waiting, rem);
             inner.next_socket_id()
         };
         listener.listening_on.push(BoundEndpoint {
@@ -199,6 +226,11 @@ impl TcpListener {
             return;
         }
         let cfg = listener.listen_config();
+        let waiting = listener.pending_accepts.len();
+        let rem = listener
+            .runtime
+            .completed
+            .remaining_for_listener(listener.listener_id);
         let stats_id = {
             let mut inner = listener.runtime.inner.borrow_mut();
             let Some(device) = inner.devices.get_mut(device_idx) else {
@@ -211,6 +243,9 @@ impl TcpListener {
             {
                 return;
             }
+            device
+                .iface
+                .set_tcp_listener_accept_budgets(listener.listener_id, waiting, rem);
             inner.next_socket_id()
         };
         listener.listening_on.push(BoundEndpoint {
@@ -273,6 +308,9 @@ impl TcpListener {
             || listener.socket_addr.ip().is_unspecified()
             || !listener.listening_on.is_empty()
         {
+            if listener.pending_sockets.len() != before {
+                listener.sync_accept_budgets();
+            }
             return VecDeque::new();
         }
 
@@ -285,20 +323,24 @@ impl TcpListener {
         {
             client.tcp_listeners.remove(&listener.listener_id);
         }
-        std::mem::take(&mut listener.pending_accepts)
+        listener.take_all_pending_accepts(&mut inner)
     }
 
     // Called on conn drop or explicit listener drop.
     pub(super) async fn hard_reset(this: Rc<RefCell<Self>>) {
         let (runtime, socket_ids, pending_accepts) = {
             let mut listener = this.borrow_mut();
-            listener.unregister_endpoints();
-            let pending_accepts = std::mem::take(&mut listener.pending_accepts);
+            let runtime = listener.runtime.clone();
+            let pending_accepts = {
+                let mut inner = runtime.inner.borrow_mut();
+                listener.unregister_endpoints_locked(&mut inner);
+                listener.take_all_pending_accepts(&mut inner)
+            };
             let mut socket_ids = Vec::with_capacity(listener.pending_sockets.len());
             while let Some((socket_id, _)) = listener.pop_pending_socket() {
                 socket_ids.push(socket_id);
             }
-            (listener.runtime.clone(), socket_ids, pending_accepts)
+            (runtime, socket_ids, pending_accepts)
         };
         drop(this);
         for socket_id in socket_ids {
@@ -317,6 +359,34 @@ impl TcpListener {
         }
     }
 
+    fn pop_pending_accept(&mut self) -> Option<PendingAccept> {
+        let (msg, sender) = self.pending_accepts.pop_front()?;
+        let mut inner = self.runtime.inner.borrow_mut();
+        if let Some(client) = inner.clients.get_mut(&sender.remote_handle())
+            && let Some(count) = client.accept_listeners.get_mut(&self.listener_id)
+        {
+            *count -= 1;
+            if *count == 0 {
+                client.accept_listeners.remove(&self.listener_id);
+            }
+        }
+        self.sync_accept_budgets_locked(&mut inner);
+        Some((msg, sender))
+    }
+
+    fn take_all_pending_accepts(
+        &mut self,
+        inner: &mut super::NetRuntimeInner,
+    ) -> VecDeque<PendingAccept> {
+        let pending = std::mem::take(&mut self.pending_accepts);
+        for (_, sender) in &pending {
+            if let Some(client) = inner.clients.get_mut(&sender.remote_handle()) {
+                client.accept_listeners.remove(&self.listener_id);
+            }
+        }
+        pending
+    }
+
     fn queue_pending_socket(
         &mut self,
         socket: PendingSocket,
@@ -330,17 +400,18 @@ impl TcpListener {
         } else {
             self.pending_sockets.push_back(socket);
         }
+        self.sync_accept_budgets();
         Ok(())
     }
 
     fn pop_pending_socket(&mut self) -> Option<PendingSocket> {
         let socket = self.pending_sockets.pop_front()?;
         self.runtime.completed.release(self.listener_id);
+        self.sync_accept_budgets();
         Some(socket)
     }
 
-    fn unregister_endpoints(&mut self) {
-        let mut inner = self.runtime.inner.borrow_mut();
+    fn unregister_endpoints_locked(&mut self, inner: &mut super::NetRuntimeInner) {
         for bound in self.listening_on.drain(..) {
             if inner.devices[bound.device_idx]
                 .iface
@@ -488,22 +559,9 @@ impl TcpListener {
 
         log::debug!("TCP Listener: incoming conn {remote_addr:?} on socket 0x{socket_id:x}");
 
-        let (accept_req, client_sender) = {
+        {
             let mut this_ref = this.borrow_mut();
-            let pending_accept = loop {
-                let Some((msg, client)) = this_ref.pending_accepts.pop_front() else {
-                    break None;
-                };
-                if this_ref.runtime.client_is_active(client.remote_handle()) {
-                    break Some((msg, client));
-                }
-                log::debug!(
-                    "Discarding stale accept for closed connection 0x{:x}.",
-                    client.remote_handle().as_u64()
-                );
-            };
-
-            let Some(accept) = pending_accept else {
+            if this_ref.pending_accepts.is_empty() {
                 if this_ref
                     .queue_pending_socket((socket_id, remote_addr), false)
                     .is_err()
@@ -513,18 +571,20 @@ impl TcpListener {
                     MotoSocket::drop_tcp_socket(moto_socket);
                 }
                 return;
-            };
-            accept
-        };
+            }
+        }
 
         if !MotoSocket::admit_accepted_tcp_rings(&moto_socket) {
-            this.borrow_mut()
-                .pending_accepts
-                .push_front((accept_req, client_sender));
+            this.borrow().sync_accept_budgets();
             drop(this);
             MotoSocket::drop_tcp_socket(moto_socket);
             return;
         }
+
+        let (accept_req, client_sender) = this
+            .borrow_mut()
+            .pop_pending_accept()
+            .expect("pending_accepts emptied across synchronous ring admission");
 
         if let Some((moto_socket, resp)) = Self::prepare_matched_accept(
             &this,
@@ -591,6 +651,7 @@ impl TcpListener {
             let ttl = 64; // https://www.iana.org/assignments/ip-parameters/ip-parameters.xhtml
             let buffer_sizes = super::socket::tcp::TcpBufferSizes::from_payload(&msg.payload);
             let listen_cfg = Self::build_listen_config(ttl, buffer_sizes);
+            let rem = runtime.completed.remaining_for_listener(listener_id);
 
             let mut bound_endpoints: Vec<BoundEndpoint> = Vec::with_capacity(listening_on.len());
             for (addr, device_idx) in listening_on {
@@ -612,6 +673,9 @@ impl TcpListener {
                     }
                     return Err(ErrorKind::AddrInUse.into());
                 }
+                runtime_mut.devices[device_idx]
+                    .iface
+                    .set_tcp_listener_accept_budgets(listener_id, 0, rem);
                 let stats_id = runtime_mut.next_socket_id();
                 runtime
                     .stats
@@ -767,7 +831,27 @@ impl TcpListener {
             .pending_accepts
             .try_reserve(1)
             .map_err(|_| ErrorKind::OutOfMemory)?;
+        let mut inner = runtime.inner.borrow_mut();
+        let Some(client) = inner
+            .clients
+            .get_mut(&sender.remote_handle())
+            .filter(|client| !client.shutting_down)
+        else {
+            log::debug!(
+                "Discarding accept for closed connection 0x{:x}.",
+                sender.remote_handle().as_u64()
+            );
+            return Ok(());
+        };
+        if !client.accept_listeners.contains_key(&listener_id) {
+            client
+                .accept_listeners
+                .try_reserve(1)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+        }
+        *client.accept_listeners.entry(listener_id).or_insert(0) += 1;
         listener.pending_accepts.push_back((msg, sender.clone()));
+        listener.sync_accept_budgets_locked(&mut inner);
 
         Ok(())
     }

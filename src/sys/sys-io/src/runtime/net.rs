@@ -118,6 +118,7 @@ pub(crate) struct ClientConnection {
     sender: channel_budget::ClientSender,
     sockets: HashSet<u64>,
     tcp_listeners: HashSet<u64>,
+    pub(crate) accept_listeners: HashMap<u64, usize>,
     pub(crate) shutting_down: bool,
     pid: u64,
     /// The peer's capabilities, queried once at admission; they are immutable.
@@ -128,6 +129,7 @@ impl Drop for ClientConnection {
     fn drop(&mut self) {
         assert!(self.sockets.is_empty());
         assert!(self.tcp_listeners.is_empty());
+        assert!(self.accept_listeners.is_empty());
     }
 }
 
@@ -137,6 +139,7 @@ impl ClientConnection {
             sender,
             sockets: HashSet::new(),
             tcp_listeners: HashSet::new(),
+            accept_listeners: HashMap::new(),
             shutting_down: false,
             pid: 0,
             capabilities,
@@ -332,34 +335,9 @@ impl NetRuntime {
     pub(crate) fn sync_tcp_accept_budgets(&self, device_idx: usize) {
         let rem_global = self.completed.remaining_global();
         let mut inner = self.inner.borrow_mut();
-        let NetRuntimeInner {
-            devices,
-            tcp_listeners,
-            clients,
-            ..
-        } = &mut *inner;
-        let Some(device) = devices.get_mut(device_idx) else {
-            return;
-        };
-        let mut total_waiting = 0usize;
-        for (&listener_id, listener) in tcp_listeners.iter() {
-            let listener = listener.borrow();
-            if !listener.has_device(device_idx) {
-                continue;
-            }
-            let waiting = listener.active_pending_accepts(clients);
-            let rem = self
-                .completed
-                .remaining_for_listener(listener_id)
-                .min(rem_global);
-            device
-                .iface
-                .set_tcp_listener_accept_budget(listener_id, waiting.saturating_add(rem));
-            total_waiting = total_waiting.saturating_add(waiting);
+        if let Some(device) = inner.devices.get_mut(device_idx) {
+            device.iface.set_tcp_accept_budget_global(rem_global);
         }
-        device
-            .iface
-            .set_tcp_accept_budget_global(rem_global.saturating_add(total_waiting));
     }
 
     fn drain_tcp_accepted(&self, device_idx: usize) {
@@ -880,7 +858,7 @@ impl NetRuntime {
 
     pub(crate) async fn on_connection_done(&self, conn_id: SysHandle) {
         // First remove listeners, otherwise dropped listening sockets will spawn new ones.
-        let tcp_listeners = {
+        let (tcp_listeners, accept_listeners) = {
             let mut inner = self.inner.borrow_mut();
             let client = inner.clients.get_mut(&conn_id).unwrap();
             if client.shutting_down {
@@ -888,15 +866,24 @@ impl NetRuntime {
                 return;
             }
             client.shutting_down = true;
-            let mut listener_ids = HashSet::new();
-            core::mem::swap(&mut listener_ids, &mut client.tcp_listeners);
+            let listener_ids = core::mem::take(&mut client.tcp_listeners);
+            let accept_ids = core::mem::take(&mut client.accept_listeners);
 
             let mut listeners = Vec::with_capacity(listener_ids.len());
-            for listener_id in listener_ids.drain() {
+            for listener_id in listener_ids {
                 listeners.push(inner.tcp_listeners.remove(&listener_id).unwrap());
             }
-            listeners
+            let mut surviving = Vec::new();
+            for listener_id in accept_ids.into_keys() {
+                if let Some(listener) = inner.tcp_listeners.get(&listener_id).cloned() {
+                    surviving.push(listener);
+                }
+            }
+            (listeners, surviving)
         };
+        for tcp_listener in accept_listeners {
+            tcp_listener.borrow_mut().purge_pending_accepts_for(conn_id);
+        }
 
         // Invalidate matched vsock accepts before any TCP teardown can yield.
         // Otherwise they can publish into a live destination after the old

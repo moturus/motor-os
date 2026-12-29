@@ -73,6 +73,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             "net::tcp_address_loss_preserves_rx_and_reports_reset",
             tcp_address_loss_preserves_rx_and_reports_reset,
         ),
+        (
+            "net::waiting_accept_stays_local_and_revokes_on_disconnect",
+            waiting_accept_stays_local_and_revokes_on_disconnect,
+        ),
     ],
 ];
 
@@ -1745,6 +1749,246 @@ fn tcp_address_loss_preserves_rx_and_reports_reset() -> Result<(), String> {
         runtime.on_connection_done(sender.remote_handle()).await;
         drop((client, replies, sender));
         runtime.remove_device(device).await;
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn waiting_accept_stays_local_and_revokes_on_disconnect() -> Result<(), String> {
+    use moto_netstack::phy::ChecksumCapabilities;
+    use moto_netstack::wire::{
+        IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr,
+        TcpSeqNumber,
+    };
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now};
+    use moto_sdk::sys_io::api_ip_device::{Cidr, Registration};
+
+    const LOCAL_IP: Ipv4Address = Ipv4Address::new(10, 54, 0, 1);
+    const PEER_IP: Ipv4Address = Ipv4Address::new(10, 54, 0, 2);
+
+    fn tcp_v4_packet(
+        src_port: u16,
+        dst_port: u16,
+        control: TcpControl,
+        seq_number: TcpSeqNumber,
+        ack_number: Option<TcpSeqNumber>,
+    ) -> Vec<u8> {
+        let csum = ChecksumCapabilities::default();
+        let tcp = TcpRepr {
+            src_port,
+            dst_port,
+            control,
+            seq_number,
+            ack_number,
+            window_len: 16_384,
+            window_scale: None,
+            max_seg_size: (control == TcpControl::Syn).then_some(1460),
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        };
+        let ip = Ipv4Repr {
+            src_addr: PEER_IP,
+            dst_addr: LOCAL_IP,
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut bytes = vec![0u8; ip.buffer_len() + tcp.buffer_len()];
+        ip.emit(
+            &mut Ipv4Packet::new_unchecked(&mut bytes[..ip.buffer_len()]),
+            &csum,
+        );
+        tcp.emit(
+            &mut TcpPacket::new_unchecked(&mut bytes[ip.buffer_len()..]),
+            &IpAddress::Ipv4(PEER_IP),
+            &IpAddress::Ipv4(LOCAL_IP),
+            &csum,
+        );
+        bytes
+    }
+
+    fn parse_tcp_v4(bytes: &[u8]) -> (u16, u16, TcpControl, TcpSeqNumber, Option<TcpSeqNumber>) {
+        let csum = ChecksumCapabilities::default();
+        let ip_pkt = Ipv4Packet::new_checked(bytes).unwrap();
+        let ip = Ipv4Repr::parse(&ip_pkt, &csum).unwrap();
+        let hdr = usize::from(ip_pkt.header_len());
+        let total = usize::from(ip_pkt.total_len());
+        let tcp_pkt = TcpPacket::new_checked(&bytes[hdr..total]).unwrap();
+        let tcp = TcpRepr::parse(
+            &tcp_pkt,
+            &IpAddress::Ipv4(ip.src_addr),
+            &IpAddress::Ipv4(ip.dst_addr),
+            &csum,
+        )
+        .unwrap();
+        (
+            tcp.src_port,
+            tcp.dst_port,
+            tcp.control,
+            tcp.seq_number,
+            tcp.ack_number,
+        )
+    }
+
+    LocalRuntime::new().block_on(async {
+        let mut runtime = runtime()?;
+        runtime.completed = Rc::new(completed::CompletedBacklog::new(
+            runtime.stats.clone(),
+            1.try_into().unwrap(),
+            1.try_into().unwrap(),
+        ));
+        let (device, packet) = runtime
+            .register_packet_device(Registration {
+                name: "wg-acc".into(),
+                mtu: 1420,
+                addresses: vec![Cidr {
+                    address: "10.54.0.1".parse().unwrap(),
+                    prefix_len: 24,
+                }],
+                routes: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let (sender_1, client_1, mut replies_1, _req_1) = channel(&runtime).await;
+        let (sender_2, client_2, replies_2, _req_2) = channel(&runtime).await;
+
+        let mut listeners = [0u64; 3];
+        for (i, port) in [8001u16, 8002, 8003].into_iter().enumerate() {
+            let mut req = api_net::bind_tcp_listener_request(
+                &SocketAddr::new("10.54.0.1".parse().unwrap(), port),
+                Some(1),
+            );
+            req.id = 10 + i as u64;
+            tcp_listener::TcpListener::bind(&runtime, req, &sender_1)
+                .await
+                .unwrap();
+            let bound = replies_1.recv().await.unwrap();
+            st_assert_eq!((bound.id, bound.status), (10 + i as u64, moto_rt::E_OK));
+            listeners[i] = bound.handle;
+        }
+        let [listener_a, listener_b, listener_c] = listeners;
+
+        // Listener A has 1 live waiting accept on channel 1. Listener C gets a
+        // waiting accept on secondary channel 2, which disconnects before any
+        // handshake completes so its waiter credit must be revoked immediately.
+        let mut accept_a =
+            api_net::accept_tcp_listener_request(listener_a, api_net::io_subchannel_mask(0));
+        accept_a.id = 201;
+        tcp_listener::TcpListener::accept(&runtime, accept_a, &sender_1)
+            .await
+            .unwrap();
+
+        let mut accept_c =
+            api_net::accept_tcp_listener_request(listener_c, api_net::io_subchannel_mask(0));
+        accept_c.id = 202;
+        tcp_listener::TcpListener::accept(&runtime, accept_c, &sender_2)
+            .await
+            .unwrap();
+        st_assert_eq!(
+            runtime.inner.borrow().clients[&sender_2.remote_handle()]
+                .accept_listeners
+                .get(&listener_c)
+                .copied(),
+            Some(1)
+        );
+        runtime.on_connection_done(sender_2.remote_handle()).await;
+        drop((client_2, replies_2, sender_2));
+
+        // Open half-open SYN requests on B (8002), C (8003), and A (8001).
+        for (peer_port, local_port) in [(50_001u16, 8002u16), (50_002, 8003), (50_003, 8001)] {
+            packet.submit(&tcp_v4_packet(
+                peer_port,
+                local_port,
+                TcpControl::Syn,
+                TcpSeqNumber(10_000 + i32::from(peer_port)),
+                None,
+            ));
+        }
+        let mut synacks = Vec::new();
+        while synacks.len() < 3 {
+            while let Some(out) = packet.take_outbound() {
+                synacks.push(parse_tcp_v4(out.bytes()));
+            }
+            if synacks.len() < 3 {
+                yield_now().await;
+            }
+        }
+        st_assert_eq!(runtime.stats.tcp_half_open.get(), 3);
+
+        // Deliver completing ACKs for B, C, then A in one poll batch:
+        // B claims the 1 global CompletedBacklog slot, C hits AcceptOverflow RST
+        // at ListenTable (neither A's live waiter nor channel 2's revoked waiter
+        // leaks into shared space), and A promotes into channel 1's accept.
+        for local_port in [8002u16, 8003, 8001] {
+            let &(src_port, dst_port, ctrl, seq, ack) = synacks
+                .iter()
+                .find(|&&(s, _, _, _, _)| s == local_port)
+                .unwrap();
+            st_assert_eq!(ctrl, TcpControl::Syn);
+            packet.submit(&tcp_v4_packet(
+                dst_port,
+                src_port,
+                TcpControl::None,
+                ack.unwrap(),
+                Some(seq + 1),
+            ));
+        }
+        while runtime.stats.tcp_half_open.get() != 0 {
+            yield_now().await;
+        }
+
+        st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 1);
+        st_assert_eq!(runtime.stats.tcp_accept_overflow.get(), 1);
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 2);
+
+        let rst = packet
+            .take_outbound()
+            .ok_or_else(|| "expected AcceptOverflow RST for listener C".to_owned())?;
+        let (rst_src, rst_dst, rst_ctrl, _, _) = parse_tcp_v4(rst.bytes());
+        st_assert_eq!(
+            (rst_src, rst_dst, rst_ctrl),
+            (8003, 50_002, TcpControl::Rst)
+        );
+        drop(rst);
+        st_assert!(packet.take_outbound().is_none());
+
+        let acc_a = replies_1.recv().await.unwrap();
+        st_assert_eq!((acc_a.id, acc_a.status), (201, moto_rt::E_OK));
+        st_assert_eq!(
+            api_net::get_socket_addr(&acc_a.payload),
+            "10.54.0.2:50003".parse().unwrap()
+        );
+        st_assert!(
+            runtime.inner.borrow().clients[&sender_1.remote_handle()]
+                .accept_listeners
+                .is_empty()
+        );
+
+        let mut accept_b =
+            api_net::accept_tcp_listener_request(listener_b, api_net::io_subchannel_mask(1));
+        accept_b.id = 203;
+        tcp_listener::TcpListener::accept(&runtime, accept_b, &sender_1)
+            .await
+            .unwrap();
+        let acc_b = replies_1.recv().await.unwrap();
+        st_assert_eq!((acc_b.id, acc_b.status), (203, moto_rt::E_OK));
+        st_assert_eq!(
+            api_net::get_socket_addr(&acc_b.payload),
+            "10.54.0.2:50001".parse().unwrap()
+        );
+        st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 0);
+        st_assert!(replies_1.recv().now_or_never().is_none());
+
+        drop(packet);
+        runtime.on_connection_done(sender_1.remote_handle()).await;
+        drop((client_1, replies_1, sender_1));
+        runtime.remove_device(device).await;
+        st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 0);
         st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
         st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
         st_assert!(runtime.inner.borrow().sockets.is_empty());

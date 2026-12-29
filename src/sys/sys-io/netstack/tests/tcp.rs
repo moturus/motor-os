@@ -4584,3 +4584,217 @@ fn local_address_loss_preserves_rx_aborts_active_tx_and_keeps_idle_flows() {
     );
     assert_eq!(&check[..7], b"keep-me");
 }
+
+#[test]
+fn per_listener_waiting_accepts_isolate_from_shared_backlog() {
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |cfg| {
+            cfg.tcp_isn_key = [7; 16];
+            cfg.tcp_cookie_key = [8; 16];
+            cfg.tcp_max_half_open_per_listener = 4;
+            cfg.tcp_max_backlog_global = 1;
+            cfg.tcp_max_backlog_per_listener = 1;
+        },
+    );
+    let mut sockets = SocketSet::new();
+    let listen_cfg = TcpListenConfig::new(16_384, 16_384);
+    iface.tcp_listen(1, 8001, listen_cfg).unwrap();
+    iface.tcp_listen(2, 8002, listen_cfg).unwrap();
+    iface.tcp_listen(3, 8003, listen_cfg).unwrap();
+
+    let seg = |src_port, dst_port, control, seq, ack| {
+        build_tcp_ip(
+            PEER_V4.into(),
+            LOCAL_V4.into(),
+            TcpRepr {
+                src_port,
+                dst_port,
+                control,
+                seq_number: seq,
+                ack_number: ack,
+                window_len: 16_384,
+                window_scale: None,
+                max_seg_size: (control == TcpControl::Syn).then_some(1460),
+                sack_permitted: false,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload: &[],
+            },
+        )
+    };
+
+    // 1. 1 free global shared slot, listener A (id=1) has 1 local waiting accept,
+    //    listeners B (id=2) and C (id=3) have 0 waiting accepts. Completing B, C, A
+    //    in one poll promotes B (shared), resets C (cannot steal A's waiter), and
+    //    promotes A (local waiter).
+    iface.set_tcp_accept_budget_global(1);
+    iface.set_tcp_listener_accept_budgets(1, 1, 1);
+    iface.set_tcp_listener_accept_budgets(2, 0, 1);
+    iface.set_tcp_listener_accept_budgets(3, 0, 1);
+
+    for (src_port, dst_port) in [(50_001, 8002), (50_002, 8003), (50_003, 8001)] {
+        dev.push_rx(seg(
+            src_port,
+            dst_port,
+            TcpControl::Syn,
+            TcpSeqNumber(10_000 + i32::from(src_port)),
+            None,
+        ));
+    }
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 3);
+    let synacks = dev.drain_tx();
+    assert_eq!(synacks.len(), 3);
+    for frame in &synacks {
+        let (_, sa) = parse_tcp_ip(frame);
+        dev.push_rx(seg(
+            sa.dst_port,
+            sa.src_port,
+            TcpControl::None,
+            sa.ack_number.unwrap(),
+            Some(sa.seq_number + 1),
+        ));
+    }
+
+    iface.poll(millis(10), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 0);
+    assert_eq!(iface.take_tcp_accept_overflow(), 1);
+    let replies = dev.drain_tx();
+    assert_eq!(replies.len(), 1);
+    let (_, rst_c) = parse_tcp_ip(&replies[0]);
+    assert_eq!((rst_c.dst_port, rst_c.control), (50_002, TcpControl::Rst));
+
+    let acc_b = iface.pop_tcp_accepted().expect("B must promote");
+    let acc_a = iface.pop_tcp_accepted().expect("A must promote");
+    assert_eq!((acc_b.listener_id, acc_b.remote.port), (2, 50_001));
+    assert_eq!((acc_a.listener_id, acc_a.remote.port), (1, 50_003));
+    assert_eq!(iface.pop_tcp_accepted(), None);
+
+    // 2. Multi-waiter + shared promotions on A, pop ordering (consuming waiting
+    //    accepts before shared_accepted), and dynamic budget updates while queued.
+    iface.set_tcp_accept_budget_global(1);
+    iface.set_tcp_listener_accept_budgets(1, 2, 1);
+    iface.set_tcp_listener_accept_budgets(2, 0, 1);
+
+    for src_port in [50_010, 50_011, 50_012, 50_013] {
+        dev.push_rx(seg(
+            src_port,
+            8001,
+            TcpControl::Syn,
+            TcpSeqNumber(20_000 + i32::from(src_port)),
+            None,
+        ));
+    }
+    for src_port in [50_020, 50_021, 50_022] {
+        dev.push_rx(seg(
+            src_port,
+            8002,
+            TcpControl::Syn,
+            TcpSeqNumber(20_000 + i32::from(src_port)),
+            None,
+        ));
+    }
+    iface.poll(millis(20), &mut dev, &mut sockets);
+    let batch_frames = dev.drain_tx();
+    assert_eq!(batch_frames.len(), 7);
+    let ack_for = |port: u16| {
+        let sa = batch_frames
+            .iter()
+            .map(|f| parse_tcp_ip(f).1)
+            .find(|s| s.dst_port == port)
+            .unwrap();
+        seg(
+            sa.dst_port,
+            sa.src_port,
+            TcpControl::None,
+            sa.ack_number.unwrap(),
+            Some(sa.seq_number + 1),
+        )
+    };
+
+    for port in [50_010, 50_011, 50_012, 50_013, 50_020] {
+        dev.push_rx(ack_for(port));
+    }
+    iface.poll(millis(30), &mut dev, &mut sockets);
+    assert_eq!(iface.take_tcp_accept_overflow(), 2);
+    let rsts: Vec<u16> = dev
+        .drain_tx()
+        .into_iter()
+        .map(|f| {
+            let (_, s) = parse_tcp_ip(&f);
+            assert_eq!(s.control, TcpControl::Rst);
+            s.dst_port
+        })
+        .collect();
+    assert_eq!(rsts, vec![50_013, 50_020]);
+
+    // Popping A's first 2 promotions consumes A's 2 waiting_accepts first, so
+    // A's 3rd unpopped promotion keeps occupying the 1 shared slot.
+    assert_eq!(iface.pop_tcp_accepted().unwrap().remote.port, 50_010);
+    dev.push_rx(ack_for(50_021));
+    iface.poll(millis(35), &mut dev, &mut sockets);
+    assert_eq!(iface.take_tcp_accept_overflow(), 1);
+    let _ = dev.drain_tx();
+
+    assert_eq!(iface.pop_tcp_accepted().unwrap().remote.port, 50_011);
+
+    // Granting A a new waiting_accept covers A's remaining queued socket locally,
+    // freeing the shared slot immediately so B's 50_022 can promote.
+    iface.set_tcp_listener_accept_budgets(1, 1, 1);
+    dev.push_rx(ack_for(50_022));
+    iface.poll(millis(40), &mut dev, &mut sockets);
+    assert_eq!(iface.take_tcp_accept_overflow(), 0);
+
+    // Single-arg set_tcp_listener_accept_budget resets waiting_accepts to 0 while
+    // keeping shared_accepted coherent across the final pops.
+    iface.set_tcp_listener_accept_budget(1, 1);
+    assert_eq!(iface.pop_tcp_accepted().unwrap().remote.port, 50_012);
+    assert_eq!(iface.pop_tcp_accepted().unwrap().remote.port, 50_022);
+    assert_eq!(iface.pop_tcp_accepted(), None);
+
+    // 3. SYN-cookie promotion succeeds via local waiting_accepts even when
+    //    accept_budget_global == 0 and accept_budget == 0, and tcp_unlisten
+    //    with queued_accepted > 0 transfers the unpopped entry cleanly.
+    iface.tcp_listen(4, 8004, listen_cfg).unwrap();
+    for src_port in [50_030, 50_031, 50_032, 50_033, 50_034] {
+        dev.push_rx(seg(
+            src_port,
+            8004,
+            TcpControl::Syn,
+            TcpSeqNumber(30_000 + i32::from(src_port)),
+            None,
+        ));
+    }
+    iface.poll(millis(50), &mut dev, &mut sockets);
+    assert_eq!(iface.take_tcp_syn_cookies_sent(), 1);
+    let d_frames = dev.drain_tx();
+    let d_synacks: Vec<_> = d_frames.iter().map(|f| parse_tcp_ip(f).1).collect();
+    let cookie_sa = d_synacks.iter().find(|s| s.dst_port == 50_034).unwrap();
+    let req_sa = d_synacks.iter().find(|s| s.dst_port == 50_030).unwrap();
+
+    iface.set_tcp_accept_budget_global(0);
+    iface.set_tcp_listener_accept_budgets(4, 1, 0);
+    for sa in [cookie_sa, req_sa] {
+        dev.push_rx(seg(
+            sa.dst_port,
+            sa.src_port,
+            TcpControl::None,
+            sa.ack_number.unwrap(),
+            Some(sa.seq_number + 1),
+        ));
+    }
+    iface.poll(millis(60), &mut dev, &mut sockets);
+    assert_eq!(iface.take_tcp_syn_cookies_accepted(), 1);
+    assert_eq!(iface.take_tcp_accept_overflow(), 1);
+    let _ = dev.drain_tx();
+
+    assert!(iface.tcp_unlisten(4));
+    let acc_d = iface.pop_tcp_accepted().expect("cookie promotion queued");
+    assert_eq!((acc_d.listener_id, acc_d.remote.port), (4, 50_034));
+    assert_eq!(iface.pop_tcp_accepted(), None);
+}

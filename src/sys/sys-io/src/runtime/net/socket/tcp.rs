@@ -511,6 +511,7 @@ impl MotoSocket {
         if !active {
             runtime.inner.borrow_mut().devices[device_idx]
                 .tcp_abort_and_remove(accepted.handle, false);
+            tcp_listener.borrow().sync_accept_budgets();
             return;
         }
 
@@ -540,6 +541,7 @@ impl MotoSocket {
                 linger_secs: None,
             }),
         ) else {
+            tcp_listener.borrow().sync_accept_budgets();
             return;
         };
 

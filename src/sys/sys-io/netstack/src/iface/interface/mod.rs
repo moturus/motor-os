@@ -905,20 +905,34 @@ impl Interface {
         self.inner.listen_table.syn_requests()
     }
 
-    /// Dynamically update the global bound on unpopped promoted TCP connections
-    /// queued in this interface's `ListenTable`.
+    /// Dynamically update the global shared-backlog bound on unpopped promoted
+    /// TCP connections queued in this interface's `ListenTable`.
     #[cfg(feature = "socket-tcp")]
     pub fn set_tcp_accept_budget_global(&mut self, budget: usize) {
         self.inner.listen_table.set_accept_budget_global(budget);
     }
 
-    /// Dynamically update the bound on unpopped promoted TCP connections queued
-    /// for `listener_id` in this interface's `ListenTable`.
+    /// Dynamically update the shared-backlog bound on unpopped promoted TCP
+    /// connections queued for `listener_id` (with zero local waiting accepts).
     #[cfg(feature = "socket-tcp")]
     pub fn set_tcp_listener_accept_budget(&mut self, listener_id: u64, budget: usize) {
-        self.inner
-            .listen_table
-            .set_listener_accept_budget(listener_id, budget);
+        self.set_tcp_listener_accept_budgets(listener_id, 0, budget);
+    }
+
+    /// Dynamically update `listener_id`'s local waiting-accept count and
+    /// shared-backlog bound in this interface's `ListenTable`.
+    #[cfg(feature = "socket-tcp")]
+    pub fn set_tcp_listener_accept_budgets(
+        &mut self,
+        listener_id: u64,
+        waiting_accepts: usize,
+        accept_budget: usize,
+    ) {
+        self.inner.listen_table.set_listener_accept_budgets(
+            listener_id,
+            waiting_accepts,
+            accept_budget,
+        );
     }
 
     /// Pop the next passive connection promoted into `SocketSet` by
