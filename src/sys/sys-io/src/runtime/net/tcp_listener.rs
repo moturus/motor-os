@@ -471,17 +471,19 @@ impl TcpListener {
         mut accept_req: moto_sdk::ipc::io_channel::Msg,
         client_sender: &ClientSender,
     ) -> Option<(Rc<RefCell<MotoSocket>>, moto_sdk::ipc::io_channel::Msg)> {
-        let socket_id = moto_socket.borrow().socket_id();
-        let registered = {
+        let (socket_id, local_addr, registered) = {
             let mut socket_ref = moto_socket.borrow_mut();
-            if socket_ref.set_client_sender(client_sender) {
+            let socket_id = socket_ref.socket_id();
+            let local_addr = socket_ref.base.ip_backend().local_addr;
+            let registered = if socket_ref.set_client_sender(client_sender) {
                 socket_ref
                     .unwrap_tcp_mut()
                     .set_subchannel_mask(accept_req.payload.args_64()[0]);
                 true
             } else {
                 false
-            }
+            };
+            (socket_id, local_addr, registered)
         };
         if !registered {
             log::debug!(
@@ -501,6 +503,7 @@ impl TcpListener {
         log::debug!("Incoming TCP conn 0x{socket_id:x} <= {remote_addr:?} accepted.");
         accept_req.handle = socket_id;
         moto_sdk::sys_io::api_net::put_socket_addr(&mut accept_req.payload, &remote_addr);
+        moto_sdk::sys_io::api_net::put_accepted_local_addr(&mut accept_req, &local_addr);
         accept_req.status = moto_rt::E_OK;
         Some((moto_socket, accept_req))
     }

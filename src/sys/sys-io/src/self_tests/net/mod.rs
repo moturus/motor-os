@@ -85,6 +85,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             "net::wildcard_listener_expansion_and_registration_rollback",
             wildcard_listener_expansion_and_registration_rollback,
         ),
+        (
+            "net::wildcard_accept_reports_concrete_local_addr",
+            wildcard_accept_reports_concrete_local_addr,
+        ),
     ],
 ];
 
@@ -119,10 +123,16 @@ pub(super) fn runtime() -> Result<NetRuntime, String> {
 }
 
 pub(super) fn add_device(runtime: &NetRuntime, name: &str, address: &str) -> usize {
+    add_device_cidrs(runtime, name, &[address])
+}
+
+pub(super) fn add_device_cidrs(runtime: &NetRuntime, name: &str, cidrs: &[&str]) -> usize {
     let cfg: net_config::NetConfig =
         toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices]\n").unwrap();
     let mut dev_cfg = net_config::DeviceCfg::new("02:00:00:00:00:01");
-    dev_cfg.cidrs.push(address.parse().unwrap());
+    for cidr in cidrs {
+        dev_cfg.cidrs.push(cidr.parse().unwrap());
+    }
     let id_counter = runtime.inner.borrow().id_counter.clone();
     let dev = net_device::NetDev::new(
         name,
@@ -2731,6 +2741,162 @@ fn wildcard_listener_expansion_and_registration_rollback() -> Result<(), String>
         );
         drop((client_1, replies_1, sender_1));
         runtime.remove_device(boot).await;
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
+        Ok(())
+    })
+}
+
+fn wildcard_accept_reports_concrete_local_addr() -> Result<(), String> {
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now};
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let dev_a = add_device_cidrs(
+            &runtime,
+            "lo_multi",
+            &["127.0.0.1/8", "10.77.0.1/24", "::1/128", "fd77::1/64"],
+        );
+        let dev_b = add_device_cidrs(
+            &runtime,
+            "nic_multi",
+            &["10.77.1.1/24", "2001:db8:77::1/64"],
+        );
+
+        let (sender, client, mut replies, _server_rx) = channel(&runtime).await;
+
+        let mut bind_v4 =
+            api_net::bind_tcp_listener_request(&"0.0.0.0:4321".parse().unwrap(), Some(2));
+        bind_v4.id = 1;
+        tcp_listener::TcpListener::bind(&runtime, bind_v4, &sender)
+            .await
+            .unwrap();
+        let v4_resp = replies.recv().await.unwrap();
+        st_assert_eq!((v4_resp.id, v4_resp.status), (1, moto_rt::E_OK));
+        let v4_listener = v4_resp.handle;
+
+        let mut bind_v6 =
+            api_net::bind_tcp_listener_request(&"[::]:4321".parse().unwrap(), Some(2));
+        bind_v6.id = 2;
+        tcp_listener::TcpListener::bind(&runtime, bind_v6, &sender)
+            .await
+            .unwrap();
+        let v6_resp = replies.recv().await.unwrap();
+        st_assert_eq!((v6_resp.id, v6_resp.status), (2, moto_rt::E_OK));
+        let v6_listener = v6_resp.handle;
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 6);
+
+        let mut next_id = 10u64;
+
+        // 1. Direct-matched waiting accepts across distinct IPv4 and IPv6 endpoints.
+        for (listener_id, target_str) in [
+            (v4_listener, "127.0.0.1:4321"),
+            (v4_listener, "10.77.0.1:4321"),
+            (v6_listener, "[::1]:4321"),
+            (v6_listener, "[2001:db8:77::1]:4321"),
+        ] {
+            let target: SocketAddr = target_str.parse().unwrap();
+            let accept_id = next_id;
+            let connect_id = next_id + 1;
+            next_id += 2;
+
+            let mut accept_req =
+                api_net::accept_tcp_listener_request(listener_id, api_net::io_subchannel_mask(1));
+            accept_req.id = accept_id;
+            tcp_listener::TcpListener::accept(&runtime, accept_req, &sender)
+                .await
+                .unwrap();
+
+            let mut connect_req = api_net::tcp_stream_connect_request(&target, 0);
+            connect_req.id = connect_id;
+            MotoSocket::tcp_connect(&runtime, connect_req, &sender)
+                .await
+                .unwrap();
+
+            let mut client_local = None;
+            let mut accept_reply = None;
+            for _ in 0..2 {
+                let reply = replies.recv().await.unwrap();
+                st_assert_eq!(reply.status, moto_rt::E_OK);
+                if reply.id == connect_id {
+                    client_local = Some(api_net::get_socket_addr(&reply.payload));
+                } else {
+                    st_assert_eq!(reply.id, accept_id);
+                    accept_reply = Some(reply);
+                }
+            }
+            let accept_reply = accept_reply.unwrap();
+            st_assert_eq!(
+                api_net::get_accepted_local_addr(&accept_reply),
+                Some(target)
+            );
+            st_assert_eq!(
+                api_net::get_socket_addr(&accept_reply.payload),
+                client_local.unwrap()
+            );
+            st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 0);
+        }
+
+        // 2. CompletedBacklog-queued accepts across multiple distinct endpoints per listener.
+        for (listener_id, targets) in [
+            (v4_listener, ["10.77.1.1:4321", "10.77.0.1:4321"]),
+            (v6_listener, ["[fd77::1]:4321", "[::1]:4321"]),
+        ] {
+            let mut expected = Vec::new();
+            for (idx, target_str) in targets.into_iter().enumerate() {
+                let target: SocketAddr = target_str.parse().unwrap();
+                let connect_id = next_id;
+                next_id += 1;
+
+                let mut connect_req = api_net::tcp_stream_connect_request(&target, 0);
+                connect_req.id = connect_id;
+                MotoSocket::tcp_connect(&runtime, connect_req, &sender)
+                    .await
+                    .unwrap();
+                let connect_reply = replies.recv().await.unwrap();
+                st_assert_eq!(
+                    (connect_reply.id, connect_reply.status),
+                    (connect_id, moto_rt::E_OK)
+                );
+                let client_local = api_net::get_socket_addr(&connect_reply.payload);
+                while runtime.stats.tcp_accept_backlog.get() < (idx + 1) as u64 {
+                    yield_now().await;
+                }
+                expected.push((target, client_local));
+            }
+            st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 2);
+
+            for (target, client_local) in expected {
+                let accept_id = next_id;
+                next_id += 1;
+                let mut accept_req = api_net::accept_tcp_listener_request(
+                    listener_id,
+                    api_net::io_subchannel_mask(1),
+                );
+                accept_req.id = accept_id;
+                tcp_listener::TcpListener::accept(&runtime, accept_req, &sender)
+                    .await
+                    .unwrap();
+                let accept_reply = replies.recv().await.unwrap();
+                st_assert_eq!(
+                    (accept_reply.id, accept_reply.status),
+                    (accept_id, moto_rt::E_OK)
+                );
+                st_assert_eq!(
+                    api_net::get_accepted_local_addr(&accept_reply),
+                    Some(target)
+                );
+                st_assert_eq!(
+                    api_net::get_socket_addr(&accept_reply.payload),
+                    client_local
+                );
+            }
+            st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 0);
+        }
+
+        runtime.on_connection_done(sender.remote_handle()).await;
+        drop((client, replies, sender));
+        runtime.remove_device(dev_b).await;
+        runtime.remove_device(dev_a).await;
         st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
         Ok(())
     })

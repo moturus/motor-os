@@ -1453,8 +1453,14 @@ fn test_tcp_listener_ttl() {
 
 #[allow(deprecated)]
 fn test_tcp_wildcards_are_family_scoped() {
-    let v4 = std::net::TcpListener::bind("0.0.0.0:3342").unwrap();
-    let v6 = std::net::TcpListener::bind("[::]:3342").unwrap();
+    use std::os::fd::AsRawFd;
+
+    let v4_wildcard: SocketAddr = "0.0.0.0:3342".parse().unwrap();
+    let v6_wildcard: SocketAddr = "[::]:3342".parse().unwrap();
+    let v4 = std::net::TcpListener::bind(v4_wildcard).unwrap();
+    let v6 = std::net::TcpListener::bind(v6_wildcard).unwrap();
+    assert_eq!(v4.local_addr().unwrap(), v4_wildcard);
+    assert_eq!(v6.local_addr().unwrap(), v6_wildcard);
 
     assert!(v6.only_v6().unwrap());
     v6.set_only_v6(true).unwrap();
@@ -1463,17 +1469,22 @@ fn test_tcp_wildcards_are_family_scoped() {
         std::io::ErrorKind::Unsupported
     );
 
-    let client4 = std::net::TcpStream::connect("127.0.0.1:3342").unwrap();
-    let (server4, peer4) = v4.accept().unwrap();
-    assert!(peer4.is_ipv4());
-    assert!(server4.local_addr().unwrap().is_ipv4());
+    for (listener, wildcard, target) in [
+        (&v4, v4_wildcard, "127.0.0.1:3342"),
+        (&v6, v6_wildcard, "[::1]:3342"),
+    ] {
+        let target: SocketAddr = target.parse().unwrap();
+        let client = std::net::TcpStream::connect(target).unwrap();
+        let (server, peer) = listener.accept().unwrap();
+        assert_eq!(listener.local_addr().unwrap(), wildcard);
+        assert_eq!(peer, client.local_addr().unwrap());
+        assert_eq!(server.peer_addr().unwrap(), peer);
+        assert_eq!(server.local_addr().unwrap(), target);
+        for stream in [&client, &server] {
+            moto_rt::net::set_linger(stream.as_raw_fd(), Some(Duration::ZERO)).unwrap();
+        }
+    }
 
-    let client6 = std::net::TcpStream::connect("[::1]:3342").unwrap();
-    let (server6, peer6) = v6.accept().unwrap();
-    assert!(peer6.is_ipv6());
-    assert!(server6.local_addr().unwrap().is_ipv6());
-
-    drop((client4, server4, client6, server6));
     println!("test_tcp_wildcards_are_family_scoped() PASS");
 }
 

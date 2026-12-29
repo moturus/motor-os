@@ -438,6 +438,35 @@ pub fn put_socket_addr(payload: &mut io_channel::Payload, addr: &SocketAddr) {
     payload.args_16_mut()[8] = addr.port();
 }
 
+/// Encode the accepted TCP connection's concrete local endpoint alongside the
+/// remote address in `payload.args_8[0..18]`, using the remaining aligned
+/// reply fields (`wake_handle`, `flags`, `args_16[9]`, and `args_32[5]`).
+pub fn put_accepted_local_addr(msg: &mut io_channel::Msg, addr: &SocketAddr) {
+    debug_assert_ne!(addr.port(), 0);
+    let octets = match addr.ip() {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        IpAddr::V6(v6) => v6.octets(),
+    };
+    msg.wake_handle = u64::from_be_bytes(octets[0..8].try_into().unwrap());
+    msg.flags = u32::from_be_bytes(octets[8..12].try_into().unwrap());
+    msg.payload.args_16_mut()[9] = addr.port();
+    msg.payload.args_32_mut()[5] = u32::from_be_bytes(octets[12..16].try_into().unwrap());
+}
+
+pub fn get_accepted_local_addr(msg: &io_channel::Msg) -> Option<SocketAddr> {
+    let port = msg.payload.args_16()[9];
+    if port == 0 {
+        return None;
+    }
+    let mut octets = [0u8; 16];
+    octets[0..8].copy_from_slice(&msg.wake_handle.to_be_bytes());
+    octets[8..12].copy_from_slice(&msg.flags.to_be_bytes());
+    octets[12..16].copy_from_slice(&msg.payload.args_32()[5].to_be_bytes());
+    let ipv6 = Ipv6Addr::from(octets);
+    let ip = ipv6.to_ipv4_mapped().map_or(IpAddr::V6(ipv6), IpAddr::V4);
+    Some(SocketAddr::new(ip, port))
+}
+
 /// Requested TCP buffer sizes ride the connect and bind requests in two
 /// spare payload bytes, next to the worst-case (IPv6) socket address:
 /// byte 18 carries the receive size, byte 19 the transmit size, each as

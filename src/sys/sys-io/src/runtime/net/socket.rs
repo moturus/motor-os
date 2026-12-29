@@ -71,7 +71,7 @@ pub(super) struct SocketBase {
 pub(super) struct IpSocketBackend {
     device_idx: usize,
     device_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
-    local_addr: SocketAddr,
+    pub(super) local_addr: SocketAddr,
     publication: IpSocketPublication,
     netstack_removed: bool,
 }

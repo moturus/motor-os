@@ -505,6 +505,7 @@ impl TcpListener {
         let PendingAccept { cleanup } = pending;
         let resp = cleanup.resp;
 
+        let local_addr = api_net::get_accepted_local_addr(&resp).unwrap_or(self.socket_addr);
         let remote_addr = api_net::get_socket_addr(&resp.payload);
         let (channel_reservation, recv_queue) = cleanup.commit();
         let slot_idx = channel_reservation.slot_idx();
@@ -517,7 +518,7 @@ impl TcpListener {
                 recv_queue,
                 event_listener,
             ),
-            local_addr: Mutex::new(Some(self.socket_addr)),
+            local_addr: Mutex::new(Some(local_addr)),
             remote_addr,
             me: me.clone(),
             error: AtomicU16::new(moto_rt::E_OK),

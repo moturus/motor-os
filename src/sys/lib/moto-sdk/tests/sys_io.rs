@@ -100,3 +100,59 @@ fn rejected_page_lists_release_each_donation_once() {
         .await;
     });
 }
+
+#[test]
+fn accepted_local_addr_round_trips_without_clobbering_remote_addr() {
+    use core::net::SocketAddr;
+
+    let fresh = Msg::new();
+    assert_eq!(api_net::get_accepted_local_addr(&fresh), None);
+    let req = api_net::accept_tcp_listener_request(0xdead_beef, api_net::io_subchannel_mask(2));
+    assert_eq!(api_net::get_accepted_local_addr(&req), None);
+
+    let locals: [SocketAddr; 5] = [
+        "127.0.0.1:1".parse().unwrap(),
+        "192.0.2.42:65535".parse().unwrap(),
+        "[::1]:8080".parse().unwrap(),
+        "[fe80::1234:56ff:fe78:9abc]:443".parse().unwrap(),
+        "[2001:db8:1234:5678:9abc:def0:1357:2468]:3342"
+            .parse()
+            .unwrap(),
+    ];
+    let remotes: [SocketAddr; 3] = [
+        "203.0.113.7:54321".parse().unwrap(),
+        "[fe80::abcd:ef01:2345:6789]:60000".parse().unwrap(),
+        "[2001:db8:feed:face:cafe:beef:1111:2222]:12345"
+            .parse()
+            .unwrap(),
+    ];
+
+    for local in locals {
+        for remote in remotes {
+            for remote_first in [true, false] {
+                let mut msg = api_net::accept_tcp_listener_request(
+                    0x1111_2222_3333_4444,
+                    api_net::io_subchannel_mask(1),
+                );
+                msg.id = 0x5566_7788_99aa_bbcc;
+                msg.handle = 0xfeed_cafe_dead_beef;
+                msg.status = moto_rt::E_OK;
+
+                if remote_first {
+                    api_net::put_socket_addr(&mut msg.payload, &remote);
+                    api_net::put_accepted_local_addr(&mut msg, &local);
+                } else {
+                    api_net::put_accepted_local_addr(&mut msg, &local);
+                    api_net::put_socket_addr(&mut msg.payload, &remote);
+                }
+
+                assert_eq!(api_net::get_accepted_local_addr(&msg), Some(local));
+                assert_eq!(api_net::get_socket_addr(&msg.payload), remote);
+                assert_eq!(msg.id, 0x5566_7788_99aa_bbcc);
+                assert_eq!(msg.handle, 0xfeed_cafe_dead_beef);
+                assert_eq!(msg.command, api_net::NetCmd::TcpListenerAccept as u16);
+                assert_eq!(msg.status, moto_rt::E_OK);
+            }
+        }
+    }
+}
