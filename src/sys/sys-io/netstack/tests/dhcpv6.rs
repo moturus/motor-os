@@ -3200,3 +3200,271 @@ fn decline_exchange_reply_status_codes_and_unanswered_mrc_backoff() {
         }
     }
 }
+
+#[test]
+fn stateful_stateless_stateful_request_reply_withdraws_or_retains_prior_lease() {
+    let sid = server_duid(1);
+    let request_after_stateless = |dev: &mut TestDevice,
+                                   iface: &mut Interface,
+                                   sockets: &mut SocketSet,
+                                   h: moto_netstack::iface::SocketHandle,
+                                   with_stateless_dns: bool,
+                                   offered: Ipv6Address|
+     -> u32 {
+        solicit_to_dad(
+            dev,
+            iface,
+            sockets,
+            secs(0),
+            sid,
+            ia_na_lease(LEASE_A, 30, 50, 120, 120),
+        );
+        iface.poll(millis(1_020), dev, sockets);
+        assert!(iface.has_ip_addr(LEASE_A));
+        assert!(matches!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Configured(_))
+        ));
+
+        sockets
+            .get_mut::<dhcpv6::Socket>(h)
+            .set_mode(Mode::Stateless);
+        iface.poll(secs(2), dev, sockets);
+        let inf = parse_dhcpv6_tx(&dev.drain_tx());
+        assert_eq!(inf.len(), 1);
+        assert_eq!(inf[0].3.msg_type, Dhcpv6MessageType::InformationRequest);
+        if with_stateless_dns {
+            let mut rep = server_msg(
+                Dhcpv6MessageType::Reply,
+                inf[0].3.transaction_id,
+                sid,
+                None,
+                &[DNS_1],
+            );
+            rep.info_refresh_time = Some(600);
+            dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+            iface.poll(millis(2_010), dev, sockets);
+            assert_eq!(
+                sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+                Some(Dhcpv6Event::Configured(Dhcpv6Config {
+                    address: None,
+                    dns_servers: vec![DNS_1],
+                    server_id: sid,
+                }))
+            );
+        }
+        assert!(iface.has_ip_addr(LEASE_A));
+
+        sockets
+            .get_mut::<dhcpv6::Socket>(h)
+            .set_mode(Mode::Stateful);
+        iface.poll(secs(3), dev, sockets);
+        let sol = parse_dhcpv6_tx(&dev.drain_tx());
+        assert_eq!(sol.len(), 1);
+        assert_eq!(sol[0].3.msg_type, Dhcpv6MessageType::Solicit);
+
+        let adv = server_msg(
+            Dhcpv6MessageType::Advertise,
+            sol[0].3.transaction_id,
+            sid,
+            Some(ia_na_lease(offered, 30, 50, 120, 120)),
+            &[DNS_2],
+        );
+        dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &adv, false));
+        iface.poll(millis(3_010), dev, sockets);
+        let req = parse_dhcpv6_tx(&dev.drain_tx());
+        assert_eq!(req.len(), 1);
+        assert_eq!(req[0].3.msg_type, Dhcpv6MessageType::Request);
+        req[0].3.transaction_id
+    };
+
+    // 1a. Stateless DNS active + Request Reply explicitly withdrawing retained LEASE_A
+    //     while offering LEASE_B: LEASE_A is removed immediately during LEASE_B's DAD,
+    //     stateless DNS stays intact, and LEASE_B failing DAD never resurrects LEASE_A.
+    {
+        let mut dev = TestDevice::new(Medium::Ethernet);
+        let mut iface = make_eth_iface(&mut dev, true, false);
+        let mut sockets = SocketSet::new();
+        let mut sock = dhcpv6::Socket::new();
+        sock.set_mode(Mode::Stateful);
+        let h = sockets.add(1, sock);
+        let req_xid = request_after_stateless(&mut dev, &mut iface, &mut sockets, h, true, LEASE_B);
+
+        let rep = server_msg(
+            Dhcpv6MessageType::Reply,
+            req_xid,
+            sid,
+            Some(Dhcpv6IaNa::with_addrs(
+                client_iaid(),
+                30,
+                50,
+                &[ia_addr(LEASE_A, 0, 0), ia_addr(LEASE_B, 120, 120)],
+                Dhcpv6StatusCode::Success,
+            )),
+            &[DNS_2],
+        );
+        dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+        iface.poll(millis(3_020), &mut dev, &mut sockets);
+        assert!(has_dad_ns_for(&dev.drain_tx(), LEASE_B));
+        assert!(!iface.has_ip_addr(LEASE_A) && !iface.has_ip_addr(LEASE_B));
+        assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
+        assert_eq!(iface.ipv6_dad_state(LEASE_B), Ipv6DadState::Tentative);
+        assert_eq!(sockets.get_mut::<dhcpv6::Socket>(h).poll(), None);
+
+        let na = Icmpv6Repr::Ndisc(NdiscRepr::NeighborAdvert {
+            flags: NdiscNeighborFlags::OVERRIDE,
+            target_addr: LEASE_B,
+            lladdr: Some(PEER_MAC.into()),
+        });
+        dev.push_rx(eth_wrap(
+            PEER_MAC,
+            ALL_NODES_MAC,
+            EthernetProtocol::Ipv6,
+            &build_icmpv6(LEASE_B, IPV6_LINK_LOCAL_ALL_NODES, 255, na),
+        ));
+        iface.poll(millis(3_100), &mut dev, &mut sockets);
+        let dec = parse_dhcpv6_tx(&dev.drain_tx());
+        assert_eq!(dec[0].3.msg_type, Dhcpv6MessageType::Decline);
+        assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
+
+        let dec_rep = server_msg(
+            Dhcpv6MessageType::Reply,
+            dec[0].3.transaction_id,
+            sid,
+            None,
+            &[],
+        );
+        dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &dec_rep, false));
+        iface.poll(millis(3_110), &mut dev, &mut sockets);
+        assert_eq!(
+            parse_dhcpv6_tx(&dev.drain_tx())[0].3.msg_type,
+            Dhcpv6MessageType::Solicit
+        );
+        assert!(!iface.has_ip_addr(LEASE_A));
+    }
+
+    // 1b. No stateless DNS acquired (retained LEASE_A still owns config), reversed
+    //     [LEASE_B, LEASE_A(0,0)]: LEASE_A withdraws + emits Deconfigured immediately,
+    //     then LEASE_B completes DAD and binds.
+    {
+        let mut dev = TestDevice::new(Medium::Ethernet);
+        let mut iface = make_eth_iface(&mut dev, true, false);
+        let mut sockets = SocketSet::new();
+        let mut sock = dhcpv6::Socket::new();
+        sock.set_mode(Mode::Stateful);
+        let h = sockets.add(1, sock);
+        let req_xid =
+            request_after_stateless(&mut dev, &mut iface, &mut sockets, h, false, LEASE_B);
+
+        let rep = server_msg(
+            Dhcpv6MessageType::Reply,
+            req_xid,
+            sid,
+            Some(Dhcpv6IaNa::with_addrs(
+                client_iaid(),
+                30,
+                50,
+                &[ia_addr(LEASE_B, 120, 120), ia_addr(LEASE_A, 0, 0)],
+                Dhcpv6StatusCode::Success,
+            )),
+            &[DNS_2],
+        );
+        dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+        iface.poll(millis(3_020), &mut dev, &mut sockets);
+        let _ = dev.drain_tx();
+        assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
+        assert_eq!(iface.ipv6_dad_state(LEASE_B), Ipv6DadState::Tentative);
+        assert_eq!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Deconfigured)
+        );
+
+        iface.poll(millis(4_020), &mut dev, &mut sockets);
+        assert!(iface.has_ip_addr(LEASE_B) && !iface.has_ip_addr(LEASE_A));
+        assert!(matches!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Configured(Dhcpv6Config {
+                address: Some(c),
+                ..
+            })) if c.address() == LEASE_B
+        ));
+    }
+
+    // 2. Explicit withdrawal without replacement (valid_lifetime == 0 alone, and NotOnLink)
+    //    withdraws retained LEASE_A, deconfigures, and restarts Solicit immediately.
+    for not_on_link in [false, true] {
+        let mut dev = TestDevice::new(Medium::Ethernet);
+        let mut iface = make_eth_iface(&mut dev, true, false);
+        let mut sockets = SocketSet::new();
+        let mut sock = dhcpv6::Socket::new();
+        sock.set_mode(Mode::Stateful);
+        let h = sockets.add(1, sock);
+        let req_xid =
+            request_after_stateless(&mut dev, &mut iface, &mut sockets, h, false, LEASE_B);
+
+        let mut rep = server_msg(
+            Dhcpv6MessageType::Reply,
+            req_xid,
+            sid,
+            (!not_on_link).then(|| ia_na_lease(LEASE_A, 0, 0, 0, 0)),
+            &[],
+        );
+        if not_on_link {
+            rep.status = Some(Dhcpv6StatusCode::NotOnLink);
+        }
+        dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+        iface.poll(millis(3_020), &mut dev, &mut sockets);
+        assert!(!iface.has_ip_addr(LEASE_A));
+        assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
+        assert_eq!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Deconfigured)
+        );
+        assert_eq!(
+            parse_dhcpv6_tx(&dev.drain_tx())[0].3.msg_type,
+            Dhcpv6MessageType::Solicit
+        );
+    }
+
+    // 3. Omitting LEASE_A while offering LEASE_B preserves LEASE_A during LEASE_B's DAD
+    //    and cuts over cleanly once LEASE_B binds; re-granting retained LEASE_A binds without DAD.
+    for offered in [LEASE_B, LEASE_A] {
+        let mut dev = TestDevice::new(Medium::Ethernet);
+        let mut iface = make_eth_iface(&mut dev, true, false);
+        let mut sockets = SocketSet::new();
+        let mut sock = dhcpv6::Socket::new();
+        sock.set_mode(Mode::Stateful);
+        let h = sockets.add(1, sock);
+        let req_xid =
+            request_after_stateless(&mut dev, &mut iface, &mut sockets, h, false, offered);
+
+        let rep = server_msg(
+            Dhcpv6MessageType::Reply,
+            req_xid,
+            sid,
+            Some(ia_na_lease(offered, 30, 50, 120, 120)),
+            &[DNS_2],
+        );
+        dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+        iface.poll(millis(3_020), &mut dev, &mut sockets);
+        let tx = dev.drain_tx();
+        if offered == LEASE_B {
+            assert!(has_dad_ns_for(&tx, LEASE_B));
+            assert!(iface.has_ip_addr(LEASE_A) && !iface.has_ip_addr(LEASE_B));
+            assert_eq!(sockets.get_mut::<dhcpv6::Socket>(h).poll(), None);
+            iface.poll(millis(4_020), &mut dev, &mut sockets);
+            assert!(iface.has_ip_addr(LEASE_B) && !iface.has_ip_addr(LEASE_A));
+            assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
+        } else {
+            assert!(!has_dad_ns_for(&tx, LEASE_A));
+            assert!(iface.has_ip_addr(LEASE_A));
+        }
+        assert!(matches!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Configured(Dhcpv6Config {
+                address: Some(c),
+                ..
+            })) if c.address() == offered
+        ));
+    }
+}

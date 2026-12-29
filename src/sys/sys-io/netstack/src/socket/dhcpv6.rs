@@ -213,6 +213,13 @@ enum State {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RetainedLease {
+    addr: Ipv6Address,
+    expires_at: Option<Instant>,
+    owns_config: bool,
+}
+
 /// RFC 9915 DHCPv6 client socket.
 #[derive(Debug)]
 pub struct Socket {
@@ -221,7 +228,7 @@ pub struct Socket {
     xid: u32,
     configured: bool,
     stale_dns_until: Option<Instant>,
-    retained_addr: Option<(Ipv6Address, Option<Instant>)>,
+    retained_addr: Option<RetainedLease>,
     pending_event: Option<Event>,
     pending_withdraw: [Option<Ipv6Address>; 3],
     sol_max_rt: Duration,
@@ -393,11 +400,17 @@ impl Socket {
     fn emit_config(&mut self, config: Config) {
         self.configured = true;
         self.stale_dns_until = None;
+        if let Some(ret) = &mut self.retained_addr {
+            ret.owns_config = false;
+        }
         self.emit_event(Event::Configured(config));
     }
 
     fn deconfigure(&mut self) {
         self.stale_dns_until = None;
+        if let Some(ret) = &mut self.retained_addr {
+            ret.owns_config = false;
+        }
         if core::mem::take(&mut self.configured) {
             self.emit_event(Event::Deconfigured);
         }
@@ -419,8 +432,8 @@ impl Socket {
     }
 
     fn schedule_withdraw(&mut self) {
-        if let Some((addr, _)) = self.retained_addr.take() {
-            self.queue_withdraw(addr);
+        if let Some(ret) = self.retained_addr.take() {
+            self.queue_withdraw(ret.addr);
         }
         match &self.state {
             State::VerifyingDad {
@@ -458,8 +471,17 @@ impl Socket {
     }
 
     fn withdraw_if_unretained(&self, cx: &mut Context, addr: Ipv6Address) {
-        if self.retained_addr.is_none_or(|(ret, _)| ret != addr) {
+        if self.retained_addr.is_none_or(|ret| ret.addr != addr) {
             cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, addr);
+        }
+    }
+
+    fn withdraw_retained(&mut self, cx: &mut Context) {
+        if let Some(ret) = self.retained_addr.take() {
+            cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, ret.addr);
+            if ret.owns_config {
+                self.deconfigure();
+            }
         }
     }
 
@@ -469,10 +491,15 @@ impl Socket {
         addr: Ipv6Address,
         expires_at: Option<Instant>,
     ) {
-        if let Some((prev, _)) = self.retained_addr.replace((addr, expires_at))
-            && prev != addr
+        let next = RetainedLease {
+            addr,
+            expires_at,
+            owns_config: self.configured,
+        };
+        if let Some(prev) = self.retained_addr.replace(next)
+            && prev.addr != addr
         {
-            cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
+            cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev.addr);
         }
     }
 
@@ -485,10 +512,10 @@ impl Socket {
         if let Some(old) = fallback {
             self.withdraw_if_unretained(cx, old.addr());
         }
-        if let Some((ret_addr, _)) = self.retained_addr.take()
-            && ret_addr != candidate.addr()
+        if let Some(ret) = self.retained_addr.take()
+            && ret.addr != candidate.addr()
         {
-            cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, ret_addr);
+            cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, ret.addr);
         }
         let config = candidate.config.clone();
         self.state = State::Bound {
@@ -608,7 +635,7 @@ impl Socket {
         }
         if self
             .retained_addr
-            .is_some_and(|(addr, _)| cx.ipv6_dad_state(addr) != Ipv6DadState::Assigned)
+            .is_some_and(|ret| cx.ipv6_dad_state(ret.addr) != Ipv6DadState::Assigned)
         {
             return true;
         }
@@ -648,7 +675,7 @@ impl Socket {
             State::Bound { lease, .. } => lease.times.expires_at,
             _ => None,
         };
-        let retained_exp = self.retained_addr.and_then(|(_, exp)| exp);
+        let retained_exp = self.retained_addr.and_then(|ret| ret.expires_at);
         earlier_instant(
             earlier_instant(retained_exp, self.stale_dns_until),
             state_exp,
@@ -714,12 +741,11 @@ impl Socket {
         if Self::ethernet_mac(cx).is_none() {
             return changed;
         }
-        if let Some((addr, expires_at)) = self.retained_addr
-            && (expires_at.is_some_and(|exp| exp <= now)
-                || cx.ipv6_dad_state(addr) != Ipv6DadState::Assigned)
+        if let Some(ret) = self.retained_addr
+            && (ret.expires_at.is_some_and(|exp| exp <= now)
+                || cx.ipv6_dad_state(ret.addr) != Ipv6DadState::Assigned)
         {
-            self.retained_addr = None;
-            cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, addr);
+            self.withdraw_retained(cx);
             changed = true;
         }
         if self.stale_dns_until.is_some_and(|until| until <= now) {
@@ -752,7 +778,8 @@ impl Socket {
             }
             (State::InformationRequesting(_), Some(Mode::Stateful)) => {
                 self.state = State::Soliciting(Exchange::new(now, SOL_TIMEOUT));
-                if self.stale_dns_until.is_none() && !matches!(self.retained_addr, Some((_, None)))
+                if self.stale_dns_until.is_none()
+                    && !self.retained_addr.is_some_and(|ret| ret.owns_config)
                 {
                     self.deconfigure();
                 }
@@ -800,7 +827,8 @@ impl Socket {
                         self.withdraw_if_unretained(cx, old.addr());
                         self.deconfigure();
                     }
-                    None => self.deconfigure(),
+                    None if self.retained_addr.is_none() => self.deconfigure(),
+                    None => {}
                 }
                 return true;
             }
@@ -1027,19 +1055,28 @@ impl Socket {
     ) {
         self.apply_max_rt_options(repr);
         let top_status = repr.status.unwrap_or(Dhcpv6StatusCode::Success);
-        let (prev_addr, keep_addr) = match &self.state {
+        let (bound_addr, current_addr, keep_addr) = match &self.state {
             State::Bound { lease, .. } => {
                 let addr = lease.addr();
-                (Some(addr), Some(addr))
+                (Some(addr), Some(addr), Some(addr))
             }
-            State::Requesting { offered_addr, .. } => (None, Some(*offered_addr)),
+            State::Requesting { offered_addr, .. } => (
+                None,
+                self.retained_addr.map(|ret| ret.addr),
+                Some(*offered_addr),
+            ),
             _ => return,
         };
-        let Ok(ia_na) = pkt.scan_ia_na(iaid, prev_addr, keep_addr) else {
+        let Ok(ia_na) = pkt.scan_ia_na(iaid, current_addr, keep_addr) else {
             return;
         };
 
-        if let Some(prev) = prev_addr {
+        let not_on_link = top_status == Dhcpv6StatusCode::NotOnLink
+            || ia_na.is_some_and(|ia| ia.status == Dhcpv6StatusCode::NotOnLink);
+        let current_withdrawn =
+            not_on_link || ia_na.is_some_and(|ia| ia.current == Dhcpv6CurrentAddrUpdate::Withdrawn);
+
+        if let Some(prev) = bound_addr {
             // RFC 9915 §18.2.10.1: NoBinding during Renew/Rebind triggers Request.
             if top_status == Dhcpv6StatusCode::NoBinding
                 || ia_na.is_some_and(|ia| ia.status == Dhcpv6StatusCode::NoBinding)
@@ -1053,9 +1090,7 @@ impl Socket {
                 };
                 return;
             }
-            if top_status == Dhcpv6StatusCode::NotOnLink
-                || ia_na.is_some_and(|ia| ia.status == Dhcpv6StatusCode::NotOnLink)
-            {
+            if not_on_link {
                 cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
                 self.deconfigure();
                 self.restart(cx, now);
@@ -1064,17 +1099,22 @@ impl Socket {
             if top_status != Dhcpv6StatusCode::Success {
                 return;
             }
-        } else if top_status != Dhcpv6StatusCode::Success {
-            self.restart(cx, now);
-            return;
+        } else {
+            if current_withdrawn {
+                self.withdraw_retained(cx);
+            }
+            if top_status != Dhcpv6StatusCode::Success {
+                self.restart(cx, now);
+                return;
+            }
         }
 
         let Some(ia_na) = ia_na else {
             return;
         };
         if ia_na.status != Dhcpv6StatusCode::Success {
-            if let Some(prev) = prev_addr {
-                if ia_na.current == Dhcpv6CurrentAddrUpdate::Withdrawn {
+            if let Some(prev) = bound_addr {
+                if current_withdrawn {
                     cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
                     self.deconfigure();
                     self.restart(cx, now);
@@ -1085,54 +1125,77 @@ impl Socket {
             return;
         }
 
-        // Apply updates or withdrawals to `prev_addr` independently of candidate selection.
+        // Apply updates or withdrawals to a bound or retained address
+        // independently of replacement candidate selection.
         let (mut fallback, mut prev_updated) = (None, false);
-        if let Some(prev) = prev_addr
-            && ia_na.candidate.map(|a| a.addr) != Some(prev)
+        if let Some(prev) = bound_addr {
+            if ia_na.candidate.map(|a| a.addr) != Some(prev) {
+                match ia_na.current {
+                    Dhcpv6CurrentAddrUpdate::Withdrawn => {
+                        cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
+                    }
+                    Dhcpv6CurrentAddrUpdate::Updated(cur_addr) => {
+                        let (cur_times, cur_pref) = compute_lease_times(now, &ia_na, &cur_addr);
+                        if cur_times.expires_at.is_none_or(|exp| exp > now)
+                            && cx.ipv6_dad_state(prev) == Ipv6DadState::Assigned
+                        {
+                            cx.add_autoconf_ipv6_cidr(
+                                AutoconfSource::Dhcpv6,
+                                Ipv6Cidr::new(prev, 128),
+                                cur_pref,
+                            );
+                            fallback = Some(ActiveLease {
+                                config: Config {
+                                    address: Some(Ipv6Cidr::new(prev, 128)),
+                                    dns_servers: repr.dns_servers_slice().to_vec(),
+                                    server_id,
+                                },
+                                times: cur_times,
+                            });
+                            prev_updated = true;
+                        } else {
+                            cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
+                        }
+                    }
+                    Dhcpv6CurrentAddrUpdate::Omitted => {
+                        if let State::Bound { lease, .. } = &self.state
+                            && lease.times.expires_at.is_none_or(|exp| exp > now)
+                            && cx.ipv6_dad_state(prev) == Ipv6DadState::Assigned
+                        {
+                            fallback = Some(lease.clone());
+                        } else {
+                            cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
+                        }
+                    }
+                }
+            }
+        } else if let Some(ret) = self.retained_addr
+            && ia_na.candidate.map(|a| a.addr) != Some(ret.addr)
+            && let Dhcpv6CurrentAddrUpdate::Updated(cur_addr) = ia_na.current
         {
-            match ia_na.current {
-                Dhcpv6CurrentAddrUpdate::Withdrawn => {
-                    cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
-                }
-                Dhcpv6CurrentAddrUpdate::Updated(cur_addr) => {
-                    let (cur_times, cur_pref) = compute_lease_times(now, &ia_na, &cur_addr);
-                    if cur_times.expires_at.is_none_or(|exp| exp > now)
-                        && cx.ipv6_dad_state(prev) == Ipv6DadState::Assigned
-                    {
-                        cx.add_autoconf_ipv6_cidr(
-                            AutoconfSource::Dhcpv6,
-                            Ipv6Cidr::new(prev, 128),
-                            cur_pref,
-                        );
-                        fallback = Some(ActiveLease {
-                            config: Config {
-                                address: Some(Ipv6Cidr::new(prev, 128)),
-                                dns_servers: repr.dns_servers_slice().to_vec(),
-                                server_id,
-                            },
-                            times: cur_times,
-                        });
-                        prev_updated = true;
-                    } else {
-                        cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
+            let (cur_times, cur_pref) = compute_lease_times(now, &ia_na, &cur_addr);
+            if cur_times.expires_at.is_none_or(|exp| exp > now)
+                && cx.ipv6_dad_state(ret.addr) == Ipv6DadState::Assigned
+            {
+                cx.add_autoconf_ipv6_cidr(
+                    AutoconfSource::Dhcpv6,
+                    Ipv6Cidr::new(ret.addr, 128),
+                    cur_pref,
+                );
+                if let Some(slot) = &mut self.retained_addr {
+                    slot.expires_at = cur_times.expires_at;
+                    if slot.owns_config {
+                        self.stale_dns_until = cur_times.expires_at;
                     }
                 }
-                Dhcpv6CurrentAddrUpdate::Omitted => {
-                    if let State::Bound { lease, .. } = &self.state
-                        && lease.times.expires_at.is_none_or(|exp| exp > now)
-                        && cx.ipv6_dad_state(prev) == Ipv6DadState::Assigned
-                    {
-                        fallback = Some(lease.clone());
-                    } else {
-                        cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
-                    }
-                }
+            } else {
+                self.withdraw_retained(cx);
             }
         }
 
         let Some(ia_addr) = ia_na.candidate else {
             if fallback.is_none() {
-                if prev_addr.is_some() {
+                if bound_addr.is_some() {
                     self.deconfigure();
                 }
                 self.restart(cx, now);
@@ -1157,7 +1220,7 @@ impl Socket {
                     self.emit_config(config);
                 }
             } else {
-                if prev_addr.is_some() {
+                if bound_addr.is_some() {
                     self.deconfigure();
                 }
                 self.restart(cx, now);
@@ -1175,32 +1238,28 @@ impl Socket {
         };
         match cx.ipv6_dad_state(ia_addr.addr) {
             Ipv6DadState::Assigned => self.bind_lease(cx, candidate, fallback),
-            Ipv6DadState::Tentative | Ipv6DadState::Duplicate => {
+            dad_state @ (Ipv6DadState::Tentative
+            | Ipv6DadState::Duplicate
+            | Ipv6DadState::Unconfigured) => {
+                if let Some(ret) = self.retained_addr.take_if(|ret| ret.addr == ia_addr.addr)
+                    && ret.owns_config
+                {
+                    self.deconfigure();
+                }
                 if let Some(ref fb) = fallback {
                     if prev_updated {
                         self.emit_config(fb.config.clone());
                     }
-                } else if prev_addr.is_some() {
+                } else if bound_addr.is_some() {
                     self.deconfigure();
                 }
                 self.state = State::VerifyingDad {
                     candidate,
                     fallback,
                 };
-            }
-            Ipv6DadState::Unconfigured => {
-                if let Some(ref fb) = fallback {
-                    if prev_updated {
-                        self.emit_config(fb.config.clone());
-                    }
-                } else if prev_addr.is_some() {
-                    self.deconfigure();
+                if dad_state == Ipv6DadState::Unconfigured {
+                    self.recover_or_restart(cx, now);
                 }
-                self.state = State::VerifyingDad {
-                    candidate,
-                    fallback,
-                };
-                self.recover_or_restart(cx, now);
             }
         }
     }
