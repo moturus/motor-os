@@ -462,7 +462,6 @@ impl TcpListener {
             return None;
         }
 
-        MotoSocket::admit_accepted_tcp_rings(&moto_socket);
         log::debug!("Incoming TCP conn 0x{socket_id:x} <= {remote_addr:?} accepted.");
         accept_req.handle = socket_id;
         moto_sdk::sys_io::api_net::put_socket_addr(&mut accept_req.payload, &remote_addr);
@@ -489,7 +488,7 @@ impl TcpListener {
 
         log::debug!("TCP Listener: incoming conn {remote_addr:?} on socket 0x{socket_id:x}");
 
-        let matched = {
+        let (accept_req, client_sender) = {
             let mut this_ref = this.borrow_mut();
             let pending_accept = loop {
                 let Some((msg, client)) = this_ref.pending_accepts.pop_front() else {
@@ -504,9 +503,7 @@ impl TcpListener {
                 );
             };
 
-            if let Some(accept) = pending_accept {
-                Some(accept)
-            } else {
+            let Some(accept) = pending_accept else {
                 if this_ref
                     .queue_pending_socket((socket_id, remote_addr), false)
                     .is_err()
@@ -516,18 +513,26 @@ impl TcpListener {
                     MotoSocket::drop_tcp_socket(moto_socket);
                 }
                 return;
-            }
+            };
+            accept
         };
 
-        if let Some((accept_req, client_sender)) = matched
-            && let Some((moto_socket, resp)) = Self::prepare_matched_accept(
-                &this,
-                moto_socket,
-                remote_addr,
-                accept_req,
-                &client_sender,
-            )
-        {
+        if !MotoSocket::admit_accepted_tcp_rings(&moto_socket) {
+            this.borrow_mut()
+                .pending_accepts
+                .push_front((accept_req, client_sender));
+            drop(this);
+            MotoSocket::drop_tcp_socket(moto_socket);
+            return;
+        }
+
+        if let Some((moto_socket, resp)) = Self::prepare_matched_accept(
+            &this,
+            moto_socket,
+            remote_addr,
+            accept_req,
+            &client_sender,
+        ) {
             let runtime = this.borrow().runtime.clone();
             drop(this);
             let weak = Rc::downgrade(&moto_socket);
@@ -718,6 +723,13 @@ impl TcpListener {
             })?;
 
         Self::check_same_process(&tcp_listener, sender, "Accept", listener_id)?;
+        if !runtime.client_is_active(sender.remote_handle()) {
+            log::debug!(
+                "Discarding accept for closed connection 0x{:x}.",
+                sender.remote_handle().as_u64()
+            );
+            return Ok(());
+        }
 
         loop {
             let Some((socket_id, remote_addr)) = tcp_listener.borrow_mut().pop_pending_socket()
@@ -727,6 +739,10 @@ impl TcpListener {
             let Some(moto_socket) = runtime.inner.borrow().sockets.get(&socket_id).cloned() else {
                 continue;
             };
+            if !MotoSocket::admit_accepted_tcp_rings(&moto_socket) {
+                MotoSocket::drop_tcp_socket(moto_socket);
+                continue;
+            }
             if let Some((moto_socket, resp)) =
                 Self::prepare_matched_accept(&tcp_listener, moto_socket, remote_addr, msg, sender)
             {
@@ -747,6 +763,10 @@ impl TcpListener {
         if listener.pending_accepts.len() >= MAX_PENDING_ACCEPTS {
             return Err(ErrorKind::OutOfMemory.into());
         }
+        listener
+            .pending_accepts
+            .try_reserve(1)
+            .map_err(|_| ErrorKind::OutOfMemory)?;
         listener.pending_accepts.push_back((msg, sender.clone()));
 
         Ok(())

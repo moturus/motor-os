@@ -557,8 +557,9 @@ impl MotoSocket {
 
     /// Grow a newly accepted socket from its passive floor rings (`16 KiB` RX /
     /// `0 B` TX) to its configured sizes, reclaiming caches and evicting
-    /// detached orphans on OOM.
-    pub(in crate::runtime::net) fn admit_accepted_tcp_rings(socket: &Rc<RefCell<Self>>) {
+    /// detached orphans on OOM. Returns `false` only when the send ring remains
+    /// `0 B` despite a non-zero target under extreme OOM.
+    pub(in crate::runtime::net) fn admit_accepted_tcp_rings(socket: &Rc<RefCell<Self>>) -> bool {
         let (runtime, device_notify) = {
             let s = socket.borrow();
             (s.base.runtime.clone(), s.base.ip_backend().device_notify())
@@ -567,35 +568,41 @@ impl MotoSocket {
             Self::with_tcp_netstack_socket(socket, |_, netstack_socket, _| {
                 let prev_rx = netstack_socket.recv_capacity();
                 let ok = netstack_socket.admit_accepted_rings();
-                (ok, netstack_socket.recv_capacity() > prev_rx)
+                let has_tx = netstack_socket.send_capacity() > 0
+                    || netstack_socket.effective_send_capacity() == 0;
+                (ok, netstack_socket.recv_capacity() > prev_rx, has_tx)
             })
         };
-        let (mut ok, mut rx_grew) = try_admit();
+        let (mut ok, mut rx_grew, mut has_tx) = try_admit();
         if !ok {
             runtime.free_caches.reclaim();
             loop {
-                let (retry_ok, retry_grew) = try_admit();
+                let (retry_ok, retry_grew, retry_has_tx) = try_admit();
                 ok = retry_ok;
                 rx_grew |= retry_grew;
+                has_tx = retry_has_tx;
                 if ok || !runtime.evict_detached_for_pressure() {
                     break;
                 }
             }
             if !ok {
-                Self::with_tcp_netstack_socket(socket, |_, netstack_socket, _| {
-                    if netstack_socket.send_capacity() == 0 {
-                        let target_tx = netstack_socket.effective_send_capacity();
+                has_tx = Self::with_tcp_netstack_socket(socket, |_, netstack_socket, _| {
+                    let target_tx = netstack_socket.effective_send_capacity();
+                    if netstack_socket.send_capacity() == 0 && target_tx > 0 {
                         netstack_socket.grow_tx_capacity(TcpBufferSizes::FLOOR);
                         if target_tx > netstack_socket.send_capacity() {
                             netstack_socket.grow_tx_capacity(target_tx);
                         }
                     }
+                    netstack_socket.send_capacity() > 0
+                        || netstack_socket.effective_send_capacity() == 0
                 });
             }
         }
-        if rx_grew {
+        if has_tx && rx_grew {
             device_notify.notify_one();
         }
+        has_tx
     }
 
     pub(in crate::runtime::net) fn spawn_tcp_read_task(

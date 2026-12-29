@@ -207,7 +207,9 @@ fn compute_lease_times(
     let ok = |t: u32| valid_s == u32::MAX || t < valid_s;
 
     let (t1, t2) = match (ia_na.t1, ia_na.t2) {
-        (u32::MAX, u32::MAX) => (None, None),
+        (u32::MAX, 0 | u32::MAX) => (None, None),
+        (0, u32::MAX) => (def_t1, None),
+        (t1, u32::MAX) if ok(t1) => (finite(t1), None),
         (0, 0) => (def_t1, def_t2),
         (t1, 0) if ok(t1) => {
             let d1 = finite(t1);

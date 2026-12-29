@@ -20,6 +20,29 @@ use moto_netstack::wire::*;
 const LOCAL_V4: Ipv4Address = Ipv4Address::new(192, 0, 2, 1);
 const PEER_V4: Ipv4Address = Ipv4Address::new(192, 0, 2, 2);
 
+#[cfg(feature = "async")]
+struct CountWaker(std::sync::atomic::AtomicUsize);
+
+#[cfg(feature = "async")]
+impl std::task::Wake for CountWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "async")]
+impl CountWaker {
+    fn pair() -> (Arc<Self>, std::task::Waker) {
+        let hits = Arc::new(Self(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(hits.clone());
+        (hits, waker)
+    }
+
+    fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 fn tcp_sock(rx: usize, tx: usize) -> tcp::Socket {
     tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; rx]),
@@ -1674,21 +1697,8 @@ fn rst_outbox_capacity_overflow_tx_backpressure_and_reservation() {
     // both recv and send wakers synchronously so parked tasks observe removal.
     #[cfg(feature = "async")]
     {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicUsize;
-        use std::task::{Wake, Waker};
-
-        struct CountWaker(AtomicUsize);
-        impl Wake for CountWaker {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        let rx_hits = Arc::new(CountWaker(AtomicUsize::new(0)));
-        let tx_hits = Arc::new(CountWaker(AtomicUsize::new(0)));
-        let rx_waker = Waker::from(rx_hits.clone());
-        let tx_waker = Waker::from(tx_hits.clone());
+        let (rx_hits, rx_waker) = CountWaker::pair();
+        let (tx_hits, tx_waker) = CountWaker::pair();
 
         let h1 = sockets.add(1000, tcp_sock(512, 512));
         sockets
@@ -1701,8 +1711,8 @@ fn rst_outbox_capacity_overflow_tx_backpressure_and_reservation() {
             .get_mut::<tcp::Socket>(h1)
             .register_send_waker(&tx_waker);
         assert!(!iface.tcp_abort_and_remove(&mut sockets, h1));
-        assert_eq!(rx_hits.0.load(Ordering::Relaxed), 1);
-        assert_eq!(tx_hits.0.load(Ordering::Relaxed), 1);
+        assert_eq!(rx_hits.count(), 1);
+        assert_eq!(tx_hits.count(), 1);
 
         let h2 = sockets.add(1001, tcp_sock(512, 512));
         sockets
@@ -1712,8 +1722,8 @@ fn rst_outbox_capacity_overflow_tx_backpressure_and_reservation() {
             .get_mut::<tcp::Socket>(h2)
             .register_send_waker(&tx_waker);
         let _ = sockets.remove(h2);
-        assert_eq!(rx_hits.0.load(Ordering::Relaxed), 2);
-        assert_eq!(tx_hits.0.load(Ordering::Relaxed), 2);
+        assert_eq!(rx_hits.count(), 2);
+        assert_eq!(tx_hits.count(), 2);
     }
 }
 
@@ -3382,8 +3392,25 @@ fn passive_batch_floors_rings_until_admission_and_bounds_promotions() {
         assert_eq!(sock.recv_capacity(), 131_072);
     }
     let sock2 = sockets.get_mut::<tcp::Socket>(accepted[2].handle);
+    assert_eq!(sock2.send_capacity(), 0);
+    #[cfg(feature = "async")]
+    let (tx_hits, tx_waker) = {
+        let (hits, waker) = CountWaker::pair();
+        sock2.register_send_waker(&waker);
+        assert_eq!(hits.count(), 0);
+        (hits, waker)
+    };
     assert!(sock2.admit_accepted_rings());
     assert_eq!(caps(sock2), (131_072, 131_072));
+    #[cfg(feature = "async")]
+    {
+        assert_eq!(tx_hits.count(), 1);
+        sock2.register_send_waker(&tx_waker);
+        assert!(sock2.admit_accepted_rings());
+        assert_eq!(tx_hits.count(), 1);
+        sock2.grow_tx_capacity(262_144);
+        assert_eq!(tx_hits.count(), 2);
+    }
 
     let sock3 = sockets.get_mut::<tcp::Socket>(accepted[3].handle);
     assert!(sock3.can_send());

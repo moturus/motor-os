@@ -1313,3 +1313,97 @@ fn renew_replacement_address_dad_fallback_cutover_and_dual_withdraw() {
     assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
     assert_eq!(iface.ipv6_dad_state(LEASE_B), Ipv6DadState::Unconfigured);
 }
+
+#[test]
+fn mixed_infinite_t1_t2_timers_on_finite_lease() {
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = make_eth_iface(&mut dev, true, false);
+    let mut sockets = SocketSet::new();
+    let mut sock = dhcpv6::Socket::new();
+    sock.set_mode(Mode::Stateful);
+    let h = sockets.add(1, sock);
+    let sid = server_duid(1);
+
+    // 1. Finite T1 (10s) with T2 = u32::MAX ("infinity") on a 40s finite lease:
+    //    Reply arrives at t=20ms -> renew_at = 10_020ms, rebind_at = None, expires_at = 40_020ms.
+    solicit_to_dad(
+        &mut dev,
+        &mut iface,
+        &mut sockets,
+        secs(0),
+        sid,
+        ia_na_lease(LEASE_A, 10, u32::MAX, 40, 40),
+    );
+    iface.poll(millis(1_020), &mut dev, &mut sockets);
+    assert!(matches!(
+        sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+        Some(Dhcpv6Event::Configured(_))
+    ));
+    let times = sockets.get::<dhcpv6::Socket>(h).lease_times().unwrap();
+    assert_eq!(
+        (times.renew_at, times.rebind_at, times.expires_at),
+        (Some(millis(10_020)), None, Some(millis(40_020)))
+    );
+
+    iface.poll(millis(10_020), &mut dev, &mut sockets);
+    let ren1 = parse_dhcpv6_tx(&dev.drain_tx());
+    assert_eq!(ren1.len(), 1);
+    assert_eq!(
+        (ren1[0].3.msg_type, ren1[0].3.server_id),
+        (Dhcpv6MessageType::Renew, Some(sid))
+    );
+
+    // Past 0.8 * 40s (32_020ms), unanswered Renew retries Renew rather than entering Rebind.
+    iface.poll(millis(33_000), &mut dev, &mut sockets);
+    let ren2 = parse_dhcpv6_tx(&dev.drain_tx());
+    assert_eq!(ren2.len(), 1);
+    assert_eq!(
+        (ren2[0].3.msg_type, ren2[0].3.server_id),
+        (Dhcpv6MessageType::Renew, Some(sid))
+    );
+
+    // 2. (T1 = 0, T2 = u32::MAX, valid = 40): default T1 (20s) with Rebind disabled.
+    let rep_def_t1 = server_msg(
+        Dhcpv6MessageType::Reply,
+        ren2[0].3.transaction_id,
+        sid,
+        Some(ia_na_lease(LEASE_A, 0, u32::MAX, 40, 40)),
+        &[DNS_1],
+    );
+    dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep_def_t1, false));
+    iface.poll(millis(33_010), &mut dev, &mut sockets);
+    let _ = sockets.get_mut::<dhcpv6::Socket>(h).poll();
+    let times = sockets.get::<dhcpv6::Socket>(h).lease_times().unwrap();
+    assert_eq!(
+        (times.renew_at, times.rebind_at, times.expires_at),
+        (Some(millis(53_010)), None, Some(millis(73_010)))
+    );
+
+    iface.poll(millis(53_010), &mut dev, &mut sockets);
+    let ren3 = parse_dhcpv6_tx(&dev.drain_tx());
+    assert_eq!(ren3.len(), 1);
+    assert_eq!(ren3[0].3.msg_type, Dhcpv6MessageType::Renew);
+
+    // 3. (T1 = u32::MAX, T2 = 0, valid = 40): both Renew and Rebind disabled until expiry.
+    let rep_no_renew = server_msg(
+        Dhcpv6MessageType::Reply,
+        ren3[0].3.transaction_id,
+        sid,
+        Some(ia_na_lease(LEASE_A, u32::MAX, 0, 40, 40)),
+        &[DNS_1],
+    );
+    dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep_no_renew, false));
+    iface.poll(millis(53_020), &mut dev, &mut sockets);
+    let _ = sockets.get_mut::<dhcpv6::Socket>(h).poll();
+    let times = sockets.get::<dhcpv6::Socket>(h).lease_times().unwrap();
+    assert_eq!(
+        (times.renew_at, times.rebind_at, times.expires_at),
+        (None, None, Some(millis(93_020)))
+    );
+    assert_eq!(
+        iface.poll_at(millis(53_020), &sockets),
+        Some(millis(93_020))
+    );
+    iface.poll(millis(90_000), &mut dev, &mut sockets);
+    assert!(parse_dhcpv6_tx(&dev.drain_tx()).is_empty());
+}

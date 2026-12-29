@@ -1897,10 +1897,15 @@ impl Socket {
             return;
         }
         // As for the receive ring: a refused growth stays latched.
+        let prev_cap = self.tx_buffer.capacity();
         if let Some(target) = self.pending_tx_capacity
-            && (target <= self.tx_buffer.capacity() || self.tx_buffer.grow_to(target))
+            && (target <= prev_cap || self.tx_buffer.grow_to(target))
         {
             self.pending_tx_capacity = None;
+            #[cfg(feature = "async")]
+            if self.tx_buffer.capacity() > prev_cap {
+                self.tx_waker.wake();
+            }
         }
     }
 
