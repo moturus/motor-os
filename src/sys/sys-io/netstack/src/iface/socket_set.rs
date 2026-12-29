@@ -105,18 +105,26 @@ impl DemuxIndex {
     }
 
     /// The UDP socket serving a datagram to `local`, if one does. For a
-    /// unicast destination an exact-address binding outranks a wildcard one
-    /// (the same rule as the listener pools); a broadcast or multicast
-    /// destination (`promiscuous`) lands on the port's lowest handle,
-    /// whatever it is bound to -- as `accepts()` always allowed. Ties go to
+    /// unicast destination an exact-address binding outranks a family-scoped
+    /// wildcard (`0.0.0.0` or `::`), which outranks a dual-family wildcard
+    /// (`None`); a broadcast or multicast destination (`promiscuous`) lands on
+    /// the port's lowest matching-family (or dual-wildcard) handle. Ties go to
     /// the lowest handle.
     pub(crate) fn udp_socket(&self, local: IpEndpoint, promiscuous: bool) -> Option<SocketHandle> {
         let pool = self.udp_ports.get(&local.port)?;
         if promiscuous {
-            return pool.first().map(|(_, handle)| *handle);
+            return pool
+                .iter()
+                .find(|(addr, _)| addr.is_none_or(|a| a.version() == local.addr.version()))
+                .map(|(_, handle)| *handle);
         }
         pool.iter()
             .find(|(addr, _)| *addr == Some(local.addr))
+            .or_else(|| {
+                pool.iter().find(|(addr, _)| {
+                    matches!(addr, Some(a) if a.is_unspecified() && a.version() == local.addr.version())
+                })
+            })
             .or_else(|| pool.iter().find(|(addr, _)| addr.is_none()))
             .map(|(_, handle)| *handle)
     }

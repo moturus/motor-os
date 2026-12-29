@@ -1075,8 +1075,7 @@ pub(crate) struct NetDev {
     /// the netstack configuration and every ephemeral allocation need it.
     pub(crate) external: bool,
 
-    udp_ports_in_use: std::collections::HashSet<u16>,
-    udp_addresses_in_use: std::collections::HashSet<SocketAddr>,
+    udp_addresses_in_use: std::collections::HashMap<u16, Vec<IpAddr>>,
 
     tcp_ports_in_use: std::collections::HashSet<u16>,
     pub(crate) icmp_identifiers_in_use:
@@ -1423,8 +1422,7 @@ impl NetDev {
             dhcpv6_socket,
             dhcpv6_details: None,
             external,
-            udp_ports_in_use: std::collections::HashSet::new(),
-            udp_addresses_in_use: std::collections::HashSet::new(),
+            udp_addresses_in_use: std::collections::HashMap::new(),
             tcp_ports_in_use: std::collections::HashSet::new(),
             icmp_identifiers_in_use: std::collections::HashMap::new(),
             device_runtime_notify: notify,
@@ -1525,7 +1523,6 @@ impl NetDev {
             dhcp_details,
             dhcpv6_socket,
             dhcpv6_details,
-            udp_ports_in_use,
             udp_addresses_in_use,
             tcp_ports_in_use,
             icmp_identifiers_in_use,
@@ -1832,28 +1829,186 @@ impl NetDev {
         self.device_runtime_notify.notify_one();
     }
 
-    pub(super) fn get_ephemeral_udp_port(&mut self, _local_ip_addr: &IpAddr) -> Option<u16> {
-        let port = find_ephemeral_port(ephemeral_scan_start(self.external), |port| {
-            self.udp_ports_in_use.contains(&port)
-        })?;
-        self.udp_ports_in_use.insert(port);
-        Some(port)
+    /// Pick the highest-ranked assigned IP of the requested family (`ipv4`) on
+    /// this device, along with its `(is_external, family_rank)` score.
+    pub(super) fn representative_udp_ip(&self, ipv4: bool) -> Option<((bool, u8), IpAddr)> {
+        let mut best: Option<(u8, IpAddr)> = None;
+        for cidr in self.iface.ip_addrs() {
+            let (rank, ip) = match (*cidr, ipv4) {
+                (moto_netstack::wire::IpCidr::Ipv4(c), true) => {
+                    let v4 = c.address();
+                    if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
+                        continue;
+                    }
+                    let rank = (u8::from(!v4.is_loopback()) << 1) | u8::from(!v4.is_link_local());
+                    (rank, IpAddr::V4(v4))
+                }
+                (moto_netstack::wire::IpCidr::Ipv6(c), false) => {
+                    let v6 = c.address();
+                    if v6.is_unspecified() || v6.is_multicast() {
+                        continue;
+                    }
+                    let deprecated = self.iface.is_ipv6_addr_deprecated(v6)
+                        || self.config.deprecated_ipv6.contains(&v6);
+                    let rank = (u8::from(!v6.is_loopback()) << 2)
+                        | (u8::from(!v6.is_unicast_link_local()) << 1)
+                        | u8::from(!deprecated);
+                    (rank, IpAddr::V6(v6))
+                }
+                _ => continue,
+            };
+            if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+                best = Some((rank, ip));
+            }
+        }
+        best.map(|(rank, ip)| ((self.external, rank), ip))
     }
 
-    pub(super) fn free_ephemeral_udp_port(&mut self, port: u16) {
-        self.udp_ports_in_use.remove(&port);
-    }
-
-    pub(super) fn add_udp_addr_in_use(&mut self, addr: SocketAddr) -> std::io::Result<()> {
-        if self.udp_addresses_in_use.insert(addr) {
-            Ok(())
-        } else {
-            Err(std::io::Error::from(ErrorKind::AddrInUse))
+    /// Select a per-destination source IP on this device for a wildcard UDP send.
+    pub(super) fn select_udp_source(&self, dst: IpAddr, local_delivery: bool) -> Option<IpAddr> {
+        if dst.is_unspecified() || (!local_delivery && self.external && dst.is_loopback()) {
+            return None;
+        }
+        match dst {
+            IpAddr::V6(dst_v6) => {
+                let candidates = || {
+                    self.iface.ip_addrs().iter().filter_map(|cidr| match cidr {
+                        moto_netstack::wire::IpCidr::Ipv6(c) => {
+                            let addr = c.address();
+                            let deprecated = self.iface.is_ipv6_addr_deprecated(addr)
+                                || self.config.deprecated_ipv6.contains(&addr);
+                            Some((addr, c.prefix_len(), deprecated))
+                        }
+                        moto_netstack::wire::IpCidr::Ipv4(_) => None,
+                    })
+                };
+                config::select_ipv6_source_from(candidates(), dst_v6)
+                    .or_else(|| {
+                        if local_delivery && dst_v6.is_loopback() {
+                            config::select_ipv6_source_from(
+                                candidates(),
+                                std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                    .map(IpAddr::V6)
+            }
+            IpAddr::V4(dst_v4) => {
+                let v4_cidrs = || {
+                    self.iface.ip_addrs().iter().filter_map(|cidr| match cidr {
+                        moto_netstack::wire::IpCidr::Ipv4(c) => {
+                            let src = c.address();
+                            let ok = !src.is_unspecified()
+                                && !src.is_multicast()
+                                && !src.is_broadcast()
+                                && (!src.is_loopback() || local_delivery || !self.external);
+                            ok.then_some(*c)
+                        }
+                        moto_netstack::wire::IpCidr::Ipv6(_) => None,
+                    })
+                };
+                if v4_cidrs().any(|c| c.address() == dst_v4) {
+                    return Some(IpAddr::V4(dst_v4));
+                }
+                let best_containing = |target: Ipv4Addr| {
+                    let mut best: Option<(u8, Ipv4Addr)> = None;
+                    for c in v4_cidrs() {
+                        if c.contains_addr(&target) && best.is_none_or(|(p, _)| c.prefix_len() > p)
+                        {
+                            best = Some((c.prefix_len(), c.address()));
+                        }
+                    }
+                    best.map(|(_, ip)| ip)
+                };
+                if let Some(src) = best_containing(dst_v4) {
+                    return Some(IpAddr::V4(src));
+                }
+                let mut best_gw: Option<(u8, Ipv4Addr)> = None;
+                for route in self.iface.routes().entries() {
+                    if let (
+                        moto_netstack::wire::IpCidr::Ipv4(cidr),
+                        Some(moto_netstack::wire::IpAddress::Ipv4(gw)),
+                    ) = (route.cidr, route.via_router)
+                        && cidr.contains_addr(&dst_v4)
+                        && let Some(src) = best_containing(gw)
+                        && best_gw.is_none_or(|(p, _)| cidr.prefix_len() > p)
+                    {
+                        best_gw = Some((cidr.prefix_len(), src));
+                    }
+                }
+                if let Some((_, src)) = best_gw {
+                    return Some(IpAddr::V4(src));
+                }
+                let mut fallback: Option<((bool, bool), Ipv4Addr)> = None;
+                for c in v4_cidrs() {
+                    let src = c.address();
+                    let rank = (!src.is_loopback(), !src.is_link_local());
+                    if fallback.is_none_or(|(best_rank, _)| rank > best_rank) {
+                        fallback = Some((rank, src));
+                    }
+                }
+                fallback.map(|(_, ip)| IpAddr::V4(ip))
+            }
         }
     }
 
+    fn has_udp_addr_conflict(&self, addr: SocketAddr) -> bool {
+        let b = addr.ip();
+        self.udp_addresses_in_use
+            .get(&addr.port())
+            .is_some_and(|ips| {
+                ips.iter().any(|&a| {
+                    a.is_ipv4() == b.is_ipv4()
+                        && (a.is_unspecified() || b.is_unspecified() || a == b)
+                })
+            })
+    }
+
+    pub(super) fn get_ephemeral_udp_port(&self, local_ip_addr: &IpAddr) -> Option<u16> {
+        find_ephemeral_port(ephemeral_scan_start(self.external), |port| {
+            self.has_udp_addr_conflict(SocketAddr::new(*local_ip_addr, port))
+        })
+    }
+
+    pub(super) fn add_udp_addr_in_use(&mut self, addr: SocketAddr) -> std::io::Result<()> {
+        if self.has_udp_addr_conflict(addr) {
+            return Err(std::io::Error::from(ErrorKind::AddrInUse));
+        }
+        if let Some(ips) = self.udp_addresses_in_use.get_mut(&addr.port()) {
+            ips.try_reserve(1).map_err(|_| ErrorKind::OutOfMemory)?;
+            ips.push(addr.ip());
+        } else {
+            self.udp_addresses_in_use
+                .try_reserve(1)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            let mut ips = Vec::new();
+            ips.try_reserve_exact(1)
+                .map_err(|_| ErrorKind::OutOfMemory)?;
+            ips.push(addr.ip());
+            self.udp_addresses_in_use.insert(addr.port(), ips);
+        }
+        Ok(())
+    }
+
     pub(super) fn remove_udp_addr_in_use(&mut self, addr: &SocketAddr) {
-        if self.udp_addresses_in_use.remove(addr) {
+        let mut emptied = false;
+        let removed = self
+            .udp_addresses_in_use
+            .get_mut(&addr.port())
+            .is_some_and(|ips| {
+                let Some(pos) = ips.iter().position(|&ip| ip == addr.ip()) else {
+                    return false;
+                };
+                ips.swap_remove(pos);
+                emptied = ips.is_empty();
+                true
+            });
+        if emptied {
+            self.udp_addresses_in_use.remove(&addr.port());
+        }
+        if removed {
             log::debug!("{}: removed udp addr in use {addr:?}", self.name);
         } else {
             log::error!("{}: udp addr {addr:?} was not in use.", self.name);

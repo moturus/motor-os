@@ -1110,6 +1110,354 @@ fn udp_ipv6_zero_checksum_rejected_unless_vouched() {
     assert_eq!(iface.take_rx_csum_failed(), 0);
 }
 
+#[cfg(all(
+    feature = "medium-ethernet",
+    feature = "proto-ipv4",
+    feature = "proto-ipv6",
+    feature = "proto-ipv6-slaac",
+    feature = "socket-udp"
+))]
+#[test]
+fn family_wildcard_udp_demux_coexistence_and_destination_source_selection() {
+    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use moto_netstack::socket::udp::{self, SendError, UdpMetadata};
+
+    let local_v4 = Ipv4Address::new(192, 0, 2, 10);
+    let peer_v4 = Ipv4Address::new(192, 0, 2, 99);
+    let local_ll = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+    let router_ll = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 0xfe);
+    let pref_global = Ipv6Address::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1);
+    let late_global = Ipv6Address::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 2);
+    let offlink_global = Ipv6Address::new(0x2001, 0xdb8, 0x99, 0, 0, 0, 0, 1);
+
+    let make_udp = || {
+        udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; 512]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 8], vec![0; 512]),
+        )
+    };
+
+    // Start with IPv4 + IPv6 link-local only and a default IPv6 route via router_ll.
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ethernet(LOCAL_MAC),
+        &[
+            IpCidr::new(local_v4.into(), 24),
+            IpCidr::new(local_ll.into(), 64),
+        ],
+        secs(0),
+        |cfg| cfg.slaac = true,
+    );
+    iface.routes_mut().add_default_ipv6_route(router_ll);
+    dev.push_rx(eth_wrap(
+        ROUTER_MAC,
+        EthernetAddress([0x33, 0x33, 0, 0, 0, 1]),
+        EthernetProtocol::Ipv6,
+        &build_icmpv6(
+            router_ll,
+            IPV6_LINK_LOCAL_ALL_NODES,
+            255,
+            Icmpv6Repr::Ndisc(NdiscRepr::NeighborAdvert {
+                flags: NdiscNeighborFlags::OVERRIDE,
+                target_addr: router_ll,
+                lladdr: Some(ROUTER_MAC.into()),
+            }),
+        ),
+    ));
+
+    let mut sockets = SocketSet::new();
+    let v4_wild = sockets.add(1, make_udp());
+    let v6_wild = sockets.add(2, make_udp());
+    sockets
+        .udp_bind(v4_wild, SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 5000))
+        .unwrap();
+    sockets
+        .udp_bind(v6_wild, SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 5000))
+        .unwrap();
+
+    // Family mismatches on send are rejected upfront with Unaddressable.
+    assert_eq!(
+        sockets
+            .get_mut::<udp::Socket>(v4_wild)
+            .send_slice(b"bad", (offlink_global, 6000)),
+        Err(SendError::Unaddressable)
+    );
+    assert_eq!(
+        sockets
+            .get_mut::<udp::Socket>(v6_wild)
+            .send_slice(b"bad", (peer_v4, 6000)),
+        Err(SendError::Unaddressable)
+    );
+    assert_eq!(
+        sockets.get_mut::<udp::Socket>(v6_wild).send_slice(
+            b"bad-src",
+            UdpMetadata {
+                endpoint: IpEndpoint::new(offlink_global.into(), 6000),
+                local_address: Some(local_v4.into()),
+                meta: PacketMeta::default(),
+            },
+        ),
+        Err(SendError::Unaddressable)
+    );
+
+    // With only fe80::1 configured, sending to global destination drops without leaking
+    // fe80::1 or ::1, while a subsequent link-local send in the same queue still drains.
+    assert_eq!(iface.get_source_address(&offlink_global.into()), None);
+    assert_eq!(
+        iface.get_source_address(&router_ll.into()),
+        Some(local_ll.into())
+    );
+    sockets
+        .get_mut::<udp::Socket>(v6_wild)
+        .send_slice(b"drop-global", (offlink_global, 6000))
+        .unwrap();
+    sockets
+        .get_mut::<udp::Socket>(v6_wild)
+        .send_slice(b"ok-ll", (router_ll, 6000))
+        .unwrap();
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    assert_eq!(iface.take_udp_tx_unreachable_drops(), 1);
+    let tx: Vec<_> = dev
+        .drain_tx()
+        .into_iter()
+        .filter_map(|frame| {
+            let eth = EthernetFrame::new_checked(frame.as_slice()).ok()?;
+            let v6 = Ipv6Packet::new_checked(eth.payload()).ok()?;
+            (v6.next_header() == IpProtocol::Udp).then(|| {
+                (
+                    v6.src_addr(),
+                    v6.dst_addr(),
+                    UdpPacket::new_checked(v6.payload())
+                        .unwrap()
+                        .payload()
+                        .to_vec(),
+                )
+            })
+        })
+        .collect();
+    assert_eq!(tx, vec![(local_ll, router_ll, b"ok-ll".to_vec())]);
+
+    // Install deprecated SLAAC 2001:db8:99::/64 + preferred global 2001:db8:1::1/64 after bind.
+    assert!(iface.add_autoconf_ipv6_cidr(Ipv6Cidr::new(pref_global, 64)));
+    let ra = build_icmpv6(
+        router_ll,
+        IPV6_LINK_LOCAL_ALL_NODES,
+        255,
+        Icmpv6Repr::Ndisc(NdiscRepr::RouterAdvert {
+            hop_limit: 64,
+            flags: NdiscRouterFlags::empty(),
+            router_lifetime: Duration::from_secs(600),
+            reachable_time: Duration::ZERO,
+            retrans_time: Duration::ZERO,
+            lladdr: Some(ROUTER_MAC.into()),
+            mtu: None,
+            prefix_info: [
+                Some(NdiscPrefixInformation {
+                    prefix_len: 64,
+                    flags: NdiscPrefixInfoFlags::ADDRCONF,
+                    valid_lifetime: Duration::from_secs(600),
+                    preferred_lifetime: Duration::ZERO,
+                    prefix: Ipv6Address::new(0x2001, 0xdb8, 0x99, 0, 0, 0, 0, 0),
+                }),
+                None,
+                None,
+                None,
+            ],
+        }),
+    );
+    dev.push_rx(eth_wrap(ROUTER_MAC, LOCAL_MAC, EthernetProtocol::Ipv6, &ra));
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    dev.drain_tx();
+    iface.poll(secs(2), &mut dev, &mut sockets);
+    dev.drain_tx();
+    let dep_slaac = iface
+        .ip_addrs()
+        .iter()
+        .find_map(|c| match c {
+            IpCidr::Ipv6(v6) if iface.is_ipv6_addr_deprecated(v6.address()) => Some(v6.address()),
+            _ => None,
+        })
+        .expect("deprecated SLAAC global address");
+
+    // Link-local dst picks fe80::1; global dst (even in dep_slaac's /64!) picks pref_global.
+    sockets
+        .get_mut::<udp::Socket>(v6_wild)
+        .send_slice(b"to-ll", (router_ll, 6001))
+        .unwrap();
+    sockets
+        .get_mut::<udp::Socket>(v6_wild)
+        .send_slice(b"to-global", (offlink_global, 6002))
+        .unwrap();
+    iface.poll(secs(3), &mut dev, &mut sockets);
+    let udp_tx: Vec<_> = dev
+        .drain_tx()
+        .into_iter()
+        .filter_map(|frame| {
+            let eth = EthernetFrame::new_checked(frame.as_slice()).ok()?;
+            let v6 = Ipv6Packet::new_checked(eth.payload()).ok()?;
+            (v6.next_header() == IpProtocol::Udp).then_some((v6.src_addr(), v6.dst_addr()))
+        })
+        .collect();
+    assert_eq!(
+        udp_tx,
+        vec![(local_ll, router_ll), (pref_global, offlink_global)]
+    );
+
+    // Same-port coexistence without cross-family delivery + reception across all local IPs.
+    iface.update_ip_addrs(|a| a.push(IpCidr::new(late_global.into(), 64)));
+    for (pkt, is_v4, expected) in [
+        (
+            eth_wrap(
+                PEER_MAC,
+                LOCAL_MAC,
+                EthernetProtocol::Ipv4,
+                &build_udp_ip(peer_v4.into(), local_v4.into(), 4100, 5000, b"v4-uni"),
+            ),
+            true,
+            &b"v4-uni"[..],
+        ),
+        (
+            eth_wrap(
+                PEER_MAC,
+                EthernetAddress::BROADCAST,
+                EthernetProtocol::Ipv4,
+                &build_udp_ip(
+                    peer_v4.into(),
+                    Ipv4Address::BROADCAST.into(),
+                    4101,
+                    5000,
+                    b"v4-bcast",
+                ),
+            ),
+            true,
+            &b"v4-bcast"[..],
+        ),
+        (
+            eth_wrap(
+                ROUTER_MAC,
+                LOCAL_MAC,
+                EthernetProtocol::Ipv6,
+                &build_udp_ip(router_ll.into(), local_ll.into(), 4200, 5000, b"v6-ll"),
+            ),
+            false,
+            &b"v6-ll"[..],
+        ),
+        (
+            eth_wrap(
+                ROUTER_MAC,
+                LOCAL_MAC,
+                EthernetProtocol::Ipv6,
+                &build_udp_ip(
+                    offlink_global.into(),
+                    pref_global.into(),
+                    4201,
+                    5000,
+                    b"v6-pref",
+                ),
+            ),
+            false,
+            &b"v6-pref"[..],
+        ),
+        (
+            eth_wrap(
+                ROUTER_MAC,
+                LOCAL_MAC,
+                EthernetProtocol::Ipv6,
+                &build_udp_ip(
+                    offlink_global.into(),
+                    dep_slaac.into(),
+                    4202,
+                    5000,
+                    b"v6-dep",
+                ),
+            ),
+            false,
+            &b"v6-dep"[..],
+        ),
+        (
+            eth_wrap(
+                ROUTER_MAC,
+                LOCAL_MAC,
+                EthernetProtocol::Ipv6,
+                &build_udp_ip(
+                    offlink_global.into(),
+                    late_global.into(),
+                    4203,
+                    5000,
+                    b"v6-late",
+                ),
+            ),
+            false,
+            &b"v6-late"[..],
+        ),
+        (
+            eth_wrap(
+                ROUTER_MAC,
+                EthernetAddress([0x33, 0x33, 0, 0, 0, 1]),
+                EthernetProtocol::Ipv6,
+                &build_udp_ip(
+                    router_ll.into(),
+                    IPV6_LINK_LOCAL_ALL_NODES.into(),
+                    4204,
+                    5000,
+                    b"v6-mcast",
+                ),
+            ),
+            false,
+            &b"v6-mcast"[..],
+        ),
+    ] {
+        dev.push_rx(pkt);
+        iface.poll(secs(4), &mut dev, &mut sockets);
+        let (target, other) = if is_v4 {
+            (v4_wild, v6_wild)
+        } else {
+            (v6_wild, v4_wild)
+        };
+        assert_eq!(
+            sockets.get_mut::<udp::Socket>(target).recv().unwrap().0,
+            expected
+        );
+        assert!(sockets.get_mut::<udp::Socket>(other).recv().is_err());
+    }
+
+    // Precedence on port 5000: exact > family-wildcard > dual-wildcard (`u16`).
+    let dual_wild = sockets.add(0, make_udp());
+    let v6_exact = sockets.add(3, make_udp());
+    sockets.udp_bind(dual_wild, 5000).unwrap();
+    sockets
+        .udp_bind(v6_exact, SocketAddr::new(late_global.into(), 5000))
+        .unwrap();
+
+    sockets
+        .udp_deliver_local(
+            IpEndpoint::new(pref_global.into(), 4300),
+            IpEndpoint::new(late_global.into(), 5000),
+            b"exact-wins",
+        )
+        .unwrap();
+    assert_eq!(
+        sockets.get_mut::<udp::Socket>(v6_exact).recv().unwrap().0,
+        b"exact-wins"
+    );
+    assert!(sockets.get_mut::<udp::Socket>(v6_wild).recv().is_err());
+    assert!(sockets.get_mut::<udp::Socket>(dual_wild).recv().is_err());
+
+    sockets
+        .udp_deliver_local(
+            IpEndpoint::new(late_global.into(), 4301),
+            IpEndpoint::new(pref_global.into(), 5000),
+            b"family-wild-wins",
+        )
+        .unwrap();
+    assert_eq!(
+        sockets.get_mut::<udp::Socket>(v6_wild).recv().unwrap().0,
+        b"family-wild-wins"
+    );
+    assert!(sockets.get_mut::<udp::Socket>(dual_wild).recv().is_err());
+}
+
 #[cfg(all(feature = "medium-ethernet", feature = "socket-dhcpv4"))]
 #[test]
 fn dhcpv4_discover_lease_renew_rebind_nak_and_expiry() {

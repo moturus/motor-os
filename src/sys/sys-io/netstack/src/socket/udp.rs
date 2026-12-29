@@ -322,6 +322,30 @@ impl Socket {
         self.tx_buffer.payload_capacity()
     }
 
+    fn check_send(&self, meta: &UdpMetadata) -> Result<(), SendError> {
+        if self.endpoint.port == 0 || meta.endpoint.addr.is_unspecified() || meta.endpoint.port == 0
+        {
+            return Err(SendError::Unaddressable);
+        }
+        if let Some(bound) = self.endpoint.addr
+            && bound.version() != meta.endpoint.addr.version()
+        {
+            return Err(SendError::Unaddressable);
+        }
+        if let Some(local) = meta.local_address {
+            if !local.is_unicast() || local.version() != meta.endpoint.addr.version() {
+                return Err(SendError::Unaddressable);
+            }
+            if let Some(bound) = self.endpoint.addr
+                && !bound.is_unspecified()
+                && bound != local
+            {
+                return Err(SendError::Unaddressable);
+            }
+        }
+        Ok(())
+    }
+
     /// Enqueue a packet to be sent to a given remote endpoint, and return a pointer
     /// to its payload.
     ///
@@ -335,15 +359,7 @@ impl Socket {
         meta: impl Into<UdpMetadata>,
     ) -> Result<&mut [u8], SendError> {
         let meta = meta.into();
-        if self.endpoint.port == 0 {
-            return Err(SendError::Unaddressable);
-        }
-        if meta.endpoint.addr.is_unspecified() {
-            return Err(SendError::Unaddressable);
-        }
-        if meta.endpoint.port == 0 {
-            return Err(SendError::Unaddressable);
-        }
+        self.check_send(&meta)?;
 
         let payload_buf = self
             .tx_buffer
@@ -374,15 +390,7 @@ impl Socket {
         F: FnOnce(&mut [u8]) -> usize,
     {
         let meta = meta.into();
-        if self.endpoint.port == 0 {
-            return Err(SendError::Unaddressable);
-        }
-        if meta.endpoint.addr.is_unspecified() {
-            return Err(SendError::Unaddressable);
-        }
-        if meta.endpoint.port == 0 {
-            return Err(SendError::Unaddressable);
-        }
+        self.check_send(&meta)?;
 
         let size = self
             .tx_buffer
@@ -507,15 +515,14 @@ impl Socket {
         if self.endpoint.port != repr.dst_port {
             return false;
         }
-        if self.endpoint.addr.is_some()
-            && self.endpoint.addr != Some(ip_repr.dst_addr())
-            && !cx.is_broadcast(&ip_repr.dst_addr())
-            && !ip_repr.dst_addr().is_multicast()
-        {
-            return false;
+        let dst = ip_repr.dst_addr();
+        match self.endpoint.addr {
+            None => true,
+            Some(addr) if addr.version() != dst.version() => false,
+            Some(addr) => {
+                addr == dst || addr.is_unspecified() || cx.is_broadcast(&dst) || dst.is_multicast()
+            }
         }
-
-        true
     }
 
     pub(crate) fn process(
@@ -559,7 +566,7 @@ impl Socket {
         self.rx_waker.wake();
     }
 
-    pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
+    pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<bool, E>
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, UdpRepr, &[u8])) -> Result<(), E>,
     {
@@ -572,8 +579,8 @@ impl Socket {
                 s
             } else {
                 match endpoint.addr {
-                    Some(addr) => addr,
-                    None => match cx.get_source_address(&packet_meta.endpoint.addr) {
+                    Some(addr) if !addr.is_unspecified() => addr,
+                    _ => match cx.get_source_address(&packet_meta.endpoint.addr) {
                         Some(addr) => addr,
                         None => {
                             net_trace!(
@@ -581,6 +588,7 @@ impl Socket {
                                 endpoint,
                                 packet_meta.endpoint
                             );
+                            cx.record_udp_tx_unreachable_drop();
                             return Ok(());
                         }
                     },
@@ -616,7 +624,7 @@ impl Socket {
             result
         });
         match res {
-            Err(Empty) => Ok(()),
+            Err(Empty) => Ok(false),
             Ok(Err(e)) => Err(e),
             Ok(Ok(())) => {
                 if let Some((local, remote)) = emitted_flow {
@@ -624,7 +632,7 @@ impl Socket {
                 }
                 #[cfg(feature = "async")]
                 self.tx_waker.wake();
-                Ok(())
+                Ok(true)
             }
         }
     }

@@ -563,6 +563,45 @@ impl InterfaceInner {
         best.map_or(Ipv6Address::LOCALHOST, |(addr, _)| addr)
     }
 
+    /// Select a scope-safe RFC 6724 § 4–§ 5 IPv6 source address on this
+    /// interface for `dst_addr`, returning `None` when no eligible source is
+    /// assigned.
+    #[allow(unused)]
+    pub(crate) fn select_source_address_ipv6(&self, dst_addr: &Ipv6Address) -> Option<Ipv6Address> {
+        if dst_addr.is_unspecified() || (dst_addr.is_loopback() && !self.loopback) {
+            return None;
+        }
+        let dst_is_link_local = dst_addr.is_unicast_link_local()
+            || (dst_addr.is_multicast() && dst_addr.x_multicast_scope() <= 0x02);
+        let mut best = None;
+
+        for cidr in self.ip_addrs.iter().filter_map(|a| match a {
+            IpCidr::Ipv6(cidr) => Some(cidr),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }) {
+            let src = cidr.address();
+            if !src.x_is_unicast()
+                || (src.is_loopback() && !(self.loopback && dst_addr.is_loopback()))
+                || src.is_unicast_link_local() != dst_is_link_local
+            {
+                continue;
+            }
+
+            let rank = ipv6_source_rank(
+                src,
+                cidr.prefix_len(),
+                self.is_ipv6_addr_deprecated(src),
+                *dst_addr,
+            );
+            if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+                best = Some((src, rank));
+            }
+        }
+
+        best.map(|(addr, _)| addr)
+    }
+
     /// Determine if the given `Ipv6Address` is the solicited node
     /// multicast address for an assigned or tentative IPv6 address on the interface.
     /// See [RFC 4291 § 2.7.1] for more details.

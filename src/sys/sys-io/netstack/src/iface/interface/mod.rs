@@ -2101,9 +2101,16 @@ impl Interface {
                 }
                 #[cfg(feature = "socket-udp")]
                 Socket::Udp(socket) => {
-                    socket.dispatch(&mut self.inner, |inner, meta, (ip, udp, payload)| {
+                    match socket.dispatch(&mut self.inner, |inner, meta, (ip, udp, payload)| {
                         respond(inner, meta, Packet::new(ip, IpPayload::Udp(udp, payload)))
-                    })
+                    }) {
+                        Ok(true) => {
+                            result = PollResult::SocketStateChanged;
+                            Ok(())
+                        }
+                        Ok(false) => Ok(()),
+                        Err(err) => Err(err),
+                    }
                 }
                 #[cfg(feature = "socket-tcp")]
                 Socket::Tcp(socket) => {
@@ -2332,14 +2339,23 @@ impl InterfaceInner {
         &mut self.rand
     }
 
+    #[cfg(feature = "socket-udp")]
+    pub(crate) fn record_udp_tx_unreachable_drop(&mut self) {
+        self.udp_tx_unreachable_drops = self.udp_tx_unreachable_drops.wrapping_add(1);
+    }
+
     #[allow(unused)] // unused depending on which sockets are enabled
     pub(crate) fn get_source_address(&self, dst_addr: &IpAddress) -> Option<IpAddress> {
         match dst_addr {
             #[cfg(feature = "proto-ipv4")]
-            IpAddress::Ipv4(addr) => self.get_source_address_ipv4(addr).map(|a| a.into()),
+            IpAddress::Ipv4(addr) if !addr.is_unspecified() => {
+                self.get_source_address_ipv4(addr).map(|a| a.into())
+            }
+            #[cfg(feature = "proto-ipv4")]
+            IpAddress::Ipv4(_) => None,
             #[cfg(feature = "proto-ipv6")]
             IpAddress::Ipv6(addr) if ipv6_device_eligible(&self.caps) => {
-                Some(self.get_source_address_ipv6(addr).into())
+                self.select_source_address_ipv6(addr).map(Into::into)
             }
             #[cfg(feature = "proto-ipv6")]
             IpAddress::Ipv6(_) => None,

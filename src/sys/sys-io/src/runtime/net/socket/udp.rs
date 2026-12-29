@@ -16,7 +16,6 @@ use super::SocketState;
 
 pub struct UdpState {
     pub(super) physical_transport: bool,
-    ephemeral_port: Option<u16>,
     tx_queue: UdpDefragmentingQueue,
     rx_queue: Rc<RefCell<UdpFragmentingQueue>>,
     cancel_rx: Option<moto_sdk::async_runtime::oneshot::Sender<()>>,
@@ -43,11 +42,10 @@ impl MotoSocket {
         f(base.socket_id(), netstack_socket, udp_state)
     }
 
-    pub fn create_udp_socket(
+    fn create_udp_socket(
         runtime: &NetRuntime,
         device_idx: usize,
-        socket_addr: SocketAddr,
-        ephemeral_port: Option<u16>,
+        bind_addr: SocketAddr,
         client_sender: ClientSender,
         subchannel_mask: u64,
         physical_transport: bool,
@@ -89,19 +87,18 @@ impl MotoSocket {
             let socket_id = inner.next_socket_id();
             let sockets = &mut inner.devices[device_idx].sockets;
             let handle = sockets.add(socket_id, netstack_socket);
-            if sockets.udp_bind(handle, socket_addr).is_err() {
+            if sockets.udp_bind(handle, bind_addr).is_err() {
                 sockets.remove(handle);
                 return Err(ErrorKind::InvalidInput.into());
             }
             socket_id
         };
 
-        let base = SocketBase::new_ip(socket_id, runtime, device_idx, socket_addr, client_sender);
+        let base = SocketBase::new_ip(socket_id, runtime, device_idx, bind_addr, client_sender);
         MotoSocket::new_ip(
             base,
             SocketState::Udp(UdpState {
                 physical_transport,
-                ephemeral_port,
                 cancel_rx: None,
                 tx_queue: UdpDefragmentingQueue::new_bounded(),
                 rx_queue: Rc::new(RefCell::new(UdpFragmentingQueue::new(
@@ -253,7 +250,7 @@ impl MotoSocket {
         // UDP sockets don't linger.
         let runtime = base.runtime.clone();
         let device_idx = base.ip_backend().device_idx;
-        let socket_addr = base.ip_backend().local_addr;
+        let bind_addr = base.ip_backend().local_addr;
         let netstack_handle = base.ip_backend().handle(base.socket_id);
         let socket_id = base.socket_id;
 
@@ -285,17 +282,14 @@ impl MotoSocket {
             // Wake the RX task parked on this socket so it can see the socket
             // gone and exit: removal alone drops the waker unwoken.
             inner.devices[device_idx].sockets.udp_close(netstack_handle);
-            inner.devices[device_idx].remove_udp_addr_in_use(&socket_addr);
-            if let Some(port) = state.ephemeral_port {
-                inner.devices[device_idx].free_ephemeral_udp_port(port);
-            }
+            inner.devices[device_idx].remove_udp_addr_in_use(&bind_addr);
         }
     }
 
     /* ----------------------------------- API calls ------------------------------------ */
     pub async fn udp_bind_for_remote(
         runtime: &NetRuntime,
-        mut msg: moto_sdk::ipc::io_channel::Msg,
+        msg: moto_sdk::ipc::io_channel::Msg,
         sender: &ClientSender,
     ) -> std::io::Result<()> {
         let remote_addr = api_net::get_socket_addr(&msg.payload);
@@ -313,13 +307,12 @@ impl MotoSocket {
         };
 
         let local_addr = SocketAddr::new(local_ip_addr, 0);
-        api_net::put_socket_addr(&mut msg.payload, &local_addr);
-        Self::udp_bind_on_device(runtime, msg, sender, local_addr, device_idx).await
+        Self::udp_bind_on_device(runtime, msg, sender, local_addr, local_ip_addr, device_idx).await
     }
 
     pub async fn udp_bind(
         runtime: &NetRuntime,
-        mut msg: moto_sdk::ipc::io_channel::Msg,
+        msg: moto_sdk::ipc::io_channel::Msg,
         sender: &ClientSender,
     ) -> std::io::Result<()> {
         let requested = api_net::get_socket_addr(&msg.payload);
@@ -330,32 +323,21 @@ impl MotoSocket {
         if physical_transport && requested.ip().is_unspecified() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let (socket_addr, device_idx) = if requested.ip().is_unspecified() {
+        let (bind_ip, repr_ip, device_idx) = if requested.ip().is_unspecified() {
             let inner = runtime.inner.borrow();
-            let mut fallback = None;
-            let mut selected = None;
+            let mut selected: Option<((bool, u8), std::net::IpAddr, usize)> = None;
             for (device_idx, device) in inner.devices.iter() {
                 if device.is_packet() {
                     continue;
                 }
-                for ip_addr in device.ip_addesses() {
-                    if ip_addr.is_ipv4() != requested.is_ipv4() {
-                        continue;
-                    }
-                    let candidate = (SocketAddr::new(ip_addr, requested.port()), device_idx);
-                    if device.is_external() {
-                        selected = Some(candidate);
-                        break;
-                    }
-                    fallback.get_or_insert(candidate);
-                }
-                if selected.is_some() {
-                    break;
+                if let Some((score, ip_addr)) = device.representative_udp_ip(requested.is_ipv4())
+                    && selected.is_none_or(|(best, _, _)| score > best)
+                {
+                    selected = Some((score, ip_addr, device_idx));
                 }
             }
-            let selected = selected.or(fallback).ok_or(ErrorKind::InvalidInput)?;
-            api_net::put_socket_addr(&mut msg.payload, &selected.0);
-            selected
+            let (_, repr_ip, device_idx) = selected.ok_or(ErrorKind::InvalidInput)?;
+            (requested.ip(), repr_ip, device_idx)
         } else {
             let ip_addr = requested.ip();
             let Some(device_idx) = runtime.inner.borrow().ip_addresses.get(&ip_addr).copied()
@@ -364,7 +346,7 @@ impl MotoSocket {
                 log::debug!("IP addr {ip_addr:?} not found");
                 return Err(ErrorKind::InvalidInput.into());
             };
-            (requested, device_idx)
+            (ip_addr, ip_addr, device_idx)
         };
 
         if physical_transport {
@@ -375,14 +357,16 @@ impl MotoSocket {
             }
         }
 
-        Self::udp_bind_on_device(runtime, msg, sender, socket_addr, device_idx).await
+        let bind_addr = SocketAddr::new(bind_ip, requested.port());
+        Self::udp_bind_on_device(runtime, msg, sender, bind_addr, repr_ip, device_idx).await
     }
 
     async fn udp_bind_on_device(
         runtime: &NetRuntime,
         msg: moto_sdk::ipc::io_channel::Msg,
         sender: &ClientSender,
-        mut socket_addr: SocketAddr,
+        mut bind_addr: SocketAddr,
+        repr_ip: std::net::IpAddr,
         device_idx: usize,
     ) -> std::io::Result<()> {
         // The single socket-creating UDP path, covering both bind entry points.
@@ -393,49 +377,34 @@ impl MotoSocket {
         let subchannel_mask = api_net::io_subchannel_mask(subchannel_idx);
         let mut runtime_mut = runtime.inner.borrow_mut();
         let mut resp = msg;
-        let ip_addr = socket_addr.ip();
 
-        // Allocate/assign port, if needed.
-        let mut allocated_port = None;
-        if socket_addr.port() == 0 {
-            let local_port = match runtime_mut.devices[device_idx].get_ephemeral_udp_port(&ip_addr)
-            {
-                Some(port) => port,
-                None => {
-                    log::warn!("get_ephemeral_udp_port({ip_addr:?}) failed");
-
-                    return Err(ErrorKind::OutOfMemory.into());
-                }
+        if bind_addr.port() == 0 {
+            let bind_ip = bind_addr.ip();
+            let Some(local_port) = runtime_mut.devices[device_idx].get_ephemeral_udp_port(&bind_ip)
+            else {
+                log::warn!("get_ephemeral_udp_port({bind_ip:?}) failed");
+                return Err(ErrorKind::OutOfMemory.into());
             };
-            socket_addr.set_port(local_port);
-            api_net::put_socket_addr(&mut resp.payload, &socket_addr);
-            allocated_port = Some(local_port);
+            bind_addr.set_port(local_port);
         }
 
-        if let Err(err) = runtime_mut.devices[device_idx].add_udp_addr_in_use(socket_addr) {
-            if let Some(port) = allocated_port {
-                runtime_mut.devices[device_idx].free_ephemeral_udp_port(port);
-            }
-            return Err(err);
-        }
+        let repr_addr = SocketAddr::new(repr_ip, bind_addr.port());
+        api_net::put_socket_addr(&mut resp.payload, &repr_addr);
+
+        runtime_mut.devices[device_idx].add_udp_addr_in_use(bind_addr)?;
         drop(runtime_mut);
 
         let udp_socket = match Self::create_udp_socket(
             runtime,
             device_idx,
-            socket_addr,
-            allocated_port,
+            bind_addr,
             sender.clone(),
             subchannel_mask,
             msg.flags & api_net::UDP_BIND_PHYSICAL_TRANSPORT != 0,
         ) {
             Ok(socket) => socket,
             Err(err) => {
-                let mut runtime_mut = runtime.inner.borrow_mut();
-                runtime_mut.devices[device_idx].remove_udp_addr_in_use(&socket_addr);
-                if let Some(port) = allocated_port {
-                    runtime_mut.devices[device_idx].free_ephemeral_udp_port(port);
-                }
+                runtime.inner.borrow_mut().devices[device_idx].remove_udp_addr_in_use(&bind_addr);
                 return Err(err);
             }
         };
@@ -455,7 +424,7 @@ impl MotoSocket {
         #[cfg(debug_assertions)]
         log::debug!(
             "new udp socket 0x{socket_id:x} on {:?}, conn: 0x{:x}",
-            socket_addr,
+            bind_addr,
             sender.remote_handle().as_u64()
         );
 
@@ -553,6 +522,7 @@ impl MotoSocket {
         let mut inner_ref = runtime.inner.borrow_mut();
         let inner = &mut *inner_ref;
         let device_idx = base.ip_backend().device_idx;
+        let bind_addr = base.ip_backend().local_addr;
 
         loop {
             let Ok(datagram) = udp_state.tx_queue.next_datagram() else {
@@ -569,11 +539,19 @@ impl MotoSocket {
                 break;
             };
 
+            let dst_ip = datagram.addr.ip();
+            if datagram.addr.is_ipv4() != bind_addr.is_ipv4()
+                || dst_ip.is_unspecified()
+                || datagram.addr.port() == 0
+            {
+                need_udp_tx_ack |= !datagram.slice().is_empty();
+                log::debug!("Cannot send UDP packet to {:?}.", datagram.addr);
+                continue;
+            }
+
             // A binding keeps its source and device. Only explicit physical
             // transports bypass packet-device routes, including default routes.
-            if !udp_state.physical_transport
-                && !inner.udp_route_allowed(device_idx, &datagram.addr.ip())
-            {
+            if !udp_state.physical_transport && !inner.udp_route_allowed(device_idx, &dst_ip) {
                 need_udp_tx_ack |= !datagram.slice().is_empty();
                 runtime
                     .stats
@@ -584,31 +562,44 @@ impl MotoSocket {
 
             // Local delivery follows boundary policy. Physical transports must
             // also bypass local packet-device addresses, not just their routes.
-            let local_device =
-                inner
-                    .ip_addresses
-                    .get(&datagram.addr.ip())
-                    .copied()
-                    .filter(|&index| {
-                        !udp_state.physical_transport || !inner.devices[index].is_packet()
-                    });
+            let local_device = inner.ip_addresses.get(&dst_ip).copied().filter(|&index| {
+                !udp_state.physical_transport || !inner.devices[index].is_packet()
+            });
+            let src_ip = if !bind_addr.ip().is_unspecified() {
+                bind_addr.ip()
+            } else {
+                let Some(src_ip) =
+                    inner.devices[device_idx].select_udp_source(dst_ip, local_device.is_some())
+                else {
+                    need_udp_tx_ack |= !datagram.slice().is_empty();
+                    log::debug!("Cannot select UDP source for {:?}.", datagram.addr);
+                    continue;
+                };
+                src_ip
+            };
             let result = if let Some(index) = local_device {
                 inner.devices[index].sockets.udp_deliver_local(
-                    base.ip_backend().local_addr.into(),
+                    SocketAddr::new(src_ip, bind_addr.port()).into(),
                     datagram.addr.into(),
                     datagram.slice(),
                 )
             } else {
+                let meta = moto_netstack::socket::udp::UdpMetadata {
+                    endpoint: datagram.addr.into(),
+                    local_address: Some(src_ip.into()),
+                    meta: Default::default(),
+                };
                 inner.devices[device_idx]
                     .sockets
                     .get_mut::<moto_netstack::socket::udp::Socket>(
                         base.ip_backend().handle(base.socket_id),
                     )
-                    .send_slice(datagram.slice(), datagram.addr)
+                    .send_slice(datagram.slice(), meta)
             };
             if let Err(err) = result {
                 match err {
                     moto_netstack::socket::udp::SendError::Unaddressable => {
+                        need_udp_tx_ack |= !datagram.slice().is_empty();
                         log::debug!("Cannot send UDP packet to {:?}.", datagram.addr);
                         // TODO: do we need to notify the user?
                         continue;

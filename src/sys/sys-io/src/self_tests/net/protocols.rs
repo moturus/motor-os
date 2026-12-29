@@ -4,8 +4,8 @@ use super::{add_device, channel, runtime};
 use crate::runtime::channel_budget::ClientSender;
 use crate::runtime::net::{
     ClientConnection, NetRuntime, UdpAcks,
-    config::NetConfig,
-    device::{SMALL_BUF_SIZE, TxQueueState},
+    config::{DeviceCfg, IpRoute, NetConfig},
+    device::{NetDev, NetstackDevice, SMALL_BUF_SIZE, TxQueueState},
     icmp::{echo, is_matching_reply, make_payload},
     socket::MotoSocket,
     tcp_listener,
@@ -13,15 +13,15 @@ use crate::runtime::net::{
 use crate::self_tests::{SelfTest, st_assert, st_assert_eq};
 use moto_netstack::phy::ChecksumCapabilities;
 use moto_netstack::wire::{
-    Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpProtocol, Ipv4Packet, Ipv4Repr,
-    Ipv6Packet, Ipv6Repr,
+    Icmpv4Packet, Icmpv4Repr, Icmpv6Packet, Icmpv6Repr, IpAddress, IpCidr, IpProtocol, Ipv4Packet,
+    Ipv4Repr, Ipv6Cidr, Ipv6Packet, Ipv6Repr, UdpPacket, UdpRepr,
 };
 use moto_sdk::iobuf::VirtioIoBuf;
 use moto_sdk::ipc::io_channel::{self, Msg};
 use moto_sdk::sys_io::api_ip_device::{Cidr, Registration};
 use moto_sdk::sys_io::api_net;
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 pub(super) const TESTS: &[SelfTest] = &[
@@ -49,6 +49,10 @@ pub(super) const TESTS: &[SelfTest] = &[
     (
         "net::udp::address_loss_discards_transport_output",
         address_loss_discards_transport_output,
+    ),
+    (
+        "net::udp::wildcard_representative_addr_demux_and_per_destination_source",
+        wildcard_representative_addr_demux_and_per_destination_source,
     ),
 ];
 
@@ -762,6 +766,321 @@ fn address_loss_discards_transport_output() -> Result<(), String> {
             runtime.on_connection_done(sender.remote_handle()).await;
             runtime.remove_device(index).await;
         }
+        Ok(())
+    })
+}
+
+#[derive(Default)]
+struct TestIpWire {
+    rx: std::collections::VecDeque<Vec<u8>>,
+    tx: Vec<Vec<u8>>,
+}
+
+struct WireRx(Vec<u8>);
+impl moto_netstack::phy::RxToken for WireRx {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
+    }
+}
+
+struct WireTx<'a>(&'a mut Vec<Vec<u8>>);
+impl moto_netstack::phy::TxToken for WireTx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut buf = vec![0; len];
+        let res = f(&mut buf);
+        self.0.push(buf);
+        res
+    }
+}
+
+impl moto_netstack::phy::Device for TestIpWire {
+    type RxToken<'a> = WireRx;
+    type TxToken<'a> = WireTx<'a>;
+
+    fn receive(
+        &mut self,
+        _: moto_netstack::time::Instant,
+    ) -> Option<(Self::RxToken<'_>, Option<Self::TxToken<'_>>)> {
+        Some((WireRx(self.rx.pop_front()?), Some(WireTx(&mut self.tx))))
+    }
+
+    fn transmit(&mut self, _: moto_netstack::time::Instant) -> Option<Self::TxToken<'_>> {
+        Some(WireTx(&mut self.tx))
+    }
+
+    fn capabilities(&self) -> moto_netstack::phy::DeviceCapabilities {
+        let mut caps = moto_netstack::phy::DeviceCapabilities::default();
+        caps.medium = moto_netstack::phy::Medium::Ip;
+        caps.max_transmission_unit = 1500;
+        caps
+    }
+}
+
+fn udp_ipv6_packet(
+    src: Ipv6Addr,
+    src_port: u16,
+    dst: Ipv6Addr,
+    dst_port: u16,
+    data: &[u8],
+) -> Vec<u8> {
+    let checksum = ChecksumCapabilities::default();
+    let udp = UdpRepr { src_port, dst_port };
+    let mut bytes = vec![0; 40 + udp.header_len() + data.len()];
+    let mut ip = Ipv6Packet::new_unchecked(&mut bytes[..]);
+    Ipv6Repr {
+        src_addr: src,
+        dst_addr: dst,
+        next_header: IpProtocol::Udp,
+        payload_len: udp.header_len() + data.len(),
+        hop_limit: 64,
+    }
+    .emit(&mut ip);
+    let src_ip = IpAddress::Ipv6(src);
+    let dst_ip = IpAddress::Ipv6(dst);
+    udp.emit(
+        &mut UdpPacket::new_unchecked(ip.payload_mut()),
+        &src_ip,
+        &dst_ip,
+        data.len(),
+        |buf| buf.copy_from_slice(data),
+        &checksum,
+    );
+    bytes
+}
+
+fn wildcard_representative_addr_demux_and_per_destination_source() -> Result<(), String> {
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let net_cfg: NetConfig =
+            toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices]\n").unwrap();
+        let ll: Ipv6Addr = "fe80::2".parse().unwrap();
+        let router_ll: Ipv6Addr = "fe80::1".parse().unwrap();
+        let dep_global: Ipv6Addr = "2001:db8:1::a".parse().unwrap();
+        let pref_global: Ipv6Addr = "2001:db8:2::b".parse().unwrap();
+        let late_global: Ipv6Addr = "2001:db8:3::c".parse().unwrap();
+        let offlink_global: Ipv6Addr = "2001:db8:99::1".parse().unwrap();
+
+        // Install IPv4 + fe80::2/64 first (matching autoconf link-local ordering).
+        let mut dev_cfg = DeviceCfg::new("02:00:00:00:00:01");
+        dev_cfg.cidrs.push("10.80.0.2/24".parse().unwrap());
+        dev_cfg.cidrs.push("fe80::2/64".parse().unwrap());
+        dev_cfg.routes.push(IpRoute {
+            ip_network: "0.0.0.0/0".parse().unwrap(),
+            gateway: Some("10.80.0.1".parse().unwrap()),
+        });
+        dev_cfg.routes.push(IpRoute {
+            ip_network: "::/0".parse().unwrap(),
+            gateway: Some(IpAddr::V6(router_ll)),
+        });
+        let id_counter = runtime.inner.borrow().id_counter.clone();
+        let mut dev = NetDev::new(
+            "nic0",
+            &dev_cfg,
+            &net_cfg,
+            NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
+                moto_netstack::phy::Medium::Ip,
+            )),
+            id_counter,
+        );
+        dev.external = true;
+        let index = runtime.inner.borrow_mut().devices.push(dev);
+        runtime.stats.num_devices.set(1);
+        runtime.rebuild_ip_addresses();
+
+        let poll_wire = |wire: &mut TestIpWire| {
+            let mut inner = runtime.inner.borrow_mut();
+            let dev = &mut inner.devices[index];
+            dev.iface
+                .poll(moto_netstack::time::Instant::ZERO, wire, &mut dev.sockets);
+        };
+
+        let (sender, client, mut receiver, _server_receiver) = channel(&runtime).await;
+        let mut wire = TestIpWire::default();
+
+        // 1. Wildcard `[::]:5300` bound while only `fe80::2` exists refuses off-link
+        //    global leaks, sends link-local with `fe80::2`, then automatically picks
+        //    `pref_global` once SLAAC/DHCPv6 addresses arrive after bind.
+        let early_v6 = udp_bind_with_flags(&runtime, &sender, &mut receiver, "[::]:5300", 0).await;
+        st_assert_eq!(
+            api_net::get_socket_addr(&early_v6.payload),
+            SocketAddr::new(IpAddr::V6(ll), 5300)
+        );
+        udp_send_and_ack(
+            &runtime,
+            &sender,
+            &client,
+            &mut receiver,
+            early_v6.handle,
+            "[2001:db8:99::1]:9000",
+        )
+        .await?;
+        st_assert_eq!(udp_queued(&runtime, index, early_v6.handle), 0);
+
+        udp_send_and_ack(
+            &runtime,
+            &sender,
+            &client,
+            &mut receiver,
+            early_v6.handle,
+            "[fe80::99]:9000",
+        )
+        .await?;
+        poll_wire(&mut wire);
+        st_assert_eq!(wire.tx.len(), 1);
+        let pkt = Ipv6Packet::new_checked(wire.tx.pop().unwrap()).unwrap();
+        st_assert_eq!(pkt.src_addr(), ll);
+
+        {
+            let mut inner = runtime.inner.borrow_mut();
+            let dev = &mut inner.devices[index];
+            dev.config.deprecated_ipv6.push(dep_global);
+            dev.iface.update_ip_addrs(|addrs| {
+                addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(dep_global, 64)));
+                addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(pref_global, 64)));
+            });
+        }
+        runtime.rebuild_ip_addresses();
+
+        udp_send_and_ack(
+            &runtime,
+            &sender,
+            &client,
+            &mut receiver,
+            early_v6.handle,
+            "[2001:db8:99::1]:9000",
+        )
+        .await?;
+        poll_wire(&mut wire);
+        st_assert_eq!(wire.tx.len(), 1);
+        let pkt = Ipv6Packet::new_checked(wire.tx.pop().unwrap()).unwrap();
+        st_assert_eq!(
+            (pkt.src_addr(), pkt.dst_addr()),
+            (pref_global, offlink_global)
+        );
+
+        let mut drop_early = Msg::new();
+        drop_early.command = api_net::NetCmd::UdpSocketDrop as u16;
+        drop_early.handle = early_v6.handle;
+        MotoSocket::udp_socket_drop(&runtime, drop_early, &sender).unwrap();
+
+        // 2. With fe80::2 first, dep_global second, and pref_global third:
+        //    `[::]:5301` reports pref_global as representative `local_addr()`,
+        //    coexists with `0.0.0.0:5301`, conflicts with IPv6 binds on port 5301,
+        //    and receives datagrams addressed to fe80::2, pref_global, AND late_global.
+        let wild_v6 = udp_bind_with_flags(&runtime, &sender, &mut receiver, "[::]:5301", 0).await;
+        st_assert_eq!(
+            api_net::get_socket_addr(&wild_v6.payload),
+            SocketAddr::new(IpAddr::V6(pref_global), 5301)
+        );
+        let wild_v4 =
+            udp_bind_with_flags(&runtime, &sender, &mut receiver, "0.0.0.0:5301", 0).await;
+        st_assert_eq!(
+            api_net::get_socket_addr(&wild_v4.payload),
+            "10.80.0.2:5301".parse().unwrap()
+        );
+        for (conflict_addr, flags) in [
+            ("[::]:5301", 0),
+            ("[fe80::2]:5301", 0),
+            ("[2001:db8:2::b]:5301", 0),
+            ("[2001:db8:2::b]:5301", api_net::UDP_BIND_PHYSICAL_TRANSPORT),
+        ] {
+            let mut req = api_net::bind_udp_socket_request(&conflict_addr.parse().unwrap(), 0);
+            req.flags = flags;
+            st_assert_eq!(
+                MotoSocket::udp_bind(&runtime, req, &sender)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::AddrInUse
+            );
+        }
+
+        runtime.inner.borrow_mut().devices[index]
+            .iface
+            .update_ip_addrs(|addrs| addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(late_global, 64))));
+        runtime.rebuild_ip_addresses();
+
+        for (src, dst, body) in [
+            (router_ll, ll, &b"rx-ll"[..]),
+            (offlink_global, pref_global, &b"rx-pref"[..]),
+            (offlink_global, late_global, &b"rx-late"[..]),
+        ] {
+            wire.rx
+                .push_back(udp_ipv6_packet(src, 7000, dst, 5301, body));
+            poll_wire(&mut wire);
+            let rx = receiver.recv().await.unwrap();
+            st_assert_eq!(rx.command, api_net::NetCmd::UdpSocketTxRx as u16);
+            st_assert_eq!(rx.handle, wild_v6.handle);
+            st_assert_eq!(
+                api_net::get_socket_addr(&rx.payload),
+                SocketAddr::new(IpAddr::V6(src), 7000)
+            );
+            let len = rx.payload.args_16()[10] as usize;
+            let page = client
+                .get_remote_page(rx.payload.shared_pages()[11])
+                .unwrap();
+            st_assert_eq!(&page.bytes()[..len], body);
+        }
+
+        for (remote, expected_src) in [
+            ("[fe80::99]:9001", ll),
+            ("[2001:db8:99::1]:9002", pref_global),
+        ] {
+            udp_send_and_ack(
+                &runtime,
+                &sender,
+                &client,
+                &mut receiver,
+                wild_v6.handle,
+                remote,
+            )
+            .await?;
+            poll_wire(&mut wire);
+            st_assert_eq!(wire.tx.len(), 1);
+            let pkt = Ipv6Packet::new_checked(wire.tx.pop().unwrap()).unwrap();
+            st_assert_eq!(pkt.src_addr(), expected_src);
+        }
+
+        // 3. Explicit concrete IPv6 binds and physical transports coexist across
+        //    distinct local IPs on port 5302, block `[::]:5302`, and stay pinned.
+        let explicit_ll =
+            udp_bind_with_flags(&runtime, &sender, &mut receiver, "[fe80::2]:5302", 0).await;
+        let explicit_dep =
+            udp_bind_with_flags(&runtime, &sender, &mut receiver, "[2001:db8:1::a]:5302", 0).await;
+        let transport = udp_bind_with_flags(
+            &runtime,
+            &sender,
+            &mut receiver,
+            "[2001:db8:2::b]:5302",
+            api_net::UDP_BIND_PHYSICAL_TRANSPORT,
+        )
+        .await;
+        st_assert_eq!(
+            MotoSocket::udp_bind(
+                &runtime,
+                api_net::bind_udp_socket_request(&"[::]:5302".parse().unwrap(), 0),
+                &sender,
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::AddrInUse
+        );
+        for (handle, remote, pinned_src) in [
+            (explicit_ll.handle, "[fe80::99]:9003", ll),
+            (explicit_dep.handle, "[2001:db8:99::1]:9004", dep_global),
+            (transport.handle, "[2001:db8:99::1]:9005", pref_global),
+        ] {
+            udp_send_and_ack(&runtime, &sender, &client, &mut receiver, handle, remote).await?;
+            poll_wire(&mut wire);
+            st_assert_eq!(wire.tx.len(), 1);
+            let pkt = Ipv6Packet::new_checked(wire.tx.pop().unwrap()).unwrap();
+            st_assert_eq!(pkt.src_addr(), pinned_src);
+        }
+        let _ = wild_v4;
+
+        runtime.on_connection_done(sender.remote_handle()).await;
+        runtime.remove_device(index).await;
         Ok(())
     })
 }

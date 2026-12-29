@@ -240,8 +240,10 @@ fn same_family(left: IpAddr, right: IpAddr) -> bool {
     )
 }
 
-/// Select the best RFC 6724 §4–§5 candidate IPv6 source on `device` for `dst`.
-fn select_ipv6_source(device: &DeviceCfg, dst: std::net::Ipv6Addr) -> Option<IpAddr> {
+pub(super) fn select_ipv6_source_from(
+    candidates: impl IntoIterator<Item = (std::net::Ipv6Addr, u8, bool)>,
+    dst: std::net::Ipv6Addr,
+) -> Option<std::net::Ipv6Addr> {
     if dst.is_unspecified() {
         return None;
     }
@@ -249,11 +251,7 @@ fn select_ipv6_source(device: &DeviceCfg, dst: std::net::Ipv6Addr) -> Option<IpA
         dst.is_unicast_link_local() || (dst.is_multicast() && (dst.octets()[1] & 0x0f) <= 0x02);
     let mut best = None;
 
-    for cidr in &device.cidrs {
-        let IpNetwork::V6(net) = cidr else {
-            continue;
-        };
-        let src = net.ip();
+    for (src, prefix, deprecated) in candidates {
         if src.is_unspecified() || src.is_multicast() || (src.is_loopback() && !dst.is_loopback()) {
             continue;
         }
@@ -262,17 +260,25 @@ fn select_ipv6_source(device: &DeviceCfg, dst: std::net::Ipv6Addr) -> Option<IpA
         if dst_is_link_local != src.is_unicast_link_local() {
             continue;
         }
-        let rank = ipv6_source_rank(
-            src,
-            net.prefix(),
-            device.deprecated_ipv6.contains(&src),
-            dst,
-        );
+        let rank = ipv6_source_rank(src, prefix, deprecated, dst);
         if best.is_none_or(|(best_rank, _)| rank > best_rank) {
             best = Some((rank, src));
         }
     }
-    best.map(|(_, src)| IpAddr::V6(src))
+    best.map(|(_, src)| src)
+}
+
+/// Select the best RFC 6724 §4–§5 candidate IPv6 source on `device` for `dst`.
+fn select_ipv6_source(device: &DeviceCfg, dst: std::net::Ipv6Addr) -> Option<IpAddr> {
+    let candidates = device.cidrs.iter().filter_map(|cidr| match cidr {
+        IpNetwork::V6(net) => Some((
+            net.ip(),
+            net.prefix(),
+            device.deprecated_ipv6.contains(&net.ip()),
+        )),
+        IpNetwork::V4(_) => None,
+    });
+    select_ipv6_source_from(candidates, dst).map(IpAddr::V6)
 }
 
 fn gateway_reachable(device: &DeviceCfg, gateway: IpAddr) -> bool {
