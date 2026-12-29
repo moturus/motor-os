@@ -184,6 +184,13 @@ struct Renewal {
     exchange: Exchange,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct OfferedLease {
+    server_id: Dhcpv6Duid,
+    addr: Ipv6Address,
+    preference: u8,
+}
+
 #[derive(Debug)]
 enum State {
     Idle,
@@ -191,7 +198,10 @@ enum State {
     StatelessBound {
         refresh_at: Option<Instant>,
     },
-    Soliciting(Exchange),
+    Soliciting {
+        exchange: Exchange,
+        best_offer: Option<OfferedLease>,
+    },
     Requesting {
         exchange: Exchange,
         server_id: Dhcpv6Duid,
@@ -211,6 +221,15 @@ enum State {
         lease: ActiveLease,
         renewal: Option<Renewal>,
     },
+}
+
+impl State {
+    fn soliciting(now: Instant) -> Self {
+        Self::Soliciting {
+            exchange: Exchange::new(now, SOL_TIMEOUT),
+            best_offer: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -561,7 +580,7 @@ impl Socket {
 
     fn restart(&mut self, cx: &Context, now: Instant) {
         self.state = match self.target_mode(cx) {
-            Some(Mode::Stateful) => State::Soliciting(Exchange::new(now, SOL_TIMEOUT)),
+            Some(Mode::Stateful) => State::soliciting(now),
             Some(Mode::Stateless) => State::InformationRequesting(Exchange::new(now, INF_TIMEOUT)),
             _ => State::Idle,
         };
@@ -606,14 +625,14 @@ impl Socket {
                 State::InformationRequesting(_) | State::StatelessBound { .. },
                 None | Some(Mode::Stateful),
             ) | (
-                State::Soliciting(_)
+                State::Soliciting { .. }
                     | State::Requesting { .. }
                     | State::VerifyingDad { .. }
                     | State::Declining { .. }
                     | State::Bound { .. },
                 Some(Mode::Stateless),
             ) | (
-                State::Soliciting(_)
+                State::Soliciting { .. }
                     | State::Requesting { .. }
                     | State::VerifyingDad { .. }
                     | State::Declining { .. }
@@ -697,7 +716,7 @@ impl Socket {
                 (State::InformationRequesting(ex), Some(Mode::Stateless)) => Some(ex.retry_at),
                 (State::StatelessBound { refresh_at }, Some(Mode::Stateless)) => *refresh_at,
                 (
-                    State::Soliciting(ex)
+                    State::Soliciting { exchange: ex, .. }
                     | State::Requesting { exchange: ex, .. }
                     | State::Declining { exchange: ex, .. },
                     Some(Mode::Stateful),
@@ -758,7 +777,7 @@ impl Socket {
             (
                 State::InformationRequesting(_)
                 | State::StatelessBound { .. }
-                | State::Soliciting(_)
+                | State::Soliciting { .. }
                 | State::Requesting { .. },
                 None,
             ) => {
@@ -768,7 +787,7 @@ impl Socket {
             }
             (State::StatelessBound { refresh_at }, Some(Mode::Stateful)) => {
                 let refresh_at = *refresh_at;
-                self.state = State::Soliciting(Exchange::new(now, SOL_TIMEOUT));
+                self.state = State::soliciting(now);
                 match refresh_at {
                     Some(at) if at <= now => self.deconfigure(),
                     Some(at) => self.stale_dns_until = Some(at),
@@ -777,7 +796,7 @@ impl Socket {
                 return true;
             }
             (State::InformationRequesting(_), Some(Mode::Stateful)) => {
-                self.state = State::Soliciting(Exchange::new(now, SOL_TIMEOUT));
+                self.state = State::soliciting(now);
                 if self.stale_dns_until.is_none()
                     && !self.retained_addr.is_some_and(|ret| ret.owns_config)
                 {
@@ -785,7 +804,7 @@ impl Socket {
                 }
                 return true;
             }
-            (State::Soliciting(_) | State::Requesting { .. }, Some(Mode::Stateless)) => {
+            (State::Soliciting { .. } | State::Requesting { .. }, Some(Mode::Stateless)) => {
                 self.state = State::InformationRequesting(Exchange::new(now, INF_TIMEOUT));
                 if self.retained_addr.is_none() {
                     self.deconfigure();
@@ -980,22 +999,36 @@ impl Socket {
                     });
                 }
             }
-            (State::Soliciting(ex), Dhcpv6MessageType::Advertise)
+            (State::Soliciting { exchange: ex, .. }, Dhcpv6MessageType::Advertise)
                 if target == Some(Mode::Stateful)
                     && ex.started_at.is_some()
                     && repr.transaction_id == self.xid =>
             {
+                let retransmitted = ex.transmissions > 1;
                 self.apply_max_rt_options(&repr);
+                // RFC 9915 §18.2.1: collect eligible offers through the first RT unless
+                // preference 255 arrives; once Solicit has retransmitted, take the first offer.
                 if top_status == Dhcpv6StatusCode::Success
                     && let Ok(Some(ia)) = pkt.scan_ia_na(iaid, None, None)
                     && ia.status == Dhcpv6StatusCode::Success
                     && let Some(ia_addr) = ia.candidate
                 {
-                    self.state = State::Requesting {
-                        exchange: Exchange::new(now, REQ_TIMEOUT),
-                        server_id,
-                        offered_addr: ia_addr.addr,
-                    };
+                    let pref = repr.preference.unwrap_or(0);
+                    if pref == 255 || retransmitted {
+                        self.state = State::Requesting {
+                            exchange: Exchange::new(now, REQ_TIMEOUT),
+                            server_id,
+                            offered_addr: ia_addr.addr,
+                        };
+                    } else if let State::Soliciting { best_offer, .. } = &mut self.state
+                        && best_offer.is_none_or(|b| pref > b.preference)
+                    {
+                        *best_offer = Some(OfferedLease {
+                            server_id,
+                            addr: ia_addr.addr,
+                            preference: pref,
+                        });
+                    }
                 }
             }
             (
@@ -1291,7 +1324,21 @@ impl Socket {
                 self.state = State::InformationRequesting(Exchange::new(now, INF_TIMEOUT));
             }
             (State::Idle, Some(Mode::Stateful)) => {
-                self.state = State::Soliciting(Exchange::new(now, SOL_TIMEOUT));
+                self.state = State::soliciting(now);
+            }
+            (
+                State::Soliciting {
+                    exchange,
+                    best_offer: Some(best),
+                },
+                Some(Mode::Stateful),
+            ) if now >= exchange.retry_at => {
+                let best = *best;
+                self.state = State::Requesting {
+                    exchange: Exchange::new(now, REQ_TIMEOUT),
+                    server_id: best.server_id,
+                    offered_addr: best.addr,
+                };
             }
             _ => {}
         }
@@ -1382,7 +1429,7 @@ impl Socket {
                 self.inf_max_rt,
                 None,
             ),
-            State::Soliciting(ex) => (
+            State::Soliciting { exchange: ex, .. } => (
                 Dhcpv6MessageType::Solicit,
                 None,
                 Some(ia_na_opt(iaid, None)),
