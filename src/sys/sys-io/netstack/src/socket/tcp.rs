@@ -3645,11 +3645,54 @@ impl Socket {
         }
     }
 
-    fn timed_out(&self, timestamp: Instant) -> bool {
-        match (self.remote_last_ts, self.timeout) {
-            (Some(remote_last_ts), Some(timeout)) => timestamp >= remote_last_ts + timeout,
-            (_, _) => false,
+    fn anchored_timeout_at(&self) -> Option<Instant> {
+        Some(self.remote_last_ts?.saturating_add(self.timeout?))
+    }
+
+    fn syn_retransmit_deadline(&self) -> Option<Instant> {
+        match self.timer {
+            Timer::Retransmit { expires_at }
+                if self.state == State::SynSent
+                    && self.syn_retransmits >= MAX_SYN_RETRANSMISSIONS =>
+            {
+                Some(expires_at)
+            }
+            _ => None,
         }
+    }
+
+    fn timed_out(&self, timestamp: Instant) -> bool {
+        self.anchored_timeout_at()
+            .is_some_and(|deadline| timestamp >= deadline)
+    }
+
+    fn advance_timeout(&mut self, now: Instant) -> bool {
+        if self.remote_last_ts.is_none() {
+            // We get here in exactly two cases:
+            //  1) This socket just transitioned into SYN-SENT.
+            //  2) This socket had an empty transmit buffer and some data was added there.
+            // Both are similar in that the socket has been quiet for an indefinite
+            // period of time, it isn't anymore, and the local endpoint is talking.
+            // So, we start counting the timeout not from the last received packet
+            // but from the first poll after local activity begins.
+            self.remote_last_ts = Some(now);
+        }
+
+        let syn_retries_exhausted = self
+            .syn_retransmit_deadline()
+            .is_some_and(|expires_at| now >= expires_at);
+        if !self.timed_out(now) && !syn_retries_exhausted {
+            return false;
+        }
+
+        net_debug!("timeout exceeded");
+        let was_syn_sent = self.state == State::SynSent;
+        self.abort();
+        if was_syn_sent {
+            // RFC 9293 §3.10.3: record active-open timeout after deleting the TCB.
+            self.connect_timed_out = true;
+        }
+        true
     }
 
     /// How many more octets the congestion window permits us to put on the wire.
@@ -3829,21 +3872,14 @@ impl Socket {
             return Some(tuple);
         }
 
+        if self.advance_timeout(cx.now()) {
+            return self.tuple;
+        }
+
         // Retry any latched growth on admitted sockets before computing the
         // window this pass will advertise.
         self.apply_pending_rx_growth();
         self.apply_pending_tx_growth();
-
-        if self.remote_last_ts.is_none() {
-            // We get here in exactly two cases:
-            //  1) This socket just transitioned into SYN-SENT.
-            //  2) This socket had an empty transmit buffer and some data was added there.
-            // Both are similar in that the socket has been quiet for an indefinite
-            // period of time, it isn't anymore, and the local endpoint is talking.
-            // So, we start counting the timeout not from the last received packet
-            // but from the first transmitted one.
-            self.remote_last_ts = Some(cx.now());
-        }
 
         self.congestion_controller.pre_transmit(cx.now());
 
@@ -3853,34 +3889,6 @@ impl Socket {
             && cx.now() >= at
         {
             self.rack_detect_loss(cx.now());
-        }
-
-        // Check if any state needs to be changed because of a connection timeout.
-        let syn_retries_exhausted = self.state == State::SynSent
-            && self.syn_retransmits >= MAX_SYN_RETRANSMISSIONS
-            && matches!(
-                self.timer,
-                Timer::Retransmit { expires_at } if cx.now() >= expires_at
-            );
-        if self.timed_out(cx.now()) || syn_retries_exhausted {
-            net_debug!("timeout exceeded");
-            match self.state {
-                State::SynSent => {
-                    // RFC 9293 §3.10.3: an unsynchronized active open must not
-                    // send an RST or retain its tuple when timing out.
-                    self.reset();
-                    self.connect_timed_out = true;
-                    return None;
-                }
-                State::TimeWait => {
-                    self.reset();
-                    return None;
-                }
-                _ => {
-                    self.finish_staged_retransmit();
-                    self.set_state(State::Closed);
-                }
-            }
         }
 
         Some(tuple)
@@ -4472,23 +4480,23 @@ impl Socket {
         Ok(())
     }
 
-    /// Earliest non-TX expiry deadline (`SYN-SENT` timeout or orphan deadline).
+    /// Earliest non-TX expiry deadline (connection/SYN timeout or orphan deadline).
     pub(crate) fn maintenance_poll_at(&self) -> Option<Instant> {
-        let orphan_at = self.is_open().then_some(self.orphan_deadline).flatten();
-        if self.state != State::SynSent {
-            return orphan_at;
+        if !self.is_open() {
+            return None;
         }
-        let timeout_at = match (self.remote_last_ts, self.timeout) {
-            (Some(ts), Some(timeout)) => Some(ts + timeout),
-            _ => None,
-        };
-        let syn_at = match self.timer {
-            Timer::Retransmit { expires_at } if self.syn_retransmits >= MAX_SYN_RETRANSMISSIONS => {
-                Some(expires_at)
-            }
-            _ => None,
-        };
-        crate::time::earlier_instant(orphan_at, crate::time::earlier_instant(syn_at, timeout_at))
+        if self.tuple.is_none() {
+            return self.orphan_deadline;
+        }
+        let timeout_at = self.timeout.map(|timeout| {
+            self.remote_last_ts
+                .map_or(Instant::ZERO, |ts| ts.saturating_add(timeout))
+        });
+        let syn_at = self.syn_retransmit_deadline();
+        crate::time::earlier_instant(
+            self.orphan_deadline,
+            crate::time::earlier_instant(syn_at, timeout_at),
+        )
     }
 
     /// Advance non-TX expiry transitions when egress is blocked on TX capacity.
@@ -4500,26 +4508,10 @@ impl Socket {
             self.reset();
             return true;
         }
-        if self.state != State::SynSent {
+        if !self.is_open() || self.tuple.is_none() {
             return false;
         }
-        // If TX was already exhausted before this socket's first
-        // dispatch(), anchor its connect timeout at the first poll.
-        if self.tuple.is_some() && self.remote_last_ts.is_none() {
-            self.remote_last_ts = Some(now);
-        }
-        let syn_retries_exhausted = self.syn_retransmits >= MAX_SYN_RETRANSMISSIONS
-            && matches!(
-                self.timer,
-                Timer::Retransmit { expires_at } if now >= expires_at
-            );
-        if self.timed_out(now) || syn_retries_exhausted {
-            net_debug!("timeout exceeded");
-            self.reset();
-            self.connect_timed_out = true;
-            return true;
-        }
-        false
+        self.advance_timeout(now)
     }
 
     #[allow(clippy::if_same_then_else)]
@@ -4553,13 +4545,9 @@ impl Socket {
                 (true, AckDelayTimer::Immediate) => PollAt::Now,
             };
 
-            let timeout_poll_at = match (self.remote_last_ts, self.timeout) {
-                // If we're transmitting or retransmitting data, we need to poll at the moment
-                // when the timeout would expire.
-                (Some(remote_last_ts), Some(timeout)) => PollAt::Time(remote_last_ts + timeout),
-                // Otherwise we have no timeout.
-                (_, _) => PollAt::Ingress,
-            };
+            let timeout_poll_at = self
+                .anchored_timeout_at()
+                .map_or(PollAt::Ingress, PollAt::Time);
 
             let rack_poll_at = match self.rack_reo_timeout {
                 Some(t) => PollAt::Time(t),

@@ -4096,3 +4096,175 @@ fn snd_wl1_wl2_rejects_reordered_stale_window_and_preserves_dupacks() {
     ia.poll(millis(46), &mut da, &mut sa);
     assert_eq!(da.drain_tx().len(), 3);
 }
+
+#[test]
+fn established_timeout_advances_under_tx_exhaustion_and_defers_rst() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    ib.tcp_listen(1, 8080, TcpListenConfig::new(4096, 4096))
+        .unwrap();
+
+    // Earlier queued work (timeout == None) that exhausts TX before c1/c2 dispatch.
+    let blocker = sa.add(1, tcp_sock(1024, 1024));
+    sa.tcp_connect(blocker, ia.context(), (PEER_V4, 8080), 48_000)
+        .unwrap();
+    let s_blocker = accept_one(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    // 1. Already-anchored remote_last_ts under TX exhaustion -> deferred RST via dispatch().
+    let c1 = sa.add(2, tcp_sock(1024, 1024));
+    sa.tcp_connect(c1, ia.context(), (PEER_V4, 8080), 48_001)
+        .unwrap();
+    let s1 = accept_one(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert!(sb.get_mut::<tcp::Socket>(s1).admit_accepted_rings());
+    sb.get_mut::<tcp::Socket>(s1).send_slice(b"unread").unwrap();
+    for t in [secs(1), millis(1020)] {
+        settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    }
+
+    // Large timeout saturates at i64::MAX without overflow or spurious expiry.
+    sa.get_mut::<tcp::Socket>(c1)
+        .set_timeout(Some(Duration::MAX));
+    assert_eq!(
+        ia.poll_maintenance_at(secs(1), &sa),
+        Some(Instant::from_micros(i64::MAX))
+    );
+    sa.get_mut::<tcp::Socket>(c1)
+        .set_timeout(Some(Duration::from_secs(5)));
+
+    // Enqueue TX work on blocker (remote_last_ts == None, timeout == None) and exhaust TX.
+    sa.get_mut::<tcp::Socket>(blocker)
+        .send_slice(b"blocked")
+        .unwrap();
+    da.tx_capacity = Some(0);
+    assert_eq!(ia.poll_maintenance_at(secs(1), &sa), Some(secs(6)));
+    assert_eq!(ia.poll(secs(2), &mut da, &mut sa), PollResult::None);
+    assert_eq!(sa.get::<tcp::Socket>(c1).state(), tcp::State::Established);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_maintenance_at(secs(2), &sa), Some(secs(6)));
+
+    // At t = 6s (1s + 5s), timeout fires via maintain(), detaches demux, and clears maintenance.
+    assert_eq!(
+        ia.poll(secs(6), &mut da, &mut sa),
+        PollResult::SocketStateChanged
+    );
+    assert_eq!(sa.get::<tcp::Socket>(c1).state(), tcp::State::Closed);
+    assert!(!sa.get::<tcp::Socket>(c1).is_open());
+    assert!(!sa.get::<tcp::Socket>(c1).connect_timed_out());
+    assert!(!sa.get::<tcp::Socket>(c1).reset_received());
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_maintenance_at(secs(6), &sa), None);
+    assert_eq!(ia.poll(secs(11), &mut da, &mut sa), PollResult::None);
+    assert_eq!(ia.poll_maintenance_at(secs(11), &sa), None);
+
+    let mut rx = [0u8; 16];
+    assert_eq!(sa.get_mut::<tcp::Socket>(c1).recv_slice(&mut rx), Ok(6));
+    assert_eq!(&rx[..6], b"unread");
+
+    // Upon TX recovery, c1 emits its deferred RST once and poll_at clears to None.
+    let _ = sa.remove(blocker);
+    let _ = sb.remove(s_blocker);
+    da.tx_capacity = None;
+    assert_eq!(ia.poll_at(secs(11), &sa), Some(Instant::ZERO));
+    ia.poll(secs(11), &mut da, &mut sa);
+    let captured = da.drain_tx_captured();
+    assert_eq!(captured.len(), 1);
+    assert!(captured[0].meta.tcp_reset);
+    assert_eq!(parse_tcp_ip(&captured[0].bytes).1.control, TcpControl::Rst);
+    assert_eq!(ia.poll_at(secs(11), &sa), None);
+    assert!(!ia.tcp_abort_and_remove(&mut sa, c1));
+
+    db.push_rx(captured[0].bytes.clone());
+    ib.poll(secs(11), &mut db, &mut sb);
+    assert_eq!(sb.get::<tcp::Socket>(s1).state(), tcp::State::Closed);
+    assert!(sb.get::<tcp::Socket>(s1).reset_received());
+    let _ = sb.remove(s1);
+
+    // 2. Post-enqueue remote_last_ts == None anchored under TX exhaustion + abort into RstOutbox.
+    let blocker2 = sa.add(3, tcp_sock(1024, 1024));
+    sa.tcp_connect(blocker2, ia.context(), (PEER_V4, 8080), 48_002)
+        .unwrap();
+    let s_blocker2 = accept_one(
+        secs(20),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    let mut c2_sock = tcp_sock(1024, 1024);
+    c2_sock.set_timeout(Some(Duration::from_secs(5)));
+    let c2 = sa.add(4, c2_sock);
+    sa.tcp_connect(c2, ia.context(), (PEER_V4, 8080), 48_003)
+        .unwrap();
+    let s2 = accept_one(
+        secs(20),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    // After a 10s idle pause, enqueue TX data on c2 while TX is exhausted by RstOutbox.
+    assert!(ia.tcp_abort_and_remove(&mut sa, blocker2));
+    da.tx_capacity = Some(0);
+    sa.get_mut::<tcp::Socket>(c2)
+        .send_slice(b"after-idle")
+        .unwrap();
+    assert_eq!(ia.poll_maintenance_at(secs(30), &sa), Some(Instant::ZERO));
+
+    // Poll at t = 30s anchors remote_last_ts = Some(30s) without reporting a state change.
+    assert_eq!(ia.poll(secs(30), &mut da, &mut sa), PollResult::None);
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::Established);
+    assert_eq!(ia.poll_maintenance_at(secs(30), &sa), Some(secs(35)));
+
+    // At t = 35s, c2 times out under TX exhaustion; removing before TX recovery moves RST to RstOutbox.
+    assert_eq!(
+        ia.poll(secs(35), &mut da, &mut sa),
+        PollResult::SocketStateChanged
+    );
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::Closed);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(ia.poll_maintenance_at(secs(35), &sa), None);
+    assert!(ia.tcp_abort_and_remove(&mut sa, c2));
+
+    da.tx_capacity = None;
+    ia.poll(secs(35), &mut da, &mut sa);
+    let captured = da.drain_tx_captured();
+    assert_eq!(captured.len(), 2);
+    assert!(captured.iter().all(|p| p.meta.tcp_reset));
+    assert_eq!(ia.poll_at(secs(35), &sa), None);
+    assert_eq!(ia.poll_maintenance_at(secs(35), &sa), None);
+
+    for pkt in captured {
+        db.push_rx(pkt.bytes);
+    }
+    ib.poll(secs(35), &mut db, &mut sb);
+    assert_eq!(
+        sb.get::<tcp::Socket>(s_blocker2).state(),
+        tcp::State::Closed
+    );
+    assert_eq!(sb.get::<tcp::Socket>(s2).state(), tcp::State::Closed);
+    assert!(sb.get::<tcp::Socket>(s2).reset_received());
+}
