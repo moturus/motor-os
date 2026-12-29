@@ -1296,3 +1296,159 @@ fn rfc4862_valid_lifetime_two_hour_rule_and_independent_on_link_router_expiry() 
     assert_eq!(iface.ipv6_dad_state(LOCAL_A), Ipv6DadState::Unconfigured);
     assert_eq!(iface.poll_at(secs(11_601), &sockets), None);
 }
+
+#[test]
+fn ipv6_autoconf_changes_distinguish_addrs_cidrs_deprecation_and_routes() {
+    use moto_netstack::iface::Ipv6AutoconfChanges;
+
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = slaac_iface(&mut dev, false, false);
+    let mut sockets = SocketSet::new();
+    let pio_flags =
+        |flags: NdiscPrefixInfoFlags, pref_s: u64, valid_s: u64| NdiscPrefixInformation {
+            prefix_len: 64,
+            flags,
+            valid_lifetime: Duration::from_secs(valid_s),
+            preferred_lifetime: Duration::from_secs(pref_s),
+            prefix: PREFIX_A,
+        };
+    let both = NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF;
+
+    assert_eq!(
+        iface.take_ipv6_autoconf_changes(),
+        Ipv6AutoconfChanges::default()
+    );
+
+    // Tentative DAD addition emits no post-DAD change until DAD promotes.
+    assert!(iface.add_autoconf_ipv6_cidr(Ipv6Cidr::new(LOCAL_LL, 64)));
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    assert_eq!(
+        iface.take_ipv6_autoconf_changes(),
+        Ipv6AutoconfChanges::default()
+    );
+
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert_eq!(
+        iface.take_ipv6_autoconf_changes(),
+        Ipv6AutoconfChanges {
+            addrs: true,
+            cidrs: true,
+            deprecated: true,
+            routes: false,
+        }
+    );
+    assert_eq!(
+        iface.take_ipv6_autoconf_changes(),
+        Ipv6AutoconfChanges::default()
+    );
+
+    // RA with router + L=1/A=1 prefix: routes change immediately, address promotes 1s later.
+    dev.push_rx(ra(600, Some(pio_flags(both, 10, 7_200))));
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert_eq!(
+        iface.take_ipv6_autoconf_changes(),
+        Ipv6AutoconfChanges {
+            addrs: false,
+            cidrs: false,
+            deprecated: false,
+            routes: true,
+        }
+    );
+
+    iface.poll(secs(2), &mut dev, &mut sockets);
+    assert_eq!(
+        iface.take_ipv6_autoconf_changes(),
+        Ipv6AutoconfChanges {
+            addrs: true,
+            cidrs: true,
+            deprecated: true,
+            routes: false,
+        }
+    );
+
+    // Preferred lifetime expiry and subsequent refresh toggle `deprecated` only.
+    iface.poll(secs(11), &mut dev, &mut sockets);
+    assert_eq!(
+        iface.take_ipv6_autoconf_changes(),
+        Ipv6AutoconfChanges {
+            addrs: false,
+            cidrs: false,
+            deprecated: true,
+            routes: false,
+        }
+    );
+
+    dev.push_rx(ra(
+        600,
+        Some(pio_flags(NdiscPrefixInfoFlags::ADDRCONF, 100, 7_200)),
+    ));
+    iface.poll(secs(12), &mut dev, &mut sockets);
+    assert_eq!(
+        iface.take_ipv6_autoconf_changes(),
+        Ipv6AutoconfChanges {
+            addrs: false,
+            cidrs: false,
+            deprecated: true,
+            routes: false,
+        }
+    );
+
+    // Withdrawing L=1 on-link prefix downgrades /64 -> /128 (`cidrs`) and updates `routes`
+    // without changing active IPv6 address membership (`addrs == false`).
+    dev.push_rx(ra(
+        600,
+        Some(pio_flags(NdiscPrefixInfoFlags::ON_LINK, 0, 0)),
+    ));
+    iface.poll(secs(13), &mut dev, &mut sockets);
+    assert_eq!(
+        iface.take_ipv6_autoconf_changes(),
+        Ipv6AutoconfChanges {
+            addrs: false,
+            cidrs: true,
+            deprecated: false,
+            routes: true,
+        }
+    );
+
+    // IPv4-only address/route mutations leave IPv6 autoconf flags clean, while external
+    // IPv6 route removal sets `routes` only.
+    #[cfg(feature = "proto-ipv4")]
+    {
+        use moto_netstack::wire::{Ipv4Address, Ipv4Cidr};
+        iface.update_ip_addrs(|a| {
+            a.push(IpCidr::Ipv4(Ipv4Cidr::new(
+                Ipv4Address::new(192, 0, 2, 10),
+                24,
+            )));
+        });
+        iface
+            .routes_mut()
+            .add_default_ipv4_route(Ipv4Address::new(192, 0, 2, 1));
+        assert_eq!(
+            iface.take_ipv6_autoconf_changes(),
+            Ipv6AutoconfChanges::default()
+        );
+    }
+    assert!(iface.routes_mut().remove_default_ipv6_route().is_some());
+    assert_eq!(
+        iface.take_ipv6_autoconf_changes(),
+        Ipv6AutoconfChanges {
+            addrs: false,
+            cidrs: false,
+            deprecated: false,
+            routes: true,
+        }
+    );
+
+    // Valid lifetime expiry withdraws `LOCAL_A` (`addrs = true`).
+    iface.poll(secs(7_212), &mut dev, &mut sockets);
+    assert_eq!(
+        iface.take_ipv6_autoconf_changes(),
+        Ipv6AutoconfChanges {
+            addrs: true,
+            cidrs: true,
+            deprecated: true,
+            routes: false,
+        }
+    );
+}

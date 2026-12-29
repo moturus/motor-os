@@ -1184,31 +1184,59 @@ pub(crate) fn apply_dhcp_update(
 }
 
 /// Mirror post-DAD IPv6 addresses, deprecation state, and RA/on-link routes
-/// from `iface` into `config` without disturbing IPv4 state. Allocation-free on
-/// the steady-state no-change path.
+/// from `iface` into `config` without disturbing IPv4 state. Returns whether
+/// the set of active IPv6 addresses changed.
 pub(crate) fn sync_ipv6_autoconf(
     name: &str,
     config: &mut config::DeviceCfg,
-    iface: &moto_netstack::iface::Interface,
+    iface: &mut moto_netstack::iface::Interface,
 ) -> bool {
     if !config.ipv6_autoconf {
         return false;
     }
+    let changes = iface.take_ipv6_autoconf_changes();
+    if changes == moto_netstack::iface::Ipv6AutoconfChanges::default() {
+        return false;
+    }
 
-    let live_cidrs = iface.ip_addrs().iter().filter_map(|cidr| match cidr {
-        moto_netstack::wire::IpCidr::Ipv6(c) => {
-            IpNetwork::new(IpAddr::V6(c.address()), c.prefix_len()).ok()
+    if changes.cidrs || changes.addrs {
+        let live_cidrs = iface.ip_addrs().iter().filter_map(|cidr| match cidr {
+            moto_netstack::wire::IpCidr::Ipv6(c) => {
+                IpNetwork::new(IpAddr::V6(c.address()), c.prefix_len()).ok()
+            }
+            moto_netstack::wire::IpCidr::Ipv4(_) => None,
+        });
+        if !config
+            .cidrs
+            .iter()
+            .filter(|c| c.is_ipv6())
+            .copied()
+            .eq(live_cidrs.clone())
+        {
+            config.cidrs.retain(|c| !c.is_ipv6());
+            config.cidrs.extend(live_cidrs);
+            log::info!(
+                "{name}: IPv6 autoconf addresses updated: {:?}.",
+                config
+                    .cidrs
+                    .iter()
+                    .filter(|c| c.is_ipv6())
+                    .collect::<Vec<_>>()
+            );
         }
-        moto_netstack::wire::IpCidr::Ipv4(_) => None,
-    });
-    let live_deprecated = iface.ip_addrs().iter().filter_map(|cidr| match cidr {
-        moto_netstack::wire::IpCidr::Ipv6(c) if iface.is_ipv6_addr_deprecated(c.address()) => {
-            Some(c.address())
-        }
-        _ => None,
-    });
-    let live_routes = || {
-        iface
+    }
+    if changes.deprecated || changes.addrs {
+        let live_deprecated = iface.ip_addrs().iter().filter_map(|cidr| match cidr {
+            moto_netstack::wire::IpCidr::Ipv6(c) if iface.is_ipv6_addr_deprecated(c.address()) => {
+                Some(c.address())
+            }
+            _ => None,
+        });
+        config.deprecated_ipv6.clear();
+        config.deprecated_ipv6.extend(live_deprecated);
+    }
+    if changes.routes {
+        let live_routes = iface
             .slaac_on_link_prefixes()
             .filter_map(|p| {
                 IpNetwork::new(IpAddr::V6(p.address()), p.prefix_len())
@@ -1229,49 +1257,12 @@ pub(crate) fn sync_ipv6_autoconf(
                         ip_network,
                         gateway: Some(via_router.into()),
                     })
-            }))
-    };
-
-    let cidrs_changed = !config
-        .cidrs
-        .iter()
-        .filter(|c| c.is_ipv6())
-        .copied()
-        .eq(live_cidrs.clone());
-    let deprecated_changed = !config
-        .deprecated_ipv6
-        .iter()
-        .copied()
-        .eq(live_deprecated.clone());
-    let routes_changed = !config
-        .routes
-        .iter()
-        .filter(|r| r.ip_network.is_ipv6())
-        .cloned()
-        .eq(live_routes());
-
-    if cidrs_changed {
-        config.cidrs.retain(|c| !c.is_ipv6());
-        config.cidrs.extend(live_cidrs);
-        log::info!(
-            "{name}: IPv6 autoconf addresses updated: {:?}.",
-            config
-                .cidrs
-                .iter()
-                .filter(|c| c.is_ipv6())
-                .collect::<Vec<_>>()
-        );
-    }
-    if deprecated_changed {
-        config.deprecated_ipv6.clear();
-        config.deprecated_ipv6.extend(live_deprecated);
-    }
-    if routes_changed {
+            }));
         config.routes.retain(|r| !r.ip_network.is_ipv6());
-        config.routes.extend(live_routes());
+        config.routes.extend(live_routes);
     }
 
-    cidrs_changed || deprecated_changed || routes_changed
+    changes.addrs
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -1394,6 +1385,7 @@ impl NetDev {
                 }),
         );
         iface.routes_mut().update(|storage| *storage = routes);
+        let _ = iface.take_ipv6_autoconf_changes();
         if ipv6_autoconf_eth {
             let ll_cidr = moto_netstack::wire::Ipv6Cidr::from_eui64_link_local(hardware_addr)
                 .expect("Ethernet EUI-64 link-local address");

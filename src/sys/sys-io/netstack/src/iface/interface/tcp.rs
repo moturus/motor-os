@@ -305,8 +305,11 @@ impl InterfaceInner {
     ) -> Option<Packet<'frame>> {
         let socket = sockets.get_mut::<Socket>(handle);
         let prev_state = socket.state();
+        #[cfg(debug_assertions)]
+        let prev_demux_key = socket.demux_key();
         let reply = socket.process(self, ip_repr, tcp_repr);
-        if prev_state != State::TimeWait && socket.state() == State::TimeWait {
+        let new_state = socket.state();
+        if prev_state != State::TimeWait && new_state == State::TimeWait {
             let tw_reply = if let Some((mut entry, need_ack)) =
                 socket.detach_to_time_wait(u64::from(handle), self.now)
             {
@@ -327,7 +330,12 @@ impl InterfaceInner {
         if let Some((_, tcp)) = &reply {
             self.ingress_reply = IngressReply::Tcp(handle, tcp.control, tcp.sack_ranges);
         }
-        sockets.sync_demux(handle);
+        if prev_state != new_state || prev_state == State::Closed {
+            sockets.sync_demux(handle);
+        } else {
+            #[cfg(debug_assertions)]
+            debug_assert_eq!(socket.demux_key(), prev_demux_key);
+        }
         reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)))
     }
 }

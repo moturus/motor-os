@@ -129,6 +129,8 @@ pub struct Slaac {
     sync_required: bool,
     /// Signal that RA `M`/`O` flags or `L=1` on-link prefixes changed since last sync.
     meta_changed: bool,
+    /// Signal that `L=1` on-link prefixes changed since last sync.
+    on_link_changed: bool,
 }
 
 impl Slaac {
@@ -141,6 +143,7 @@ impl Slaac {
             solicitation: SolicitationState::Initial,
             sync_required: false,
             meta_changed: false,
+            on_link_changed: false,
         }
     }
 
@@ -193,6 +196,11 @@ impl Slaac {
         self.meta_changed || self.on_link_expire_sync_required(now)
     }
 
+    /// Get whether active `L=1` on-link prefixes changed (or expired) since last sync.
+    pub(crate) fn has_on_link_change(&self, now: Instant) -> bool {
+        self.on_link_changed || self.on_link_expire_sync_required(now)
+    }
+
     fn add_route(&mut self, cidr: &Ipv6Cidr, router: &Ipv6Address, valid_until: Instant) {
         if let Some(route) = self.routes.iter_mut().find(|r| r.same_route(cidr, router)) {
             route.valid_until = valid_until;
@@ -231,16 +239,27 @@ impl Slaac {
         if prefix.valid_lifetime > Duration::ZERO {
             let valid_until = lifetime_deadline(prefix.valid_lifetime, now);
             if let Some(slot) = self.on_link.get_mut(&cidr) {
+                let was_valid = slot.is_none_or(|t| t > now);
                 *slot = valid_until;
+                if !was_valid {
+                    self.sync_required = true;
+                    self.meta_changed = true;
+                    self.on_link_changed = true;
+                }
             } else if self.on_link.len() < IFACE_MAX_PREFIX_COUNT {
                 self.on_link.insert(cidr, valid_until);
                 self.sync_required = true;
                 self.meta_changed = true;
+                self.on_link_changed = true;
             }
         } else if let Some(slot) = self.on_link.get_mut(&cidr) {
+            let was_valid = slot.is_none_or(|t| t > now);
             *slot = Some(now);
-            self.sync_required = true;
-            self.meta_changed = true;
+            if was_valid {
+                self.sync_required = true;
+                self.meta_changed = true;
+                self.on_link_changed = true;
+            }
         }
     }
 
@@ -357,6 +376,7 @@ impl Slaac {
         self.routes.retain(|r| r.is_valid(now));
         self.sync_required = false;
         self.meta_changed = false;
+        self.on_link_changed = false;
     }
 
     /// Get whether a router solicitation must be emitted.

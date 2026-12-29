@@ -49,6 +49,8 @@ pub(crate) struct Meta {
     /// marks the socket stale for the next poll entry (the SocketSet's
     /// mutable accessors) -- the same invariant shape `demux_key` has.
     pub(crate) poll_at_cache: PollAt,
+    /// Whether this socket is currently queued in `PollIndex::stale`.
+    pub(crate) poll_stale: bool,
 }
 
 impl Meta {

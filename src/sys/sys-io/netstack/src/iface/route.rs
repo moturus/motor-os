@@ -8,7 +8,7 @@ use crate::wire::{Ipv4Address, Ipv4Cidr};
 use crate::wire::{Ipv6Address, Ipv6Cidr};
 
 /// A prefix routed through this interface, optionally via a router.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
     pub cidr: IpCidr,
     /// `None` sends directly to the destination, for example on an IP device.
@@ -199,6 +199,8 @@ pub struct Routes {
     pmtu: PmtuCache,
     #[cfg(feature = "proto-ipv6")]
     ipv6_eligible: bool,
+    #[cfg(feature = "proto-ipv6")]
+    ipv6_changed: bool,
 }
 
 impl Routes {
@@ -209,6 +211,19 @@ impl Routes {
             pmtu: PmtuCache::new(),
             #[cfg(feature = "proto-ipv6")]
             ipv6_eligible: true,
+            #[cfg(feature = "proto-ipv6")]
+            ipv6_changed: false,
+        }
+    }
+
+    pub(crate) fn take_ipv6_changed(&mut self) -> bool {
+        #[cfg(feature = "proto-ipv6")]
+        {
+            core::mem::take(&mut self.ipv6_changed)
+        }
+        #[cfg(not(feature = "proto-ipv6"))]
+        {
+            false
         }
     }
 
@@ -229,21 +244,44 @@ impl Routes {
     }
 
     fn mutate<R>(&mut self, f: impl FnOnce(&mut Vec<Route>) -> R) -> R {
+        #[cfg(feature = "proto-ipv6")]
+        let is_ipv6_route = |route: &Route| {
+            matches!(route.cidr, IpCidr::Ipv6(_))
+                || matches!(route.via_router, Some(IpAddress::Ipv6(_)))
+        };
+        #[cfg(feature = "proto-ipv6")]
+        let prev_v6 = {
+            let count = self.storage.iter().filter(|r| is_ipv6_route(r)).count();
+            let mut buf = Vec::new();
+            if count == 0 || buf.try_reserve_exact(count).is_ok() {
+                buf.extend(self.storage.iter().filter(|r| is_ipv6_route(r)).copied());
+                Some(buf)
+            } else {
+                None
+            }
+        };
         let result = f(&mut self.storage);
         #[cfg(feature = "proto-ipv6")]
-        let invalid_ipv6 = !self.ipv6_eligible
-            && self.storage.iter().any(|route| {
-                matches!(route.cidr, IpCidr::Ipv6(_))
-                    || matches!(route.via_router, Some(IpAddress::Ipv6(_)))
-            });
+        let invalid_ipv6 = !self.ipv6_eligible && self.storage.iter().any(is_ipv6_route);
         #[cfg(feature = "proto-ipv6")]
         if invalid_ipv6 {
-            self.storage.retain(|route| {
-                !matches!(route.cidr, IpCidr::Ipv6(_))
-                    && !matches!(route.via_router, Some(IpAddress::Ipv6(_)))
-            });
+            self.storage.retain(|route| !is_ipv6_route(route));
         }
         self.reorder();
+        #[cfg(feature = "proto-ipv6")]
+        match prev_v6 {
+            Some(prev) => {
+                if !prev.iter().copied().eq(self
+                    .storage
+                    .iter()
+                    .filter(|r| is_ipv6_route(r))
+                    .copied())
+                {
+                    self.ipv6_changed = true;
+                }
+            }
+            None => self.ipv6_changed = true,
+        }
         self.pmtu.clear();
         #[cfg(feature = "proto-ipv6")]
         if invalid_ipv6 {

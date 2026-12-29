@@ -1673,3 +1673,201 @@ fn dhcpv4_discover_lease_renew_rebind_nak_and_expiry() {
     );
     assert_eq!(iface.poll_maintenance_at(secs(85), &sockets), None);
 }
+
+#[cfg(all(
+    feature = "medium-ethernet",
+    feature = "proto-ipv4",
+    feature = "socket-tcp",
+    feature = "socket-udp",
+))]
+#[test]
+fn poll_index_stale_dedup_cache_coherence_and_removal() {
+    use moto_netstack::iface::TcpListenConfig;
+    use moto_netstack::socket::{tcp, udp};
+
+    let ip_a = Ipv4Address::new(192, 0, 2, 1);
+    let ip_b = Ipv4Address::new(192, 0, 2, 2);
+    let mut dev_a = TestDevice::new(Medium::Ethernet);
+    let mut dev_b = TestDevice::new(Medium::Ethernet);
+    let mut iface_a = make_iface(
+        &mut dev_a,
+        HardwareAddress::Ethernet(LOCAL_MAC),
+        &[IpCidr::new(ip_a.into(), 24)],
+        secs(0),
+        |_| {},
+    );
+    let mut iface_b = make_iface(
+        &mut dev_b,
+        HardwareAddress::Ethernet(PEER_MAC),
+        &[IpCidr::new(ip_b.into(), 24)],
+        secs(0),
+        |_| {},
+    );
+    let mut socks_a = SocketSet::new();
+    let mut socks_b = SocketSet::new();
+
+    let mk_udp = || {
+        let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 128]);
+        let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 2], vec![0; 128]);
+        udp::Socket::new(rx, tx)
+    };
+    let mk_tcp = || {
+        tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 512]),
+            tcp::SocketBuffer::new(vec![0; 512]),
+        )
+    };
+
+    let u1 = socks_a.add(socks_a.alloc_id(), mk_udp());
+    let u2 = socks_a.add(socks_a.alloc_id(), mk_udp());
+    let t_cli = socks_a.add(socks_a.alloc_id(), mk_tcp());
+    socks_a.udp_bind(u1, 9001).unwrap();
+    socks_a.udp_bind(u2, 9002).unwrap();
+
+    // Repeated mutable borrows on already-stale sockets + removing both middle and tail stale
+    // sockets before `poll` must leave `poll_at` and `assert_poll_index_coherent` exact.
+    for _ in 0..4 {
+        let _ = socks_a.get_mut::<udp::Socket>(u1);
+        let _ = socks_a.get_mut::<udp::Socket>(u2);
+        let _ = socks_a.get_mut::<tcp::Socket>(t_cli);
+    }
+    let u3 = socks_a.add(socks_a.alloc_id(), mk_udp());
+    let _ = socks_a.get_mut::<udp::Socket>(u3);
+    let _ = socks_a.remove(u2);
+    let _ = socks_a.remove(u3);
+    assert_eq!(iface_a.poll_at(secs(0), &socks_a), None);
+    iface_a.poll(secs(0), &mut dev_a, &mut socks_a);
+    assert_eq!(iface_a.poll_at(secs(0), &socks_a), None);
+
+    // Repeated no-op `get_mut` when cached PollAt::Ingress does not change keeps index coherent.
+    for _ in 0..3 {
+        let _ = socks_a.get_mut::<udp::Socket>(u1);
+    }
+    iface_a.poll(secs(0), &mut dev_a, &mut socks_a);
+    assert_eq!(iface_a.poll_at(secs(0), &socks_a), None);
+
+    // Connect TCP across ARP discovery (`mark_all_poll_stale` on neighbor learn while `u1` was
+    // also mutably borrowed), then run multiple echo rounds over the established demux fast path.
+    iface_b
+        .tcp_listen(1, 7000, TcpListenConfig::new(512, 512))
+        .unwrap();
+    socks_a
+        .tcp_connect(t_cli, iface_a.context(), (ip_b, 7000), 50000)
+        .unwrap();
+    let _ = socks_a.get_mut::<udp::Socket>(u1);
+
+    let pump = |now: Instant,
+                ia: &mut Interface,
+                da: &mut TestDevice,
+                sa: &mut SocketSet,
+                ib: &mut Interface,
+                db: &mut TestDevice,
+                sb: &mut SocketSet| {
+        for _ in 0..4 {
+            ia.poll(now, da, sa);
+            let a_tx = da.drain_tx();
+            for f in &a_tx {
+                db.push_rx(f.clone());
+            }
+            ib.poll(now, db, sb);
+            let b_tx = db.drain_tx();
+            for f in &b_tx {
+                da.push_rx(f.clone());
+            }
+            if a_tx.is_empty() && b_tx.is_empty() {
+                break;
+            }
+        }
+    };
+
+    pump(
+        millis(10),
+        &mut iface_a,
+        &mut dev_a,
+        &mut socks_a,
+        &mut iface_b,
+        &mut dev_b,
+        &mut socks_b,
+    );
+    let accepted = iface_b.pop_tcp_accepted().expect("3WHS completed");
+    let t_srv = accepted.handle;
+
+    for round in 0..4u8 {
+        let msg = [round; 64];
+        assert_eq!(
+            socks_a
+                .get_mut::<tcp::Socket>(t_cli)
+                .send_slice(&msg)
+                .unwrap(),
+            64
+        );
+        // Duplicate `get_mut` while PollAt is already Now.
+        let _ = socks_a.get_mut::<tcp::Socket>(t_cli);
+        pump(
+            millis(20 + i64::from(round) * 10),
+            &mut iface_a,
+            &mut dev_a,
+            &mut socks_a,
+            &mut iface_b,
+            &mut dev_b,
+            &mut socks_b,
+        );
+        let mut buf = [0u8; 64];
+        assert_eq!(
+            socks_b
+                .get_mut::<tcp::Socket>(t_srv)
+                .recv_slice(&mut buf)
+                .unwrap(),
+            64
+        );
+        assert_eq!(buf, msg);
+        assert_eq!(
+            socks_b
+                .get_mut::<tcp::Socket>(t_srv)
+                .send_slice(&buf)
+                .unwrap(),
+            64
+        );
+        pump(
+            millis(25 + i64::from(round) * 10),
+            &mut iface_a,
+            &mut dev_a,
+            &mut socks_a,
+            &mut iface_b,
+            &mut dev_b,
+            &mut socks_b,
+        );
+        let mut out = [0u8; 64];
+        assert_eq!(
+            socks_a
+                .get_mut::<tcp::Socket>(t_cli)
+                .recv_slice(&mut out)
+                .unwrap(),
+            64
+        );
+        assert_eq!(out, msg);
+    }
+
+    // Active close exercises state-changing `process_tcp_on_socket` -> TIME-WAIT demux retirement.
+    socks_a.tcp_close(t_cli);
+    pump(
+        millis(100),
+        &mut iface_a,
+        &mut dev_a,
+        &mut socks_a,
+        &mut iface_b,
+        &mut dev_b,
+        &mut socks_b,
+    );
+    socks_b.tcp_close(t_srv);
+    pump(
+        millis(110),
+        &mut iface_a,
+        &mut dev_a,
+        &mut socks_a,
+        &mut iface_b,
+        &mut dev_b,
+        &mut socks_b,
+    );
+    assert!(iface_a.has_time_wait_tuple(IpEndpoint::new(ip_a.into(), 50000), (ip_b, 7000).into()));
+}

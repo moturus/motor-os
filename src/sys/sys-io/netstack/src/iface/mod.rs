@@ -23,8 +23,8 @@ pub use self::interface::Ipv6DadState;
 #[cfg(feature = "socket-tcp")]
 pub(crate) use self::interface::TimeWaitEntry;
 pub use self::interface::{
-    Config, Interface, InterfaceInner as Context, IpPacketStats, PollIngressSingleResult,
-    PollResult,
+    Config, Interface, InterfaceInner as Context, IpPacketStats, Ipv6AutoconfChanges,
+    PollIngressSingleResult, PollResult,
 };
 #[cfg(feature = "socket-tcp")]
 pub use self::interface::{SynRequestInfo, TcpAccepted, TcpListenConfig, TimeWaitInfo};

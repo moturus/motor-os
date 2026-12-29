@@ -167,14 +167,18 @@ pub(crate) struct PollIndex {
     /// Sockets whose cached value is [`PollAt::Time`], in deadline order.
     timers: BTreeSet<(Instant, u64)>,
     /// Sockets whose cache may be behind: marked by every mutable accessor,
-    /// refreshed at the interface's poll edges.
-    stale: BTreeSet<u64>,
+    /// refreshed at the interface's poll edges. Reused in place across polls.
+    stale: Vec<u64>,
 }
 
 impl PollIndex {
     /// Record `value` as `meta`'s socket's poll obligation, moving its index
     /// entry to match.
     pub(crate) fn set(&mut self, meta: &mut Meta, value: PollAt) {
+        meta.poll_stale = false;
+        if meta.poll_at_cache == value {
+            return;
+        }
         self.unlink(meta);
         match value {
             PollAt::Now => {
@@ -186,7 +190,6 @@ impl PollIndex {
             PollAt::Ingress => {}
         }
         meta.poll_at_cache = value;
-        self.stale.remove(&meta.handle.0);
     }
 
     fn unlink(&mut self, meta: &Meta) {
@@ -201,17 +204,22 @@ impl PollIndex {
         }
     }
 
-    pub(crate) fn mark_stale(&mut self, id: u64) {
-        self.stale.insert(id);
-    }
-
-    pub(crate) fn mark_all_stale(&mut self, ids: impl Iterator<Item = u64>) {
-        self.stale.extend(ids);
+    pub(crate) fn mark_stale(&mut self, meta: &mut Meta) {
+        if !core::mem::replace(&mut meta.poll_stale, true) {
+            self.stale.push(meta.handle.0);
+        }
     }
 
     fn retire(&mut self, meta: &Meta) {
         self.unlink(meta);
-        self.stale.remove(&meta.handle.0);
+        if self.stale.last() == Some(&meta.handle.0) {
+            self.stale.pop();
+        }
+    }
+
+    /// Whether any socket is ready immediately or has an expired timer at `now`.
+    pub(crate) fn has_due(&self, now: Instant) -> bool {
+        !self.ready.is_empty() || self.timers.first().is_some_and(|&(t, _)| t <= now)
     }
 
     /// The set-wide poll obligation: `Now` if anything is ready, else the
@@ -235,9 +243,9 @@ impl PollIndex {
         order.extend(self.timers.range(..=(now, u64::MAX)).map(|&(_, id)| id));
     }
 
-    /// Hand the stale set to the caller for refreshing, emptying it here.
-    pub(crate) fn take_stale(&mut self) -> BTreeSet<u64> {
-        core::mem::take(&mut self.stale)
+    /// Pop the next stale socket id without dropping `stale`'s backing buffer.
+    pub(crate) fn pop_stale(&mut self) -> Option<u64> {
+        self.stale.pop()
     }
 
     pub(crate) fn stale_is_empty(&self) -> bool {
@@ -315,9 +323,9 @@ impl SocketSet {
         // A socket can arrive pre-configured (listening, mid-connect): its
         // identity is on record from the first packet on.
         self.demux.resync(&mut item);
+        self.poll_index.mark_stale(&mut item.meta);
         let evicted = self.sockets.insert(id, item);
         assert!(evicted.is_none(), "socket id {id} is already in the set");
-        self.poll_index.mark_stale(id);
         handle
     }
 
@@ -326,7 +334,7 @@ impl SocketSet {
     pub(crate) fn sync_demux(&mut self, handle: SocketHandle) {
         if let Some(item) = self.sockets.get_mut(&handle.0) {
             self.demux.resync(item);
-            self.poll_index.mark_stale(handle.0);
+            self.poll_index.mark_stale(&mut item.meta);
         }
     }
 
@@ -342,7 +350,9 @@ impl SocketSet {
     /// recomputes them all. For the events no single mark covers, like a
     /// learned neighbor unsilencing whoever waited on it.
     pub(crate) fn mark_all_poll_stale(&mut self) {
-        self.poll_index.mark_all_stale(self.sockets.keys().copied());
+        for item in self.sockets.values_mut() {
+            self.poll_index.mark_stale(&mut item.meta);
+        }
     }
 
     /// The socket holding the connection `(local, remote)`, if one does.
@@ -377,10 +387,12 @@ impl SocketSet {
     pub fn get_mut<T: AnySocket>(&mut self, handle: SocketHandle) -> &mut T {
         // A mutable borrow can change what the socket would transmit; the
         // next poll edge recomputes its cached poll obligation.
-        self.poll_index.mark_stale(handle.0);
         match self.sockets.get_mut(&handle.0) {
-            Some(item) => T::downcast_mut(&mut item.socket)
-                .expect("handle refers to a socket of a wrong type"),
+            Some(item) => {
+                self.poll_index.mark_stale(&mut item.meta);
+                T::downcast_mut(&mut item.socket)
+                    .expect("handle refers to a socket of a wrong type")
+            }
             None => panic!("handle does not refer to a valid socket"),
         }
     }
@@ -443,7 +455,7 @@ impl SocketSet {
     /// whole set goes stale; the walkers are cold paths (ICMP/DHCP
     /// ingress delivery).
     pub(crate) fn items_mut(&mut self) -> impl Iterator<Item = &mut Item> {
-        self.poll_index.mark_all_stale(self.sockets.keys().copied());
+        self.mark_all_poll_stale();
         self.sockets.values_mut()
     }
 }

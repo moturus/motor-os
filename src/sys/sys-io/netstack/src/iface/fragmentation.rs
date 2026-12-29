@@ -353,6 +353,7 @@ enum RangeRelation {
 #[derive(Debug)]
 pub struct PacketAssemblerSet<K: Eq + Copy> {
     assemblers: [PacketAssembler<K>; REASSEMBLY_BUFFER_COUNT],
+    has_active: bool,
 }
 
 impl<K: Eq + Copy> PacketAssemblerSet<K> {
@@ -362,6 +363,7 @@ impl<K: Eq + Copy> PacketAssemblerSet<K> {
     pub fn new() -> Self {
         Self {
             assemblers: [Self::NEW_PA; REASSEMBLY_BUFFER_COUNT],
+            has_active: false,
         }
     }
 
@@ -378,6 +380,7 @@ impl<K: Eq + Copy> PacketAssemblerSet<K> {
         let mut empty_slot = None;
         for slot in &mut self.assemblers {
             if slot.key.as_ref() == Some(key) {
+                self.has_active = true;
                 return Ok(slot);
             }
             if slot.is_free() && empty_slot.is_none() {
@@ -388,6 +391,7 @@ impl<K: Eq + Copy> PacketAssemblerSet<K> {
         let slot = empty_slot.ok_or(AssemblerFullError)?;
         slot.key = Some(*key);
         slot.expires_at = expires_at;
+        self.has_active = true;
         Ok(slot)
     }
 
@@ -401,6 +405,9 @@ impl<K: Eq + Copy> PacketAssemblerSet<K> {
 
     /// Earliest expiry timestamp among active reassembly slots, if any.
     pub fn next_expiry(&self) -> Option<Instant> {
+        if !self.has_active {
+            return None;
+        }
         self.assemblers
             .iter()
             .filter(|frag| !frag.is_free())
@@ -410,17 +417,26 @@ impl<K: Eq + Copy> PacketAssemblerSet<K> {
 
     /// Remove expired assemblers and classify the reclaimed state.
     pub fn remove_expired(&mut self, timestamp: Instant) -> ExpirationOutcome {
+        if !self.has_active {
+            return ExpirationOutcome::default();
+        }
         let mut outcome = ExpirationOutcome::default();
+        let mut any_active = false;
         for frag in &mut self.assemblers {
-            if !frag.is_free() && frag.expires_at <= timestamp {
-                if frag.poisoned {
-                    outcome.poisoned += 1;
+            if !frag.is_free() {
+                if frag.expires_at <= timestamp {
+                    if frag.poisoned {
+                        outcome.poisoned += 1;
+                    } else {
+                        outcome.incomplete += 1;
+                    }
+                    frag.reset();
                 } else {
-                    outcome.incomplete += 1;
+                    any_active = true;
                 }
-                frag.reset();
             }
         }
+        self.has_active = any_active;
         outcome
     }
 }

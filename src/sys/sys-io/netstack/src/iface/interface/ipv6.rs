@@ -51,8 +51,7 @@ struct SourceClaim {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DadRemove {
     pub(super) claim_removed: bool,
-    #[allow(dead_code)]
-    pub(super) assigned_changed: bool,
+    pub(super) changes: Ipv6AutoconfChanges,
     pub(super) addr_unassigned: bool,
 }
 
@@ -114,23 +113,29 @@ impl DadEntry {
         prev_deprecated: bool,
         now: Instant,
         ip_addrs: &mut [IpCidr],
-    ) -> bool {
+    ) -> Ipv6AutoconfChanges {
         let next_cidr = self
             .effective_cidr()
             .expect("active claim yields an effective CIDR");
         let next_deprecated = self.is_deprecated_at(now);
         self.deprecated_observed = next_deprecated;
         if self.state != DadEntryState::Assigned {
-            return false;
+            return Ipv6AutoconfChanges::default();
         }
-        if prev_cidr != Some(next_cidr) {
+        let cidrs = prev_cidr != Some(next_cidr);
+        if cidrs {
             for slot in ip_addrs.iter_mut() {
                 if matches!(slot, IpCidr::Ipv6(c) if c.address() == self.addr) {
                     *slot = IpCidr::Ipv6(next_cidr);
                 }
             }
         }
-        prev_cidr != Some(next_cidr) || prev_deprecated != next_deprecated
+        Ipv6AutoconfChanges {
+            addrs: false,
+            cidrs,
+            deprecated: prev_deprecated != next_deprecated,
+            routes: false,
+        }
     }
 }
 
@@ -170,7 +175,7 @@ impl Ipv6Dad {
     }
 
     /// Queue `cidr` for `source` in DAD or update `source`'s claim on an
-    /// existing non-duplicate entry. Returns `(ok, assigned_state_changed)`.
+    /// existing non-duplicate entry. Returns `(ok, assigned_changes)`.
     pub(super) fn add(
         &mut self,
         source: AutoconfSource,
@@ -178,7 +183,7 @@ impl Ipv6Dad {
         preferred_until: Option<Instant>,
         now: Instant,
         ip_addrs: &mut [IpCidr],
-    ) -> (bool, bool) {
+    ) -> (bool, Ipv6AutoconfChanges) {
         let addr = cidr.address();
         let claim = SourceClaim {
             prefix_len: cidr.prefix_len(),
@@ -186,7 +191,7 @@ impl Ipv6Dad {
         };
         if let Some(entry) = self.find_mut(addr) {
             if entry.state == DadEntryState::Duplicate {
-                return (false, false);
+                return (false, Ipv6AutoconfChanges::default());
             }
             let (prev_cidr, prev_dep) = (entry.effective_cidr(), entry.is_deprecated_at(now));
             entry.claims[source as usize] = Some(claim);
@@ -196,7 +201,7 @@ impl Ipv6Dad {
             );
         }
         if self.entries.len() >= crate::config::IFACE_MAX_AUTOCONF_IPV6_ADDRS {
-            return (false, false);
+            return (false, Ipv6AutoconfChanges::default());
         }
         let mut claims = [None; 3];
         claims[source as usize] = Some(claim);
@@ -206,7 +211,7 @@ impl Ipv6Dad {
             claims,
             deprecated_observed: false,
         });
-        (true, false)
+        (true, Ipv6AutoconfChanges::default())
     }
 
     pub(super) fn is_deprecated(&self, addr: Ipv6Address, now: Instant) -> bool {
@@ -234,20 +239,27 @@ impl Ipv6Dad {
         }
         if !self.entries[idx].has_any_claim() {
             let addr_unassigned = self.entries.remove(idx).state == DadEntryState::Assigned;
-            if addr_unassigned {
+            let changes = if addr_unassigned {
                 ip_addrs.retain(|cidr| !matches!(cidr, IpCidr::Ipv6(c) if c.address() == addr));
-            }
+                Ipv6AutoconfChanges {
+                    addrs: true,
+                    cidrs: true,
+                    deprecated: true,
+                    routes: false,
+                }
+            } else {
+                Ipv6AutoconfChanges::default()
+            };
             return DadRemove {
                 claim_removed: true,
-                assigned_changed: addr_unassigned,
+                changes,
                 addr_unassigned,
             };
         }
-        let assigned_changed =
-            self.entries[idx].sync_after_claim_change(prev_cidr, prev_dep, now, ip_addrs);
+        let changes = self.entries[idx].sync_after_claim_change(prev_cidr, prev_dep, now, ip_addrs);
         DadRemove {
             claim_removed: true,
-            assigned_changed,
+            changes,
             addr_unassigned: false,
         }
     }
@@ -680,10 +692,12 @@ impl InterfaceInner {
         if self.ipv6_dad.state(addr).is_none() && self.has_assigned_ipv6_addr(addr) {
             return (true, false);
         }
-        let (ok, changed) =
+        let (ok, changes) =
             self.ipv6_dad
                 .add(source, cidr, preferred_until, self.now, &mut self.ip_addrs);
+        let changed = changes != Ipv6AutoconfChanges::default();
         if changed {
+            self.ipv6_autoconf_changes.merge(changes);
             self.mark_neighbor_learned();
         }
         (ok, changed)
@@ -698,6 +712,10 @@ impl InterfaceInner {
         let res = self
             .ipv6_dad
             .remove(source, addr, self.now, &mut self.ip_addrs);
+        self.ipv6_autoconf_changes.merge(res.changes);
+        if res.addr_unassigned {
+            self.addr_unassigned = true;
+        }
         if res.claim_removed {
             self.mark_neighbor_learned();
         }
@@ -1429,7 +1447,7 @@ impl Interface {
         let res = self
             .inner
             .remove_autoconf_ipv6_addr(AutoconfSource::Manual, addr);
-        if res.addr_unassigned {
+        if self.inner.take_addr_unassigned() {
             self.reset_stale_fragmenter();
         }
         res.claim_removed
@@ -1497,6 +1515,12 @@ impl Interface {
             {
                 self.inner.slaac_updated = timestamp;
             }
+            self.inner.ipv6_autoconf_changes.merge(Ipv6AutoconfChanges {
+                addrs: true,
+                cidrs: true,
+                deprecated: true,
+                routes: false,
+            });
             self.inner.mark_neighbor_learned();
         }
     }
@@ -1564,15 +1588,13 @@ impl Interface {
             .collect();
 
         let mut addrs_changed = false;
-        let mut any_unassigned = false;
         for cidr in removed_addresses {
             let res = self
                 .inner
                 .remove_autoconf_ipv6_addr(AutoconfSource::Slaac, cidr.address());
-            addrs_changed |= res.assigned_changed;
-            any_unassigned |= res.addr_unassigned;
+            addrs_changed |= res.changes != Ipv6AutoconfChanges::default();
         }
-        if any_unassigned {
+        if self.inner.take_addr_unassigned() {
             self.reset_stale_fragmenter();
         }
 
@@ -1631,6 +1653,9 @@ impl Interface {
             });
         }
 
+        if self.inner.slaac.has_on_link_change(timestamp) {
+            self.inner.ipv6_autoconf_changes.routes = true;
+        }
         let meta_changed = self.inner.slaac.has_meta_change(timestamp);
         if addrs_changed || routes_changed || meta_changed {
             self.inner.slaac_updated = timestamp;

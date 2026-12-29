@@ -131,6 +131,25 @@ pub struct IpPacketStats {
     pub icmp_pmtu_messages_rejected: u64,
 }
 
+/// Drain-on-read summary of post-DAD IPv6 address, CIDR, deprecation, and route changes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv6AutoconfChanges {
+    pub addrs: bool,
+    pub cidrs: bool,
+    pub deprecated: bool,
+    pub routes: bool,
+}
+
+impl Ipv6AutoconfChanges {
+    #[cfg(feature = "proto-ipv6")]
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.addrs |= other.addrs;
+        self.cidrs |= other.cidrs;
+        self.deprecated |= other.deprecated;
+        self.routes |= other.routes;
+    }
+}
+
 /// Result returned by [`Interface::poll_ingress_single`].
 ///
 /// This contains information on whether a packet was processed or not,
@@ -194,6 +213,9 @@ pub struct InterfaceInner {
     /// bounds it, not this crate. SLAAC's inflow is bounded on its side.
     ip_addrs: Vec<IpCidr>,
     any_ip: bool,
+    ipv6_autoconf_changes: Ipv6AutoconfChanges,
+    #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+    addr_unassigned: bool,
     #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
     ipv6_dad: ipv6::Ipv6Dad,
     #[cfg(feature = "proto-ipv6-slaac")]
@@ -596,6 +618,9 @@ impl Interface {
                 hardware_addr: config.hardware_addr,
                 ip_addrs: Vec::new(),
                 any_ip: false,
+                ipv6_autoconf_changes: Ipv6AutoconfChanges::default(),
+                #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+                addr_unassigned: false,
                 #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
                 ipv6_dad: ipv6::Ipv6Dad::new(),
                 routes,
@@ -686,6 +711,13 @@ impl Interface {
     /// Fragmentation, reassembly, and PMTU events. Reading clears the counters.
     pub fn take_ip_packet_stats(&mut self) -> IpPacketStats {
         core::mem::take(&mut self.inner.ip_packet_stats)
+    }
+
+    /// Post-DAD IPv6 address, CIDR, deprecation, and route changes since the last drain.
+    pub fn take_ipv6_autoconf_changes(&mut self) -> Ipv6AutoconfChanges {
+        let mut changes = core::mem::take(&mut self.inner.ipv6_autoconf_changes);
+        changes.routes |= self.inner.routes.take_ipv6_changed();
+        changes
     }
 
     /// ICMP error replies [`Config::icmp_error_rate_limit`] suppressed.
@@ -1079,6 +1111,22 @@ impl Interface {
     /// # Panics
     /// This function panics if any of the addresses are not unicast.
     pub fn update_ip_addrs<F: FnOnce(&mut alloc::vec::Vec<IpCidr>)>(&mut self, f: F) {
+        #[cfg(feature = "proto-ipv6")]
+        let prev_v6 = {
+            let v6_iter = self.inner.ip_addrs.iter().filter_map(|cidr| match cidr {
+                IpCidr::Ipv6(c) => Some(*c),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            });
+            let count = v6_iter.clone().count();
+            let mut buf = Vec::new();
+            if count == 0 || buf.try_reserve_exact(count).is_ok() {
+                buf.extend(v6_iter);
+                Some(buf)
+            } else {
+                None
+            }
+        };
         f(&mut self.inner.ip_addrs);
         InterfaceInner::flush_neighbor_cache(&mut self.inner);
         #[cfg(feature = "proto-ipv6")]
@@ -1096,12 +1144,51 @@ impl Interface {
         }
         InterfaceInner::check_ip_addrs(&self.inner.ip_addrs);
         #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
-        self.inner.ipv6_dad.reconcile_ip_addrs(&self.inner.ip_addrs);
+        {
+            self.inner.ipv6_dad.reconcile_ip_addrs(&self.inner.ip_addrs);
+            self.inner.addr_unassigned = false;
+        }
+        #[cfg(feature = "proto-ipv6")]
+        {
+            let next_v6 = self.inner.ip_addrs.iter().filter_map(|cidr| match cidr {
+                IpCidr::Ipv6(c) => Some(*c),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            });
+            match prev_v6 {
+                Some(prev) => {
+                    if !prev.iter().copied().eq(next_v6.clone()) {
+                        let addrs = !prev
+                            .iter()
+                            .map(Ipv6Cidr::address)
+                            .eq(next_v6.map(|c| c.address()));
+                        self.inner.ipv6_autoconf_changes.merge(Ipv6AutoconfChanges {
+                            addrs,
+                            cidrs: true,
+                            deprecated: addrs,
+                            routes: false,
+                        });
+                    }
+                }
+                None => {
+                    self.inner.ipv6_autoconf_changes.merge(Ipv6AutoconfChanges {
+                        addrs: true,
+                        cidrs: true,
+                        deprecated: true,
+                        routes: false,
+                    });
+                }
+            }
+        }
         self.inner.mark_neighbor_learned();
         self.reset_stale_fragmenter();
     }
 
     pub(super) fn reset_stale_fragmenter(&mut self) {
+        #[cfg(feature = "_proto-fragmentation")]
+        if self.fragmenter.is_empty() {
+            return;
+        }
         // A partially emitted datagram must not retain a withdrawn source
         // after its socket and the device's queued frames have been removed.
         #[cfg(feature = "proto-ipv4-fragmentation")]
@@ -1272,8 +1359,8 @@ impl Interface {
                 changed = true;
             }
         }
-        #[cfg(feature = "socket-dhcpv6")]
-        if changed {
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        if self.inner.take_addr_unassigned() {
             self.reset_stale_fragmenter();
         }
         changed
@@ -1281,10 +1368,15 @@ impl Interface {
 
     /// Recompute the cached poll obligation of every socket marked stale.
     fn refresh_stale_poll_at(&mut self, sockets: &mut SocketSet) {
+        if sockets.poll_stale_is_empty() {
+            return;
+        }
         let (items, _demux, poll_index) = sockets.parts_mut();
-        for id in poll_index.take_stale() {
-            // A stale mark may outlive its socket.
-            if let Some(item) = items.get_mut(&id) {
+        while let Some(id) = poll_index.pop_stale() {
+            // A stale mark may outlive its socket or have been refreshed inline.
+            if let Some(item) = items.get_mut(&id)
+                && item.meta.poll_stale
+            {
                 refresh_poll_at(&mut self.inner, poll_index, item);
             }
         }
@@ -1300,6 +1392,11 @@ impl Interface {
         let (items, _demux, poll_index) = sockets.parts_mut();
         assert!(poll_index.stale_is_empty());
         for item in items.values_mut() {
+            assert!(
+                !item.meta.poll_stale,
+                "poll_stale remained set after refresh on {}",
+                item.meta.handle
+            );
             let truth = item_poll_at(&mut self.inner, item, now);
             let cached = item.meta.poll_at_cache;
             let wake = |value: PollAt| match value {
@@ -1528,6 +1625,7 @@ impl Interface {
             {
                 self.inner.slaac_updated = timestamp;
             }
+            self.inner.ipv6_autoconf_changes.deprecated = true;
             self.inner.mark_neighbor_learned();
         }
     }
@@ -1980,8 +2078,10 @@ impl Interface {
         if self.inner.slaac_enabled && self.inner.slaac.has_ra_update() {
             self.sync_slaac_state(self.inner.now);
         }
-        #[cfg(feature = "socket-dhcpv6")]
-        self.reset_stale_fragmenter();
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        if self.inner.take_addr_unassigned() {
+            self.reset_stale_fragmenter();
+        }
         result
     }
 
@@ -1995,8 +2095,12 @@ impl Interface {
             Dispatch(DispatchError),
         }
 
-        let mut result = PollResult::None;
+        self.socket_refused = false;
         let (items, demux, poll_index) = sockets.parts_mut();
+        if !poll_index.has_due(self.inner.now) {
+            return PollResult::None;
+        }
+        let mut result = PollResult::None;
 
         // The pass visits only the sockets due right now -- the poll
         // index's ready set plus its expired timers -- so egress work
@@ -2011,7 +2115,6 @@ impl Interface {
         poll_index.extend_with_due(self.inner.now, self.egress_cursor, &mut order);
 
         let mut first_served = None;
-        self.socket_refused = false;
         for &id in &order {
             let Some(item) = items.get_mut(&id) else {
                 continue;
@@ -2269,8 +2372,8 @@ impl Interface {
             self.egress_cursor = id.wrapping_add(1);
         }
         self.egress_order = order;
-        #[cfg(feature = "socket-dhcpv6")]
-        if result == PollResult::SocketStateChanged {
+        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+        if self.inner.take_addr_unassigned() {
             self.reset_stale_fragmenter();
         }
         result
@@ -2327,6 +2430,17 @@ impl InterfaceInner {
 
     fn take_neighbor_learned(&mut self) -> bool {
         core::mem::take(&mut self.neighbor_learned)
+    }
+
+    #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
+    #[inline]
+    pub(super) fn take_addr_unassigned(&mut self) -> bool {
+        if self.addr_unassigned {
+            self.addr_unassigned = false;
+            true
+        } else {
+            false
+        }
     }
 
     #[allow(unused)] // unused depending on which sockets are enabled

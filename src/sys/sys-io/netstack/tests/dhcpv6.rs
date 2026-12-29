@@ -516,9 +516,11 @@ fn renew_rebind_nobinding_and_tx_exhausted_expiry() {
         )),
         &[],
     );
+    let _ = iface.take_ipv6_autoconf_changes();
     nobind.status = Some(Dhcpv6StatusCode::NoBinding);
     dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &nobind, false));
     iface.poll(millis(30_040), &mut dev, &mut sockets);
+    assert!(iface.take_ipv6_autoconf_changes().addrs);
     assert_eq!(
         sockets.get_mut::<dhcpv6::Socket>(h).poll(),
         Some(Dhcpv6Event::Deconfigured)
@@ -538,8 +540,10 @@ fn renew_rebind_nobinding_and_tx_exhausted_expiry() {
     );
     dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep_b, false));
     iface.poll(millis(30_050), &mut dev, &mut sockets);
+    assert!(!iface.take_ipv6_autoconf_changes().addrs);
     let _ = dev.drain_tx();
     iface.poll(millis(31_050), &mut dev, &mut sockets);
+    assert!(iface.take_ipv6_autoconf_changes().addrs);
     assert!(matches!(
         sockets.get_mut::<dhcpv6::Socket>(h).poll(),
         Some(Dhcpv6Event::Configured(_))
@@ -557,6 +561,7 @@ fn renew_rebind_nobinding_and_tx_exhausted_expiry() {
         iface.poll(exp, &mut dev, &mut sockets),
         PollResult::SocketStateChanged
     );
+    assert!(iface.take_ipv6_autoconf_changes().addrs);
     assert!(!iface.has_ip_addr(LEASE_A));
     assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
     assert_eq!(
