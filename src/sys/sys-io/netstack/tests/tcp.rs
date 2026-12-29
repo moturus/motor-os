@@ -3854,3 +3854,245 @@ fn close_orphaned_tail_probes_zero_window_after_idle_without_spurious_timeout() 
         Err(tcp::RecvError::Finished)
     );
 }
+
+#[test]
+fn last_ack_zero_window_reopen_delivers_tail_before_orphan_deadline() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    ib.tcp_listen(1, 8080, TcpListenConfig::new(4096, 4096))
+        .unwrap();
+
+    let client = sa.add(1, tcp_sock(2048, 4096));
+    sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), 47_020)
+        .unwrap();
+    let server = accept_one(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert!(sb.get_mut::<tcp::Socket>(server).admit_accepted_rings());
+
+    // Fill client's 2048-byte RX window while client sends its request and FIN.
+    assert_eq!(
+        sb.get_mut::<tcp::Socket>(server)
+            .send_slice(&[b'p'; 2048])
+            .unwrap(),
+        2048
+    );
+    sa.get_mut::<tcp::Socket>(client)
+        .send_slice(b"req")
+        .unwrap();
+    sa.tcp_close(client);
+    for t in [millis(10), millis(20), millis(30), millis(40)] {
+        settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    }
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::FinWait2);
+    assert_eq!(sa.get::<tcp::Socket>(client).recv_queue(), 2048);
+    assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::CloseWait);
+    assert_eq!(sb.get::<tcp::Socket>(server).send_queue(), 0);
+    let mut req = [0u8; 8];
+    assert_eq!(
+        sb.get_mut::<tcp::Socket>(server).recv_slice(&mut req),
+        Ok(3)
+    );
+
+    // Detach into LastAck at t=1000ms with a 1 KiB tail and a 1s deadline (t=2000ms).
+    let tail = [b'R'; 1024];
+    assert!(ib.tcp_close_orphaned(&mut sb, server, &tail, millis(2000)));
+    assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::LastAck);
+
+    // Run initial ZWP at t=1000ms and backed-off ZWP at t=1400ms against win=0;
+    // the next ZWP (t=2200ms) lands past the 2000ms orphan deadline.
+    for t in [millis(1000), millis(1400)] {
+        settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    }
+    assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::LastAck);
+    assert_eq!(ib.poll_at(millis(1410), &sb), Some(millis(2000)));
+
+    // 90 ms before the 1s orphan deadline, client drains its buffer and emits
+    // a pure window-update ACK (SEG.ACK == SND.UNA, win == 2048).
+    let mut sink = [0u8; 2048];
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(client).recv_slice(&mut sink),
+        Ok(2048)
+    );
+    ia.poll(millis(1910), &mut da, &mut sa);
+    let win_updates = da.drain_tx();
+    assert_eq!(win_updates.len(), 1);
+    let (_, wu_tcp) = parse_tcp_ip(&win_updates[0]);
+    assert_eq!(wu_tcp.control, TcpControl::None);
+    assert!(wu_tcp.payload.is_empty());
+    assert_eq!(wu_tcp.window_len, 2048);
+
+    // Server must NOT emit a challenge ACK and must transmit the full 1 KiB tail + FIN
+    // immediately on this poll.
+    db.push_rx(win_updates.into_iter().next().unwrap());
+    ib.poll(millis(1910), &mut db, &mut sb);
+    let server_tx = db.drain_tx();
+    assert_eq!(server_tx.len(), 1);
+    let (_, tail_tcp) = parse_tcp_ip(&server_tx[0]);
+    assert_eq!(tail_tcp.control, TcpControl::Fin);
+    assert_eq!(tail_tcp.payload, &tail[..]);
+
+    // Deliver tail + FIN and complete close cleanly before the 2000ms deadline.
+    da.push_rx(server_tx.into_iter().next().unwrap());
+    settle(
+        millis(1920),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::Closed);
+    assert!(!sb.get::<tcp::Socket>(server).reset_received());
+    assert_eq!(ib.poll_at(millis(1920), &sb), None);
+    assert_eq!(ib.poll_maintenance_at(millis(1920), &sb), None);
+
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::TimeWait);
+    let mut got = [0u8; 1024];
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(client).recv_slice(&mut got),
+        Ok(1024)
+    );
+    assert_eq!(got, tail);
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(client).recv_slice(&mut req),
+        Err(tcp::RecvError::Finished)
+    );
+}
+
+#[test]
+fn snd_wl1_wl2_rejects_reordered_stale_window_and_preserves_dupacks() {
+    let (mut ia, mut sa, mut da, _, _, _) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    ia.tcp_listen(1, 8080, TcpListenConfig::new(4096, 4096))
+        .unwrap();
+
+    let mk_seg = |dst_port, control, seq, ack, win, payload: &'static [u8]| {
+        build_tcp_ip(
+            PEER_V4.into(),
+            LOCAL_V4.into(),
+            TcpRepr {
+                src_port: 50_000,
+                dst_port,
+                control,
+                seq_number: seq,
+                ack_number: ack,
+                window_len: win,
+                window_scale: None,
+                max_seg_size: (control == TcpControl::Syn).then_some(200),
+                sack_permitted: false,
+                sack_ranges: [None; 3],
+                timestamp: None,
+                payload,
+            },
+        )
+    };
+    let mk_ack =
+        |port, seq, ack, win, data| mk_seg(port, TcpControl::None, seq, Some(ack), win, data);
+
+    // Negative i32 ISN (> 2^31) catches any uninitialized zero SND.WL1.
+    let peer_isn = TcpSeqNumber(-10_000);
+    da.push_rx(mk_seg(8080, TcpControl::Syn, peer_isn, None, 400, &[]));
+    ia.poll(secs(0), &mut da, &mut sa);
+    let server_isn = parse_tcp_ip(&da.drain_tx()[0]).1.seq_number;
+
+    da.push_rx(mk_ack(8080, peer_isn + 1, server_isn + 1, 400, &[]));
+    ia.poll(millis(5), &mut da, &mut sa);
+    let _ = da.drain_tx();
+    let server = ia.pop_tcp_accepted().unwrap().handle;
+    assert!(sa.get_mut::<tcp::Socket>(server).admit_accepted_rings());
+    sa.get_mut::<tcp::Socket>(server).set_nagle_enabled(false);
+
+    // Out-of-order newer segment opens window to 600 (SND.WL1 = peer_isn + 11).
+    da.push_rx(mk_ack(8080, peer_isn + 11, server_isn + 1, 600, b"world"));
+    ia.poll(millis(10), &mut da, &mut sa);
+    let _ = da.drain_tx();
+
+    // Reordered older segment (SEG.SEQ < SND.WL1, SEG.ACK == SND.WL2) carrying win=0
+    // fills the RX gap without overwriting the reopened 600-byte window.
+    da.push_rx(mk_ack(8080, peer_isn + 1, server_isn + 1, 0, b"hello_____"));
+    ia.poll(millis(12), &mut da, &mut sa);
+    let _ = da.drain_tx();
+    let mut rx = [0u8; 16];
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(server).recv_slice(&mut rx),
+        Ok(15)
+    );
+    assert_eq!(&rx[..15], b"hello_____world");
+
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(server).send_slice(&[b'A'; 600]),
+        Ok(600)
+    );
+    ia.poll(millis(15), &mut da, &mut sa);
+    assert_eq!(da.drain_tx().len(), 3);
+
+    // Newer SEG.SEQ (peer_isn + 16 > SND.WL1) updates window to 0.
+    da.push_rx(mk_ack(8080, peer_isn + 16, server_isn + 201, 0, &[]));
+    ia.poll(millis(20), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(server).send_slice(&[b'B'; 600]),
+        Ok(600)
+    );
+    ia.poll(millis(22), &mut da, &mut sa);
+    assert!(da.drain_tx().is_empty());
+
+    // Newer SEG.ACK (server_isn + 401 > SND.WL2) at same SEG.SEQ updates window to 800,
+    // releasing the remaining 600 queued bytes (800B = 4 x 200B segments in flight).
+    da.push_rx(mk_ack(8080, peer_isn + 16, server_isn + 401, 800, &[]));
+    ia.poll(millis(25), &mut da, &mut sa);
+    assert_eq!(da.drain_tx().len(), 3);
+
+    // Two dup-ACKs, an intervening pure window update, then a third dup-ACK:
+    // the window update must neither trigger early retransmit nor reset dup-ACKs.
+    for (t, win) in [(30, 800), (32, 800), (34, 1000)] {
+        da.push_rx(mk_ack(8080, peer_isn + 16, server_isn + 401, win, &[]));
+        ia.poll(millis(t), &mut da, &mut sa);
+        assert!(da.drain_tx().is_empty());
+    }
+    da.push_rx(mk_ack(8080, peer_isn + 16, server_isn + 401, 1000, &[]));
+    ia.poll(millis(36), &mut da, &mut sa);
+    let retrans = da.drain_tx();
+    assert_eq!(retrans.len(), 1);
+    let (_, r_tcp) = parse_tcp_ip(&retrans[0]);
+    assert_eq!(r_tcp.seq_number, server_isn + 401);
+    assert_eq!(r_tcp.payload.len(), 200);
+
+    // Simultaneous open (SynSent -> SynReceived -> Established) also seeds WL1/WL2.
+    let mut sim_sock = tcp_sock(4096, 4096);
+    sim_sock.set_nagle_enabled(false);
+    let sim = sa.add(2, sim_sock);
+    sa.tcp_connect(sim, ia.context(), (PEER_V4, 50_000), 49_100)
+        .unwrap();
+    ia.poll(millis(40), &mut da, &mut sa);
+    let sim_isn = parse_tcp_ip(&da.drain_tx()[0]).1.seq_number;
+    let sim_peer = TcpSeqNumber(-20_000);
+    da.push_rx(mk_seg(49_100, TcpControl::Syn, sim_peer, None, 200, &[]));
+    ia.poll(millis(42), &mut da, &mut sa);
+    let _ = da.drain_tx();
+    assert_eq!(sa.get::<tcp::Socket>(sim).state(), tcp::State::SynReceived);
+    da.push_rx(mk_ack(49_100, sim_peer + 1, sim_isn + 1, 600, &[]));
+    da.push_rx(mk_ack(49_100, sim_peer + 6, sim_isn + 1, 600, b"b"));
+    da.push_rx(mk_ack(49_100, sim_peer + 1, sim_isn + 1, 0, b"aaaaa"));
+    ia.poll(millis(45), &mut da, &mut sa);
+    let _ = da.drain_tx();
+    assert_eq!(sa.get::<tcp::Socket>(sim).state(), tcp::State::Established);
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(sim).send_slice(&[b'Z'; 600]),
+        Ok(600)
+    );
+    ia.poll(millis(46), &mut da, &mut sa);
+    assert_eq!(da.drain_tx().len(), 3);
+}

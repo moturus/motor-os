@@ -648,6 +648,10 @@ pub struct Socket {
     /// The remote window size, relative to local_seq_no
     /// I.e. we're allowed to send octets until local_seq_no+remote_win_len
     remote_win_len: usize,
+    /// Segment sequence number used for the last send-window update (SND.WL1).
+    snd_wl1: TcpSeqNumber,
+    /// Segment acknowledgment number used for the last send-window update (SND.WL2).
+    snd_wl2: TcpSeqNumber,
     /// The receive window scaling factor for remotes which support RFC 1323, None if unsupported.
     remote_win_scale: Option<u8>,
     /// Whether or not the remote supports selective ACK as described in RFC 2018.
@@ -807,6 +811,8 @@ impl Socket {
             remote_last_ack: None,
             remote_last_win: 0,
             remote_win_len: 0,
+            snd_wl1: TcpSeqNumber::default(),
+            snd_wl2: TcpSeqNumber::default(),
             remote_win_shift: win_shift_for_capacity(rx_capacity),
             pending_rx_capacity: None,
             pending_tx_capacity: None,
@@ -1178,6 +1184,8 @@ impl Socket {
             remote_last_win,
             remote_win_shift,
             remote_win_len,
+            snd_wl1,
+            snd_wl2,
             remote_win_scale,
             remote_has_sack,
             remote_mss,
@@ -1226,6 +1234,8 @@ impl Socket {
         *remote_last_win = 0;
         *remote_win_shift = win_shift_for_capacity(rx_capacity);
         *remote_win_len = 0;
+        *snd_wl1 = TcpSeqNumber::default();
+        *snd_wl2 = TcpSeqNumber::default();
         *remote_win_scale = None;
         *remote_has_sack = false;
         *remote_mss = DEFAULT_MSS;
@@ -1301,6 +1311,8 @@ impl Socket {
         socket.remote_win_scale = params.peer_wscale;
         socket.remote_win_shift = params.local_wscale.unwrap_or(0);
         socket.remote_win_len = (params.remote_window as usize) << params.peer_wscale.unwrap_or(0);
+        socket.snd_wl1 = params.rcv_nxt;
+        socket.snd_wl2 = params.snd_nxt;
         socket
             .congestion_controller
             .set_remote_window(socket.remote_win_len);
@@ -2977,14 +2989,13 @@ impl Socket {
                 .then(|| Self::rst_reply(ip_repr, repr));
         }
 
-        // Text past the peer's FIN is invalid, and RFC 9293 ignores it. An
-        // orphan must not take it: the ACK below may release the rings it was
-        // admitted to.
-        let payload = if self.rx_closure != RxClosure::Open
-            && matches!(
-                self.state,
-                State::CloseWait | State::Closing | State::LastAck
-            ) {
+        // Text past the peer's FIN is invalid, and RFC 9293 §3.10.7.4 ignores
+        // it. An orphan must not take it either: the ACK below may release the
+        // rings it was admitted to.
+        let payload = if matches!(
+            self.state,
+            State::CloseWait | State::Closing | State::LastAck
+        ) {
             &[][..]
         } else {
             payload
@@ -3056,11 +3067,6 @@ impl Socket {
             (State::SynSent, TcpControl::Syn) if repr.max_seg_size == Some(0) => {
                 tcp_trace!("received SYNACK with zero MSS, ignoring");
                 return None;
-            }
-            (State::LastAck, TcpControl::None) if !ack_of_fin && ack_len == 0 => {
-                // Duplicate ACK; our FIN has not been acknowledged.
-                // Per RFC 9293 (3.10.7.4), send a challenge ACK.
-                return self.challenge_ack_reply(cx, ip_repr, repr);
             }
             (State::SynReceived, TcpControl::None | TcpControl::Fin)
             | (State::SynSent, TcpControl::Syn)
@@ -3225,7 +3231,7 @@ impl Socket {
                     self.set_state(State::Closed);
                     return None;
                 }
-                // Partial ACK (`ack_len > 0`): fall through to advance SND.UNA.
+                // Non-FIN ACK: fall through for window updates, SACK/dup-ACKs, and SND.UNA.
             }
 
             _ => return None,
@@ -3234,18 +3240,39 @@ impl Socket {
         // Update remote state.
         self.remote_last_ts = Some(cx.now());
 
-        // RFC 1323: The window field (SEG.WND) in the header of every incoming segment, with the
-        // exception of SYN segments, is left-shifted by Snd.Wind.Scale bits before updating SND.WND.
-        let scale = match repr.control {
-            TcpControl::Syn => 0,
-            _ => self.remote_win_scale.unwrap_or(0),
+        // RFC 1323: SYN window fields are never scaled. RFC 9293 §3.10.7.4:
+        // non-SYN segments update SND.WND only when WL1/WL2 confirm the window
+        // advertisement does not come from an older reordered segment.
+        let is_window_update = match repr.control {
+            TcpControl::Syn => {
+                let new_remote_win_len = repr.window_len as usize;
+                let updated = new_remote_win_len != self.remote_win_len;
+                self.remote_win_len = new_remote_win_len;
+                self.snd_wl1 = repr.seq_number;
+                self.snd_wl2 = repr.ack_number.unwrap_or(self.local_seq_no);
+                self.congestion_controller
+                    .set_remote_window(new_remote_win_len);
+                updated
+            }
+            _ => {
+                if let Some(ack_number) = repr.ack_number
+                    && (self.snd_wl1 < repr.seq_number
+                        || (self.snd_wl1 == repr.seq_number && self.snd_wl2 <= ack_number))
+                {
+                    let scale = self.remote_win_scale.unwrap_or(0);
+                    let new_remote_win_len = (repr.window_len as usize) << (scale as usize);
+                    let updated = new_remote_win_len != self.remote_win_len;
+                    self.remote_win_len = new_remote_win_len;
+                    self.snd_wl1 = repr.seq_number;
+                    self.snd_wl2 = ack_number;
+                    self.congestion_controller
+                        .set_remote_window(new_remote_win_len);
+                    updated
+                } else {
+                    false
+                }
+            }
         };
-        let new_remote_win_len = (repr.window_len as usize) << (scale as usize);
-        let is_window_update = new_remote_win_len != self.remote_win_len;
-        self.remote_win_len = new_remote_win_len;
-
-        self.congestion_controller
-            .set_remote_window(new_remote_win_len);
 
         // Fold the segment's SACK blocks into the scoreboard (RFC 2018),
         // recognizing DSACK duplicate reports (RFC 2883): a first block
@@ -3328,6 +3355,7 @@ impl Socket {
                 // took delivery of something past a hole.
                 Some(last_rx_ack)
                     if repr.payload.is_empty()
+                        && !matches!(repr.control, TcpControl::Syn | TcpControl::Fin)
                         && last_rx_ack == ack_number
                         && ack_number < self.remote_last_seq
                         && (!is_window_update || newly_sacked) =>
@@ -3377,7 +3405,12 @@ impl Socket {
                         }
                     }
                 }
-                // No duplicate ACK -> Reset state and update last received ACK
+                // Same cumulative ACK without qualifying as a duplicate ACK
+                // (e.g. pure window update or incoming payload/FIN): preserve
+                // the duplicate-ACK counter and active recovery episode.
+                Some(last_rx_ack) if last_rx_ack == ack_number => {}
+                // Cumulative ACK advanced (or first ACK observed): reset state
+                // and update last received ACK.
                 _ => {
                     if self.local_rx_dup_acks > 0 {
                         self.local_rx_dup_acks = 0;
@@ -3952,6 +3985,7 @@ impl Socket {
                 }
                 // The episode dies with the timeout: it is a fresh loss
                 // event with its own charge, and any probe with it.
+                self.local_rx_dup_acks = 0;
                 self.recovery_point = None;
                 self.tlp_pto = None;
                 self.tlp_high_seq = None;
