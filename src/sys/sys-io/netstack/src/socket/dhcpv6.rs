@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use core::task::Waker;
 
 use crate::iface::{AutoconfSource, Context, Ipv6DadState};
+use crate::rand::Rand;
 use crate::time::{Duration, Instant, earlier_instant};
 #[cfg(feature = "proto-ipv6-slaac")]
 use crate::wire::NdiscRouterFlags;
@@ -24,13 +25,20 @@ use super::PollAt;
 use super::WakerRegistration;
 
 const SOL_TIMEOUT: Duration = Duration::from_secs(1);
-const INF_TIMEOUT: Duration = Duration::from_secs(1);
-const DEFAULT_MAX_RT: Duration = Duration::from_secs(120);
+const SOL_MAX_RT_DEFAULT: Duration = Duration::from_secs(3_600);
 const REQ_TIMEOUT: Duration = Duration::from_secs(1);
 const REQ_MAX_RT: Duration = Duration::from_secs(30);
 const REQ_MAX_RC: u8 = 10;
 const REN_TIMEOUT: Duration = Duration::from_secs(10);
 const REN_MAX_RT: Duration = Duration::from_secs(600);
+const REB_TIMEOUT: Duration = Duration::from_secs(10);
+const REB_MAX_RT: Duration = Duration::from_secs(600);
+const INF_TIMEOUT: Duration = Duration::from_secs(1);
+const INF_MAX_RT_DEFAULT: Duration = Duration::from_secs(3_600);
+const DEC_TIMEOUT: Duration = Duration::from_secs(1);
+const DEC_MAX_RC: u8 = 4;
+const MAX_RT_MIN_SECS: u32 = 60;
+const MAX_RT_MAX_SECS: u32 = 86_400;
 const XID_MASK: u32 = 0x00ff_ffff;
 
 /// Operational mode for the DHCPv6 client socket.
@@ -75,12 +83,42 @@ pub struct LeaseTimes {
     pub expires_at: Option<Instant>,
 }
 
+fn rand_below(rand: &mut Rand, count: u64) -> u64 {
+    debug_assert!(count > 0);
+    let threshold = count.wrapping_neg() % count;
+    loop {
+        let r = (u64::from(rand.rand_u32()) << 32) | u64::from(rand.rand_u32());
+        let m = u128::from(r) * u128::from(count);
+        if (m as u64) >= threshold {
+            return (m >> 64) as u64;
+        }
+    }
+}
+
+/// RFC 9915 §18.2.1: initial `Solicit` `RT = IRT + RAND * IRT` with `RAND` in `(0, +0.1]`.
+fn jitter_positive(rand: &mut Rand, base: Duration) -> Duration {
+    let b = u128::from(base.total_micros());
+    let span = (b / 10).max(1) as u64;
+    let micro = (b + 1 + u128::from(rand_below(rand, span))).min(u128::from(u64::MAX)) as u64;
+    Duration::from_micros(micro)
+}
+
+/// RFC 9915 §15: `RT = mult * base + RAND * base` with `RAND` uniform in `[-0.1, +0.1]`.
+fn jitter_symmetric(rand: &mut Rand, mult: u128, base: Duration) -> Duration {
+    let b = u128::from(base.total_micros());
+    let span = b / 10;
+    let low = mult * b - span;
+    let count = u64::try_from(2 * span + 1).unwrap_or(u64::MAX);
+    let micro = (low + u128::from(rand_below(rand, count))).min(u128::from(u64::MAX)) as u64;
+    Duration::from_micros(micro)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Exchange {
     started_at: Option<Instant>,
     retry_at: Instant,
-    retrans: Duration,
-    retries: u8,
+    rt: Duration,
+    transmissions: u8,
 }
 
 impl Exchange {
@@ -88,8 +126,8 @@ impl Exchange {
         Self {
             started_at: None,
             retry_at: now,
-            retrans: irt,
-            retries: 0,
+            rt: irt,
+            transmissions: 0,
         }
     }
 
@@ -100,13 +138,31 @@ impl Exchange {
         }
     }
 
-    fn on_sent(&mut self, now: Instant, max_rt: Duration, cap: Option<Instant>) {
+    fn on_sent(
+        &mut self,
+        rand: &mut Rand,
+        now: Instant,
+        positive_initial_jitter: bool,
+        max_rt: Duration,
+        cap: Option<Instant>,
+    ) {
         self.started_at.get_or_insert(now);
-        let next = now.saturating_add(self.retrans);
+        let mut rt = if self.transmissions == 0 {
+            if positive_initial_jitter {
+                jitter_positive(rand, self.rt)
+            } else {
+                jitter_symmetric(rand, 1, self.rt)
+            }
+        } else {
+            jitter_symmetric(rand, 2, self.rt)
+        };
+        if max_rt > Duration::ZERO && rt > max_rt {
+            rt = jitter_symmetric(rand, 1, max_rt);
+        }
+        self.rt = rt;
+        self.transmissions = self.transmissions.saturating_add(1);
+        let next = now.saturating_add(rt);
         self.retry_at = cap.map_or(next, |limit| next.min(limit));
-        self.retrans =
-            Duration::from_micros(self.retrans.total_micros().saturating_mul(2)).min(max_rt);
-        self.retries = self.retries.saturating_add(1);
     }
 }
 
@@ -145,6 +201,12 @@ enum State {
         candidate: ActiveLease,
         fallback: Option<ActiveLease>,
     },
+    Declining {
+        exchange: Exchange,
+        server_id: Dhcpv6Duid,
+        declined_addr: Ipv6Address,
+        fallback: Option<ActiveLease>,
+    },
     Bound {
         lease: ActiveLease,
         renewal: Option<Renewal>,
@@ -168,8 +230,9 @@ pub struct Socket {
     waker: WakerRegistration,
 }
 
-fn clamp_max_rt(secs: u32) -> Duration {
-    Duration::from_secs(u64::from(secs.clamp(60, 3_600)))
+fn parse_max_rt(opt: Option<u32>) -> Option<Duration> {
+    opt.filter(|s| (MAX_RT_MIN_SECS..=MAX_RT_MAX_SECS).contains(s))
+        .map(|s| Duration::from_secs(u64::from(s)))
 }
 
 fn compute_info_refresh_at(now: Instant, irt: Option<u32>) -> Option<Instant> {
@@ -250,8 +313,8 @@ impl Socket {
             retained_addr: None,
             pending_event: None,
             pending_withdraw: [None; 3],
-            sol_max_rt: DEFAULT_MAX_RT,
-            inf_max_rt: DEFAULT_MAX_RT,
+            sol_max_rt: SOL_MAX_RT_DEFAULT,
+            inf_max_rt: INF_MAX_RT_DEFAULT,
             #[cfg(feature = "async")]
             waker: WakerRegistration::new(),
         }
@@ -278,8 +341,8 @@ impl Socket {
     pub fn reset(&mut self) {
         self.schedule_withdraw();
         self.state = State::Idle;
-        self.sol_max_rt = DEFAULT_MAX_RT;
-        self.inf_max_rt = DEFAULT_MAX_RT;
+        self.sol_max_rt = SOL_MAX_RT_DEFAULT;
+        self.inf_max_rt = INF_MAX_RT_DEFAULT;
     }
 
     /// Whether [`Self::poll`] has a pending configuration event.
@@ -299,6 +362,10 @@ impl Socket {
         }
         match &self.state {
             State::VerifyingDad {
+                fallback: Some(lease),
+                ..
+            }
+            | State::Declining {
                 fallback: Some(lease),
                 ..
             }
@@ -363,6 +430,18 @@ impl Socket {
                 let c_addr = candidate.addr();
                 let f_addr = fallback.as_ref().map(ActiveLease::addr);
                 self.queue_withdraw(c_addr);
+                if let Some(addr) = f_addr {
+                    self.queue_withdraw(addr);
+                }
+            }
+            State::Declining {
+                declined_addr,
+                fallback,
+                ..
+            } => {
+                let d_addr = *declined_addr;
+                let f_addr = fallback.as_ref().map(ActiveLease::addr);
+                self.queue_withdraw(d_addr);
                 if let Some(addr) = f_addr {
                     self.queue_withdraw(addr);
                 }
@@ -465,6 +544,10 @@ impl Socket {
         if let State::VerifyingDad {
             fallback: Some(old),
             ..
+        }
+        | State::Declining {
+            fallback: Some(old),
+            ..
         } = core::mem::replace(&mut self.state, State::Idle)
         {
             if Self::lease_is_active(cx, now, &old) {
@@ -480,6 +563,15 @@ impl Socket {
         self.restart(cx, now);
     }
 
+    fn apply_max_rt_options(&mut self, repr: &Dhcpv6Repr) {
+        if let Some(d) = parse_max_rt(repr.sol_max_rt) {
+            self.sol_max_rt = d;
+        }
+        if let Some(d) = parse_max_rt(repr.inf_max_rt) {
+            self.inf_max_rt = d;
+        }
+    }
+
     fn needs_mode_maintenance(&self, target: Option<Mode>) -> bool {
         matches!(
             (&self.state, target),
@@ -490,12 +582,14 @@ impl Socket {
                 State::Soliciting(_)
                     | State::Requesting { .. }
                     | State::VerifyingDad { .. }
+                    | State::Declining { .. }
                     | State::Bound { .. },
                 Some(Mode::Stateless),
             ) | (
                 State::Soliciting(_)
                     | State::Requesting { .. }
                     | State::VerifyingDad { .. }
+                    | State::Declining { .. }
                     | State::Bound {
                         renewal: Some(_),
                         ..
@@ -534,6 +628,9 @@ impl Socket {
                         Ipv6DadState::Assigned | Ipv6DadState::Unconfigured
                     )
             }
+            State::Declining {
+                fallback: Some(f), ..
+            } => cx.ipv6_dad_state(f.addr()) != Ipv6DadState::Assigned,
             _ => false,
         }
     }
@@ -547,6 +644,7 @@ impl Socket {
                 candidate.times.expires_at,
                 fallback.as_ref().and_then(|f| f.times.expires_at),
             ),
+            State::Declining { fallback, .. } => fallback.as_ref().and_then(|f| f.times.expires_at),
             State::Bound { lease, .. } => lease.times.expires_at,
             _ => None,
         };
@@ -572,7 +670,9 @@ impl Socket {
                 (State::InformationRequesting(ex), Some(Mode::Stateless)) => Some(ex.retry_at),
                 (State::StatelessBound { refresh_at }, Some(Mode::Stateless)) => *refresh_at,
                 (
-                    State::Soliciting(ex) | State::Requesting { exchange: ex, .. },
+                    State::Soliciting(ex)
+                    | State::Requesting { exchange: ex, .. }
+                    | State::Declining { exchange: ex, .. },
                     Some(Mode::Stateful),
                 ) => Some(ex.retry_at),
                 (State::VerifyingDad { candidate, .. }, Some(Mode::Stateful))
@@ -665,7 +765,10 @@ impl Socket {
                 }
                 return true;
             }
-            (State::VerifyingDad { .. } | State::Bound { .. }, Some(Mode::Stateless)) => {
+            (
+                State::VerifyingDad { .. } | State::Declining { .. } | State::Bound { .. },
+                Some(Mode::Stateless),
+            ) => {
                 let keep = match core::mem::replace(
                     &mut self.state,
                     State::InformationRequesting(Exchange::new(now, INF_TIMEOUT)),
@@ -675,6 +778,14 @@ impl Socket {
                         fallback,
                     } => {
                         self.withdraw_if_unretained(cx, candidate.addr());
+                        fallback
+                    }
+                    State::Declining {
+                        declined_addr,
+                        fallback,
+                        ..
+                    } => {
+                        self.withdraw_if_unretained(cx, declined_addr);
                         fallback
                     }
                     State::Bound { lease, .. } => Some(lease),
@@ -693,9 +804,13 @@ impl Socket {
                 }
                 return true;
             }
-            (State::VerifyingDad { candidate, .. }, None) => {
-                let cand = candidate.addr();
-                self.withdraw_if_unretained(cx, cand);
+            (State::VerifyingDad { .. } | State::Declining { .. }, None) => {
+                let drop_addr = match &self.state {
+                    State::VerifyingDad { candidate, .. } => candidate.addr(),
+                    State::Declining { declined_addr, .. } => *declined_addr,
+                    _ => unreachable!(),
+                };
+                self.withdraw_if_unretained(cx, drop_addr);
                 self.recover_or_restart(cx, now);
                 if matches!(self.state, State::Idle) {
                     self.deconfigure();
@@ -759,6 +874,17 @@ impl Socket {
                     Ipv6DadState::Tentative | Ipv6DadState::Duplicate => {}
                 }
             }
+            State::Declining { fallback, .. } => {
+                if let Some(old) = fallback
+                    && !Self::lease_is_active(cx, now, old)
+                {
+                    let old_addr = old.addr();
+                    *fallback = None;
+                    self.withdraw_if_unretained(cx, old_addr);
+                    self.deconfigure();
+                    changed = true;
+                }
+            }
             State::Bound { lease, .. } if lease.times.expires_at.is_some_and(|exp| exp <= now) => {
                 let addr = lease.addr();
                 cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, addr);
@@ -812,31 +938,28 @@ impl Socket {
             (State::InformationRequesting(ex), Dhcpv6MessageType::Reply)
                 if target == Some(Mode::Stateless)
                     && ex.started_at.is_some()
-                    && repr.transaction_id == self.xid
-                    && top_status == Dhcpv6StatusCode::Success =>
+                    && repr.transaction_id == self.xid =>
             {
-                if let Some(v) = repr.inf_max_rt {
-                    self.inf_max_rt = clamp_max_rt(v);
+                self.apply_max_rt_options(&repr);
+                if top_status == Dhcpv6StatusCode::Success {
+                    self.state = State::StatelessBound {
+                        refresh_at: compute_info_refresh_at(now, repr.info_refresh_time),
+                    };
+                    self.emit_config(Config {
+                        address: None,
+                        dns_servers: repr.dns_servers_slice().to_vec(),
+                        server_id,
+                    });
                 }
-                self.state = State::StatelessBound {
-                    refresh_at: compute_info_refresh_at(now, repr.info_refresh_time),
-                };
-                self.emit_config(Config {
-                    address: None,
-                    dns_servers: repr.dns_servers_slice().to_vec(),
-                    server_id,
-                });
             }
             (State::Soliciting(ex), Dhcpv6MessageType::Advertise)
                 if target == Some(Mode::Stateful)
                     && ex.started_at.is_some()
-                    && repr.transaction_id == self.xid
-                    && top_status == Dhcpv6StatusCode::Success =>
+                    && repr.transaction_id == self.xid =>
             {
-                if let Some(v) = repr.sol_max_rt {
-                    self.sol_max_rt = clamp_max_rt(v);
-                }
-                if let Ok(Some(ia)) = pkt.scan_ia_na(iaid, None, None)
+                self.apply_max_rt_options(&repr);
+                if top_status == Dhcpv6StatusCode::Success
+                    && let Ok(Some(ia)) = pkt.scan_ia_na(iaid, None, None)
                     && ia.status == Dhcpv6StatusCode::Success
                     && let Some(ia_addr) = ia.candidate
                 {
@@ -846,6 +969,21 @@ impl Socket {
                         offered_addr: ia_addr.addr,
                     };
                 }
+            }
+            (
+                State::Declining {
+                    exchange,
+                    server_id: expected_sid,
+                    ..
+                },
+                Dhcpv6MessageType::Reply,
+            ) if target == Some(Mode::Stateful)
+                && exchange.started_at.is_some()
+                && repr.transaction_id == self.xid
+                && server_id == *expected_sid =>
+            {
+                self.apply_max_rt_options(&repr);
+                self.recover_or_restart(cx, now);
             }
             (
                 State::Requesting {
@@ -887,9 +1025,7 @@ impl Socket {
         server_id: Dhcpv6Duid,
         iaid: u32,
     ) {
-        if let Some(v) = repr.sol_max_rt {
-            self.sol_max_rt = clamp_max_rt(v);
-        }
+        self.apply_max_rt_options(repr);
         let top_status = repr.status.unwrap_or(Dhcpv6StatusCode::Success);
         let (prev_addr, keep_addr) = match &self.state {
             State::Bound { lease, .. } => {
@@ -1123,27 +1259,35 @@ impl Socket {
             if cx.ipv6_dad_state(candidate.addr()) != Ipv6DadState::Duplicate {
                 return Ok(false);
             }
-            // RFC 9915 §18.2.8: transmit Decline before clearing the duplicate slot.
-            let xid = cx.rand().rand_u32() & XID_MASK;
-            let mut repr = Dhcpv6Repr::new(Dhcpv6MessageType::Decline, xid);
-            repr.client_id = Some(duid);
-            repr.server_id = Some(candidate.config.server_id);
-            repr.set_ia_nas(&[ia_na_opt(iaid, Some(candidate.addr()))]);
-            repr.elapsed_time = Some(0);
-            send(cx, repr, emit)?;
-            self.xid = xid;
-            let dup = candidate.addr();
-            self.withdraw_if_unretained(cx, dup);
-            self.recover_or_restart(cx, now);
-            return Ok(true);
+            let State::VerifyingDad {
+                candidate,
+                fallback,
+            } = core::mem::replace(&mut self.state, State::Idle)
+            else {
+                unreachable!();
+            };
+            self.state = State::Declining {
+                exchange: Exchange::new(now, DEC_TIMEOUT),
+                server_id: candidate.config.server_id,
+                declined_addr: candidate.addr(),
+                fallback,
+            };
         }
 
-        if let State::Requesting { exchange, .. } = &self.state
-            && now >= exchange.retry_at
-            && exchange.retries >= REQ_MAX_RC
-        {
-            self.restart(cx, now);
-            return Ok(true);
+        match &self.state {
+            State::Requesting { exchange, .. }
+                if now >= exchange.retry_at && exchange.transmissions >= REQ_MAX_RC =>
+            {
+                self.restart(cx, now);
+                return Ok(true);
+            }
+            State::Declining { exchange, .. }
+                if now >= exchange.retry_at && exchange.transmissions >= DEC_MAX_RC =>
+            {
+                self.recover_or_restart(cx, now);
+                return Ok(true);
+            }
+            _ => {}
         }
 
         if target == Some(Mode::Stateful)
@@ -1154,7 +1298,7 @@ impl Socket {
             if at_rebind && !renewal.as_ref().is_some_and(|r| r.rebinding) {
                 *renewal = Some(Renewal {
                     rebinding: true,
-                    exchange: Exchange::new(now, REN_TIMEOUT),
+                    exchange: Exchange::new(now, REB_TIMEOUT),
                 });
             } else if !at_rebind && at_renew && renewal.is_none() {
                 *renewal = Some(Renewal {
@@ -1164,6 +1308,7 @@ impl Socket {
             }
         }
 
+        let mut withdraw_declined = None;
         let (msg_type, server_id, ia_na, oro, ex, max_rt, cap) = match &mut self.state {
             State::InformationRequesting(ex) => (
                 Dhcpv6MessageType::InformationRequest,
@@ -1200,17 +1345,42 @@ impl Socket {
                 REQ_MAX_RT,
                 None,
             ),
+            State::Declining {
+                exchange,
+                server_id,
+                declined_addr,
+                ..
+            } => {
+                if exchange.started_at.is_none() {
+                    withdraw_declined = Some(*declined_addr);
+                }
+                (
+                    Dhcpv6MessageType::Decline,
+                    Some(*server_id),
+                    Some(ia_na_opt(iaid, Some(*declined_addr))),
+                    &[][..],
+                    exchange,
+                    Duration::ZERO,
+                    None,
+                )
+            }
             State::Bound {
                 lease,
                 renewal: Some(r),
             } => {
                 // RFC 9915 §18.2.5: Rebind MUST NOT include a Server Identifier.
-                let (mt, sid, cap) = if r.rebinding {
-                    (Dhcpv6MessageType::Rebind, None, lease.times.expires_at)
+                let (mt, sid, max_rt, cap) = if r.rebinding {
+                    (
+                        Dhcpv6MessageType::Rebind,
+                        None,
+                        REB_MAX_RT,
+                        lease.times.expires_at,
+                    )
                 } else {
                     (
                         Dhcpv6MessageType::Renew,
                         Some(lease.config.server_id),
+                        REN_MAX_RT,
                         earlier_instant(lease.times.rebind_at, lease.times.expires_at),
                     )
                 };
@@ -1220,7 +1390,7 @@ impl Socket {
                     Some(ia_na_opt(iaid, Some(lease.addr()))),
                     &[DHCPV6_OPT_DNS_SERVERS, DHCPV6_OPT_SOL_MAX_RT][..],
                     &mut r.exchange,
-                    REN_MAX_RT,
+                    max_rt,
                     cap,
                 )
             }
@@ -1243,7 +1413,16 @@ impl Socket {
         repr.set_oro(oro);
         send(cx, repr, emit)?;
         self.xid = xid;
-        ex.on_sent(now, max_rt, cap);
+        ex.on_sent(
+            cx.rand(),
+            now,
+            msg_type == Dhcpv6MessageType::Solicit,
+            max_rt,
+            cap,
+        );
+        if let Some(dup) = withdraw_declined {
+            self.withdraw_if_unretained(cx, dup);
+        }
         Ok(true)
     }
 }
