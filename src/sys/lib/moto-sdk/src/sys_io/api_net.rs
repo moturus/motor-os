@@ -521,16 +521,6 @@ const _: () = {
     assert!(matches!(tcp_buf_size_from_code(17), Some(v) if v == 1 << 30));
 };
 
-#[test]
-fn test_get_put_socket_addr() {
-    let mut payload = io_channel::Payload::new_zeroed();
-
-    let addr_in = "[ff:ff:ff::ff:ff:ff]:1234".parse().unwrap();
-    put_socket_addr(&mut payload, &addr_in);
-    let addr_out = get_socket_addr(&payload);
-    assert_eq!(addr_in, addr_out);
-}
-
 pub fn icmp_echo_request(
     destination: IpAddr,
     sequence: u16,
@@ -609,95 +599,6 @@ pub fn decode_icmp_echo_response(msg: &io_channel::Msg) -> moto_rt::Result<IcmpE
     })
 }
 
-#[test]
-fn test_get_put_ip_addr() {
-    let mut payload = io_channel::Payload::new_zeroed();
-
-    for addr_in in ["192.0.2.7", "2001:db8::7"] {
-        let addr_in: IpAddr = addr_in.parse().unwrap();
-        put_ip_addr(&mut payload, &addr_in);
-        assert_eq!(addr_in, get_ip_addr(&payload));
-    }
-}
-
-#[test]
-fn test_icmp_echo_codec() {
-    let destination: IpAddr = "2001:db8::7".parse().unwrap();
-    let mut msg =
-        icmp_echo_request(destination, 42, 56, core::time::Duration::from_millis(1500)).unwrap();
-    msg.id = 9;
-
-    assert_eq!(
-        decode_icmp_echo_request(&msg).unwrap(),
-        IcmpEchoRequest {
-            destination,
-            sequence: 42,
-            data_len: 56,
-            timeout_ms: 1500,
-        }
-    );
-
-    let source: IpAddr = "2001:db8::8".parse().unwrap();
-    let msg = encode_icmp_echo_response(msg, source, core::time::Duration::from_nanos(123_456));
-    assert_eq!(
-        decode_icmp_echo_response(&msg).unwrap(),
-        IcmpEchoResponse {
-            source,
-            rtt_ns: 123_456,
-        }
-    );
-}
-
-#[test]
-fn test_icmp_echo_rejects_bad_bounds() {
-    assert!(matches!(
-        icmp_echo_request(
-            "192.0.2.1".parse().unwrap(),
-            0,
-            0,
-            core::time::Duration::ZERO,
-        ),
-        Err(moto_rt::Error::InvalidArgument)
-    ));
-    assert!(matches!(
-        icmp_echo_request(
-            "0.0.0.0".parse().unwrap(),
-            0,
-            0,
-            core::time::Duration::from_secs(1),
-        ),
-        Err(moto_rt::Error::InvalidArgument)
-    ));
-    assert!(matches!(
-        icmp_echo_request(
-            "192.0.2.1".parse().unwrap(),
-            0,
-            0,
-            core::time::Duration::from_millis(ICMP_ECHO_MAX_TIMEOUT_MS as u64)
-                + core::time::Duration::from_nanos(1),
-        ),
-        Err(moto_rt::Error::InvalidArgument)
-    ));
-}
-
-#[test]
-fn test_icmp_echo_error_response() {
-    let mut msg = icmp_echo_request(
-        "192.0.2.1".parse().unwrap(),
-        1,
-        8,
-        core::time::Duration::from_secs(1),
-    )
-    .unwrap();
-    msg.id = 1;
-    msg.status = moto_rt::E_TIMED_OUT;
-
-    assert!(matches!(
-        decode_icmp_echo_response(&msg),
-        Err(moto_rt::Error::TimedOut)
-    ));
-}
-
 /// Bind only to an assigned physical address, bypassing registered IP routes.
 pub const UDP_BIND_PHYSICAL_TRANSPORT: u32 = 1;
 
@@ -720,15 +621,4 @@ pub fn bind_udp_socket_for_remote_request(
     put_socket_addr(&mut msg.payload, remote_addr);
 
     msg
-}
-
-#[test]
-fn test_bind_udp_socket_for_remote_request() {
-    let remote_addr = "[2001:db8::1]:53".parse().unwrap();
-    let msg = bind_udp_socket_for_remote_request(&remote_addr, 3);
-
-    assert_eq!(msg.command, NetCmd::UdpSocketBindForRemote as u16);
-    assert_eq!(get_socket_addr(&msg.payload), remote_addr);
-    assert_eq!(msg.payload.args_8()[23], 3);
-    assert!(NetCmd::UdpSocketBindForRemote.is_udp());
 }

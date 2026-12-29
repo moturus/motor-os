@@ -1,8 +1,11 @@
 #![cfg(target_os = "motor")]
 
+use core::net::{IpAddr, SocketAddr};
+use core::time::Duration;
+
 use moto_rt::Error;
 use moto_sdk::async_runtime::LocalRuntime;
-use moto_sdk::ipc::io_channel::{self, IoPage, Msg, PAGE_SIZE, Sender};
+use moto_sdk::ipc::io_channel::{self, IoPage, Msg, PAGE_SIZE, Payload, Sender};
 use moto_sdk::sys_io::{api_fs, api_net, api_vsock};
 
 const LEN: u32 = (2 * PAGE_SIZE + 1) as u32;
@@ -103,8 +106,6 @@ fn rejected_page_lists_release_each_donation_once() {
 
 #[test]
 fn accepted_local_addr_round_trips_without_clobbering_remote_addr() {
-    use core::net::SocketAddr;
-
     let fresh = Msg::new();
     assert_eq!(api_net::get_accepted_local_addr(&fresh), None);
     let req = api_net::accept_tcp_listener_request(0xdead_beef, api_net::io_subchannel_mask(2));
@@ -155,4 +156,106 @@ fn accepted_local_addr_round_trips_without_clobbering_remote_addr() {
             }
         }
     }
+}
+
+#[test]
+fn test_get_put_ip_addr() {
+    let mut payload = Payload::new_zeroed();
+
+    for addr_in in ["0.0.0.0", "::", "192.0.2.7", "2001:db8::7", "198.51.100.9"] {
+        let addr_in: IpAddr = addr_in.parse().unwrap();
+        api_net::put_ip_addr(&mut payload, &addr_in);
+        assert_eq!(addr_in, api_net::get_ip_addr(&payload));
+    }
+}
+
+#[test]
+fn test_get_put_socket_addr() {
+    let mut payload = Payload::new_zeroed();
+
+    for addr_in in [
+        "[ff:ff:ff::ff:ff:ff]:1234",
+        "0.0.0.0:0",
+        "[::]:0",
+        "192.0.2.7:65535",
+    ] {
+        let addr_in: SocketAddr = addr_in.parse().unwrap();
+        api_net::put_socket_addr(&mut payload, &addr_in);
+        assert_eq!(addr_in, api_net::get_socket_addr(&payload));
+    }
+}
+
+#[test]
+fn test_icmp_echo_codec() {
+    let destination: IpAddr = "2001:db8::7".parse().unwrap();
+    let mut msg =
+        api_net::icmp_echo_request(destination, 42, 56, Duration::from_millis(1500)).unwrap();
+    msg.id = 9;
+
+    assert_eq!(
+        api_net::decode_icmp_echo_request(&msg).unwrap(),
+        api_net::IcmpEchoRequest {
+            destination,
+            sequence: 42,
+            data_len: 56,
+            timeout_ms: 1500,
+        }
+    );
+
+    let source: IpAddr = "2001:db8::8".parse().unwrap();
+    let msg = api_net::encode_icmp_echo_response(msg, source, Duration::from_nanos(123_456));
+    assert_eq!(
+        api_net::decode_icmp_echo_response(&msg).unwrap(),
+        api_net::IcmpEchoResponse {
+            source,
+            rtt_ns: 123_456,
+        }
+    );
+}
+
+#[test]
+fn test_icmp_echo_rejects_bad_bounds() {
+    assert!(matches!(
+        api_net::icmp_echo_request("192.0.2.1".parse().unwrap(), 0, 0, Duration::ZERO),
+        Err(Error::InvalidArgument)
+    ));
+    assert!(matches!(
+        api_net::icmp_echo_request("0.0.0.0".parse().unwrap(), 0, 0, Duration::from_secs(1)),
+        Err(Error::InvalidArgument)
+    ));
+    assert!(matches!(
+        api_net::icmp_echo_request(
+            "192.0.2.1".parse().unwrap(),
+            0,
+            0,
+            Duration::from_millis(api_net::ICMP_ECHO_MAX_TIMEOUT_MS as u64)
+                + Duration::from_nanos(1),
+        ),
+        Err(Error::InvalidArgument)
+    ));
+}
+
+#[test]
+fn test_icmp_echo_error_response() {
+    let mut msg =
+        api_net::icmp_echo_request("192.0.2.1".parse().unwrap(), 1, 8, Duration::from_secs(1))
+            .unwrap();
+    msg.id = 1;
+    msg.status = moto_rt::E_TIMED_OUT;
+
+    assert!(matches!(
+        api_net::decode_icmp_echo_response(&msg),
+        Err(Error::TimedOut)
+    ));
+}
+
+#[test]
+fn test_bind_udp_socket_for_remote_request() {
+    let remote_addr: SocketAddr = "[2001:db8::1]:53".parse().unwrap();
+    let msg = api_net::bind_udp_socket_for_remote_request(&remote_addr, 3);
+
+    assert_eq!(msg.command, api_net::NetCmd::UdpSocketBindForRemote as u16);
+    assert_eq!(api_net::get_socket_addr(&msg.payload), remote_addr);
+    assert_eq!(msg.payload.args_8()[23], 3);
+    assert!(api_net::NetCmd::UdpSocketBindForRemote.is_udp());
 }
