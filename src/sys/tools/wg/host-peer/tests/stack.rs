@@ -33,6 +33,8 @@ struct Client {
     interface: Interface,
     sockets: SocketSet,
     link: Link,
+    next_id: u64,
+    next_port: u16,
 }
 
 impl Client {
@@ -55,22 +57,39 @@ impl Client {
             interface,
             sockets: SocketSet::new(),
             link,
+            next_id: 2000,
+            next_port: 45100,
         }
     }
 
     fn connect(&mut self, remote: IpAddress, port: u16, tick: i64) -> SocketHandle {
+        self.connect_with_buffers(remote, port, tick, TCP_BUFFER, TCP_BUFFER)
+    }
+
+    fn connect_with_buffers(
+        &mut self,
+        remote: IpAddress,
+        port: u16,
+        tick: i64,
+        rx_buffer: usize,
+        tx_buffer: usize,
+    ) -> SocketHandle {
         let socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
-            tcp::SocketBuffer::new(vec![0; TCP_BUFFER]),
+            tcp::SocketBuffer::new(vec![0; rx_buffer]),
+            tcp::SocketBuffer::new(vec![0; tx_buffer]),
         );
-        let handle = self.sockets.add(1000, socket);
+        let id = self.next_id;
+        self.next_id += 1;
+        let local_port = self.next_port;
+        self.next_port += 1;
+        let handle = self.sockets.add(id, socket);
         self.interface.poll(
             Instant::from_millis(tick),
             &mut self.link,
             &mut self.sockets,
         );
         self.sockets
-            .tcp_connect(handle, self.interface.context(), (remote, port), 45000)
+            .tcp_connect(handle, self.interface.context(), (remote, port), local_port)
             .unwrap();
         handle
     }
@@ -138,6 +157,16 @@ fn pump<'a>(a: &'a mut dyn Endpoint, b: &'a mut dyn Endpoint, tick: &mut i64) {
     TestTransport::new(false).pump(a, b, tick);
 }
 
+fn pump_steps<'a>(
+    a: &'a mut dyn Endpoint,
+    b: &'a mut dyn Endpoint,
+    tick: &mut i64,
+    steps: usize,
+    step_ms: i64,
+) {
+    TestTransport::new(false).pump_steps(a, b, tick, steps, step_ms);
+}
+
 struct TestTransport(Option<[Peer; 2]>);
 
 impl TestTransport {
@@ -191,11 +220,22 @@ impl TestTransport {
     }
 
     fn pump<'a>(&mut self, a: &'a mut dyn Endpoint, b: &'a mut dyn Endpoint, tick: &mut i64) {
+        self.pump_steps(a, b, tick, 1000, 1);
+    }
+
+    fn pump_steps<'a>(
+        &mut self,
+        a: &'a mut dyn Endpoint,
+        b: &'a mut dyn Endpoint,
+        tick: &mut i64,
+        steps: usize,
+        step_ms: i64,
+    ) {
         // Deterministic virtual time; no kernel sockets or external network.
         let mut endpoints = [a, b];
-        for _ in 0..1000 {
+        for _ in 0..steps {
             let now = Instant::from_millis(*tick);
-            *tick += 1;
+            *tick += step_ms;
             for from in 0..2 {
                 endpoints[from].poll(now);
                 self.transfer(&mut endpoints, from);
@@ -290,5 +330,207 @@ fn peer_initiated_ping_reply_and_timeout() {
             Some(false)
         );
         assert_eq!(client.poll_ping(Instant::from_millis(tick + 3000)), None);
+    }
+}
+
+#[test]
+fn per_port_live_service_limit_and_close_recovery() {
+    for ipv6 in [false, true] {
+        let (mut client, mut server, remote) = client_server(ipv6);
+        let mut tick = 0;
+
+        let echo: Vec<SocketHandle> = (0..16)
+            .map(|_| client.connect(remote, TCP_ECHO_PORT, tick))
+            .collect();
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        for (index, &handle) in echo.iter().enumerate() {
+            assert_eq!(
+                client.sockets.get::<tcp::Socket>(handle).state(),
+                tcp::State::Established
+            );
+            client.send(handle, &[index as u8]);
+        }
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        for (index, &handle) in echo.iter().enumerate() {
+            assert_eq!(client.received(handle, 1), vec![index as u8]);
+        }
+
+        // A 17th concurrent echo handshake is refused while all 16 stay open.
+        let extra_echo = client.connect(remote, TCP_ECHO_PORT, tick);
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        assert!(!client.sockets.get::<tcp::Socket>(extra_echo).is_active());
+
+        // Full echo capacity does not starve BENCH_PORT's independent 16-slot budget.
+        let bench: Vec<SocketHandle> = (0..16)
+            .map(|_| client.connect(remote, BENCH_PORT, tick))
+            .collect();
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        for &handle in &bench {
+            assert_eq!(
+                client.sockets.get::<tcp::Socket>(handle).state(),
+                tcp::State::Established
+            );
+            client.send(handle, b"rnetbench_magic_client");
+        }
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        for &handle in &bench {
+            assert_eq!(
+                client.received(handle, b"rnetbench_magic_server".len()),
+                b"rnetbench_magic_server"
+            );
+        }
+        let extra_bench = client.connect(remote, BENCH_PORT, tick);
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        assert!(!client.sockets.get::<tcp::Socket>(extra_bench).is_active());
+
+        // Closing one session on each port frees exactly one slot per port.
+        client.sockets.tcp_close(echo[0]);
+        client.sockets.tcp_close(bench[0]);
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        assert!(!client.sockets.get::<tcp::Socket>(echo[0]).is_active());
+        assert!(!client.sockets.get::<tcp::Socket>(bench[0]).is_active());
+
+        let reopened_echo = client.connect(remote, TCP_ECHO_PORT, tick);
+        let reopened_bench = client.connect(remote, BENCH_PORT, tick);
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        assert_eq!(
+            client.sockets.get::<tcp::Socket>(reopened_echo).state(),
+            tcp::State::Established
+        );
+        assert_eq!(
+            client.sockets.get::<tcp::Socket>(reopened_bench).state(),
+            tcp::State::Established
+        );
+        client.send(reopened_echo, b"ok");
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        assert_eq!(client.received(reopened_echo, 2), b"ok");
+
+        let overflow_again = client.connect(remote, TCP_ECHO_PORT, tick);
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        assert!(
+            !client
+                .sockets
+                .get::<tcp::Socket>(overflow_again)
+                .is_active()
+        );
+    }
+}
+
+#[test]
+fn interrupted_unread_echo_sessions_retire_on_reset_and_timeout() {
+    for ipv6 in [false, true] {
+        let (mut client, mut server, remote) = client_server(ipv6);
+        let stalled_cidr: IpCidr = if ipv6 { "fd20::3/128" } else { "10.20.0.3/32" }
+            .parse()
+            .unwrap();
+        let mut stalled_client = Client::new(stalled_cidr);
+        let mut tick = 0;
+
+        // 20 aborted echo sessions with unread RX bytes must retire immediately
+        // instead of wedging the 16-slot echo service cap.
+        for index in 0..20 {
+            let handle = client.connect(remote, TCP_ECHO_PORT, tick);
+            if index % 2 == 0 {
+                pump_steps(&mut client, &mut server, &mut tick, 10, 1);
+            } else {
+                // Hold completing ACK in `client.link` so `[ACK, payload, RST]`
+                // arrive at `server` in one ingress batch before `adopt_accepted`.
+                let now = Instant::from_millis(tick);
+                tick += 1;
+                client.poll(now);
+                while let Some(pkt) = client.take_packet() {
+                    assert!(server.receive(&pkt));
+                }
+                server.poll(now);
+                while let Some(pkt) = server.take_packet() {
+                    assert!(client.receive(&pkt));
+                }
+                client.poll(now);
+            }
+            let now = Instant::from_millis(tick);
+            tick += 1;
+            client.send(handle, b"12345");
+            client.poll(now);
+            client
+                .interface
+                .tcp_abort_and_remove(&mut client.sockets, handle);
+            client.poll(now);
+            pump_steps(&mut client, &mut server, &mut tick, 10, 1);
+        }
+
+        // Stall one echo session with a zero peer window, a full 128 KiB server
+        // TX ring, and 5 unread bytes left in the server's RX ring.
+        let stalled =
+            stalled_client.connect_with_buffers(remote, TCP_ECHO_PORT, tick, 4096, 2 * TCP_BUFFER);
+        pump_steps(&mut stalled_client, &mut server, &mut tick, 20, 1);
+        let burst = vec![0x5a; 4096 + TCP_BUFFER + 5];
+        stalled_client.send(stalled, &burst);
+        pump(&mut stalled_client, &mut server, &mut tick);
+        assert_eq!(
+            stalled_client
+                .sockets
+                .get::<tcp::Socket>(stalled)
+                .recv_queue(),
+            4096
+        );
+        assert_eq!(
+            stalled_client
+                .sockets
+                .get::<tcp::Socket>(stalled)
+                .send_queue(),
+            0
+        );
+        let stalled_at = tick;
+        assert!(stalled_at < 5_000);
+
+        // Stop delivering packets to/from `stalled_client`. Before the 30s
+        // timeout expires (t = 20s), 15 healthy echo sessions fill the remaining
+        // 15 slots and a 16th is refused.
+        let steps = ((20_000 - tick) / 100) as usize;
+        pump_steps(&mut client, &mut server, &mut tick, steps, 100);
+        let healthy: Vec<SocketHandle> = (0..15)
+            .map(|_| client.connect(remote, TCP_ECHO_PORT, tick))
+            .collect();
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        for &handle in &healthy {
+            assert_eq!(
+                client.sockets.get::<tcp::Socket>(handle).state(),
+                tcp::State::Established
+            );
+        }
+        let blocked = client.connect(remote, TCP_ECHO_PORT, tick);
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        assert!(!client.sockets.get::<tcp::Socket>(blocked).is_active());
+
+        // Keep the 15 healthy sessions active past t = 60s while the stalled
+        // session with 5 unread RX bytes crosses its 30-second timeout.
+        for checkpoint in [40_000_i64, 55_000, 60_000] {
+            let steps = ((checkpoint - tick) / 100) as usize;
+            pump_steps(&mut client, &mut server, &mut tick, steps, 100);
+            for &handle in &healthy {
+                client.send(handle, b"k");
+            }
+            pump_steps(&mut client, &mut server, &mut tick, 20, 1);
+            for &handle in &healthy {
+                assert_eq!(client.received(handle, 1), b"k");
+            }
+        }
+        assert!(tick >= 60_000);
+
+        // By t = 60s the timed-out unread-RX session has been retired, freeing
+        // its live service slot while the 16-service cap still holds.
+        let recovered = client.connect(remote, TCP_ECHO_PORT, tick);
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        assert_eq!(
+            client.sockets.get::<tcp::Socket>(recovered).state(),
+            tcp::State::Established
+        );
+        client.send(recovered, b"recovered");
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        assert_eq!(client.received(recovered, 9), b"recovered");
+
+        let still_capped = client.connect(remote, TCP_ECHO_PORT, tick);
+        pump_steps(&mut client, &mut server, &mut tick, 50, 1);
+        assert!(!client.sockets.get::<tcp::Socket>(still_capped).is_active());
     }
 }
