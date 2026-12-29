@@ -1,3 +1,4 @@
+use super::completed::PendingSocket;
 use super::socket::MotoSocket;
 use crate::runtime::channel_budget::ClientSender;
 use moto_sys::SysHandle;
@@ -12,7 +13,6 @@ use std::{
 const MAX_NUM_LISTENING_SOCKETS: usize = 32;
 const MAX_PENDING_ACCEPTS: usize = 1024;
 
-type PendingSocket = (u64, SocketAddr);
 type PendingAccept = (moto_sdk::ipc::io_channel::Msg, ClientSender);
 
 #[derive(Clone, Copy)]
@@ -104,7 +104,7 @@ impl TcpListener {
         let rem = self
             .runtime
             .completed
-            .remaining_for_listener(self.listener_id);
+            .remaining_for_listener(self.pending_sockets.len());
         for bound in &self.listening_on {
             if let Some(device) = inner.devices.get_mut(bound.device_idx) {
                 device
@@ -211,7 +211,7 @@ impl TcpListener {
         let rem = self
             .runtime
             .completed
-            .remaining_for_listener(self.listener_id);
+            .remaining_for_listener(self.pending_sockets.len());
         let device = devices.get_mut(device_idx).ok_or(ErrorKind::NotConnected)?;
         device
             .iface
@@ -293,9 +293,9 @@ impl TcpListener {
                 .get(socket_id)
                 .is_some_and(|socket| socket.borrow().device_index() != Some(device_idx))
         });
-        for _ in listener.pending_sockets.len()..before {
-            runtime.completed.release(listener.listener_id);
-        }
+        runtime
+            .completed
+            .release(before - listener.pending_sockets.len());
         if !detach_listener
             || listener.socket_addr.ip().is_unspecified()
             || !listener.listening_on.is_empty()
@@ -320,7 +320,7 @@ impl TcpListener {
 
     // Called on conn drop or explicit listener drop.
     pub(super) async fn hard_reset(this: Rc<RefCell<Self>>) {
-        let (runtime, socket_ids, pending_accepts) = {
+        let (runtime, pending_sockets, pending_accepts) = {
             let mut listener = this.borrow_mut();
             let runtime = listener.runtime.clone();
             let pending_accepts = {
@@ -328,15 +328,13 @@ impl TcpListener {
                 listener.unregister_endpoints_locked(&mut inner);
                 listener.take_all_pending_accepts(&mut inner)
             };
-            let mut socket_ids = Vec::with_capacity(listener.pending_sockets.len());
-            while let Some((socket_id, _)) = listener.pop_pending_socket() {
-                socket_ids.push(socket_id);
-            }
-            (runtime, socket_ids, pending_accepts)
+            let pending_sockets = std::mem::take(&mut listener.pending_sockets);
+            runtime.completed.release(pending_sockets.len());
+            (runtime, pending_sockets, pending_accepts)
         };
         drop(this);
         runtime.reconcile_listeners();
-        for socket_id in socket_ids {
+        for (socket_id, _) in pending_sockets {
             let maybe_socket = runtime.inner.borrow().sockets.get(&socket_id).cloned();
             if let Some(moto_socket) = maybe_socket {
                 MotoSocket::drop_tcp_socket(moto_socket);
@@ -385,7 +383,7 @@ impl TcpListener {
         socket: PendingSocket,
         at_front: bool,
     ) -> Result<(), PendingSocket> {
-        if !self.runtime.completed.try_admit(self.listener_id) {
+        if !self.runtime.completed.try_admit(&mut self.pending_sockets) {
             return Err(socket);
         }
         if at_front {
@@ -399,7 +397,7 @@ impl TcpListener {
 
     fn pop_pending_socket(&mut self) -> Option<PendingSocket> {
         let socket = self.pending_sockets.pop_front()?;
-        self.runtime.completed.release(self.listener_id);
+        self.runtime.completed.release(1);
         self.sync_accept_budgets();
         Some(socket)
     }
@@ -636,7 +634,7 @@ impl TcpListener {
             let ttl = 64; // https://www.iana.org/assignments/ip-parameters/ip-parameters.xhtml
             let buffer_sizes = super::socket::tcp::TcpBufferSizes::from_payload(&msg.payload);
             let listen_cfg = Self::build_listen_config(ttl, buffer_sizes);
-            let rem = runtime.completed.remaining_for_listener(listener_id);
+            let rem = runtime.completed.remaining_for_listener(0);
 
             let mut bound_endpoints: Vec<BoundEndpoint> = Vec::new();
             bound_endpoints

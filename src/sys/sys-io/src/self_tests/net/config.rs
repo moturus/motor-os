@@ -1,7 +1,7 @@
 //! Network config, completed backlog, DHCP snapshot, and stats self-tests.
 
 use crate::runtime::net::{
-    completed::{CompletedBacklog, DEFAULT_MAX_GLOBAL, DEFAULT_MAX_PER_LISTENER},
+    completed::{CompletedBacklog, DEFAULT_MAX_GLOBAL, DEFAULT_MAX_PER_LISTENER, PendingSocket},
     config::{DeviceCfg, IpRoute, NetConfig, find_route, ram_scaled},
     device::{
         DEFAULT_MAX_ICMP_ERROR_RATE, DEFAULT_MAX_RST_RATE, DEFAULT_MAX_SYN_COOKIE_RATE, NetDev,
@@ -15,7 +15,8 @@ use crate::runtime::net::{
 use crate::self_tests::{SelfTest, st_assert, st_assert_eq};
 use ipnetwork::IpNetwork;
 use moto_sys::SysHandle;
-use std::net::IpAddr;
+use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -121,14 +122,25 @@ fn completed_budget() -> (Rc<NetStats>, CompletedBacklog) {
     (stats, budget)
 }
 
+fn dummy_pending_socket(id: u64) -> PendingSocket {
+    (id, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80))
+}
+
 fn completed_caps_globally() -> Result<(), String> {
     let (stats, budget) = completed_budget();
-    for listener_id in 0..(MAX_GLOBAL / MAX_PER_LISTENER) as u64 {
-        for _ in 0..MAX_PER_LISTENER {
-            st_assert!(budget.try_admit(listener_id));
+    let mut queues: Vec<VecDeque<PendingSocket>> = (0..(MAX_GLOBAL / MAX_PER_LISTENER))
+        .map(|_| VecDeque::new())
+        .collect();
+    for (li, q) in queues.iter_mut().enumerate() {
+        for si in 0..MAX_PER_LISTENER {
+            st_assert!(budget.try_admit(q));
+            q.push_back(dummy_pending_socket((li * MAX_PER_LISTENER + si) as u64));
         }
     }
-    st_assert!(!budget.try_admit(99));
+    let mut extra = VecDeque::new();
+    st_assert!(!budget.try_admit(&mut extra));
+    st_assert_eq!(extra.capacity(), 0);
+    st_assert_eq!(budget.remaining_global(), 0);
     st_assert_eq!(stats.tcp_accept_backlog.get(), MAX_GLOBAL as u64);
     st_assert_eq!(stats.tcp_accept_overflow.get(), 1);
     Ok(())
@@ -136,11 +148,18 @@ fn completed_caps_globally() -> Result<(), String> {
 
 fn completed_caps_each_listener() -> Result<(), String> {
     let (stats, budget) = completed_budget();
-    for _ in 0..MAX_PER_LISTENER {
-        st_assert!(budget.try_admit(1));
+    let mut q1 = VecDeque::new();
+    let mut q2 = VecDeque::new();
+    for i in 0..MAX_PER_LISTENER {
+        st_assert!(budget.try_admit(&mut q1));
+        q1.push_back(dummy_pending_socket(i as u64));
     }
-    st_assert!(!budget.try_admit(1));
-    st_assert!(budget.try_admit(2));
+    let full_cap = q1.capacity();
+    st_assert_eq!(budget.remaining_for_listener(q1.len()), 0);
+    st_assert!(!budget.try_admit(&mut q1));
+    st_assert_eq!(q1.capacity(), full_cap);
+    st_assert!(budget.try_admit(&mut q2));
+    q2.push_back(dummy_pending_socket(99));
     st_assert_eq!(
         stats.tcp_accept_backlog.get(),
         (MAX_PER_LISTENER + 1) as u64
@@ -150,12 +169,23 @@ fn completed_caps_each_listener() -> Result<(), String> {
 
 fn completed_release_restores_capacity() -> Result<(), String> {
     let (stats, budget) = completed_budget();
-    for _ in 0..MAX_PER_LISTENER {
-        st_assert!(budget.try_admit(1));
+    let mut q1 = VecDeque::new();
+    for i in 0..MAX_PER_LISTENER {
+        st_assert!(budget.try_admit(&mut q1));
+        q1.push_back(dummy_pending_socket(i as u64));
     }
+    let _ = q1.pop_front();
     budget.release(1);
-    st_assert!(budget.try_admit(1));
+    st_assert_eq!(budget.remaining_for_listener(q1.len()), 1);
+    st_assert!(budget.try_admit(&mut q1));
+    q1.push_back(dummy_pending_socket(100));
     st_assert_eq!(stats.tcp_accept_backlog.get(), MAX_PER_LISTENER as u64);
+
+    let drained = q1.len();
+    q1.clear();
+    budget.release(drained);
+    st_assert_eq!(stats.tcp_accept_backlog.get(), 0);
+    st_assert_eq!(budget.remaining_global(), MAX_GLOBAL);
     Ok(())
 }
 
