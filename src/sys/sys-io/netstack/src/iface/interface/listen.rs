@@ -15,8 +15,8 @@ use crate::socket::tcp::{
 };
 use crate::time::{Duration, Instant, earlier_instant};
 use crate::wire::{
-    IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl, TcpRepr,
-    TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr,
+    IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl,
+    TcpRepr, TcpSeqNumber, TcpTimestampGenerator, TcpTimestampRepr,
 };
 
 use super::syn_cookies::{DRAIN_WINDOW, TcpCookieRestore, TcpSynCookieConfig};
@@ -241,6 +241,92 @@ pub(crate) enum ListenIngress {
     },
 }
 
+/// Outcome of attempting to emit one due `ListenTable` `SYN|ACK`.
+pub(crate) enum SynAckTx {
+    DropAddressLost,
+    Sent,
+    AdvanceOnError,
+    Exhausted,
+}
+
+pub(crate) struct DueSynAck<'a> {
+    req: &'a SynRequest,
+    tsval_generator: Option<TcpTimestampGenerator>,
+}
+
+impl DueSynAck<'_> {
+    pub(crate) fn local_addr(&self) -> IpAddress {
+        self.req.local.addr
+    }
+
+    pub(crate) fn build(self) -> (IpRepr, TcpRepr<'static>) {
+        self.req.build_syn_ack(self.tsval_generator)
+    }
+}
+
+#[must_use]
+pub(crate) struct DueRetransmits {
+    requests: HashMap<(IpEndpoint, IpEndpoint), SynRequest>,
+    listener_state: HashMap<u64, ListenerState>,
+    next_expires_at: Option<Instant>,
+    next_retransmit_at: Option<Instant>,
+}
+
+impl DueRetransmits {
+    pub(crate) fn process(
+        &mut self,
+        now: Instant,
+        tsval_generator: Option<TcpTimestampGenerator>,
+        mut emit: impl FnMut(DueSynAck<'_>) -> SynAckTx,
+    ) -> bool {
+        let mut sent_any = false;
+        let mut tx_stopped = false;
+        let mut next_expires_at = None;
+        let mut next_retransmit_at = None;
+        let listener_state = &mut self.listener_state;
+
+        self.requests.retain(|_, req| {
+            if req.expires_at <= now {
+                if let Some(state) = listener_state.get_mut(&req.listener_id) {
+                    state.half_open = state.half_open.saturating_sub(1);
+                }
+                return false;
+            }
+            if req.next_retransmit_at <= now && !tx_stopped {
+                match emit(DueSynAck {
+                    req,
+                    tsval_generator,
+                }) {
+                    SynAckTx::DropAddressLost => {
+                        if let Some(state) = listener_state.get_mut(&req.listener_id) {
+                            state.half_open = state.half_open.saturating_sub(1);
+                        }
+                        return false;
+                    }
+                    SynAckTx::Sent => {
+                        sent_any = true;
+                        ListenTable::advance_req_retransmit(req, now);
+                    }
+                    SynAckTx::AdvanceOnError => {
+                        ListenTable::advance_req_retransmit(req, now);
+                    }
+                    SynAckTx::Exhausted => {
+                        tx_stopped = true;
+                    }
+                }
+            }
+            next_expires_at = earlier_instant(next_expires_at, Some(req.expires_at));
+            next_retransmit_at =
+                earlier_instant(next_retransmit_at, ListenTable::req_retransmit_at(req));
+            true
+        });
+
+        self.next_expires_at = next_expires_at;
+        self.next_retransmit_at = next_retransmit_at;
+        sent_any
+    }
+}
+
 pub(crate) struct ListenTable {
     max_global: usize,
     max_per_listener: usize,
@@ -451,13 +537,19 @@ impl ListenTable {
         self.requests.len()
     }
 
-    pub(crate) fn syn_requests(&self) -> impl Iterator<Item = SynRequestInfo> + '_ {
-        self.requests.values().map(|req| SynRequestInfo {
-            id: req.id,
-            listener_id: req.listener_id,
-            local: req.local,
-            remote: req.remote,
-        })
+    pub(crate) fn syn_requests_at(
+        &self,
+        now: Instant,
+    ) -> impl Iterator<Item = SynRequestInfo> + '_ {
+        self.requests
+            .values()
+            .filter(move |req| req.expires_at > now)
+            .map(|req| SynRequestInfo {
+                id: req.id,
+                listener_id: req.listener_id,
+                local: req.local,
+                remote: req.remote,
+            })
     }
 
     pub(crate) fn push_accepted(&mut self, accepted: TcpAccepted) {
@@ -537,6 +629,13 @@ impl ListenTable {
 
     #[cfg(debug_assertions)]
     fn assert_deadlines_coherent(&self) {
+        debug_assert_eq!(
+            self.listener_state
+                .values()
+                .map(|s| s.half_open)
+                .sum::<usize>(),
+            self.requests.len()
+        );
         if self.requests.is_empty() {
             debug_assert_eq!(self.next_expires_at, None);
             debug_assert_eq!(self.next_retransmit_at, None);
@@ -598,8 +697,13 @@ impl ListenTable {
     }
 
     pub(crate) fn has_due_retransmit(&self, now: Instant) -> bool {
+        #[cfg(debug_assertions)]
+        self.assert_deadlines_coherent();
         if !self.next_retransmit_at.is_some_and(|t| t <= now) {
             return false;
+        }
+        if self.next_expires_at.is_none_or(|exp| exp > now) {
+            return true;
         }
         self.requests
             .values()
@@ -618,31 +722,7 @@ impl ListenTable {
         earlier_instant(self.next_retransmit_at, self.next_expires_at)
     }
 
-    pub(crate) fn peek_due_retransmit(
-        &self,
-        now: Instant,
-        tsval_generator: Option<TcpTimestampGenerator>,
-    ) -> Option<((IpEndpoint, IpEndpoint), IpRepr, TcpRepr<'static>)> {
-        if !self.next_retransmit_at.is_some_and(|t| t <= now) {
-            return None;
-        }
-        self.requests
-            .iter()
-            .find(|(_, req)| req.next_retransmit_at <= now && req.expires_at > now)
-            .map(|(&key, req)| {
-                let (ip_repr, tcp_repr) = req.build_syn_ack(tsval_generator);
-                (key, ip_repr, tcp_repr)
-            })
-    }
-
-    pub(crate) fn advance_due_retransmit(&mut self, key: (IpEndpoint, IpEndpoint), now: Instant) {
-        let Some(req) = self.requests.get_mut(&key) else {
-            return;
-        };
-        if req.expires_at <= now {
-            self.remove_syn_request(key.0, key.1);
-            return;
-        }
+    fn advance_req_retransmit(req: &mut SynRequest, now: Instant) {
         if req.retransmits == RETRANSMIT_INITIAL_PENDING {
             req.retransmits = 0;
             req.first_sent_at = now;
@@ -655,7 +735,35 @@ impl ListenTable {
             let delay = Duration::from_secs(1u64 << req.retransmits.min(4));
             req.next_retransmit_at = now.saturating_add(delay).min(req.expires_at);
         }
-        self.recompute_deadlines();
+    }
+
+    pub(crate) fn take_due_retransmits(&mut self, now: Instant) -> Option<DueRetransmits> {
+        #[cfg(debug_assertions)]
+        self.assert_deadlines_coherent();
+        if !self.next_retransmit_at.is_some_and(|t| t <= now) {
+            return None;
+        }
+        self.next_expires_at = None;
+        self.next_retransmit_at = None;
+        Some(DueRetransmits {
+            requests: core::mem::take(&mut self.requests),
+            listener_state: core::mem::take(&mut self.listener_state),
+            next_expires_at: None,
+            next_retransmit_at: None,
+        })
+    }
+
+    pub(crate) fn restore_due_retransmits(&mut self, batch: DueRetransmits) {
+        debug_assert!(self.requests.is_empty() && self.listener_state.is_empty());
+        self.requests = batch.requests;
+        self.listener_state = batch.listener_state;
+        self.next_expires_at = batch.next_expires_at;
+        self.next_retransmit_at = batch.next_retransmit_at;
+        #[cfg(debug_assertions)]
+        {
+            self.assert_deadlines_coherent();
+            self.assert_accepted_coherent();
+        }
     }
 
     fn dec_listen_port(&mut self, port: u16) {

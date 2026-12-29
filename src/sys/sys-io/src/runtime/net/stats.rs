@@ -872,7 +872,7 @@ pub(crate) fn collect_tcp_socket_stats(
     {
         let inner = runtime.inner.borrow();
         for (device_idx, device) in inner.devices.iter() {
-            for req in device.iface.tcp_syn_requests() {
+            for req in device.iface.tcp_syn_requests_at(now) {
                 if req.id < start_id || attached_ids.contains(&req.id) {
                     continue;
                 }

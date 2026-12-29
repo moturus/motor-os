@@ -902,7 +902,13 @@ impl Interface {
     /// Iterate active half-open `SYN-RECEIVED` requests on this interface.
     #[cfg(feature = "socket-tcp")]
     pub fn tcp_syn_requests(&self) -> impl Iterator<Item = SynRequestInfo> + '_ {
-        self.inner.listen_table.syn_requests()
+        self.tcp_syn_requests_at(self.inner.now)
+    }
+
+    /// Iterate half-open `SYN-RECEIVED` requests on this interface not yet expired at `now`.
+    #[cfg(feature = "socket-tcp")]
+    pub fn tcp_syn_requests_at(&self, now: Instant) -> impl Iterator<Item = SynRequestInfo> + '_ {
+        self.inner.listen_table.syn_requests_at(now)
     }
 
     /// Dynamically update the global shared-backlog bound on unpopped promoted
@@ -1804,25 +1810,24 @@ impl Interface {
 
     #[cfg(feature = "socket-tcp")]
     fn listen_synack_egress(&mut self, device: &mut (impl Device + ?Sized)) -> bool {
-        let mut sent_any = false;
+        let now = self.inner.now;
+        let Some(mut batch) = self.inner.listen_table.take_due_retransmits(now) else {
+            return false;
+        };
         let tsval_gen = self.inner.tsval_generator;
-        while let Some((key, ip_repr, tcp_repr)) = self
-            .inner
-            .listen_table
-            .peek_due_retransmit(self.inner.now, tsval_gen)
-        {
+        let sent_any = batch.process(now, tsval_gen, |candidate| {
+            if !self.inner.has_ip_addr(candidate.local_addr()) {
+                return listen::SynAckTx::DropAddressLost;
+            }
             #[cfg(feature = "_proto-fragmentation")]
             if !self.fragmenter.is_empty() {
-                break;
+                return listen::SynAckTx::Exhausted;
             }
-            if !self.inner.has_ip_addr(key.0.addr) {
-                self.inner.listen_table.remove_syn_request(key.0, key.1);
-                continue;
-            }
-            let Some(tx_token) = device.transmit(self.inner.now) else {
+            let Some(tx_token) = device.transmit(now) else {
                 net_debug!("failed to transmit ListenTable SYN|ACK: device exhausted");
-                break;
+                return listen::SynAckTx::Exhausted;
             };
+            let (ip_repr, tcp_repr) = candidate.build();
             match self.inner.dispatch_ip_with_neighbor_reserve(
                 tx_token,
                 PacketMeta::default(),
@@ -1830,24 +1835,18 @@ impl Interface {
                 &mut self.fragmenter,
                 false,
             ) {
-                Ok(()) => {
-                    self.inner
-                        .listen_table
-                        .advance_due_retransmit(key, self.inner.now);
-                    sent_any = true;
-                }
+                Ok(()) => listen::SynAckTx::Sent,
                 Err(DispatchError::TxBufferExhausted) => {
                     net_debug!("failed to transmit ListenTable SYN|ACK: TX buffer exhausted");
-                    break;
+                    listen::SynAckTx::Exhausted
                 }
                 Err(err) => {
-                    self.inner
-                        .listen_table
-                        .advance_due_retransmit(key, self.inner.now);
                     Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err);
+                    listen::SynAckTx::AdvanceOnError
                 }
             }
-        }
+        });
+        self.inner.listen_table.restore_due_retransmits(batch);
         sent_any
     }
 

@@ -1576,6 +1576,90 @@ fn time_wait_stats_do_not_outlive_table_entry() -> Result<(), String> {
                 .all(|s| s.id != client_id)
         );
 
+        // An expired SynRequest must also be omitted by collect_tcp_socket_stats
+        // between its expiry timestamp and the next device.poll() reaping pass.
+        {
+            use moto_netstack::phy::{ChecksumCapabilities, Device, Loopback, Medium, TxToken};
+            use moto_netstack::time::{Duration, Instant};
+            use moto_netstack::wire::{
+                IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket,
+                TcpRepr, TcpSeqNumber,
+            };
+
+            let since_boot =
+                moto_rt::time::Instant::now().duration_since(moto_rt::time::Instant::from_u64(0));
+            let now = Instant::from_micros(since_boot.as_micros().min(i64::MAX as u128) as i64);
+            let csum = ChecksumCapabilities::default();
+            let src_ip = Ipv4Address::new(127, 0, 0, 2);
+            let dst_ip = Ipv4Address::new(127, 0, 0, 1);
+
+            let mut inner = runtime.inner.borrow_mut();
+            let dev = &mut inner.devices[device];
+            for (src_port, at) in [(50_011u16, now), (50_010u16, now - Duration::from_secs(16))] {
+                let tcp = TcpRepr {
+                    src_port,
+                    dst_port: listen_addr.port(),
+                    control: TcpControl::Syn,
+                    seq_number: TcpSeqNumber(40_000 + i32::from(src_port)),
+                    ack_number: None,
+                    window_len: 16_384,
+                    window_scale: None,
+                    max_seg_size: Some(1460),
+                    sack_permitted: false,
+                    sack_ranges: [None, None, None],
+                    timestamp: None,
+                    payload: &[],
+                };
+                let ip = Ipv4Repr {
+                    src_addr: src_ip,
+                    dst_addr: dst_ip,
+                    next_header: IpProtocol::Tcp,
+                    payload_len: tcp.buffer_len(),
+                    hop_limit: 64,
+                };
+                let mut pkt = vec![0u8; ip.buffer_len() + tcp.buffer_len()];
+                ip.emit(
+                    &mut Ipv4Packet::new_unchecked(&mut pkt[..ip.buffer_len()]),
+                    &csum,
+                );
+                tcp.emit(
+                    &mut TcpPacket::new_unchecked(&mut pkt[ip.buffer_len()..]),
+                    &IpAddress::Ipv4(src_ip),
+                    &IpAddress::Ipv4(dst_ip),
+                    &csum,
+                );
+                let mut inject = Loopback::new(Medium::Ip);
+                inject
+                    .transmit(at)
+                    .unwrap()
+                    .consume(pkt.len(), |buf| buf.copy_from_slice(&pkt));
+                let _ = dev
+                    .iface
+                    .poll_ingress_single(at, &mut inject, &mut dev.sockets);
+            }
+            st_assert_eq!(dev.iface.tcp_half_open_len(), 2);
+        }
+
+        let snap = stats::collect_tcp_socket_stats(&runtime, 0);
+        let syn_received: Vec<_> = snap
+            .iter()
+            .filter(|s| s.protocol_state == TcpProtocolState::SynReceived)
+            .collect();
+        st_assert_eq!(syn_received.len(), 1);
+        st_assert_eq!(syn_received[0].remote_port, 50_011);
+        st_assert_eq!(syn_received[0].tcp_state, api_net::TcpState::PendingAccept);
+
+        runtime.inner.borrow().devices[device]
+            .device_runtime_notify
+            .notify_one();
+        while runtime.inner.borrow().devices[device]
+            .iface
+            .tcp_half_open_len()
+            != 1
+        {
+            yield_now().await;
+        }
+
         runtime.on_connection_done(sender.remote_handle()).await;
         drop((client, replies, sender));
         runtime.remove_device(device).await;

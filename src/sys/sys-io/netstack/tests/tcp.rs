@@ -4798,3 +4798,124 @@ fn per_listener_waiting_accepts_isolate_from_shared_backlog() {
     assert_eq!((acc_d.listener_id, acc_d.remote.port), (4, 50_034));
     assert_eq!(iface.pop_tcp_accepted(), None);
 }
+
+#[test]
+fn listen_table_batch_retransmit_mid_exhaustion_and_snapshot_filter() {
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |cfg| {
+            cfg.tcp_isn_key = [11; 16];
+            cfg.tcp_cookie_key = [12; 16];
+            cfg.tcp_max_half_open_global = 128;
+            cfg.tcp_max_half_open_per_listener = 64;
+        },
+    );
+    let mut sockets = SocketSet::new();
+    let listen_cfg = TcpListenConfig::new(16_384, 16_384);
+    iface.tcp_listen(1, 8080, listen_cfg).unwrap();
+    iface.tcp_listen(2, 8081, listen_cfg).unwrap();
+
+    let syn = |src_port: u16, dst_port: u16| {
+        build_tcp_ip(
+            PEER_V4.into(),
+            LOCAL_V4.into(),
+            TcpRepr {
+                src_port,
+                dst_port,
+                control: TcpControl::Syn,
+                seq_number: TcpSeqNumber(100_000 + i32::from(src_port)),
+                ack_number: None,
+                window_len: 16_384,
+                window_scale: None,
+                max_seg_size: Some(1460),
+                sack_permitted: true,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload: &[],
+            },
+        )
+    };
+
+    for port in 40_000..40_064 {
+        dev.push_rx(syn(port, 8080));
+    }
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 64);
+    assert_eq!(dev.drain_tx().len(), 64);
+    assert_eq!(iface.poll_at(secs(0), &sockets), Some(secs(1)));
+    assert_eq!(iface.poll_maintenance_at(secs(0), &sockets), Some(secs(15)));
+
+    // Mid-batch TX exhaustion at t = 1s: 20 emitted, 44 unsent keep due deadline.
+    dev.tx_capacity = Some(20);
+    assert_eq!(
+        iface.poll(secs(1), &mut dev, &mut sockets),
+        PollResult::SocketStateChanged
+    );
+    let first_batch = dev.drain_tx();
+    assert_eq!(first_batch.len(), 20);
+    assert_eq!(iface.poll_at(secs(1), &sockets), Some(Instant::ZERO));
+    assert_eq!(iface.poll_maintenance_at(secs(1), &sockets), Some(secs(15)));
+
+    // Full TX exhaustion before sending the first remaining due entry returns None.
+    dev.tx_capacity = Some(0);
+    assert_eq!(
+        iface.poll(secs(1), &mut dev, &mut sockets),
+        PollResult::None
+    );
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(iface.poll_at(secs(1), &sockets), Some(Instant::ZERO));
+
+    // Reopening TX emits the remaining 44 SYN-ACKs and advances backoff to secs(3).
+    dev.tx_capacity = None;
+    assert_eq!(
+        iface.poll(secs(1), &mut dev, &mut sockets),
+        PollResult::SocketStateChanged
+    );
+    let second_batch = dev.drain_tx();
+    assert_eq!(second_batch.len(), 44);
+    assert_eq!(iface.poll_at(secs(1), &sockets), Some(secs(3)));
+    assert_eq!(iface.poll_maintenance_at(secs(1), &sockets), Some(secs(15)));
+
+    let mut seen_ports: Vec<u16> = first_batch
+        .iter()
+        .chain(second_batch.iter())
+        .map(|frame| {
+            let (_, tcp_repr) = parse_tcp_ip(frame);
+            assert_eq!(tcp_repr.control, TcpControl::Syn);
+            assert!(tcp_repr.ack_number.is_some());
+            tcp_repr.dst_port
+        })
+        .collect();
+    seen_ports.sort_unstable();
+    assert_eq!(seen_ports, (40_000..40_064).collect::<Vec<u16>>());
+
+    // Add a later SynRequest at secs(2) (expires at secs(17)) and verify
+    // tcp_syn_requests_at filters expired entries before poll() reaps them.
+    dev.push_rx(syn(40_100, 8081));
+    iface.poll(secs(2), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 1);
+    assert_eq!(iface.tcp_half_open_len(), 65);
+
+    assert_eq!(
+        iface
+            .tcp_syn_requests_at(secs(15) - Duration::from_micros(1))
+            .count(),
+        65
+    );
+    let live_at_15: Vec<SynRequestInfo> = iface.tcp_syn_requests_at(secs(15)).collect();
+    assert_eq!(live_at_15.len(), 1);
+    assert_eq!(
+        (live_at_15[0].listener_id, live_at_15[0].remote.port),
+        (2, 40_100)
+    );
+    assert_eq!(iface.tcp_syn_requests_at(secs(17)).count(), 0);
+    assert_eq!(iface.tcp_half_open_len(), 65);
+
+    iface.poll(secs(17), &mut dev, &mut sockets);
+    assert_eq!(iface.tcp_half_open_len(), 0);
+    assert_eq!(iface.poll_at(secs(17), &sockets), None);
+}
