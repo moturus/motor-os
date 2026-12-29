@@ -176,15 +176,6 @@ impl RtTcpStream {
 
     fn maybe_raise_events(&self, interests: Interests) {
         let state = self.inner.tcp_state();
-        if state == TcpState::Closed {
-            self.desc.on_event(
-                moto_rt::poll::POLL_WRITE_CLOSED
-                    | moto_rt::poll::POLL_READ_CLOSED
-                    | moto_rt::poll::POLL_READABLE
-                    | moto_rt::poll::POLL_WRITABLE,
-            );
-            return;
-        }
         if matches!(
             state,
             TcpState::Listening | TcpState::PendingAccept | TcpState::Connecting
@@ -205,6 +196,9 @@ impl RtTcpStream {
         }
         if !state.can_read() {
             events |= moto_rt::poll::POLL_READ_CLOSED | moto_rt::poll::POLL_READABLE;
+        }
+        if !state.can_write() {
+            events |= moto_rt::poll::POLL_WRITE_CLOSED | moto_rt::poll::POLL_WRITABLE;
         }
         if events != 0 {
             self.desc.on_event(events);

@@ -783,6 +783,99 @@ fn test_hup_event_on_disconnect() {
     println!("tcp_stream::test_hup_event_on_disconnect PASS");
 }
 
+fn test_write_closed_poll_registration_and_idle_reset() {
+    let (mut poll, mut events) = init_with_poll();
+    let listener = net::TcpListener::bind(any_local_address()).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // 1. Registering after Shutdown::Write (TcpState::ReadOnly) delivers WRITABLE | WRITE_CLOSED.
+    let std_s1 = net::TcpStream::connect(addr).unwrap();
+    std_s1.set_nonblocking(true).unwrap();
+    let (_peer1, _) = listener.accept().unwrap();
+    let mut s1 = TcpStream::from_std(std_s1);
+    s1.shutdown(Shutdown::Write).unwrap();
+    poll.registry()
+        .register(&mut s1, ID1, Interest::WRITABLE)
+        .unwrap();
+    expect_events(
+        &mut poll,
+        &mut events,
+        vec![ExpectEvent::new(
+            ID1,
+            Readiness::WRITABLE | Readiness::WRITE_CLOSED,
+        )],
+    );
+    poll.registry().deregister(&mut s1).unwrap();
+
+    // 2. Re-registering adding Interest::WRITABLE after Shutdown::Write delivers WRITABLE | WRITE_CLOSED.
+    let std_s2 = net::TcpStream::connect(addr).unwrap();
+    std_s2.set_nonblocking(true).unwrap();
+    let (_peer2, _) = listener.accept().unwrap();
+    let mut s2 = TcpStream::from_std(std_s2);
+    poll.registry()
+        .register(&mut s2, ID1, Interest::READABLE)
+        .unwrap();
+    s2.shutdown(Shutdown::Write).unwrap();
+    expect_events(
+        &mut poll,
+        &mut events,
+        vec![ExpectEvent::new(ID1, Readiness::WRITE_CLOSED)],
+    );
+    poll.registry()
+        .reregister(&mut s2, ID2, Interest::READABLE | Interest::WRITABLE)
+        .unwrap();
+    expect_events(
+        &mut poll,
+        &mut events,
+        vec![ExpectEvent::new(
+            ID2,
+            Readiness::WRITABLE | Readiness::WRITE_CLOSED,
+        )],
+    );
+    poll.registry().deregister(&mut s2).unwrap();
+
+    // 3. After peer FIN (EOF), an idle stream receives WRITABLE | WRITE_CLOSED when peer resets.
+    let mut s3 = TcpStream::connect(addr).unwrap();
+    poll.registry()
+        .register(&mut s3, ID1, Interest::READABLE | Interest::WRITABLE)
+        .unwrap();
+    let (peer3, _) = listener.accept().unwrap();
+    expect_events(
+        &mut poll,
+        &mut events,
+        vec![ExpectEvent::new(ID1, Interest::WRITABLE)],
+    );
+
+    peer3.shutdown(Shutdown::Write).unwrap();
+    expect_events(
+        &mut poll,
+        &mut events,
+        vec![ExpectEvent::new(
+            ID1,
+            Readiness::READABLE | Readiness::READ_CLOSED,
+        )],
+    );
+    let mut buf = [0u8; 16];
+    assert_eq!(s3.read(&mut buf).unwrap(), 0);
+    expect_no_events(&mut poll, &mut events);
+
+    #[cfg(target_os = "motor")]
+    moto_rt::net::set_linger(peer3.as_raw_fd(), Some(Duration::ZERO)).unwrap();
+    drop(peer3);
+
+    expect_events(
+        &mut poll,
+        &mut events,
+        vec![ExpectEvent::new(
+            ID1,
+            Readiness::WRITABLE | Readiness::WRITE_CLOSED,
+        )],
+    );
+    let err = s3.write(DATA1).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    println!("tcp_stream::test_write_closed_poll_registration_and_idle_reset PASS");
+}
+
 pub fn run_all_tests() {
     test_is_send_and_sync();
     test_tcp_stream_ipv4();
@@ -805,6 +898,7 @@ pub fn run_all_tests() {
     test_tcp_reset_close_event();
     tcp_shutdown_client_both_close_event();
     test_hup_event_on_disconnect();
+    test_write_closed_poll_registration_and_idle_reset();
 
     std::thread::sleep(Duration::from_millis(100));
     println!("tcp_stream ALL PASS");

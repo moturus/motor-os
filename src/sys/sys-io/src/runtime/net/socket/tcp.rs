@@ -224,6 +224,8 @@ pub struct TcpState {
     // The client has closed its RX (in posix sense).
     // The underlying moto-netstack socket can't have its RX closed.
     rx_closed: bool,
+    // Whether tcp_read_loop is actively watching netstack_socket's rx_waker.
+    rx_watching: bool,
 
     // We cannot send RX bytes/messages to clients until
     // they are ready to process; otherwise if we start sending
@@ -458,6 +460,7 @@ impl MotoSocket {
                 stat_tx_bytes: 0,
                 stat_rx_bytes: 0,
                 rx_closed: false,
+                rx_watching: false,
                 tx_closed: false,
                 linger_secs: None,
             }),
@@ -537,6 +540,7 @@ impl MotoSocket {
                 stat_tx_bytes: 0,
                 stat_rx_bytes: 0,
                 rx_closed: false,
+                rx_watching: false,
                 tx_closed: false,
                 linger_secs: None,
             }),
@@ -858,7 +862,13 @@ impl MotoSocket {
 
                 Self::with_tcp_netstack_socket(
                     &moto_socket,
-                    |_socket_id, netstack_socket, _state| {
+                    |_socket_id, netstack_socket, state| {
+                        if !netstack_socket.may_send() && !state.tx_closed {
+                            state.tx_queue_notify.notify_one();
+                        }
+                        if state.rx_closed {
+                            return Poll::Ready(false);
+                        }
                         if netstack_socket.can_recv() {
                             log::trace!("RX: socket 0x{socket_id:x} can_recv.");
                             return Poll::Ready(true);
@@ -880,6 +890,7 @@ impl MotoSocket {
                             );
                         }
 
+                        state.rx_watching = true;
                         netstack_socket.register_recv_waker(cx.waker());
                         Poll::Pending
                     },
@@ -897,7 +908,9 @@ impl MotoSocket {
                     .tcp_rx_alloc_waits
                     .set(stats.tcp_rx_alloc_waits.get() + 1);
             }
-            let Ok(page) = sender.alloc_page(subchannel_mask).await else {
+            let Ok(page) =
+                Self::await_rx_ipc(&weak_socket, sender.alloc_page(subchannel_mask)).await
+            else {
                 // The client's whole connection went away (the process exited
                 // or panicked) while we awaited a free RX page under
                 // backpressure. Stop delivering to a dead client rather than
@@ -956,26 +969,51 @@ impl MotoSocket {
                 stats.tcp_rx_msgs.set(stats.tcp_rx_msgs.get() + 1);
                 stats.tcp_rx_bytes.set(stats.tcp_rx_bytes.get() + sz as u64);
                 let msg = rx_buf.into_tcp_msg(socket_id);
-                let _ = sender
-                    .send_with_owned_page(msg, msg.payload.shared_pages()[0])
-                    .await;
+                let page_idx = msg.payload.shared_pages()[0];
+                let _ =
+                    Self::await_rx_ipc(&weak_socket, sender.send_with_owned_page(msg, page_idx))
+                        .await;
             }
         } // loop
 
         log::debug!("Socket 0x{socket_id:x}: RX task done.");
 
-        // The RX task here waits on the socket, so any socket changes are detected.
-        // But the TX task mostly waits on the user to send bytes, so socket changes
-        // must be propagated.
+        // Hand socket-state monitoring to the TX task now that RX is exiting.
         if let Some(moto_socket) = weak_socket.upgrade() {
-            Self::with_tcp_netstack_socket(&moto_socket, |_, netstack_socket, tcp_state| {
-                if !netstack_socket.may_send() {
-                    tcp_state.tx_queue_notify.notify_one();
-                }
-            });
+            let mut socket = moto_socket.borrow_mut();
+            let tcp_state = socket.unwrap_tcp_mut();
+            tcp_state.rx_watching = false;
+            tcp_state.tx_queue_notify.notify_one();
         }
 
         Self::tcp_state_change_notify(weak_socket, api_net::TcpState::WriteOnly).await;
+    }
+
+    /// Await an RX IPC step (`alloc_page` or `send_with_owned_page`), handing
+    /// socket-state monitoring to `tcp_write_task` only if the step suspends.
+    async fn await_rx_ipc<F>(weak_socket: &Weak<RefCell<Self>>, fut: F) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        let mut fut = std::pin::pin!(fut);
+        let mut handed_off = false;
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(val) = fut.as_mut().poll(cx) {
+                return Poll::Ready(val);
+            }
+            if !handed_off {
+                handed_off = true;
+                if let Some(moto_socket) = weak_socket.upgrade() {
+                    let mut socket = moto_socket.borrow_mut();
+                    let tcp_state = socket.unwrap_tcp_mut();
+                    if std::mem::replace(&mut tcp_state.rx_watching, false) {
+                        tcp_state.tx_queue_notify.notify_one();
+                    }
+                }
+            }
+            Poll::Pending
+        })
+        .await
     }
 
     async fn tcp_write_task(weak_socket: Weak<RefCell<Self>>) {
@@ -995,7 +1033,7 @@ impl MotoSocket {
         };
 
         enum Step {
-            WaitForData,
+            WaitForData { watch_socket: bool },
             Sent,
             Done,
         }
@@ -1019,7 +1057,9 @@ impl MotoSocket {
                         return Poll::Pending;
                     }
                     if state.tx_queue.is_empty() {
-                        return Poll::Ready(Step::WaitForData);
+                        return Poll::Ready(Step::WaitForData {
+                            watch_socket: !state.rx_watching,
+                        });
                     }
                     match state.drain_tx(tcp) {
                         Ok(true) => Poll::Ready(Step::Sent),
@@ -1036,7 +1076,33 @@ impl MotoSocket {
             })
             .await;
             match step {
-                Step::WaitForData => tx_queue_notify.notified().await,
+                Step::WaitForData {
+                    watch_socket: false,
+                } => tx_queue_notify.notified().await,
+                Step::WaitForData { watch_socket: true } => {
+                    let mut notified = std::pin::pin!(tx_queue_notify.notified());
+                    std::future::poll_fn(|cx| {
+                        if notified.as_mut().poll(cx).is_ready() {
+                            return Poll::Ready(());
+                        }
+                        let Some(socket) = weak_socket.upgrade() else {
+                            return Poll::Ready(());
+                        };
+                        if socket.borrow().base.lingering {
+                            return Poll::Ready(());
+                        }
+                        Self::with_tcp_netstack_socket(&socket, |_, tcp, state| {
+                            if !tcp.may_send() || state.tx_closed || !state.tx_queue.is_empty() {
+                                return Poll::Ready(());
+                            }
+                            if !state.rx_watching {
+                                tcp.register_send_waker(cx.waker());
+                            }
+                            Poll::Pending
+                        })
+                    })
+                    .await;
+                }
                 Step::Sent => device_notify.notify_one(),
                 Step::Done => break,
             }

@@ -74,6 +74,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             tcp_address_loss_preserves_rx_and_reports_reset,
         ),
         (
+            "net::tcp_idle_writer_notified_on_reset_after_rx_exit",
+            tcp_idle_writer_notified_on_reset_after_rx_exit,
+        ),
+        (
             "net::waiting_accept_stays_local_and_revokes_on_disconnect",
             waiting_accept_stays_local_and_revokes_on_disconnect,
         ),
@@ -1473,6 +1477,17 @@ fn passive_backlog_keeps_floor_rings_until_accept() -> Result<(), String> {
             }
             yield_now().await;
         }
+        let rst_ev = replies.recv().await.unwrap();
+        st_assert_eq!(rst_ev.command, NetCmd::EvtTcpStreamStateChanged as u16);
+        st_assert_eq!(rst_ev.handle, client_handles[2]);
+        st_assert_eq!(
+            rst_ev.payload.args_32()[0],
+            api_net::TcpState::ReadOnly as u32
+        );
+        st_assert_eq!(
+            rst_ev.payload.args_32()[1],
+            api_net::TCP_STATE_CHANGE_CAUSE_RESET
+        );
 
         // 4. Write arriving before TcpStreamRxAck on socket 3 admits (128 KiB, 128 KiB) rings;
         // closing it after TX enrolls a live detached orphan in FinWait2.
@@ -2001,6 +2016,324 @@ fn tcp_address_loss_preserves_rx_and_reports_reset() -> Result<(), String> {
         st_assert!(saw_rx && saw_read_only && saw_write_only);
         st_assert!(replies.recv().now_or_never().is_none());
 
+        runtime.on_connection_done(sender.remote_handle()).await;
+        drop((client, replies, sender));
+        runtime.remove_device(device).await;
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn tcp_idle_writer_notified_on_reset_after_rx_exit() -> Result<(), String> {
+    use moto_netstack::socket::tcp::{Socket as NetstackTcpSocket, State as TcpProtoState};
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now};
+
+    fn expect_state(
+        msg: &Msg,
+        handle: u64,
+        expected: api_net::TcpState,
+        cause: u32,
+    ) -> Result<(), String> {
+        st_assert_eq!(msg.command, NetCmd::EvtTcpStreamStateChanged as u16);
+        st_assert_eq!(msg.handle, handle);
+        st_assert_eq!(msg.payload.args_32()[0], expected as u32);
+        st_assert_eq!(msg.payload.args_32()[1], cause);
+        Ok(())
+    }
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let device = add_device(&runtime, "lo", "127.0.0.1/8");
+        let (sender, client, mut replies, _requests) = channel(&runtime).await;
+
+        let mut bind_req =
+            api_net::bind_tcp_listener_request(&"127.0.0.1:0".parse().unwrap(), Some(1));
+        bind_req.id = 1;
+        tcp_listener::TcpListener::bind(&runtime, bind_req, &sender)
+            .await
+            .unwrap();
+        let bound = replies.recv().await.unwrap();
+        st_assert_eq!(bound.status, moto_rt::E_OK);
+        let (listener_id, listen_addr) = (bound.handle, api_net::get_socket_addr(&bound.payload));
+
+        let mut next_id = 10u64;
+        let mut open_pair =
+            async |replies: &mut io_channel::Receiver| -> Result<(u64, u64), String> {
+                let (accept_id, connect_id) = (next_id, next_id + 1);
+                next_id += 2;
+
+                let mut accept_req = api_net::accept_tcp_listener_request(
+                    listener_id,
+                    api_net::io_subchannel_mask(1),
+                );
+                accept_req.id = accept_id;
+                tcp_listener::TcpListener::accept(&runtime, accept_req, &sender)
+                    .await
+                    .unwrap();
+
+                let mut connect_req = api_net::tcp_stream_connect_request(&listen_addr, 0);
+                connect_req.id = connect_id;
+                MotoSocket::tcp_connect(&runtime, connect_req, &sender)
+                    .await
+                    .unwrap();
+
+                let (mut client_id, mut server_id) = (None, None);
+                for _ in 0..2 {
+                    let reply = replies.recv().await.unwrap();
+                    st_assert_eq!(reply.status, moto_rt::E_OK);
+                    if reply.id == accept_id {
+                        server_id = Some(reply.handle);
+                    } else if reply.id == connect_id {
+                        client_id = Some(reply.handle);
+                    } else {
+                        return Err(format!("unexpected reply id {}", reply.id));
+                    }
+                }
+                Ok((client_id.unwrap(), server_id.unwrap()))
+            };
+
+        let close_sock = |id: u64| {
+            let mut close = Msg::new();
+            close.command = NetCmd::TcpStreamClose as u16;
+            close.handle = id;
+            MotoSocket::tcp_close(&runtime, &close, &sender);
+        };
+        let abort_peer = |peer_id: u64| {
+            let mut linger = Msg::new();
+            linger.command = NetCmd::TcpStreamSetOption as u16;
+            linger.handle = peer_id;
+            linger.payload.args_64_mut()[0] = api_net::TCP_OPTION_LINGER;
+            linger.payload.args_32_mut()[2] = 1;
+            linger.payload.args_32_mut()[3] = 0;
+            MotoSocket::tcp_setsockopt(&runtime, &mut linger, &sender).unwrap();
+            close_sock(peer_id);
+        };
+        let send_rx_ack = |id: u64| {
+            let mut rx_ack = Msg::new();
+            rx_ack.command = NetCmd::TcpStreamRxAck as u16;
+            rx_ack.handle = id;
+            MotoSocket::tcp_rx_ack_received(&runtime, &rx_ack, &sender);
+        };
+        // Drive client_id past its initial pre-RX-ack send_waker registration so
+        // tcp_write_task parks in WaitForData { watch_socket: false } (tx_waker empty).
+        let arm_steady_state = async |client_id: u64, server_id: u64| {
+            runtime.inner.borrow_mut().devices[device]
+                .sockets
+                .get_mut::<NetstackTcpSocket>(server_id.into())
+                .set_ack_delay(None);
+            send_rx_ack(client_id);
+            yield_now().await;
+            let page = client
+                .alloc_page(api_net::io_subchannel_mask(0))
+                .await
+                .unwrap();
+            page.bytes_mut()[0] = b'x';
+            MotoSocket::tcp_tx(
+                &runtime,
+                api_net::tcp_stream_tx_msg(client_id, page, 1, 0),
+                &sender,
+            )
+            .unwrap();
+            loop {
+                let acked = {
+                    let inner = runtime.inner.borrow();
+                    let c = inner.devices[device]
+                        .sockets
+                        .get::<NetstackTcpSocket>(client_id.into());
+                    let s = inner.devices[device]
+                        .sockets
+                        .get::<NetstackTcpSocket>(server_id.into());
+                    c.send_queue() == 0 && s.recv_queue() == 1
+                };
+                if acked {
+                    break;
+                }
+                yield_now().await;
+            }
+            yield_now().await;
+        };
+
+        // 1. Peer FIN exits tcp_read_task in CloseWait; later peer RST wakes idle writer.
+        let (client_1, server_1) = open_pair(&mut replies).await?;
+        arm_steady_state(client_1, server_1).await;
+
+        let mut shut_wr = Msg::new();
+        shut_wr.command = NetCmd::TcpStreamSetOption as u16;
+        shut_wr.handle = server_1;
+        shut_wr.payload.args_64_mut()[0] = api_net::TCP_OPTION_SHUT_WR;
+        MotoSocket::tcp_setsockopt(&runtime, &mut shut_wr, &sender).unwrap();
+
+        let (mut saw_server_ro, mut saw_client_wo) = (false, false);
+        for _ in 0..2 {
+            let msg = replies.recv().await.unwrap();
+            if msg.handle == server_1 {
+                expect_state(&msg, server_1, api_net::TcpState::ReadOnly, 0)?;
+                saw_server_ro = true;
+            } else {
+                expect_state(&msg, client_1, api_net::TcpState::WriteOnly, 0)?;
+                saw_client_wo = true;
+            }
+        }
+        st_assert!(saw_server_ro && saw_client_wo);
+        st_assert_eq!(
+            runtime.inner.borrow().devices[device]
+                .sockets
+                .get::<NetstackTcpSocket>(client_1.into())
+                .state(),
+            TcpProtoState::CloseWait
+        );
+        st_assert!(replies.recv().now_or_never().is_none());
+
+        yield_now().await;
+        abort_peer(server_1);
+        expect_state(
+            &replies.recv().await.unwrap(),
+            client_1,
+            api_net::TcpState::ReadOnly,
+            api_net::TCP_STATE_CHANGE_CAUSE_RESET,
+        )?;
+        close_sock(client_1);
+
+        // 2. Local SHUT_RD + incoming data exits tcp_read_task while Established; later RST wakes idle writer.
+        let (client_2, server_2) = open_pair(&mut replies).await?;
+        arm_steady_state(client_2, server_2).await;
+
+        let mut shut_rd = Msg::new();
+        shut_rd.command = NetCmd::TcpStreamSetOption as u16;
+        shut_rd.handle = client_2;
+        shut_rd.payload.args_64_mut()[0] = api_net::TCP_OPTION_SHUT_RD;
+        MotoSocket::tcp_setsockopt(&runtime, &mut shut_rd, &sender).unwrap();
+
+        let page = client
+            .alloc_page(api_net::io_subchannel_mask(1))
+            .await
+            .unwrap();
+        page.bytes_mut()[..4].copy_from_slice(b"ping");
+        MotoSocket::tcp_tx(
+            &runtime,
+            api_net::tcp_stream_tx_msg(server_2, page, 4, 0),
+            &sender,
+        )
+        .unwrap();
+
+        expect_state(
+            &replies.recv().await.unwrap(),
+            client_2,
+            api_net::TcpState::WriteOnly,
+            0,
+        )?;
+        st_assert_eq!(
+            runtime.inner.borrow().devices[device]
+                .sockets
+                .get::<NetstackTcpSocket>(client_2.into())
+                .state(),
+            TcpProtoState::Established
+        );
+
+        yield_now().await;
+        abort_peer(server_2);
+        expect_state(
+            &replies.recv().await.unwrap(),
+            client_2,
+            api_net::TcpState::ReadOnly,
+            api_net::TCP_STATE_CHANGE_CAUSE_RESET,
+        )?;
+        close_sock(client_2);
+
+        // 3. Before initial TcpStreamRxAck, peer RST still wakes idle writer immediately.
+        let (client_3, server_3) = open_pair(&mut replies).await?;
+        yield_now().await;
+        abort_peer(server_3);
+        expect_state(
+            &replies.recv().await.unwrap(),
+            client_3,
+            api_net::TcpState::ReadOnly,
+            api_net::TCP_STATE_CHANGE_CAUSE_RESET,
+        )?;
+        send_rx_ack(client_3);
+        expect_state(
+            &replies.recv().await.unwrap(),
+            client_3,
+            api_net::TcpState::WriteOnly,
+            api_net::TCP_STATE_CHANGE_CAUSE_RESET,
+        )?;
+        close_sock(client_3);
+
+        // 4. While tcp_read_loop is parked on RX page backpressure (alloc_page),
+        // peer RST immediately wakes idle writer before client frees RX pages.
+        let (client_4, server_4) = open_pair(&mut replies).await?;
+        arm_steady_state(client_4, server_4).await;
+        let waits_before = runtime.stats.tcp_rx_alloc_waits.get();
+
+        for _ in 0..17 {
+            let page = client
+                .alloc_page(api_net::io_subchannel_mask(1))
+                .await
+                .unwrap();
+            page.bytes_mut().fill(0x7e);
+            MotoSocket::tcp_tx(
+                &runtime,
+                api_net::tcp_stream_tx_msg(server_4, page, io_channel::PAGE_SIZE, 0),
+                &sender,
+            )
+            .unwrap();
+        }
+        while runtime.stats.tcp_rx_alloc_waits.get() == waits_before {
+            yield_now().await;
+        }
+
+        let mut held_pages = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let msg = replies.recv().await.unwrap();
+            st_assert_eq!(msg.command, NetCmd::TcpStreamRx as u16);
+            st_assert_eq!(msg.handle, client_4);
+            st_assert_eq!(msg.payload.args_64()[1] as usize, io_channel::PAGE_SIZE);
+            held_pages.push(
+                client
+                    .get_remote_page(msg.payload.shared_pages()[0])
+                    .unwrap(),
+            );
+        }
+        st_assert_eq!(
+            runtime.inner.borrow().devices[device]
+                .sockets
+                .get::<NetstackTcpSocket>(client_4.into())
+                .recv_queue(),
+            io_channel::PAGE_SIZE
+        );
+        st_assert!(replies.recv().now_or_never().is_none());
+
+        yield_now().await;
+        abort_peer(server_4);
+        expect_state(
+            &replies.recv().await.unwrap(),
+            client_4,
+            api_net::TcpState::ReadOnly,
+            api_net::TCP_STATE_CHANGE_CAUSE_RESET,
+        )?;
+        st_assert!(replies.recv().now_or_never().is_none());
+
+        drop(held_pages);
+        let tail_rx = replies.recv().await.unwrap();
+        st_assert_eq!(tail_rx.command, NetCmd::TcpStreamRx as u16);
+        st_assert_eq!(tail_rx.handle, client_4);
+        st_assert_eq!(tail_rx.payload.args_64()[1] as usize, io_channel::PAGE_SIZE);
+        drop(
+            client
+                .get_remote_page(tail_rx.payload.shared_pages()[0])
+                .unwrap(),
+        );
+        expect_state(
+            &replies.recv().await.unwrap(),
+            client_4,
+            api_net::TcpState::WriteOnly,
+            api_net::TCP_STATE_CHANGE_CAUSE_RESET,
+        )?;
+        close_sock(client_4);
+
+        st_assert!(replies.recv().now_or_never().is_none());
         runtime.on_connection_done(sender.remote_handle()).await;
         drop((client, replies, sender));
         runtime.remove_device(device).await;
