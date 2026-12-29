@@ -97,8 +97,7 @@ impl NetPool {
     /// `block_on_sync(NET_POOL.reserve())`; sys-io connect retries sleep on
     /// `rt::io_runtime`, never on that bridge.
     pub async fn reserve(&'static self) -> Result<Reservation, moto_rt::Error> {
-        let (tx, rx) = moto_sdk::async_runtime::oneshot();
-        let (need_spawn, id) = {
+        let (rx, need_spawn, id) = {
             let mut inner = self.inner.lock();
             let mut out_of_memory = false;
             for client in &inner.clients {
@@ -116,17 +115,17 @@ impl NetPool {
                 .waiters
                 .try_reserve(1)
                 .map_err(|_| moto_rt::Error::OutOfMemory)?;
+            let (tx, rx) = moto_sdk::async_runtime::oneshot();
             let id = inner.next_waiter_id;
             inner.next_waiter_id += 1;
             inner.waiters.push_back(Waiter { id, tx });
             let supply =
                 inner.provisions_in_flight * (moto_sdk::sys_io::api_net::IO_SUBCHANNELS as usize);
-            if inner.waiters.len() > supply {
+            let need_spawn = inner.waiters.len() > supply;
+            if need_spawn {
                 inner.provisions_in_flight += 1;
-                (true, id)
-            } else {
-                (false, id)
             }
+            (rx, need_spawn, id)
         };
         let _guard = WaiterGuard { pool: self, id };
 

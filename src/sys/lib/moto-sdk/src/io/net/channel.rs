@@ -2,7 +2,7 @@
 //! fixed 4-slot subchannel state (`[SubchannelSlot; 4]`), a pre-allocated
 //! control/UDP TX ring, and a pre-allocated RPC waiter table.
 
-use crate::async_runtime::AsFuture;
+use crate::async_runtime::SysHandleFuture;
 use crate::io::connect_backoff::retry_not_ready;
 use crate::ipc::io_channel;
 use crate::sys_io::api_net::{self, IO_SUBCHANNELS};
@@ -988,6 +988,7 @@ impl NetChannel {
     }
 
     async fn rx_task(&self) {
+        let mut conn_fut = SysHandleFuture::new_disarmed(self.conn.server_handle());
         loop {
             let mut received_messages = 0;
             while received_messages < io_channel::QUEUE_SIZE
@@ -1007,31 +1008,45 @@ impl NetChannel {
             if self.exiting.load(Ordering::Acquire) {
                 return;
             }
-            if !self.rx_park().await {
+            if !self.rx_park(&mut conn_fut).await {
                 self.fail();
                 return;
             }
         }
     }
 
-    async fn rx_park(&self) -> bool {
-        let mut conn_fut = core::pin::pin!(self.conn.server_handle().as_future());
+    async fn rx_park(&self, conn_fut: &mut SysHandleFuture) -> bool {
+        struct DisarmOnDrop<'a>(&'a mut SysHandleFuture);
+        impl Drop for DisarmOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.disarm();
+            }
+        }
+
+        conn_fut.rearm();
+        let guard = DisarmOnDrop(conn_fut);
         let mut parked = false;
         core::future::poll_fn(|cx| {
             if !parked {
                 *self.rx_task_waker.lock() = Some(cx.waker().clone());
             }
-            if self.exiting.load(Ordering::Acquire) || (parked && self.conn.has_incoming()) {
+            if self.exiting.load(Ordering::Acquire) {
                 return Poll::Ready(true);
             }
-            parked = true;
-            conn_fut.as_mut().poll(cx).map(|result| result.is_ok())
+            let was_parked = core::mem::replace(&mut parked, true);
+            match guard.0.do_poll(cx) {
+                Poll::Ready(Ok(())) => Poll::Ready(true),
+                Poll::Ready(Err(_)) => Poll::Ready(was_parked && self.conn.has_incoming()),
+                Poll::Pending if was_parked && self.conn.has_incoming() => Poll::Ready(true),
+                Poll::Pending => Poll::Pending,
+            }
         })
         .await
     }
 
     async fn tx_task(&self) {
         let mut carry: Option<PendingSend> = None;
+        let mut ring_wait = None;
         let mut turn = 0;
 
         loop {
@@ -1078,7 +1093,10 @@ impl NetChannel {
                 TxBatch::RingFull => {
                     self.wake_driver();
                     self.finish_tx_batch();
-                    if self.conn.server_handle().as_future().await.is_err() {
+                    if SysHandleFuture::for_wait(&mut ring_wait, self.conn.server_handle())
+                        .await
+                        .is_err()
+                    {
                         self.fail();
                     }
                 }

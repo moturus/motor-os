@@ -1253,6 +1253,20 @@ impl SysHandleFuture {
         }
     }
 
+    /// Disarms an active wait so [`LocalRuntime`] omits the handle from kernel
+    /// wait lists until the next [`Self::rearm`]. Preserves any result already
+    /// reported while the future was armed.
+    pub fn disarm(&mut self) {
+        let _waker = {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.armed {
+                return;
+            }
+            inner.armed = false;
+            inner.waker.take()
+        };
+    }
+
     pub fn do_poll(&self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         #[cfg(debug_assertions)]
         if self.inner.borrow_mut().debug_ready_done {

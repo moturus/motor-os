@@ -298,6 +298,78 @@ fn cancelling_sibling_waits_preserves_and_rearms_surviving_waits() {
 }
 
 #[test]
+fn disarm_excludes_handle_and_preserves_reported_result() {
+    async fn sample(f: &SysHandleFuture) -> Poll<moto_rt::Result<()>> {
+        core::future::poll_fn(|cx| Poll::Ready(f.do_poll(cx))).await
+    }
+
+    let (wake, wait) = ipc_pair();
+    let (other_wake, other_wait) = ipc_pair();
+
+    LocalRuntime::new().block_on(async move {
+        let mut fut = SysHandleFuture::new_disarmed(wait.syshandle());
+        let mut other = other_wait.syshandle().as_future();
+
+        // A disarmed future is omitted while another handle wakes, leaving its
+        // signal latched in the kernel until rearmed.
+        moto_sys::SysCpu::wake(wake.syshandle()).unwrap();
+        moto_sys::SysCpu::wake(other_wake.syshandle()).unwrap();
+        (&mut other).await.unwrap();
+
+        fut.rearm();
+        yield_to_io().await;
+        assert_eq!(sample(&fut).await, Poll::Ready(Ok(())));
+
+        // Arming, polling Pending, and explicitly disarming also omits the
+        // handle from subsequent runtime waits without losing a latched signal.
+        fut.rearm();
+        assert_eq!(sample(&fut).await, Poll::Pending);
+        fut.disarm();
+
+        other.rearm();
+        moto_sys::SysCpu::wake(wake.syshandle()).unwrap();
+        moto_sys::SysCpu::wake(other_wake.syshandle()).unwrap();
+        (&mut other).await.unwrap();
+        yield_to_io().await;
+
+        fut.rearm();
+        assert_eq!(sample(&fut).await, Poll::Pending);
+        yield_to_io().await;
+        assert_eq!(sample(&fut).await, Poll::Ready(Ok(())));
+
+        // Disarming after LocalRuntime already reported a wake on the armed
+        // handle preserves the reported result across rearm() without losing
+        // the wake or tripping debug_ready_done.
+        fut.rearm();
+        assert_eq!(sample(&fut).await, Poll::Pending);
+        other.rearm();
+        moto_sys::SysCpu::wake(wake.syshandle()).unwrap();
+        moto_sys::SysCpu::wake(other_wake.syshandle()).unwrap();
+        (&mut other).await.unwrap();
+
+        fut.disarm();
+        yield_to_io().await;
+        fut.rearm();
+        assert_eq!(sample(&fut).await, Poll::Ready(Ok(())));
+
+        // Normal rearm() + .await cycles continue cleanly afterward, including
+        // preserving a reported BadHandle across disarm() + rearm().
+        fut.rearm();
+        assert_eq!(sample(&fut).await, Poll::Pending);
+        moto_sys::SysCpu::wake(wake.syshandle()).unwrap();
+        (&mut fut).await.unwrap();
+
+        fut.rearm();
+        assert_eq!(sample(&fut).await, Poll::Pending);
+        drop(wake);
+        yield_to_io().await;
+        fut.disarm();
+        fut.rearm();
+        assert_eq!((&mut fut).await, Err(moto_rt::Error::BadHandle));
+    });
+}
+
+#[test]
 fn dropped_sys_handle_future_disarms_and_preserves_latched_wake() {
     let (wake, wait) = ipc_pair();
     let mut runtime = LocalRuntime::new();
