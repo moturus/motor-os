@@ -50,9 +50,11 @@ other names it reads `/system/cfg/sys-net.toml` and the current
 `/system/tmp/sys-io/dhcp.toml` snapshot on each lookup. Static devices supply
 `dns_servers`; devices with `dhcp = true` read unexpired IPv4 servers from
 `[devices.NAME.lease]`, and devices with `ipv6_autoconf = true` read unexpired
-IPv6 servers from `[devices.NAME.ipv6_lease]` (stateless DHCPv6 replies have no
-expiry timestamp and remain active until replaced or withdrawn). Both flags may
-be enabled together on one device, with IPv4 and IPv6 lease lifetimes filtered
+IPv6 servers from `[devices.NAME.ipv6_lease]` (stateless DHCPv6 replies carry
+no expiry timestamp in the snapshot; `sys-io` refreshes them on the RFC 9915
+information-refresh timer and withdraws them when Router Advertisements clear
+`M` and `O` or a replacement reply omits DNS). Both flags may be enabled
+together on one device, with IPv4 and IPv6 lease lifetimes filtered
 independently; static `dns_servers` cannot be combined with either flag.
 Absent interfaces and lost or expired leases supply no servers. At most the
 first two unique nameservers are used in device-name order, preserving each

@@ -70,13 +70,19 @@ On an Ethernet NIC with `ipv6_autoconf = true`, `sys-io` derives an EUI-64
 routes and `L=1` on-link / `A=1` SLAAC prefixes, and drives an RFC 9915 DHCPv6
 client following the RA `M`/`O` flags (`M=1` runs stateful `/128` `IA_NA` plus
 DNS option 23; `M=0, O=1` runs stateless `Information-Request` for DNS option
-23). Every autoconfigured IPv6 address undergoes RFC 4862 Duplicate Address
-Detection (DAD) while tentative, never enters use if a duplicate is detected
-(sending DHCPv6 `Decline` for a duplicate lease), and withdraws automatically
-when its address or router lifetime expires. Static IPv6 addresses install
-immediately with zero DAD delay while still answering peer DAD probes. IPv6
-source selection applies destination-scoped RFC 6724 rules across link-local
-RA gateways and avoids tentative and deprecated addresses.
+23). Stateless DNS refreshes on its RFC 9915 information-refresh timer while
+`O=1` and is withdrawn when RA clears both `M` and `O`, whereas an unexpired
+stateful `IA_NA` address on `M=1` to `M=0` stops renewing and remains valid
+until its own lease expires. Every autoconfigured IPv6 address undergoes
+RFC 4862 Duplicate Address Detection (DAD) while tentative, never enters use if
+a duplicate is detected (sending DHCPv6 `Decline` for a duplicate lease), and
+withdraws automatically when its address or router lifetime expires; SLAAC
+prefix updates apply RFC 4862 §5.5.3(e)'s two-hour valid-lifetime rule on
+already-assigned addresses independently of preferred lifetime, on-link
+prefixes, and default routers. Static IPv6 addresses install immediately with
+zero DAD delay while still answering peer DAD probes. IPv6 source selection
+applies destination-scoped RFC 6724 rules across link-local RA gateways and
+avoids tentative and deprecated addresses.
 
 On acquisition, renewal, replacement, or lease loss, `sys-io` updates the
 device's addresses and routes and atomically replaces
@@ -117,11 +123,13 @@ deduplicates servers in device-name order. It serves native IPC and loopback
 port 53; `sys-io` does not create `resolv.conf`.
 
 Wildcard TCP listeners begin accepting on an address when a lease or
-post-DAD autoconfigured address installs it and stop accepting new connections
-when the address disappears. Established and already-progressing TCP
-connections are not aborted solely because a lease or prefix expired.
-Applications must still handle the ordinary I/O failure that follows when the
-old address is no longer usable.
+post-DAD autoconfigured address installs it, report the accepted connection's
+concrete local endpoint, and stop accepting new connections when the address
+disappears. Idle established TCP connections are not torn down eagerly solely
+because a lease or prefix expired; when an active flow must send from a
+withdrawn local address (or a timer expires while it is missing), output from
+the missing source is suppressed, already-received bytes remain readable, and
+the stream surfaces a terminal `ConnectionReset` error rather than clean EOF.
 
 ## WireGuard
 
@@ -141,14 +149,20 @@ works even when IP networking is disabled.
 
 Two configurable limits, `max_backlog_global` (default `128`) and
 `max_backlog_per_listener` (default `32`, quartered below 256 MiB of RAM; zero
-rejected), independently bound two stages of passive open:
+rejected), independently bound two server-side stages of passive open:
 
 - per-interface `ListenTable` half-open `SYN-RECEIVED` request slots, before
   stateless client-ISN-bound, monotonic-`TSval` SYN cookies engage (full TCP
-  sockets and receive/transmit rings are allocated only once the three-way
-  handshake completes);
-- `sys-io` `CompletedBacklog`, holding established connections waiting for
-  `accept()`.
+  sockets are allocated only once the three-way handshake completes, initially
+  with `16 KiB` RX / `0 B` TX floor rings);
+- `sys-io` `CompletedBacklog`, holding established connections not yet matched
+  to a client `accept` request (pre-posted waiting accepts credit only their own
+  listener before charging shared backlog).
+
+Passive sockets matched into a client process's pre-fetched listener ready queue
+leave `CompletedBacklog`, retain their `16 KiB` RX / `0 B` TX floor rings, and
+grow to the configured TCP buffer sizes upon application `accept()` or first
+I/O.
 
 Detached closing TCP sockets are likewise bounded: each interface holds a
 compact `TimeWaitTable` (default `512` entries, or `128` below 256 MiB of RAM,
@@ -184,7 +198,10 @@ rejected; omit a key to use its compiled default.
   per-connection linger on close, and family-correct wildcard listeners.
   `SO_KEEPALIVE` is always on and not yet configurable.
 - **UDP:** Unicast, connected and unconnected, IPv4 and IPv6, with bounded
-  receive queues. Multicast and broadcast are not supported yet.
+  receive queues; unconnected wildcard bindings (`0.0.0.0` / `[::]`) receive
+  across all addresses of their family on the bound interface and perform
+  per-destination route and RFC 6724 source selection on send. Multicast and
+  broadcast are not supported yet.
 - **ICMP:** Echo request and reply (`ping`), with configurable automatic
   replies; incoming errors are validated before affecting a flow. Raw sockets
   are not supported.

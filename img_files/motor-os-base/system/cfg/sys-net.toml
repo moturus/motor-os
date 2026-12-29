@@ -1,11 +1,14 @@
 auto_icmp_echo_reply = true
 loopback = true
 
-# TCP listener backlog caps, applied uniformly to both half-open SYN-RECEIVED
-# requests in ListenTable (before stateless SYN cookies engage) and established
-# connections waiting for accept(). The defaults are 128 globally and 32 per
-# listener, or a quarter of that below 256 MiB of RAM; omitting either key
-# keeps its default. Zero is rejected.
+# TCP listener backlog caps, applied independently to (a) per-interface
+# ListenTable half-open SYN-RECEIVED slots (before stateless SYN cookies engage)
+# and (b) sys-io CompletedBacklog holding established connections not yet
+# matched to a client accept request (pre-posted waiting accepts credit only
+# their own listener; matched connections in a client's pre-fetched ready queue
+# keep 16 KiB RX / 0 B TX floor rings until application accept() or first I/O).
+# Defaults are 128 globally and 32 per listener, quartered below 256 MiB of RAM;
+# omitting either key keeps its default. Zero is rejected.
 # max_backlog_global = 128
 # max_backlog_per_listener = 32
 
