@@ -194,34 +194,37 @@ fn compute_lease_times(
     ia_addr: &Dhcpv6IaAddr,
 ) -> (LeaseTimes, Option<Instant>) {
     debug_assert!(ia_na.has_valid_timers());
-    let finite = |s: u32| (s != u32::MAX).then(|| Duration::from_secs(u64::from(s)));
+    let secs = |s: u32| Duration::from_secs(u64::from(s));
+    let finite = |s: u32| (s != u32::MAX).then(|| secs(s));
     let (valid_s, pref_s) = (ia_addr.valid_lifetime, ia_addr.preferred_lifetime);
     let valid_dur = finite(valid_s);
     let base_s = if pref_s > 0 { pref_s } else { valid_s };
     let def_t1 = (base_s != u32::MAX).then(|| Duration::from_millis(u64::from(base_s) * 500));
     let def_t2 = (base_s != u32::MAX).then(|| Duration::from_millis(u64::from(base_s) * 800));
-    let ok = |t: u32| valid_s == u32::MAX || t < valid_s;
 
+    // RFC 9915 §21.4 & §14.2: preserve explicit finite timers verbatim, keep
+    // 0xffff_ffff disabled, and derive only zero-valued timers with T1 <= T2.
     let (t1, t2) = match (ia_na.t1, ia_na.t2) {
-        (u32::MAX, 0 | u32::MAX) => (None, None),
-        (0, u32::MAX) => (def_t1, None),
-        (t1, u32::MAX) if ok(t1) => (finite(t1), None),
+        (u32::MAX, _) => (None, None),
         (0, 0) => (def_t1, def_t2),
-        (t1, 0) if ok(t1) => {
-            let d1 = finite(t1);
+        (0, u32::MAX) => (def_t1, None),
+        (0, t2) => {
+            let d2 = secs(t2);
+            (Some(def_t1.filter(|&a| a < d2).unwrap_or(d2 / 2)), Some(d2))
+        }
+        (t1, u32::MAX) => (Some(secs(t1)), None),
+        (t1, 0) => {
+            let d1 = secs(t1);
             let d2 = def_t2
-                .zip(d1)
-                .map(|(a, b)| a.max(b))
-                .map(|d| valid_dur.map_or(d, |v| d.min(v)))
-                .or(def_t2);
-            (d1, d2)
+                .filter(|&b| b > d1)
+                .unwrap_or_else(|| match valid_dur {
+                    Some(v) if d1 < v => d1 + (v - d1) / 2,
+                    Some(_) => d1,
+                    None => Duration::from_millis(u64::from(t1) * 1600),
+                });
+            (Some(d1), Some(d2))
         }
-        (0, t2) if ok(t2) => {
-            let d2 = finite(t2);
-            (def_t1.zip(d2).map(|(a, b)| a.min(b)).or(def_t1), d2)
-        }
-        (t1, t2) if t1 <= t2 && ok(t2) => (finite(t1), finite(t2)),
-        _ => (def_t1, def_t2),
+        (t1, t2) => (Some(secs(t1)), Some(secs(t2))),
     };
     let times = LeaseTimes {
         renew_at: t1.map(|d| now.saturating_add(d)),

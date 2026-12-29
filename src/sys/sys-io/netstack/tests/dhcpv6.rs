@@ -1659,3 +1659,357 @@ fn renew_graceful_renumbering_deprecates_fallback_and_cuts_over() {
         );
     }
 }
+
+#[test]
+fn explicit_boundary_and_post_expiry_timers_honor_expiry_without_spurious_rebind() {
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = make_eth_iface(&mut dev, true, false);
+    let mut sockets = SocketSet::new();
+    let mut sock = dhcpv6::Socket::new();
+    sock.set_mode(Mode::Stateful);
+    let h = sockets.add(1, sock);
+    let sid = server_duid(1);
+
+    // 1. 40s lease with T1 = 10, T2 = 40 (Reply at 20ms): Renew starts at 10_020ms,
+    //    never enters Rebind at 32_020ms, and expires at 40_020ms without emitting Rebind.
+    solicit_to_dad(
+        &mut dev,
+        &mut iface,
+        &mut sockets,
+        secs(0),
+        sid,
+        ia_na_lease(LEASE_A, 10, 40, 40, 40),
+    );
+    iface.poll(millis(1_020), &mut dev, &mut sockets);
+    assert!(matches!(
+        sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+        Some(Dhcpv6Event::Configured(_))
+    ));
+    let times = sockets.get::<dhcpv6::Socket>(h).lease_times().unwrap();
+    assert_eq!(
+        (times.renew_at, times.rebind_at, times.expires_at),
+        (
+            Some(millis(10_020)),
+            Some(millis(40_020)),
+            Some(millis(40_020)),
+        )
+    );
+    assert_eq!(iface.poll_at(millis(1_020), &sockets), Some(millis(10_020)));
+
+    iface.poll(millis(10_019), &mut dev, &mut sockets);
+    assert!(parse_dhcpv6_tx(&dev.drain_tx()).is_empty());
+
+    iface.poll(millis(10_020), &mut dev, &mut sockets);
+    let ren1 = parse_dhcpv6_tx(&dev.drain_tx());
+    assert_eq!(ren1.len(), 1);
+    assert_eq!(
+        (ren1[0].3.msg_type, ren1[0].3.server_id),
+        (Dhcpv6MessageType::Renew, Some(sid))
+    );
+    assert_eq!(
+        iface.poll_at(millis(10_020), &sockets),
+        Some(millis(20_020))
+    );
+
+    iface.poll(millis(20_020), &mut dev, &mut sockets);
+    let ren2 = parse_dhcpv6_tx(&dev.drain_tx());
+    assert_eq!(ren2.len(), 1);
+    assert_eq!(
+        (
+            ren2[0].3.msg_type,
+            ren2[0].3.server_id,
+            ren2[0].3.transaction_id
+        ),
+        (
+            Dhcpv6MessageType::Renew,
+            Some(sid),
+            ren1[0].3.transaction_id
+        )
+    );
+    assert_eq!(
+        iface.poll_at(millis(20_020), &sockets),
+        Some(millis(40_020))
+    );
+
+    iface.poll(millis(32_020), &mut dev, &mut sockets);
+    assert!(parse_dhcpv6_tx(&dev.drain_tx()).is_empty());
+
+    iface.poll(millis(40_020), &mut dev, &mut sockets);
+    assert!(!iface.has_ip_addr(LEASE_A));
+    assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
+    assert_eq!(
+        sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+        Some(Dhcpv6Event::Deconfigured)
+    );
+    let mut next_sol = parse_dhcpv6_tx(&dev.drain_tx());
+    assert_eq!(next_sol.len(), 1);
+    assert_eq!(next_sol[0].3.msg_type, Dhcpv6MessageType::Solicit);
+    let mut t_sol = millis(40_020);
+
+    // 2. 40s leases with (T1 = 40, T2 = u32::MAX) and (T1 = 50, T2 = 60): preserve explicit
+    //    timers, schedule exact expiry, emit zero Renew/Rebind packets, and expire cleanly.
+    for (t1, t2, exp_t1_s, exp_t2_s) in [
+        (40, u32::MAX, Some(40u64), None),
+        (50, 60, Some(50), Some(60)),
+    ] {
+        finish_offer_to_dad(
+            &mut dev,
+            &mut iface,
+            &mut sockets,
+            t_sol,
+            next_sol[0].3.transaction_id,
+            sid,
+            ia_na_lease(LEASE_A, t1, t2, 40, 40),
+        );
+        let t_reply = t_sol + Duration::from_millis(20);
+        let t_bound = t_reply + Duration::from_secs(1);
+        let t_exp = t_reply + Duration::from_secs(40);
+        iface.poll(t_bound, &mut dev, &mut sockets);
+        assert!(matches!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Configured(_))
+        ));
+        let times = sockets.get::<dhcpv6::Socket>(h).lease_times().unwrap();
+        assert_eq!(
+            (times.renew_at, times.rebind_at, times.expires_at),
+            (
+                exp_t1_s.map(|s| t_reply + Duration::from_secs(s)),
+                exp_t2_s.map(|s| t_reply + Duration::from_secs(s)),
+                Some(t_exp),
+            )
+        );
+        assert_eq!(iface.poll_at(t_bound, &sockets), Some(t_exp));
+
+        for probe in [
+            t_reply + Duration::from_secs(20),
+            t_reply + Duration::from_secs(32),
+            t_exp - Duration::from_millis(1),
+        ] {
+            iface.poll(probe, &mut dev, &mut sockets);
+            assert!(parse_dhcpv6_tx(&dev.drain_tx()).is_empty());
+            assert!(iface.has_ip_addr(LEASE_A));
+        }
+
+        iface.poll(t_exp, &mut dev, &mut sockets);
+        assert!(!iface.has_ip_addr(LEASE_A));
+        assert_eq!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Deconfigured)
+        );
+        next_sol = parse_dhcpv6_tx(&dev.drain_tx());
+        assert_eq!(next_sol.len(), 1);
+        assert_eq!(next_sol[0].3.msg_type, Dhcpv6MessageType::Solicit);
+        t_sol = t_exp;
+    }
+}
+
+#[test]
+fn zero_valued_timers_derive_individually_preserving_order() {
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = make_eth_iface(&mut dev, true, false);
+    let mut sockets = SocketSet::new();
+    let mut sock = dhcpv6::Socket::new();
+    sock.set_mode(Mode::Stateful);
+    let h = sockets.add(1, sock);
+    let sid = server_duid(1);
+
+    // 1. (0, 10) on 40s lease (t2 <= def_t1 = 20s): T1 derives to t2 / 2 = 5s < T2 = 10s.
+    solicit_to_dad(
+        &mut dev,
+        &mut iface,
+        &mut sockets,
+        secs(0),
+        sid,
+        ia_na_lease(LEASE_A, 0, 10, 40, 40),
+    );
+    iface.poll(millis(1_020), &mut dev, &mut sockets);
+    let _ = sockets.get_mut::<dhcpv6::Socket>(h).poll();
+    assert_eq!(
+        sockets.get::<dhcpv6::Socket>(h).lease_times(),
+        Some(dhcpv6::LeaseTimes {
+            renew_at: Some(millis(5_020)),
+            rebind_at: Some(millis(10_020)),
+            expires_at: Some(millis(40_020)),
+        })
+    );
+
+    iface.poll(millis(5_020), &mut dev, &mut sockets);
+    assert_eq!(
+        parse_dhcpv6_tx(&dev.drain_tx())[0].3.msg_type,
+        Dhcpv6MessageType::Renew
+    );
+    iface.poll(millis(10_020), &mut dev, &mut sockets);
+    let mut last_tx = parse_dhcpv6_tx(&dev.drain_tx());
+    assert_eq!(last_tx[0].3.msg_type, Dhcpv6MessageType::Rebind);
+
+    let apply_reply = |dev: &mut TestDevice,
+                       iface: &mut Interface,
+                       sockets: &mut SocketSet,
+                       t: Instant,
+                       xid: u32,
+                       ia: Dhcpv6IaNa| {
+        let rep = server_msg(Dhcpv6MessageType::Reply, xid, sid, Some(ia), &[DNS_1]);
+        dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+        iface.poll(t, dev, sockets);
+        assert!(matches!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Configured(_))
+        ));
+        sockets.get::<dhcpv6::Socket>(h).lease_times().unwrap()
+    };
+
+    // 2. (0, 100) with infinite base_s; (0, 40) at valid boundary; (32, 0) with t1 == def_t2 < valid_s.
+    assert_eq!(
+        apply_reply(
+            &mut dev,
+            &mut iface,
+            &mut sockets,
+            millis(10_030),
+            last_tx[0].3.transaction_id,
+            ia_na_lease(LEASE_A, 0, 100, u32::MAX, u32::MAX),
+        ),
+        dhcpv6::LeaseTimes {
+            renew_at: Some(millis(60_030)),
+            rebind_at: Some(millis(110_030)),
+            expires_at: None,
+        }
+    );
+    iface.poll(millis(60_030), &mut dev, &mut sockets);
+    last_tx = parse_dhcpv6_tx(&dev.drain_tx());
+    assert_eq!(last_tx[0].3.msg_type, Dhcpv6MessageType::Renew);
+
+    assert_eq!(
+        apply_reply(
+            &mut dev,
+            &mut iface,
+            &mut sockets,
+            millis(60_040),
+            last_tx[0].3.transaction_id,
+            ia_na_lease(LEASE_A, 0, 40, 40, 40),
+        ),
+        dhcpv6::LeaseTimes {
+            renew_at: Some(millis(80_040)),
+            rebind_at: Some(millis(100_040)),
+            expires_at: Some(millis(100_040)),
+        }
+    );
+    iface.poll(millis(80_040), &mut dev, &mut sockets);
+    last_tx = parse_dhcpv6_tx(&dev.drain_tx());
+    assert_eq!(last_tx[0].3.msg_type, Dhcpv6MessageType::Renew);
+
+    assert_eq!(
+        apply_reply(
+            &mut dev,
+            &mut iface,
+            &mut sockets,
+            millis(80_050),
+            last_tx[0].3.transaction_id,
+            ia_na_lease(LEASE_A, 32, 0, 40, 40),
+        ),
+        dhcpv6::LeaseTimes {
+            renew_at: Some(millis(112_050)),
+            rebind_at: Some(millis(116_050)),
+            expires_at: Some(millis(120_050)),
+        }
+    );
+    iface.poll(millis(112_050), &mut dev, &mut sockets);
+    assert_eq!(
+        parse_dhcpv6_tx(&dev.drain_tx())[0].3.msg_type,
+        Dhcpv6MessageType::Renew
+    );
+    iface.poll(millis(116_050), &mut dev, &mut sockets);
+    last_tx = parse_dhcpv6_tx(&dev.drain_tx());
+    assert_eq!(last_tx[0].3.msg_type, Dhcpv6MessageType::Rebind);
+
+    // 3. (t1, 0) with infinite valid_s (both infinite and finite pref_s where t1 >= def_t2).
+    assert_eq!(
+        apply_reply(
+            &mut dev,
+            &mut iface,
+            &mut sockets,
+            millis(116_060),
+            last_tx[0].3.transaction_id,
+            ia_na_lease(LEASE_A, 25, 0, u32::MAX, u32::MAX),
+        ),
+        dhcpv6::LeaseTimes {
+            renew_at: Some(millis(141_060)),
+            rebind_at: Some(millis(156_060)),
+            expires_at: None,
+        }
+    );
+    iface.poll(millis(141_060), &mut dev, &mut sockets);
+    last_tx = parse_dhcpv6_tx(&dev.drain_tx());
+    assert_eq!(last_tx[0].3.msg_type, Dhcpv6MessageType::Renew);
+
+    assert_eq!(
+        apply_reply(
+            &mut dev,
+            &mut iface,
+            &mut sockets,
+            millis(141_070),
+            last_tx[0].3.transaction_id,
+            ia_na_lease(LEASE_A, 20, 0, 20, u32::MAX),
+        ),
+        dhcpv6::LeaseTimes {
+            renew_at: Some(millis(161_070)),
+            rebind_at: Some(millis(173_070)),
+            expires_at: None,
+        }
+    );
+    iface.poll(millis(161_070), &mut dev, &mut sockets);
+    last_tx = parse_dhcpv6_tx(&dev.drain_tx());
+    assert_eq!(last_tx[0].3.msg_type, Dhcpv6MessageType::Renew);
+
+    // 4. (50, 0) on 40s lease (t1 >= valid_s -> T2 = T1 = 50s, expiry wins at +40s),
+    //    then (u32::MAX, 0) -> (None, None).
+    assert_eq!(
+        apply_reply(
+            &mut dev,
+            &mut iface,
+            &mut sockets,
+            millis(161_080),
+            last_tx[0].3.transaction_id,
+            ia_na_lease(LEASE_A, 50, 0, 40, 40),
+        ),
+        dhcpv6::LeaseTimes {
+            renew_at: Some(millis(211_080)),
+            rebind_at: Some(millis(211_080)),
+            expires_at: Some(millis(201_080)),
+        }
+    );
+    assert_eq!(
+        iface.poll_at(millis(161_080), &sockets),
+        Some(millis(201_080))
+    );
+    iface.poll(millis(201_080), &mut dev, &mut sockets);
+    assert!(!iface.has_ip_addr(LEASE_A));
+    assert_eq!(
+        sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+        Some(Dhcpv6Event::Deconfigured)
+    );
+    let sol = parse_dhcpv6_tx(&dev.drain_tx());
+    assert_eq!(sol[0].3.msg_type, Dhcpv6MessageType::Solicit);
+
+    finish_offer_to_dad(
+        &mut dev,
+        &mut iface,
+        &mut sockets,
+        millis(201_080),
+        sol[0].3.transaction_id,
+        sid,
+        ia_na_lease(LEASE_A, u32::MAX, 0, 40, 40),
+    );
+    iface.poll(millis(202_100), &mut dev, &mut sockets);
+    assert_eq!(
+        sockets.get::<dhcpv6::Socket>(h).lease_times(),
+        Some(dhcpv6::LeaseTimes {
+            renew_at: None,
+            rebind_at: None,
+            expires_at: Some(millis(241_100)),
+        })
+    );
+    assert_eq!(
+        iface.poll_at(millis(202_100), &sockets),
+        Some(millis(241_100))
+    );
+}
