@@ -785,11 +785,11 @@ impl moto_netstack::phy::RxToken for WireRx {
 
 struct WireTx<'a>(&'a mut Vec<Vec<u8>>);
 impl moto_netstack::phy::TxToken for WireTx<'_> {
-    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> Option<R> {
         let mut buf = vec![0; len];
         let res = f(&mut buf);
         self.0.push(buf);
-        res
+        Some(res)
     }
 }
 

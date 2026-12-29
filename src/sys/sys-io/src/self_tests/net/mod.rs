@@ -1828,7 +1828,8 @@ fn time_wait_stats_do_not_outlive_table_entry() -> Result<(), String> {
                 inject
                     .transmit(at)
                     .unwrap()
-                    .consume(pkt.len(), |buf| buf.copy_from_slice(&pkt));
+                    .consume(pkt.len(), |buf| buf.copy_from_slice(&pkt))
+                    .unwrap();
                 let _ = dev
                     .iface
                     .poll_ingress_single(at, &mut inject, &mut dev.sockets);

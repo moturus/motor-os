@@ -71,13 +71,14 @@ impl<'a> phy::RxToken for StmPhyRxToken<'a> {
 struct StmPhyTxToken<'a>(&'a mut [u8]);
 
 impl<'a> phy::TxToken for StmPhyTxToken<'a> {
-    fn consume<R, F>(self, len: usize, f: F) -> R
+    fn consume<R, F>(self, len: usize, f: F) -> Option<R>
         where F: FnOnce(&mut [u8]) -> R
     {
-        let result = f(&mut self.0[..len]);
+        let buffer = self.0.get_mut(..len)?;
+        let result = f(buffer);
         println!("tx called {}", len);
         // TODO: send packet out
-        result
+        Some(result)
     }
 }
 ```
@@ -405,22 +406,13 @@ pub trait TxToken {
     /// closure `f` with a mutable reference to that buffer. The closure should construct
     /// a valid network packet (e.g. an ethernet packet) in the buffer. When the closure
     /// returns, the transmit buffer is sent out.
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R;
-
-    /// Fallibly consumes the token to send a single network packet.
     ///
     /// Returns `None` without invoking `f` when the device cannot materialize a
     /// transmit buffer of size `len`, letting protocol state machines retain
     /// unsent frames for retry.
-    fn try_consume<R, F>(self, len: usize, f: F) -> Option<R>
+    fn consume<R, F>(self, len: usize, f: F) -> Option<R>
     where
-        Self: Sized,
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        Some(self.consume(len, f))
-    }
+        F: FnOnce(&mut [u8]) -> R;
 
     /// The Packet ID to be associated with the frame to be transmitted by this [`TxToken`].
     #[allow(unused_variables)]

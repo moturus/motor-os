@@ -7,9 +7,9 @@ use crate::runtime::net::{
         DEFAULT_MAX_SYN_COOKIE_RATE, DEFAULT_NEIGHBOR_SOLICIT_RATE,
         DEFAULT_NEIGHBOR_SOLICIT_RESERVE, DhcpUpdate, EPHEMERAL_PORT_MAX, EPHEMERAL_PORT_MIN,
         MAX_IP_MTU, NetDev, NetstackDevice, REPLY_BYTE_LIMIT, RxMeta, RxQueue, SMALL_BUF_SIZE,
-        TX_DROP_SCRATCH_LEN, TxKind, TxQueueState, VirtioTxToken, allocate_rx_refill,
-        apply_dhcp_update, ephemeral_scan_start, find_ephemeral_port, frame_mtu, iface_config,
-        new_tx_drop_scratch, sync_ipv6_autoconf, tsval,
+        TxKind, TxQueueState, VirtioTxToken, allocate_rx_refill, apply_dhcp_update,
+        ephemeral_scan_start, find_ephemeral_port, frame_mtu, iface_config, sync_ipv6_autoconf,
+        tsval,
     },
     devices::Devices,
     packet_device::{PacketDevice, QUEUE_SIZE},
@@ -87,8 +87,8 @@ pub(super) const TESTS: &[SelfTest] = &[
         buf_cache_recycles_small_buffers_and_wakes_rx_refill,
     ),
     (
-        "net::device::tx_token_drop_uses_preallocated_scratch_and_cancels_reservation",
-        tx_token_drop_uses_preallocated_scratch_and_cancels_reservation,
+        "net::device::tx_token_refusal_cancels_reservation_and_cached_dma_emits",
+        tx_token_refusal_cancels_reservation_and_cached_dma_emits,
     ),
     (
         "net::device::rx_queue_is_bounded_and_reopens",
@@ -253,57 +253,23 @@ fn buf_cache_recycles_small_buffers_and_wakes_rx_refill() -> Result<(), String> 
     Ok(())
 }
 
-fn tx_token_drop_uses_preallocated_scratch_and_cancels_reservation() -> Result<(), String> {
+fn tx_token_refusal_cancels_reservation_and_cached_dma_emits() -> Result<(), String> {
     use moto_netstack::phy::PacketMeta;
     use std::cell::RefCell;
-
-    const MAX_ETH_IPV6_FRAME: usize = 14 + 40 + u16::MAX as usize;
-    st_assert!(TX_DROP_SCRATCH_LEN >= MAX_ETH_IPV6_FRAME);
 
     let tx_queue = Rc::new(RefCell::new(TxQueueState::new(4, false)));
     let tx_notify = Rc::new(moto_sdk::async_runtime::LocalNotify::new());
     let buf_cache = BufCache::default();
-    let scratch = new_tx_drop_scratch();
-    let scratch_ptr = scratch.borrow().as_ptr();
     let stats = Rc::new(NetStats::default());
 
-    // 1. Egress drop up to max Ethernet + IPv6 frame size reuses pre-allocated
-    // scratch and cancels its egress reservation without waking tx_notify.
+    // 1. Egress refusal returns `None` without invoking closure, cancels egress
+    // reservation, and leaves `tx_notify` idle.
     let (res, kind) = tx_queue.borrow_mut().reserve().unwrap();
     st_assert_eq!(tx_queue.borrow().egress_bytes, SMALL_BUF_SIZE);
-    let token = VirtioTxToken::new(
-        tx_queue.clone(),
-        tx_notify.clone(),
-        buf_cache.clone(),
-        scratch.clone(),
-        stats.clone(),
-        res,
-        kind,
-    );
-    let (ptr, len, all_zero) = token.consume(MAX_ETH_IPV6_FRAME, |slice| {
-        let all_zero = slice.iter().all(|&b| b == 0);
-        slice.fill(0xaa);
-        (slice.as_ptr(), slice.len(), all_zero)
-    });
-    st_assert_eq!(ptr, scratch_ptr);
-    st_assert_eq!(len, MAX_ETH_IPV6_FRAME);
-    st_assert!(all_zero);
-    st_assert_eq!(tx_queue.borrow().egress_bytes, 0);
-    st_assert_eq!(tx_queue.borrow().reply_bytes, 0);
-    st_assert!(tx_queue.borrow().work.is_empty());
-    st_assert!(tx_notify.notified().now_or_never().is_none());
-    st_assert_eq!(stats.device_tx_allocation_drops.get(), 1);
-    st_assert_eq!(stats.tcp_abort_failed.get(), 0);
-
-    // 2. Reply drop with tcp_reset re-zeroes scratch, cancels reply reservation,
-    // and accounts both device_tx_allocation_drops and tcp_abort_failed.
-    let (res, kind) = tx_queue.borrow_mut().reserve_reply().unwrap();
-    st_assert_eq!(tx_queue.borrow().reply_bytes, SMALL_BUF_SIZE);
     let mut token = VirtioTxToken::new(
         tx_queue.clone(),
         tx_notify.clone(),
         buf_cache.clone(),
-        scratch.clone(),
         stats.clone(),
         res,
         kind,
@@ -311,35 +277,8 @@ fn tx_token_drop_uses_preallocated_scratch_and_cancels_reservation() -> Result<(
     let mut meta = PacketMeta::default();
     meta.tcp_reset = true;
     token.set_meta(meta);
-    let (ptr, len, all_zero) = token.consume(SMALL_BUF_SIZE + 1, |slice| {
-        (slice.as_ptr(), slice.len(), slice.iter().all(|&b| b == 0))
-    });
-    st_assert_eq!(ptr, scratch_ptr);
-    st_assert_eq!(len, SMALL_BUF_SIZE + 1);
-    st_assert!(all_zero);
-    st_assert_eq!(tx_queue.borrow().egress_bytes, 0);
-    st_assert_eq!(tx_queue.borrow().reply_bytes, 0);
-    st_assert!(tx_queue.borrow().work.is_empty());
-    st_assert!(tx_notify.notified().now_or_never().is_none());
-    st_assert_eq!(stats.device_tx_allocation_drops.get(), 2);
-    st_assert_eq!(stats.tcp_abort_failed.get(), 1);
-
-    // 3. `try_consume` refusal returns `None` without invoking closure or touching
-    // `tcp_abort_failed`, cancels `TxQueueState` reservation, and leaves `tx_notify` idle.
-    let (res, kind) = tx_queue.borrow_mut().reserve().unwrap();
-    st_assert_eq!(tx_queue.borrow().egress_bytes, SMALL_BUF_SIZE);
-    let mut token = VirtioTxToken::new(
-        tx_queue.clone(),
-        tx_notify.clone(),
-        buf_cache.clone(),
-        scratch.clone(),
-        stats.clone(),
-        res,
-        kind,
-    );
-    token.set_meta(meta);
     let mut called = false;
-    let refused = token.try_consume(SMALL_BUF_SIZE + 1, |_| {
+    let refused = token.consume(SMALL_BUF_SIZE + 1, |_| {
         called = true;
     });
     st_assert_eq!(refused, None);
@@ -348,10 +287,34 @@ fn tx_token_drop_uses_preallocated_scratch_and_cancels_reservation() -> Result<(
     st_assert_eq!(tx_queue.borrow().reply_bytes, 0);
     st_assert!(tx_queue.borrow().work.is_empty());
     st_assert!(tx_notify.notified().now_or_never().is_none());
-    st_assert_eq!(stats.device_tx_allocation_drops.get(), 3);
-    st_assert_eq!(stats.tcp_abort_failed.get(), 1);
+    st_assert_eq!(stats.device_tx_allocation_drops.get(), 1);
+    st_assert_eq!(stats.tcp_abort_failed.get(), 0);
 
-    // 4. `try_consume` with a cached DMA buffer populates the packet, queues it, and wakes TX.
+    // 2. Reply refusal returns `None` without invoking closure and cancels reply reservation.
+    let (res, kind) = tx_queue.borrow_mut().reserve_reply().unwrap();
+    st_assert_eq!(tx_queue.borrow().reply_bytes, SMALL_BUF_SIZE);
+    let mut token = VirtioTxToken::new(
+        tx_queue.clone(),
+        tx_notify.clone(),
+        buf_cache.clone(),
+        stats.clone(),
+        res,
+        kind,
+    );
+    token.set_meta(meta);
+    let refused = token.consume(SMALL_BUF_SIZE + 1, |_| {
+        called = true;
+    });
+    st_assert_eq!(refused, None);
+    st_assert!(!called);
+    st_assert_eq!(tx_queue.borrow().egress_bytes, 0);
+    st_assert_eq!(tx_queue.borrow().reply_bytes, 0);
+    st_assert!(tx_queue.borrow().work.is_empty());
+    st_assert!(tx_notify.notified().now_or_never().is_none());
+    st_assert_eq!(stats.device_tx_allocation_drops.get(), 2);
+    st_assert_eq!(stats.tcp_abort_failed.get(), 0);
+
+    // 3. `consume` with a cached DMA buffer populates the packet, queues it, and wakes TX.
     let cached = VirtioIoBuf::new_for_dma(SMALL_BUF_SIZE)
         .ok_or_else(|| "could not allocate TX self-test DMA buffer".to_owned())?;
     let cached_phys = cached.phys_addr();
@@ -361,17 +324,16 @@ fn tx_token_drop_uses_preallocated_scratch_and_cancels_reservation() -> Result<(
         tx_queue.clone(),
         tx_notify.clone(),
         buf_cache,
-        scratch,
         stats.clone(),
         res,
         kind,
     );
-    let emitted = token.try_consume(64, |slice| {
+    let emitted = token.consume(64, |slice| {
         slice.fill(0x5a);
         slice.len()
     });
     st_assert_eq!(emitted, Some(64));
-    st_assert_eq!(stats.device_tx_allocation_drops.get(), 3);
+    st_assert_eq!(stats.device_tx_allocation_drops.get(), 2);
     st_assert_eq!(tx_queue.borrow().work.len(), 1);
     st_assert_eq!(tx_queue.borrow().egress_bytes, SMALL_BUF_SIZE);
     st_assert!(tx_notify.notified().now_or_never().is_some());
@@ -746,7 +708,8 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
                 &mut icmp_pkt,
                 &moto_netstack::phy::ChecksumCapabilities::default(),
             );
-        });
+        })
+        .unwrap();
     };
 
     let mut loopback = Loopback::new(Medium::Ethernet);
@@ -1177,7 +1140,7 @@ fn bounded_queues_own_storage_and_restore_capacity() -> Result<(), String> {
     let (rx, tx) = device.receive(now).unwrap();
     let tx = tx.unwrap();
     st_assert_eq!(RxToken::consume(rx, |bytes| bytes.to_vec()), ipv4);
-    TxToken::consume(tx, ipv4.len(), |bytes| bytes.copy_from_slice(&ipv4));
+    TxToken::consume(tx, ipv4.len(), |bytes| bytes.copy_from_slice(&ipv4)).unwrap();
     st_assert!(device.tx_ready.notified().now_or_never().is_some());
     let queued = device.take_outbound().unwrap();
     st_assert_eq!(queued.bytes(), ipv4.as_slice());

@@ -126,24 +126,17 @@ pub struct TestTxToken<'a> {
 }
 
 impl TxToken for TestTxToken<'_> {
-    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> Option<R> {
+        if self.tx_buffer_oom {
+            return None;
+        }
         let mut bytes = vec![0u8; len];
         let res = f(&mut bytes);
-        if !self.tx_buffer_oom {
-            self.queue.push_back(CapturedFrame {
-                bytes,
-                meta: self.meta,
-            });
-        }
-        res
-    }
-
-    fn try_consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> Option<R> {
-        if self.tx_buffer_oom {
-            None
-        } else {
-            Some(self.consume(len, f))
-        }
+        self.queue.push_back(CapturedFrame {
+            bytes,
+            meta: self.meta,
+        });
+        Some(res)
     }
 
     fn set_meta(&mut self, meta: PacketMeta) {

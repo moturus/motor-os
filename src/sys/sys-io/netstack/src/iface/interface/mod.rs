@@ -3058,7 +3058,7 @@ impl InterfaceInner {
 
                     // No fragmentation is required.
                     tx_token
-                        .try_consume(total_len, |mut tx_buffer| {
+                        .consume(total_len, |mut tx_buffer| {
                             #[cfg(feature = "medium-ethernet")]
                             if matches!(self.caps.medium, Medium::Ethernet) {
                                 emit_ethernet(&ip_repr, tx_buffer);
@@ -3117,7 +3117,7 @@ impl InterfaceInner {
                     tx_token.set_meta(meta);
 
                     tx_token
-                        .try_consume(total_len, |mut tx_buffer| {
+                        .consume(total_len, |mut tx_buffer| {
                             #[cfg(feature = "medium-ethernet")]
                             if matches!(self.caps.medium, Medium::Ethernet) {
                                 emit_ethernet(&ip_repr, tx_buffer);

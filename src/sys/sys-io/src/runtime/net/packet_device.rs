@@ -138,10 +138,11 @@ impl phy::RxToken for Token {
 }
 
 impl phy::TxToken for Token {
-    fn consume<R, F: FnOnce(&mut [u8]) -> R>(mut self, length: usize, f: F) -> R {
-        let result = f(&mut self.buffer.as_mut().unwrap()[..length]);
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(mut self, length: usize, f: F) -> Option<R> {
+        let slice = self.buffer.as_mut().unwrap().get_mut(..length)?;
+        let result = f(slice);
         self.publish(length);
-        result
+        Some(result)
     }
 }
 

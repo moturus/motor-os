@@ -647,7 +647,7 @@ impl InterfaceInner {
         };
 
         tx_token
-            .try_consume(tx_len, |mut tx_buffer| {
+            .consume(tx_len, |mut tx_buffer| {
                 #[cfg(feature = "medium-ethernet")]
                 if matches!(self.caps.medium, Medium::Ethernet) {
                     emit_ethernet(&IpRepr::Ipv4(frag_repr), tx_buffer);

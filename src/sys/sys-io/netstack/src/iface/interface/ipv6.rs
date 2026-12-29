@@ -466,7 +466,7 @@ impl InterfaceInner {
         }
 
         tx_token
-            .try_consume(tx_len, |mut tx_buffer| {
+            .consume(tx_len, |mut tx_buffer| {
                 #[cfg(feature = "medium-ethernet")]
                 if matches!(caps.medium, Medium::Ethernet) {
                     let mut frame = EthernetFrame::new_unchecked(&mut *tx_buffer);

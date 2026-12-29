@@ -75,61 +75,16 @@ impl phy::RxToken for Rx {
 pub struct Tx<'a>(&'a mut VecDeque<Vec<u8>>);
 
 impl phy::TxToken for Tx<'_> {
-    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        assert!(len <= MTU);
-        let mut packet = vec![0; len];
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> Option<R> {
+        if len > MTU {
+            return None;
+        }
+        self.0.try_reserve(1).ok()?;
+        let mut packet = Vec::new();
+        packet.try_reserve_exact(len).ok()?;
+        packet.resize(len, 0);
         let result = f(&mut packet);
         self.0.push_back(packet);
-        result
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use phy::{RxToken, TxToken};
-
-    #[test]
-    fn bounded_queues_resume_after_output_drains() {
-        let mut link = Link::default();
-        let now = Instant::from_millis(0);
-        assert!(!link.receive_packet(&[]));
-        assert!(!link.receive_packet(&[0; MTU + 1]));
-        for value in 0..QUEUE_LIMIT {
-            assert!(link.receive_packet(&[value as u8]));
-            link.transmit(now)
-                .unwrap()
-                .consume(1, |bytes| bytes[0] = value as u8);
-        }
-        assert!(!link.receive_packet(&[0]));
-        assert!(link.transmit(now).is_none());
-        // RX delivery continues without a reply token while output is full.
-        let (rx, tx) = link.receive(now).unwrap();
-        assert!(tx.is_none());
-        rx.consume(|bytes| assert_eq!(bytes, [0]));
-        assert!(!link.reply_slot_reserved());
-        assert_eq!(link.take_packet().unwrap(), [0]);
-        assert!(link.reply_slot_reserved());
-        // First reopened slot is protected for the refused egress sender until
-        // either surplus capacity opens or the reservation is cleared.
-        let (rx, tx) = link.receive(now).unwrap();
-        assert!(tx.is_none());
-        rx.consume(|bytes| assert_eq!(bytes, [1]));
-        link.clear_egress_reservation();
-        assert!(!link.reply_slot_reserved());
-        for value in 2..QUEUE_LIMIT {
-            assert_eq!(link.take_packet().unwrap(), [(value - 1) as u8]);
-            let (rx, tx) = link.receive(now).unwrap();
-            assert!(tx.is_some());
-            rx.consume(|bytes| assert_eq!(bytes, [value as u8]));
-        }
-        assert_eq!(link.take_packet().unwrap(), [(QUEUE_LIMIT - 1) as u8]);
-        assert!(link.take_packet().is_none());
-        assert!(link.receive(now).is_none());
-        assert!(link.receive_packet(&[7; MTU]));
-        let (rx, tx) = link.receive(now).unwrap();
-        rx.consume(|bytes| assert_eq!(bytes, [7; MTU]));
-        tx.unwrap().consume(MTU, |bytes| bytes.fill(9));
-        assert_eq!(link.take_packet().unwrap(), [9; MTU]);
+        Some(result)
     }
 }

@@ -203,21 +203,8 @@ const TSO_MAX_PAYLOAD: usize = 60 * 1024;
 
 pub(crate) const SMALL_BUF_SIZE: usize = 2048; // RX buffers + MTU-sized TX packets.
 pub(crate) const BIG_BUF_SIZE: usize = 65536; // TSO TX super-segments.
-/// Pre-allocated scratch size for [`VirtioTxToken::consume`] when DMA buffer
-/// allocation fails or a frame exceeds the token reservation. Covers the
-/// largest Ethernet + IPv6 packet (14 + 40 + 65,535 = 65,589 bytes) with
-/// headroom, keeping the OOM drop path allocation-free.
-pub(crate) const TX_DROP_SCRATCH_LEN: usize = BIG_BUF_SIZE + 128;
 
 const RX_REFILL_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-
-pub(crate) type TxDropScratch = Rc<RefCell<Box<[u8]>>>;
-
-pub(crate) fn new_tx_drop_scratch() -> TxDropScratch {
-    Rc::new(RefCell::new(
-        vec![0u8; TX_DROP_SCRATCH_LEN].into_boxed_slice(),
-    ))
-}
 
 #[derive(Default, Clone)]
 pub(crate) struct BufCache {
@@ -290,7 +277,6 @@ pub(crate) struct VirtioDevice {
     tso: bool,
 
     buf_cache: BufCache,
-    tx_drop_scratch: TxDropScratch,
     stats: Rc<NetStats>,
 }
 
@@ -378,7 +364,6 @@ impl VirtioDevice {
             csum_offload,
             tso,
             buf_cache: Default::default(),
-            tx_drop_scratch: new_tx_drop_scratch(),
             stats: stats.clone(),
         };
 
@@ -406,7 +391,6 @@ impl VirtioDevice {
             self.tx_queue.clone(),
             self.tx_notify.clone(),
             self.buf_cache.clone(),
-            self.tx_drop_scratch.clone(),
             self.stats.clone(),
             reservation,
             kind,
@@ -620,12 +604,10 @@ pub struct VirtioTxToken {
     tx_queue: TxQueue,
     tx_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
     buf_cache: BufCache,
-    tx_drop_scratch: TxDropScratch,
     stats: Rc<NetStats>,
     // From PacketMeta::tso_seg_size via set_meta (the iface calls it just
     // before consume): nonzero marks a TCP super-segment.
     tso_seg_size: u16,
-    tcp_reset: bool,
     reservation: usize,
     kind: TxKind,
 }
@@ -635,7 +617,6 @@ impl VirtioTxToken {
         tx_queue: TxQueue,
         tx_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
         buf_cache: BufCache,
-        tx_drop_scratch: TxDropScratch,
         stats: Rc<NetStats>,
         reservation: usize,
         kind: TxKind,
@@ -644,40 +625,11 @@ impl VirtioTxToken {
             tx_queue,
             tx_notify,
             buf_cache,
-            tx_drop_scratch,
             stats,
             tso_seg_size: 0,
-            tcp_reset: false,
             reservation,
             kind,
         }
-    }
-
-    fn allocate_and_push<R, F>(mut self, len: usize, f: F) -> Result<R, (Self, F)>
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let packet = (len <= self.reservation)
-            .then(|| self.buf_cache.pop_buf(len))
-            .flatten();
-        let Some(mut packet) = packet else {
-            self.stats
-                .device_tx_allocation_drops
-                .set(self.stats.device_tx_allocation_drops.get() + 1);
-            return Err((self, f));
-        };
-        packet.set_len(len);
-        let result = f(packet.as_mut());
-        self.tx_queue.borrow_mut().push_packet(
-            packet,
-            self.tso_seg_size,
-            self.reservation,
-            self.kind,
-        );
-        self.reservation = 0;
-        self.tx_notify.notify_one();
-        log::trace!("TxToken: consume {len}.");
-        Ok(result)
     }
 }
 
@@ -694,37 +646,33 @@ impl Drop for VirtioTxToken {
 impl moto_netstack::phy::TxToken for VirtioTxToken {
     fn set_meta(&mut self, meta: moto_netstack::phy::PacketMeta) {
         self.tso_seg_size = meta.tso_seg_size;
-        self.tcp_reset = meta.tcp_reset;
     }
 
-    fn consume<R, F>(self, len: usize, f: F) -> R
+    fn consume<R, F>(mut self, len: usize, f: F) -> Option<R>
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        match self.allocate_and_push(len, f) {
-            Ok(result) => result,
-            Err((this, f)) => {
-                // The netstack is owed a mutable slice even when DMA buffer
-                // allocation fails. Reuse the per-device scratch buffer and skip
-                // formatting logs so this OOM drop path performs zero allocations.
-                if this.tcp_reset {
-                    this.stats
-                        .tcp_abort_failed
-                        .set(this.stats.tcp_abort_failed.get() + 1);
-                }
-                let mut scratch = this.tx_drop_scratch.borrow_mut();
-                let slice = &mut scratch[..len];
-                slice.fill(0);
-                f(slice)
-            }
-        }
-    }
-
-    fn try_consume<R, F>(self, len: usize, f: F) -> Option<R>
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        self.allocate_and_push(len, f).ok()
+        let packet = (len <= self.reservation)
+            .then(|| self.buf_cache.pop_buf(len))
+            .flatten();
+        let Some(mut packet) = packet else {
+            self.stats
+                .device_tx_allocation_drops
+                .set(self.stats.device_tx_allocation_drops.get() + 1);
+            return None;
+        };
+        packet.set_len(len);
+        let result = f(packet.as_mut());
+        self.tx_queue.borrow_mut().push_packet(
+            packet,
+            self.tso_seg_size,
+            self.reservation,
+            self.kind,
+        );
+        self.reservation = 0;
+        self.tx_notify.notify_one();
+        log::trace!("TxToken: consume {len}.");
+        Some(result)
     }
 }
 
