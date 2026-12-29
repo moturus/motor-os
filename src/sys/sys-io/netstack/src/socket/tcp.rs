@@ -3438,9 +3438,13 @@ impl Socket {
         // delivered runs' timestamps are still on the board; detection
         // runs after it so a just-delivered run cannot arm the timer.
         if let Some(ack_number) = repr.ack_number {
-            self.rack_update(cx.now(), ack_number);
-            self.tx_scoreboard.on_cumulative_ack(ack_number);
-            self.rack_detect_loss(cx.now());
+            if !self.tx_scoreboard.is_empty() || self.rx_dsack_count > self.rack.last_dsack_count {
+                self.rack_update(cx.now(), ack_number);
+                self.tx_scoreboard.on_cumulative_ack(ack_number);
+                self.rack_detect_loss(cx.now());
+            } else {
+                self.rack_reo_timeout = None;
+            }
         }
 
         if let Some(ack_number) = repr.ack_number {
@@ -3662,6 +3666,7 @@ impl Socket {
             // held is a duplicate to report, not new state. Offsets here and
             // in the assembler share the same base, RCV.NXT.
             if self.remote_has_sack
+                && !assembler_was_empty
                 && self.assembler.iter_data().any(|(left, right)| {
                     left <= payload_offset && payload_offset + payload_len <= right
                 })
@@ -3856,18 +3861,6 @@ impl Socket {
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
         let tuple = self.tuple.unwrap();
-        let ip_header_len = match tuple.local.addr {
-            #[cfg(feature = "proto-ipv4")]
-            IpAddress::Ipv4(_) => crate::wire::IPV4_HEADER_LEN,
-            #[cfg(feature = "proto-ipv6")]
-            IpAddress::Ipv6(_) => crate::wire::IPV6_HEADER_LEN,
-        };
-
-        // Max segment size we're able to send due to path MTU limitations.
-        let local_mss = cx.ip_mtu_for(tuple.remote.addr) - ip_header_len - TCP_HEADER_LEN;
-
-        // The effective max segment size, taking into account our and remote's limits.
-        let effective_mss = local_mss.min(self.remote_mss);
 
         // Have we sent data that hasn't been ACKed yet?
         let data_in_flight = self.remote_last_seq != self.local_seq_no;
@@ -3893,29 +3886,30 @@ impl Socket {
 
         // Can we send at least 1 octet?
         let mut can_send = max_send != 0;
-        // Can we send at least 1 full segment?
-        let can_send_full = max_send >= effective_mss;
 
         // Do we have to send a FIN?
-        let want_fin = match self.state {
-            State::FinWait1 => true,
-            State::Closing => true,
-            State::LastAck => true,
-            _ => false,
-        };
+        let want_fin = matches!(
+            self.state,
+            State::FinWait1 | State::Closing | State::LastAck
+        );
 
         // If we're applying the Nagle algorithm we don't want to send more
         // until one of:
         // * There's no data in flight
         // * We can send a full packet
         // * We have all the data we'll ever send (we're closing send)
-        if self.nagle
-            && self.retransmit_cap.is_none()
-            && data_in_flight
-            && !can_send_full
-            && !want_fin
-        {
-            can_send = false;
+        if can_send && self.nagle && self.retransmit_cap.is_none() && data_in_flight && !want_fin {
+            let ip_header_len = match tuple.local.addr {
+                #[cfg(feature = "proto-ipv4")]
+                IpAddress::Ipv4(_) => crate::wire::IPV4_HEADER_LEN,
+                #[cfg(feature = "proto-ipv6")]
+                IpAddress::Ipv6(_) => crate::wire::IPV6_HEADER_LEN,
+            };
+            let local_mss = cx.ip_mtu_for(tuple.remote.addr) - ip_header_len - TCP_HEADER_LEN;
+            let effective_mss = local_mss.min(self.remote_mss);
+            if max_send < effective_mss {
+                can_send = false;
+            }
         }
 
         // Can we actually send the FIN? We can send it if:
@@ -4082,7 +4076,7 @@ impl Socket {
             }
         }
 
-        if !self.seq_to_transmit(cx) && self.timer.should_retransmit(cx.now()) {
+        if self.timer.should_retransmit(cx.now()) && !self.seq_to_transmit(cx) {
             // If a retransmit timer expired, we should resend data starting at the last ACK.
             net_debug!("retransmitting");
 
@@ -4304,6 +4298,7 @@ impl Socket {
         };
 
         let mut is_zero_window_probe = false;
+        let mut payload_effective_mss = None;
         match self.state {
             // We transmit an RST in the CLOSED state. If we ended up in the CLOSED state
             // with a specified endpoint, it means that the socket was aborted.
@@ -4389,6 +4384,7 @@ impl Socket {
                         .saturating_sub(ip_repr.header_len() + tcp_header_len)
                         .max(1),
                 );
+                payload_effective_mss = Some(effective_mss);
 
                 // With TCP segmentation offload, a single emitted packet may
                 // carry many effective-MSS units of payload — the device
@@ -4489,25 +4485,12 @@ impl Socket {
             tcp_reset: repr.control == TcpControl::Rst,
             ..PacketMeta::default()
         };
+        if let Some(effective_mss) = payload_effective_mss
+            && repr.payload.len() > effective_mss
         {
             // Segments larger than the effective MSS exist only when the
-            // device advertised TSO (see the sizing above); tell it the
-            // per-segment payload size to split by.
-            //
-            // The device copies this header onto every wire segment it makes,
-            // options included, so the same subtraction the sizing above does
-            // has to happen here -- otherwise each of them is over the MTU by
-            // the length of the options, which is the whole super-segment's
-            // worth of oversized frames rather than one.
-            let path_mtu = cx.ip_mtu_for(tuple.remote.addr);
-            let effective_mss = self.remote_mss.min(
-                path_mtu
-                    .saturating_sub(ip_repr.header_len() + repr.header_len())
-                    .max(1),
-            );
-            if repr.payload.len() > effective_mss {
-                meta.tso_seg_size = effective_mss as u16;
-            }
+            // device advertised TSO; tell it the per-segment payload size.
+            meta.tso_seg_size = effective_mss as u16;
         }
         if let Err(err) = emit(cx, meta, (ip_repr, repr)) {
             if let Some(at) = staged_tlp {
@@ -4613,6 +4596,22 @@ impl Socket {
         }
 
         Ok(())
+    }
+
+    /// Whether this socket may still have immediate egress work queued right
+    /// after emitting a segment in the current poll pass.
+    #[inline]
+    pub(crate) fn may_have_more_tx(&self) -> bool {
+        let send_limit = self.local_seq_no + self.remote_win_len.min(self.tx_buffer.len());
+        self.tuple.is_some()
+            && (self.ack_yields_to_data
+                || self.ack_delay_timer == AckDelayTimer::Immediate
+                || self.remote_last_seq < send_limit
+                || (matches!(
+                    self.state,
+                    State::FinWait1 | State::Closing | State::LastAck
+                ) && self.remote_last_seq == self.local_seq_no + self.tx_buffer.len())
+                || self.lost_retransmit_ready())
     }
 
     /// Earliest non-TX expiry deadline (connection/SYN timeout, orphan deadline,

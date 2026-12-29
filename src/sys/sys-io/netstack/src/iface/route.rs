@@ -58,12 +58,16 @@ impl PmtuCache {
         self.entries.retain(|entry| timestamp < entry.expires_at);
     }
 
+    #[inline]
     fn effective_mtu(
         &mut self,
         destination: IpAddress,
         interface_mtu: usize,
         timestamp: Instant,
     ) -> usize {
+        if self.entries.is_empty() {
+            return interface_mtu;
+        }
         self.expire(timestamp);
         self.entries
             .iter()

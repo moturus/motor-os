@@ -5788,3 +5788,88 @@ fn batched_tied_handshake_deadlines_and_time_wait_pending_ack_cursor() {
     assert_eq!(tx3, vec![45_001, 45_004]);
     assert_eq!(ia.poll_at(millis(21), &sa), Some(secs(10)));
 }
+
+#[test]
+fn single_segment_egress_parks_in_one_pass_while_burst_stays_ready() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    ib.tcp_listen(1, (PEER_V4, 8080), TcpListenConfig::new(65_536, 65_536))
+        .unwrap();
+    let client = sa.add(10, tcp_sock(65_536, 65_536));
+    sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), (LOCAL_V4, 40_000))
+        .unwrap();
+    let server = accept_one(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert!(sb.get_mut::<tcp::Socket>(server).admit_accepted_rings());
+    sa.get_mut::<tcp::Socket>(client).set_nagle_enabled(false);
+    sb.get_mut::<tcp::Socket>(server).set_nagle_enabled(false);
+
+    // Single 64-byte write parks `poll_index` to the retransmit deadline on the
+    // first `poll_egress` pass rather than leaving `PollAt::Now` cached.
+    let now = millis(20);
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(client).send_slice(&[0x5a; 64]),
+        Ok(64)
+    );
+    assert_eq!(
+        ia.poll_egress(now, &mut da, &mut sa),
+        PollResult::SocketStateChanged
+    );
+    assert_eq!(da.tx_queue.len(), 1);
+    assert!(ia.poll_at(now, &sa).is_some_and(|at| at > now));
+    assert_eq!(ia.poll_egress(now, &mut da, &mut sa), PollResult::None);
+
+    // Deliver request, echo 64 bytes back, and verify server parks in one pass too.
+    for pkt in da.drain_tx() {
+        db.push_rx(pkt);
+    }
+    ib.poll(now, &mut db, &mut sb);
+    let mut rx = [0u8; 64];
+    assert_eq!(
+        sb.get_mut::<tcp::Socket>(server).recv_slice(&mut rx),
+        Ok(64)
+    );
+    assert_eq!(sb.get_mut::<tcp::Socket>(server).send_slice(&rx), Ok(64));
+    assert_eq!(
+        ib.poll_egress(now, &mut db, &mut sb),
+        PollResult::SocketStateChanged
+    );
+    assert!(ib.poll_at(now, &sb).is_some_and(|at| at > now));
+    for pkt in db.drain_tx() {
+        da.push_rx(pkt);
+    }
+    ia.poll(now, &mut da, &mut sa);
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(client).recv_slice(&mut rx),
+        Ok(64)
+    );
+
+    // Multi-segment burst keeps `PollAt::Now` cached across intermediate
+    // passes and parks cleanly once the final segment goes out.
+    let burst = vec![0xa5u8; 3 * 1460];
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(client).send_slice(&burst),
+        Ok(burst.len())
+    );
+    assert_eq!(
+        ia.poll_egress(now, &mut da, &mut sa),
+        PollResult::SocketStateChanged
+    );
+    assert_eq!(da.tx_queue.len(), 1);
+    assert_eq!(ia.poll_at(now, &sa), Some(Instant::ZERO));
+    assert_eq!(
+        ia.poll(now, &mut da, &mut sa),
+        PollResult::SocketStateChanged
+    );
+    assert_eq!(da.tx_queue.len(), 3);
+    assert!(ia.poll_at(now, &sa).is_some_and(|at| at > now));
+}

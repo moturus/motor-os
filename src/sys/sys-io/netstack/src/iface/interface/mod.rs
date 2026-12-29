@@ -2342,15 +2342,14 @@ impl Interface {
             // the post-abort RST emission, the lost-source-address reset all
             // change the socket's demux identity in here; the poll cache
             // follows the same rule -- except that a socket which just
-            // emitted while already marked ready stays ready unexamined.
-            // Bulk transfer then pays no recomputation per segment; if the
-            // emission was the socket's last, the next visit emits nothing
-            // and parks it then. A too-ready cache costs one empty visit,
-            // which is the safe side of the oracle's invariant.
+            // emitted while already marked ready and still holding immediate
+            // TX work stays ready unexamined so bulk transfer pays no
+            // recomputation per segment.
             if demux.resync(item) {
                 result = PollResult::SocketStateChanged;
             }
-            if !(served && item.meta.poll_at_cache == PollAt::Now) {
+            if !(served && item.meta.poll_at_cache == PollAt::Now && item.socket.may_have_more_tx())
+            {
                 refresh_poll_at(&mut self.inner, poll_index, item);
             }
 
@@ -2439,14 +2438,23 @@ fn item_poll_at(
     item: &crate::iface::socket_set::Item,
     timestamp: Instant,
 ) -> PollAt {
-    let socket_poll_at = item.socket.poll_at(inner);
-    let maintenance_at = item.socket.maintenance_poll_at(inner);
-    item.meta.poll_at(
-        socket_poll_at,
-        maintenance_at,
-        |addr| inner.has_neighbor(&addr),
-        timestamp,
-    )
+    if let Some(until) = item
+        .meta
+        .deferred_until(timestamp, |addr| inner.has_neighbor(&addr))
+    {
+        return match item.socket.maintenance_poll_at(inner) {
+            Some(at) => PollAt::Time(until.min(at)),
+            None => PollAt::Time(until),
+        };
+    }
+    let res = item.socket.poll_at(inner);
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        item.socket
+            .maintenance_poll_at(inner)
+            .is_none_or(|at| res <= PollAt::Time(at))
+    );
+    res
 }
 
 /// Recompute `item`'s poll obligation and move its index entry to match.
@@ -2998,10 +3006,9 @@ impl InterfaceInner {
 
         // Dispatch IP/Ethernet:
 
-        let caps = self.caps.clone();
-
         // First we calculate the total length that we will have to emit.
-        let mut total_len = ip_repr.buffer_len();
+        let total_ip_len = ip_repr.buffer_len();
+        let mut total_len = total_ip_len;
 
         // Add the size of the Ethernet header if the medium is Ethernet.
         #[cfg(feature = "medium-ethernet")]
@@ -3025,162 +3032,127 @@ impl InterfaceInner {
             _ => (EthernetAddress([0; 6]), tx_token),
         };
 
-        // Emit function for the Ethernet header.
-        #[cfg(feature = "medium-ethernet")]
-        let emit_ethernet = |repr: &IpRepr, tx_buffer: &mut [u8]| {
-            let mut frame = EthernetFrame::new_unchecked(tx_buffer);
-
-            let src_addr = self.hardware_addr.ethernet_or_panic();
-            frame.set_src_addr(src_addr);
-            frame.set_dst_addr(dst_hardware_addr);
-
-            match repr.version() {
-                #[cfg(feature = "proto-ipv4")]
-                IpVersion::Ipv4 => frame.set_ethertype(EthernetProtocol::Ipv4),
-                #[cfg(feature = "proto-ipv6")]
-                IpVersion::Ipv6 => frame.set_ethertype(EthernetProtocol::Ipv6),
-            }
-        };
-
-        // Emit function for the IP header and payload.
-        let emit_ip = |repr: &IpRepr, tx_buffer: &mut [u8]| {
-            repr.emit(&mut *tx_buffer, &self.caps.checksum);
-
-            let payload = &mut tx_buffer[repr.header_len()..];
-            packet.emit_payload(repr, payload, &caps)
-        };
-
-        let total_ip_len = ip_repr.buffer_len();
+        // Direct-emit fast path when no fragmentation is needed (including TSO
+        // super-segments, which the device segments).
+        if meta.tso_seg_size != 0 || total_ip_len <= path_mtu {
+            tx_token.set_meta(meta);
+            let caps = &self.caps;
+            #[cfg(feature = "medium-ethernet")]
+            let is_ethernet = matches!(caps.medium, Medium::Ethernet);
+            #[cfg(feature = "medium-ethernet")]
+            let src_hw = self.hardware_addr;
+            return tx_token
+                .consume(total_len, |mut tx_buffer| {
+                    #[cfg(feature = "medium-ethernet")]
+                    if is_ethernet {
+                        let mut frame = EthernetFrame::new_unchecked(&mut *tx_buffer);
+                        frame.set_src_addr(src_hw.ethernet_or_panic());
+                        frame.set_dst_addr(dst_hardware_addr);
+                        match ip_repr.version() {
+                            #[cfg(feature = "proto-ipv4")]
+                            IpVersion::Ipv4 => frame.set_ethertype(EthernetProtocol::Ipv4),
+                            #[cfg(feature = "proto-ipv6")]
+                            IpVersion::Ipv6 => frame.set_ethertype(EthernetProtocol::Ipv6),
+                        }
+                        tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
+                    }
+                    ip_repr.emit(&mut *tx_buffer, &caps.checksum);
+                    packet.emit_payload(&ip_repr, &mut tx_buffer[ip_repr.header_len()..], caps);
+                })
+                .ok_or(DispatchError::TxBufferExhausted);
+        }
 
         match &mut ip_repr {
             #[cfg(feature = "proto-ipv4")]
             IpRepr::Ipv4(_repr) => {
-                // If we have an IPv4 packet, then we need to check if we need to fragment it.
-                // TSO super-segments (meta.tso_seg_size != 0) exceed the wire
-                // MTU by design — the device segments them — so they always
-                // take the direct-emit path below.
-                if meta.tso_seg_size == 0 && total_ip_len > path_mtu {
-                    #[cfg(feature = "proto-ipv4-fragmentation")]
-                    {
-                        net_debug!("start fragmentation");
-                        if frag.buffer.len() < _repr.payload_len {
-                            net_debug!(
-                                "Fragmentation buffer is too small, at least {} needed. Dropping",
-                                _repr.payload_len
-                            );
-                            return Ok(());
-                        }
-
-                        // Stage only the fragmentable payload; each fragment
-                        // receives a freshly emitted IP header.
-                        packet.emit_payload(
-                            &IpRepr::Ipv4(*_repr),
-                            &mut frag.buffer[.._repr.payload_len],
-                            &caps,
-                        );
-                        frag.ipv4.repr = *_repr;
-                        frag.ipv4.path_mtu = path_mtu;
-                        #[cfg(feature = "medium-ethernet")]
-                        {
-                            frag.ipv4.dst_hardware_addr = dst_hardware_addr;
-                        }
-                        frag.ipv4.ident = self.ipv4_fragment_ids.next(
-                            _repr.src_addr,
-                            _repr.dst_addr,
-                            _repr.next_header,
-                        );
-                        frag.ipv4.frag_offset = 0;
-                        frag.sent_bytes = 0;
-                        frag.ip_version = Some(IpVersion::Ipv4);
-                        frag.packet_len = _repr.payload_len;
-                        if let Err(err) = self.dispatch_ipv4_frag(tx_token, frag) {
-                            frag.reset();
-                            return Err(err);
-                        }
-                        Ok(())
-                    }
-
-                    #[cfg(not(feature = "proto-ipv4-fragmentation"))]
-                    {
+                #[cfg(feature = "proto-ipv4-fragmentation")]
+                {
+                    net_debug!("start fragmentation");
+                    if frag.buffer.len() < _repr.payload_len {
                         net_debug!(
-                            "Enable the `proto-ipv4-fragmentation` feature for fragmentation support."
+                            "Fragmentation buffer is too small, at least {} needed. Dropping",
+                            _repr.payload_len
                         );
-                        Ok(())
+                        return Ok(());
                     }
-                } else {
-                    tx_token.set_meta(meta);
 
-                    // No fragmentation is required.
-                    tx_token
-                        .consume(total_len, |mut tx_buffer| {
-                            #[cfg(feature = "medium-ethernet")]
-                            if matches!(self.caps.medium, Medium::Ethernet) {
-                                emit_ethernet(&ip_repr, tx_buffer);
-                                tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
-                            }
+                    // Stage only the fragmentable payload; each fragment
+                    // receives a freshly emitted IP header.
+                    packet.emit_payload(
+                        &IpRepr::Ipv4(*_repr),
+                        &mut frag.buffer[.._repr.payload_len],
+                        &self.caps,
+                    );
+                    frag.ipv4.repr = *_repr;
+                    frag.ipv4.path_mtu = path_mtu;
+                    #[cfg(feature = "medium-ethernet")]
+                    {
+                        frag.ipv4.dst_hardware_addr = dst_hardware_addr;
+                    }
+                    frag.ipv4.ident = self.ipv4_fragment_ids.next(
+                        _repr.src_addr,
+                        _repr.dst_addr,
+                        _repr.next_header,
+                    );
+                    frag.ipv4.frag_offset = 0;
+                    frag.sent_bytes = 0;
+                    frag.ip_version = Some(IpVersion::Ipv4);
+                    frag.packet_len = _repr.payload_len;
+                    if let Err(err) = self.dispatch_ipv4_frag(tx_token, frag) {
+                        frag.reset();
+                        return Err(err);
+                    }
+                    Ok(())
+                }
 
-                            emit_ip(&ip_repr, tx_buffer);
-                        })
-                        .ok_or(DispatchError::TxBufferExhausted)
+                #[cfg(not(feature = "proto-ipv4-fragmentation"))]
+                {
+                    net_debug!(
+                        "Enable the `proto-ipv4-fragmentation` feature for fragmentation support."
+                    );
+                    Ok(())
                 }
             }
             #[cfg(feature = "proto-ipv6")]
             IpRepr::Ipv6(_repr) => {
-                // TSO super-segments are segmented by the device, never here.
-                if meta.tso_seg_size == 0 && total_ip_len > path_mtu {
-                    #[cfg(feature = "proto-ipv6-fragmentation")]
-                    {
-                        if _repr.next_header != IpProtocol::Udp {
-                            net_debug!("IPv6 source fragmentation is supported only for UDP.");
-                            return Ok(());
-                        }
-                        if frag.buffer.len() < _repr.payload_len {
-                            return Ok(());
-                        }
-
-                        packet.emit_payload(
-                            &IpRepr::Ipv6(*_repr),
-                            &mut frag.buffer[.._repr.payload_len],
-                            &caps,
-                        );
-                        frag.ipv6.repr = *_repr;
-                        frag.ipv6.path_mtu = path_mtu;
-                        #[cfg(feature = "medium-ethernet")]
-                        {
-                            frag.ipv6.dst_hardware_addr = dst_hardware_addr;
-                        }
-                        let ident = self.rand.rand_u32();
-                        frag.ipv6.ident = if ident == 0 { 1 } else { ident };
-                        frag.sent_bytes = 0;
-                        frag.ip_version = Some(IpVersion::Ipv6);
-                        frag.packet_len = _repr.payload_len;
-                        if let Err(err) = self.dispatch_ipv6_frag(tx_token, frag) {
-                            frag.reset();
-                            return Err(err);
-                        }
-                        Ok(())
+                #[cfg(feature = "proto-ipv6-fragmentation")]
+                {
+                    if _repr.next_header != IpProtocol::Udp {
+                        net_debug!("IPv6 source fragmentation is supported only for UDP.");
+                        return Ok(());
                     }
-                    #[cfg(not(feature = "proto-ipv6-fragmentation"))]
-                    {
-                        net_debug!(
-                            "Enable the proto-ipv6-fragmentation feature for fragmentation support."
-                        );
-                        Ok(())
+                    if frag.buffer.len() < _repr.payload_len {
+                        return Ok(());
                     }
-                } else {
-                    tx_token.set_meta(meta);
 
-                    tx_token
-                        .consume(total_len, |mut tx_buffer| {
-                            #[cfg(feature = "medium-ethernet")]
-                            if matches!(self.caps.medium, Medium::Ethernet) {
-                                emit_ethernet(&ip_repr, tx_buffer);
-                                tx_buffer = &mut tx_buffer[EthernetFrame::<&[u8]>::header_len()..];
-                            }
-
-                            emit_ip(&ip_repr, tx_buffer);
-                        })
-                        .ok_or(DispatchError::TxBufferExhausted)
+                    packet.emit_payload(
+                        &IpRepr::Ipv6(*_repr),
+                        &mut frag.buffer[.._repr.payload_len],
+                        &self.caps,
+                    );
+                    frag.ipv6.repr = *_repr;
+                    frag.ipv6.path_mtu = path_mtu;
+                    #[cfg(feature = "medium-ethernet")]
+                    {
+                        frag.ipv6.dst_hardware_addr = dst_hardware_addr;
+                    }
+                    let ident = self.rand.rand_u32();
+                    frag.ipv6.ident = if ident == 0 { 1 } else { ident };
+                    frag.sent_bytes = 0;
+                    frag.ip_version = Some(IpVersion::Ipv6);
+                    frag.packet_len = _repr.payload_len;
+                    if let Err(err) = self.dispatch_ipv6_frag(tx_token, frag) {
+                        frag.reset();
+                        return Err(err);
+                    }
+                    Ok(())
+                }
+                #[cfg(not(feature = "proto-ipv6-fragmentation"))]
+                {
+                    net_debug!(
+                        "Enable the proto-ipv6-fragmentation feature for fragmentation support."
+                    );
+                    Ok(())
                 }
             }
         }

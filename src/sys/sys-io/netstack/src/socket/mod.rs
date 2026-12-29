@@ -97,6 +97,22 @@ impl Socket {
         }
     }
 
+    /// Whether this socket may still have immediate egress work queued after a
+    /// successful packet dispatch in the current poll pass.
+    #[inline]
+    pub(crate) fn may_have_more_tx(&self) -> bool {
+        match self {
+            #[cfg(feature = "socket-icmp")]
+            Socket::Icmp(s) => s.has_pending_tx(),
+            #[cfg(feature = "socket-udp")]
+            Socket::Udp(s) => s.has_pending_tx(),
+            #[cfg(feature = "socket-tcp")]
+            Socket::Tcp(s) => s.may_have_more_tx(),
+            #[allow(unreachable_patterns)]
+            _ => false,
+        }
+    }
+
     /// The socket's current demux identity, or `None` if no ingress packet
     /// should reach it. ICMP sockets keep their linear walk: ICMP is not a
     /// data path.

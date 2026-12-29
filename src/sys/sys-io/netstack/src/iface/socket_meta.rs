@@ -54,29 +54,19 @@ pub(crate) struct Meta {
 }
 
 impl Meta {
-    pub(crate) fn poll_at<F>(
-        &self,
-        socket_poll_at: PollAt,
-        maintenance_at: Option<Instant>,
-        has_neighbor: F,
-        timestamp: Instant,
-    ) -> PollAt
+    #[inline]
+    pub(crate) fn deferred_until<F>(&self, timestamp: Instant, has_neighbor: F) -> Option<Instant>
     where
-        F: Fn(IpAddress) -> bool,
+        F: FnOnce(IpAddress) -> bool,
     {
-        let egress_at = match self.neighbor_state {
-            NeighborState::Active => socket_poll_at,
-            NeighborState::Waiting { neighbor, .. } if has_neighbor(neighbor) => socket_poll_at,
-            NeighborState::Waiting { silent_until, .. } if timestamp >= silent_until => {
-                socket_poll_at
-            }
-            NeighborState::Waiting { silent_until, .. } => PollAt::Time(silent_until),
-            NeighborState::Backoff { retry_at } if timestamp >= retry_at => socket_poll_at,
-            NeighborState::Backoff { retry_at } => PollAt::Time(retry_at),
-        };
-        match maintenance_at {
-            Some(at) => egress_at.min(PollAt::Time(at)),
-            None => egress_at,
+        match self.neighbor_state {
+            NeighborState::Active => None,
+            NeighborState::Waiting {
+                neighbor,
+                silent_until,
+                ..
+            } => (timestamp < silent_until && !has_neighbor(neighbor)).then_some(silent_until),
+            NeighborState::Backoff { retry_at } => (timestamp < retry_at).then_some(retry_at),
         }
     }
 

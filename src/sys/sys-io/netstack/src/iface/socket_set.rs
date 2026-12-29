@@ -238,9 +238,21 @@ impl PollIndex {
     /// around `cursor`, then the expired timers in deadline order. Ready
     /// and timer membership are exclusive, so nothing lands twice.
     pub(crate) fn extend_with_due(&self, now: Instant, cursor: u64, order: &mut Vec<u64>) {
-        order.extend(self.ready.range(cursor..).copied());
-        order.extend(self.ready.range(..cursor).copied());
-        order.extend(self.timers.range(..=(now, u64::MAX)).map(|&(_, id)| id));
+        match self.ready.len() {
+            0 => {}
+            1 => {
+                if let Some(&id) = self.ready.first() {
+                    order.push(id);
+                }
+            }
+            _ => {
+                order.extend(self.ready.range(cursor..).copied());
+                order.extend(self.ready.range(..cursor).copied());
+            }
+        }
+        if self.timers.first().is_some_and(|&(t, _)| t <= now) {
+            order.extend(self.timers.range(..=(now, u64::MAX)).map(|&(_, id)| id));
+        }
     }
 
     /// Pop the next stale socket id without dropping `stale`'s backing buffer.

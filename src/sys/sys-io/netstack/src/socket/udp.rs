@@ -682,6 +682,11 @@ impl Socket {
             .any(|send| send.local == local && send.remote == remote)
     }
 
+    #[inline]
+    pub(crate) fn has_pending_tx(&self) -> bool {
+        !self.tx_buffer.is_empty()
+    }
+
     pub(crate) fn poll_at(&self, _cx: &mut Context) -> PollAt {
         if self.tx_buffer.is_empty() {
             PollAt::Ingress

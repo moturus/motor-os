@@ -123,6 +123,10 @@ impl Scoreboard {
         while drop < self.len && self.runs[drop].end <= una {
             drop += 1;
         }
+        if drop == self.len {
+            self.len = 0;
+            return;
+        }
         if drop > 0 {
             self.runs.copy_within(drop..self.len, 0);
             self.len -= drop;
