@@ -540,6 +540,70 @@ fn dad_conflict_queued_at_completion_deadline_beats_promotion() {
 }
 
 #[test]
+fn poll_maintenance_does_not_promote_dad_before_ingress_drains() {
+    use moto_netstack::iface::PollIngressSingleResult;
+
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = eth_iface(&mut dev, None, false);
+    let mut sockets = SocketSet::new();
+    #[cfg(feature = "socket-udp")]
+    {
+        use moto_netstack::socket::udp;
+        let empty = || udp::PacketBuffer::new(vec![], vec![]);
+        let h = sockets.add(1, udp::Socket::new(empty(), empty()));
+        sockets.udp_bind(h, 5000).unwrap();
+    }
+
+    let a_na = Ipv6Address::new(0x2001, 0xdb8, 40, 0, 0, 0, 0, 1);
+    let a_ns = Ipv6Address::new(0x2001, 0xdb8, 40, 0, 0, 0, 0, 2);
+    let a_ok = Ipv6Address::new(0x2001, 0xdb8, 40, 0, 0, 0, 0, 3);
+    for addr in [a_na, a_ns, a_ok] {
+        assert!(iface.add_autoconf_ipv6_cidr(v6(addr, 64)));
+    }
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 3);
+
+    dev.push_rx(peer_na(OVERRIDE, a_na, Some(PEER_MAC)));
+    dev.push_rx(dad_ns(sn(a_ns), 255, a_ns, None));
+
+    // `poll_maintenance` cannot inspect device RX and must leave tentative entries unpromoted.
+    iface.poll_maintenance(secs(1));
+    for addr in [a_na, a_ns, a_ok] {
+        assert_eq!(iface.ipv6_dad_state(addr), Ipv6DadState::Tentative);
+        assert!(!iface.has_ip_addr(addr));
+    }
+    assert_eq!(iface.poll_delay(secs(1), &sockets), Some(Duration::ZERO));
+
+    // Draining queued conflicts marks duplicates; only empty RX promotes `a_ok`.
+    assert_ne!(
+        iface.poll_ingress_single(secs(1), &mut dev, &mut sockets),
+        PollIngressSingleResult::None
+    );
+    assert_eq!(iface.ipv6_dad_state(a_na), Ipv6DadState::Duplicate);
+    assert_eq!(iface.ipv6_dad_state(a_ns), Ipv6DadState::Tentative);
+    assert_eq!(iface.ipv6_dad_state(a_ok), Ipv6DadState::Tentative);
+
+    assert_ne!(
+        iface.poll_ingress_single(secs(1), &mut dev, &mut sockets),
+        PollIngressSingleResult::None
+    );
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(iface.ipv6_dad_state(a_ns), Ipv6DadState::Duplicate);
+    assert_eq!(iface.ipv6_dad_state(a_ok), Ipv6DadState::Tentative);
+
+    assert_eq!(
+        iface.poll_ingress_single(secs(1), &mut dev, &mut sockets),
+        PollIngressSingleResult::None
+    );
+    assert_eq!(iface.ipv6_dad_state(a_na), Ipv6DadState::Duplicate);
+    assert_eq!(iface.ipv6_dad_state(a_ns), Ipv6DadState::Duplicate);
+    assert_eq!(iface.ipv6_dad_state(a_ok), Ipv6DadState::Assigned);
+    assert!(iface.has_ip_addr(a_ok) && !iface.has_ip_addr(a_na) && !iface.has_ip_addr(a_ns));
+    assert_eq!(iface.poll_at(secs(1), &sockets), None);
+    iface.poll(secs(1), &mut dev, &mut sockets);
+}
+
+#[test]
 fn dad_probe_retried_after_tx_buffer_oom() {
     let mut dev = TestDevice::new(Medium::Ethernet);
     let mut iface = eth_iface(&mut dev, None, false);

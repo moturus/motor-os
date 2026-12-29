@@ -1146,16 +1146,15 @@ impl Interface {
     /// [`poll_egress()`](Self::poll_egress), [`poll_maintenance()`](Self::poll_maintenance)
     /// and [`poll_ingress_single()`](Self::poll_ingress_single).
     /// This allows you to insert yields or process other events between processing
-    /// individual ingress packets.
+    /// individual ingress packets. Note that tentative IPv6 DAD promotion requires
+    /// draining device ingress via `poll()` or [`poll_ingress_single()`](Self::poll_ingress_single).
     pub fn poll(
         &mut self,
         timestamp: Instant,
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet,
     ) -> PollResult {
-        self.inner.now = timestamp;
-
-        self.poll_expiry_maintenance(timestamp);
+        self.poll_maintenance(timestamp);
 
         if self.inner.take_neighbor_learned() {
             sockets.mark_all_poll_stale();
@@ -1442,14 +1441,16 @@ impl Interface {
     /// - whether a packet was processed, in which case you have to call this method again in case there's more packets queued.
     /// - whether the state of any socket might have changed.
     ///
-    /// Since it processes at most one packet, this is guaranteed to always perform a bounded amount of work.
+    /// Once the device RX queue is empty ([`PollIngressSingleResult::None`]), due
+    /// tentative IPv6 DAD addresses are promoted. Since it processes at most one
+    /// packet, this is guaranteed to always perform a bounded amount of work.
     pub fn poll_ingress_single(
         &mut self,
         timestamp: Instant,
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet,
     ) -> PollIngressSingleResult {
-        self.poll_expiry_maintenance(timestamp);
+        self.poll_maintenance(timestamp);
         let res = self.socket_ingress(device, sockets);
         #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
         if res == PollIngressSingleResult::None {
@@ -1458,7 +1459,12 @@ impl Interface {
         res
     }
 
-    fn poll_expiry_maintenance(&mut self, timestamp: Instant) {
+    /// Advance non-RX-dependent interface expiry and deprecation maintenance.
+    ///
+    /// Tentative IPv6 DAD promotion requires confirming the device RX queue is
+    /// empty via [`poll()`](Self::poll) or [`poll_ingress_single()`](Self::poll_ingress_single).
+    /// This is guaranteed to always perform a bounded amount of work.
+    pub fn poll_maintenance(&mut self, timestamp: Instant) {
         self.inner.now = timestamp;
 
         #[cfg(feature = "_proto-fragmentation")]
@@ -1483,16 +1489,6 @@ impl Interface {
             }
             self.inner.mark_neighbor_learned();
         }
-    }
-
-    /// Maintain stateful processing on the device.
-    ///
-    /// This is guaranteed to always perform a bounded amount of work.
-    pub fn poll_maintenance(&mut self, timestamp: Instant) {
-        self.poll_expiry_maintenance(timestamp);
-
-        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
-        self.poll_dad_maintenance(timestamp);
     }
 
     /// Return a _soft deadline_ for calling [poll] the next time.
