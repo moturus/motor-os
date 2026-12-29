@@ -21,6 +21,8 @@ const INITIAL_RETRY_SOLICITATIONS: NonZeroU8 =
 const RTR_SOLICITATION_INTERVAL: Duration = Duration::from_secs(4);
 /// RFC 4861 § 4.6.2: `0xffff_ffff` seconds in a Prefix Information valid lifetime means infinity.
 const INFINITE_PREFIX_LIFETIME: Duration = Duration::from_secs(u32::MAX as u64);
+/// RFC 4862 § 5.5.3(e): minimum valid-lifetime clamp when shortening an active SLAAC prefix.
+const MIN_VALID_LIFETIME: Duration = Duration::from_secs(2 * 3600);
 const IPV6_DEFAULT: Ipv6Cidr = Ipv6Cidr::new(Ipv6Address::UNSPECIFIED, 0);
 
 /// Router solicitation state machine.
@@ -191,26 +193,6 @@ impl Slaac {
         self.meta_changed || self.on_link_expire_sync_required(now)
     }
 
-    fn add_prefix(&mut self, cidr: &Ipv6Cidr, prefix: &NdiscPrefixInformation, now: Instant) {
-        let prefix_info = PrefixInfo::from_prefix(prefix, now);
-        if let Some(slot) = self.prefix.get_mut(cidr) {
-            if slot.preferred_until != prefix_info.preferred_until {
-                self.sync_required = true;
-            }
-            *slot = prefix_info;
-        } else if self.prefix.len() < IFACE_MAX_PREFIX_COUNT {
-            self.prefix.insert(*cidr, prefix_info);
-            self.sync_required = true;
-        }
-    }
-
-    fn expire_prefix(&mut self, cidr: &Ipv6Cidr, now: Instant) {
-        if let Some(info) = self.prefix.get_mut(cidr) {
-            info.valid_until = Some(now);
-            self.sync_required = true;
-        }
-    }
-
     fn add_route(&mut self, cidr: &Ipv6Cidr, router: &Ipv6Address, valid_until: Instant) {
         if let Some(route) = self.routes.iter_mut().find(|r| r.same_route(cidr, router)) {
             route.valid_until = valid_until;
@@ -263,7 +245,7 @@ impl Slaac {
     }
 
     fn process_prefix(&mut self, prefix: NdiscPrefixInformation, now: Instant) {
-        // RFC 4862 § 5.5.3: EUI-64 autoconfiguration requires A=1, /64, preferred <= valid.
+        // RFC 4862 § 5.5.3(a)-(c): EUI-64 autoconfiguration requires A=1, /64, preferred <= valid.
         if !prefix.is_valid_prefix_info() || prefix.prefix_len != 64 {
             return;
         }
@@ -275,10 +257,43 @@ impl Slaac {
 
         let cidr = Ipv6Cidr::new(masked, prefix.prefix_len);
 
-        if prefix.valid_lifetime > Duration::ZERO {
-            self.add_prefix(&cidr, &prefix, now);
-        } else {
-            self.expire_prefix(&cidr, now);
+        if let Some(slot) = self.prefix.get_mut(&cidr)
+            && slot.is_valid(now)
+        {
+            // RFC 4862 § 5.5.3(e): reset preferred lifetime immediately, and apply the two-hour
+            // rule when shortening the valid lifetime of an active SLAAC entry.
+            let next_preferred = lifetime_deadline(prefix.preferred_lifetime, now);
+            let adv_until = lifetime_deadline(prefix.valid_lifetime, now);
+            let two_hours = now.saturating_add(MIN_VALID_LIFETIME);
+            let next_valid = if prefix.valid_lifetime > MIN_VALID_LIFETIME
+                || matches!((adv_until, slot.valid_until), (Some(adv), Some(cur)) if adv > cur)
+            {
+                adv_until
+            } else if slot.valid_until.is_none_or(|cur| cur > two_hours) {
+                Some(two_hours)
+            } else {
+                slot.valid_until
+            };
+
+            if slot.preferred_until != next_preferred || slot.valid_until != next_valid {
+                slot.preferred_until = next_preferred;
+                slot.valid_until = next_valid;
+                self.sync_required = true;
+            }
+            return;
+        }
+
+        // RFC 4862 § 5.5.3(d): ignore zero valid lifetime for unconfigured/expired prefixes.
+        if prefix.valid_lifetime == Duration::ZERO {
+            return;
+        }
+        let prefix_info = PrefixInfo::from_prefix(&prefix, now);
+        if let Some(slot) = self.prefix.get_mut(&cidr) {
+            *slot = prefix_info;
+            self.sync_required = true;
+        } else if self.prefix.len() < IFACE_MAX_PREFIX_COUNT {
+            self.prefix.insert(cidr, prefix_info);
+            self.sync_required = true;
         }
     }
 

@@ -417,9 +417,19 @@ fn same_batch_packet_and_poll_ingress_single_replacement() {
 
     dev.push_rx(ra(0, Some(pio(PREFIX_B, 64, 0))));
     iface.poll(secs(20), &mut dev, &mut sockets);
-    assert!(!iface.has_ip_addr(LOCAL_B));
     assert!(iface.routes().get_default_ipv6_route().is_none());
-    assert_eq!(iface.poll_at(secs(20), &sockets), None);
+    assert_eq!(iface.slaac_on_link_prefixes().count(), 0);
+    assert!(iface.has_ip_addr(LOCAL_B) && iface.is_ipv6_addr_deprecated(LOCAL_B));
+    assert!(
+        iface
+            .ip_addrs()
+            .contains(&IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_B, 128)))
+    );
+    assert_eq!(iface.poll_at(secs(20), &sockets), Some(secs(511)));
+
+    iface.poll(secs(511), &mut dev, &mut sockets);
+    assert!(!iface.has_ip_addr(LOCAL_B));
+    assert_eq!(iface.poll_at(secs(511), &sockets), None);
 }
 
 #[test]
@@ -558,8 +568,21 @@ fn infinite_prefix_lifetime_and_large_instant_do_not_wrap_or_schedule_spurious_w
 
     dev.push_rx(ra(0, Some(pio(PREFIX_A, 64, 0))));
     iface.poll(secs(10_000_000), &mut dev, &mut sockets);
+    assert_eq!(iface.slaac_on_link_prefixes().count(), 0);
+    assert!(iface.has_ip_addr(LOCAL_A) && iface.is_ipv6_addr_deprecated(LOCAL_A));
+    assert!(
+        iface
+            .ip_addrs()
+            .contains(&IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_A, 128)))
+    );
+    assert_eq!(
+        iface.poll_at(secs(10_000_000), &sockets),
+        Some(secs(10_007_200))
+    );
+
+    iface.poll(secs(10_007_200), &mut dev, &mut sockets);
     assert!(!iface.has_ip_addr(LOCAL_A));
-    assert_eq!(iface.poll_at(secs(10_000_000), &sockets), None);
+    assert_eq!(iface.poll_at(secs(10_007_200), &sockets), None);
 
     let near_max = Instant::from_micros(i64::MAX - 500_000);
     dev.push_rx(ra(600, Some(pio(PREFIX_B, 64, u32::MAX as u64))));
@@ -1097,4 +1120,179 @@ fn preferred_lifetime_wakes_poll_marks_deprecated_and_refreshes_without_busy_loo
     assert!(iface.is_ipv6_addr_deprecated(LOCAL_A));
     assert_eq!(iface.slaac_updated_at(), secs(110));
     assert_eq!(iface.poll_at(secs(110), &sockets), Some(secs(200)));
+}
+
+#[test]
+fn rfc4862_valid_lifetime_two_hour_rule_and_independent_on_link_router_expiry() {
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = slaac_iface(&mut dev, true, false);
+    let mut sockets = SocketSet::new();
+
+    let pio_flags =
+        |flags: NdiscPrefixInfoFlags, pref_s: u64, valid_s: u64| NdiscPrefixInformation {
+            prefix_len: 64,
+            flags,
+            valid_lifetime: Duration::from_secs(valid_s),
+            preferred_lifetime: Duration::from_secs(pref_s),
+            prefix: PREFIX_A,
+        };
+    let both = NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF;
+    let addrconf = NdiscPrefixInfoFlags::ADDRCONF;
+
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    assert_eq!(drain_rs_count(&mut dev), 1);
+
+    // 1. RFC 4862 § 5.5.3(d): unassigned prefix ignores valid_lifetime == 0.
+    dev.push_rx(ra(600, Some(pio_flags(both, 0, 0))));
+    iface.poll(secs(1), &mut dev, &mut sockets);
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(iface.ipv6_dad_state(LOCAL_A), Ipv6DadState::Unconfigured);
+    assert!(!iface.has_ip_addr(LOCAL_A));
+    assert_eq!(iface.slaac_on_link_prefixes().count(), 0);
+    assert!(iface.routes().get_default_ipv6_route().is_some());
+    assert_eq!(iface.poll_at(secs(1), &sockets), Some(secs(601)));
+
+    // 2. Remaining > 2h (finite 4h -> valid_until = 14_410s, preferred_until = 7_210s).
+    dev.push_rx(ra(600, Some(pio_flags(both, 7_200, 14_400))));
+    iface.poll(secs(10), &mut dev, &mut sockets);
+    assert_eq!(parse_dad_ns_targets(&dev.drain_tx()), vec![LOCAL_A]);
+    iface.poll(secs(11), &mut dev, &mut sockets);
+    assert!(iface.has_ip_addr(LOCAL_A) && !iface.is_ipv6_addr_deprecated(LOCAL_A));
+    assert_eq!(iface.poll_at(secs(11), &sockets), Some(secs(610)));
+
+    // Advertised valid = 3h (> 2h) sets valid_until = now + 3h (10_900s) directly; withdrawing
+    // router + L=1 on-link leaves PREFIX_A's valid_until as the sole deadline.
+    dev.push_rx(ra_raw(
+        ROUTER_LL,
+        IPV6_LINK_LOCAL_ALL_NODES,
+        255,
+        NdiscRouterFlags::empty(),
+        0,
+        &[
+            pio_flags(NdiscPrefixInfoFlags::ON_LINK, 0, 0),
+            pio_flags(addrconf, 0, 10_800),
+        ],
+    ));
+    iface.poll(secs(100), &mut dev, &mut sockets);
+    assert!(iface.routes().get_default_ipv6_route().is_none());
+    assert_eq!(iface.slaac_on_link_prefixes().count(), 0);
+    assert!(iface.is_ipv6_addr_deprecated(LOCAL_A));
+    assert_eq!(iface.poll_at(secs(100), &sockets), Some(secs(10_900)));
+    assert_eq!(
+        iface.poll_maintenance_at(secs(100), &sockets),
+        Some(secs(10_900))
+    );
+
+    // Remaining > 2h (10_700s) shortened by valid = 600s (<= 2h) clamps SLAAC valid_until to
+    // now + 2h (7_400s), while preferred (300s -> 500s) and L=1 on-link (600s -> 800s) apply now.
+    dev.push_rx(ra(0, Some(pio_flags(both, 300, 600))));
+    iface.poll(secs(200), &mut dev, &mut sockets);
+    assert!(!iface.is_ipv6_addr_deprecated(LOCAL_A));
+    assert!(
+        iface
+            .ip_addrs()
+            .contains(&IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_A, 64)))
+    );
+    assert_eq!(iface.poll_at(secs(200), &sockets), Some(secs(500)));
+
+    iface.poll(secs(500), &mut dev, &mut sockets);
+    assert!(iface.is_ipv6_addr_deprecated(LOCAL_A));
+    assert_eq!(iface.poll_at(secs(500), &sockets), Some(secs(800)));
+
+    iface.poll(secs(800), &mut dev, &mut sockets);
+    assert_eq!(iface.slaac_on_link_prefixes().count(), 0);
+    assert!(iface.has_ip_addr(LOCAL_A));
+    assert!(
+        iface
+            .ip_addrs()
+            .contains(&IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_A, 128)))
+    );
+    assert_eq!(iface.poll_at(secs(800), &sockets), Some(secs(7_400)));
+
+    // Infinite valid_lifetime (u32::MAX): valid = 3h (> 2h) sets now + 3h; valid = 600s (<= 2h)
+    // clamps to now + 2h.
+    dev.push_rx(ra(
+        0,
+        Some(pio_flags(addrconf, u32::MAX as u64, u32::MAX as u64)),
+    ));
+    iface.poll(secs(1_000), &mut dev, &mut sockets);
+    assert!(!iface.is_ipv6_addr_deprecated(LOCAL_A));
+    assert_eq!(iface.poll_at(secs(1_000), &sockets), None);
+
+    dev.push_rx(ra(0, Some(pio_flags(addrconf, 0, 10_800))));
+    iface.poll(secs(1_100), &mut dev, &mut sockets);
+    assert!(iface.is_ipv6_addr_deprecated(LOCAL_A));
+    assert_eq!(iface.poll_at(secs(1_100), &sockets), Some(secs(11_900)));
+
+    dev.push_rx(ra(
+        0,
+        Some(pio_flags(addrconf, u32::MAX as u64, u32::MAX as u64)),
+    ));
+    iface.poll(secs(1_200), &mut dev, &mut sockets);
+    assert_eq!(iface.poll_at(secs(1_200), &sockets), None);
+
+    dev.push_rx(ra(0, Some(pio_flags(addrconf, 100, 600))));
+    iface.poll(secs(2_000), &mut dev, &mut sockets);
+    assert_eq!(iface.poll_at(secs(2_000), &sockets), Some(secs(2_100)));
+    iface.poll(secs(2_100), &mut dev, &mut sockets);
+    assert!(iface.is_ipv6_addr_deprecated(LOCAL_A));
+    assert_eq!(iface.poll_at(secs(2_100), &sockets), Some(secs(9_200)));
+
+    // 3. Remaining <= 2h (at t=7_400s, remaining is 1_800s -> valid_until = 9_200s):
+    //    - advertised valid = 600s (<= remaining) is ignored for valid_until, but updates preferred;
+    //    - advertised valid = 0 with router_lifetime = 0 and L=1 withdraws router + on-link,
+    //      downgrades /64 -> /128, and deprecates immediately while retaining valid_until = 9_200s;
+    //    - advertised valid = 3_600s (> remaining, <= 2h) extends valid_until to now + 3_600s.
+    dev.push_rx(ra(600, Some(pio_flags(both, 900, 1_800))));
+    iface.poll(secs(7_400), &mut dev, &mut sockets);
+    assert!(!iface.is_ipv6_addr_deprecated(LOCAL_A));
+    assert!(
+        iface
+            .ip_addrs()
+            .contains(&IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_A, 64)))
+    );
+    assert_eq!(iface.poll_at(secs(7_400), &sockets), Some(secs(8_000)));
+
+    dev.push_rx(ra(600, Some(pio_flags(addrconf, 200, 600))));
+    iface.poll(secs(7_500), &mut dev, &mut sockets);
+    assert!(!iface.is_ipv6_addr_deprecated(LOCAL_A));
+    assert_eq!(iface.poll_at(secs(7_500), &sockets), Some(secs(7_700)));
+
+    dev.push_rx(ra(0, Some(pio_flags(both, 0, 0))));
+    iface.poll(secs(7_600), &mut dev, &mut sockets);
+    assert!(iface.routes().get_default_ipv6_route().is_none());
+    assert_eq!(iface.slaac_on_link_prefixes().count(), 0);
+    assert!(iface.has_ip_addr(LOCAL_A) && iface.is_ipv6_addr_deprecated(LOCAL_A));
+    assert!(
+        iface
+            .ip_addrs()
+            .contains(&IpCidr::Ipv6(Ipv6Cidr::new(LOCAL_A, 128)))
+    );
+    assert_eq!(iface.slaac_updated_at(), secs(7_600));
+    assert_eq!(iface.poll_at(secs(7_600), &sockets), Some(secs(9_200)));
+    assert_eq!(
+        iface.poll_maintenance_at(secs(7_600), &sockets),
+        Some(secs(9_200))
+    );
+
+    dev.push_rx(ra(0, Some(pio_flags(addrconf, 1_800, 3_600))));
+    iface.poll(secs(8_000), &mut dev, &mut sockets);
+    assert!(!iface.is_ipv6_addr_deprecated(LOCAL_A));
+    assert_eq!(iface.poll_at(secs(8_000), &sockets), Some(secs(9_800)));
+
+    iface.poll(secs(9_800), &mut dev, &mut sockets);
+    assert!(iface.is_ipv6_addr_deprecated(LOCAL_A));
+    assert_eq!(iface.poll_at(secs(9_800), &sockets), Some(secs(11_600)));
+
+    iface.poll(secs(11_600), &mut dev, &mut sockets);
+    assert!(!iface.has_ip_addr(LOCAL_A));
+    assert_eq!(iface.ipv6_dad_state(LOCAL_A), Ipv6DadState::Unconfigured);
+    assert_eq!(iface.poll_at(secs(11_600), &sockets), None);
+
+    // Expired prefix ignores subsequent valid_lifetime == 0 PIO.
+    dev.push_rx(ra(0, Some(pio_flags(both, 0, 0))));
+    iface.poll(secs(11_601), &mut dev, &mut sockets);
+    assert!(!iface.has_ip_addr(LOCAL_A));
+    assert_eq!(iface.ipv6_dad_state(LOCAL_A), Ipv6DadState::Unconfigured);
+    assert_eq!(iface.poll_at(secs(11_601), &sockets), None);
 }
