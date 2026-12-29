@@ -1913,6 +1913,13 @@ impl Socket {
             .unwrap_or_else(|| self.tx_buffer.capacity())
     }
 
+    /// Return whether this passively accepted socket still holds its initial
+    /// pre-admission floor rings (`<= 16 KiB` RX, `0 B` TX).
+    #[inline]
+    pub fn is_passive_unadmitted(&self) -> bool {
+        self.passive_unadmitted
+    }
+
     /// Growth waits until the connection is synchronized and admitted by its
     /// owner: applying a configured size while handshaking or still queued in
     /// a listener's accept backlog would defeat floor-sized backlog rings.
@@ -2017,7 +2024,7 @@ impl Socket {
             self.pending_tx_capacity = None;
             return;
         }
-        if self.growth_deferred() || !self.tx_buffer.is_empty() {
+        if self.growth_deferred() || !self.may_send() || !self.tx_buffer.is_empty() {
             return;
         }
         // As for the receive ring: a refused growth stays latched.
@@ -2051,7 +2058,7 @@ impl Socket {
         (self.pending_rx_capacity.is_none()
             || !self.rx_buffer.is_empty()
             || !self.assembler.is_empty())
-            && self.pending_tx_capacity.is_none()
+            && (!self.may_send() || self.pending_tx_capacity.is_none())
     }
 
     /// Check whether the receive buffer is not empty.

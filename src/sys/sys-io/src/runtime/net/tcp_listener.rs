@@ -524,9 +524,9 @@ impl TcpListener {
 
         log::debug!("TCP Listener: incoming conn {remote_addr:?} on socket 0x{socket_id:x}");
 
-        {
+        let (accept_req, client_sender) = {
             let mut this_ref = this.borrow_mut();
-            if this_ref.pending_accepts.is_empty() {
+            let Some(pending) = this_ref.pop_pending_accept() else {
                 if this_ref
                     .queue_pending_socket((socket_id, remote_addr), false)
                     .is_err()
@@ -536,20 +536,9 @@ impl TcpListener {
                     MotoSocket::drop_tcp_socket(moto_socket);
                 }
                 return;
-            }
-        }
-
-        if !MotoSocket::admit_accepted_tcp_rings(&moto_socket) {
-            this.borrow().sync_accept_budgets();
-            drop(this);
-            MotoSocket::drop_tcp_socket(moto_socket);
-            return;
-        }
-
-        let (accept_req, client_sender) = this
-            .borrow_mut()
-            .pop_pending_accept()
-            .expect("pending_accepts emptied across synchronous ring admission");
+            };
+            pending
+        };
 
         if let Some((moto_socket, resp)) = Self::prepare_matched_accept(
             &this,
@@ -771,10 +760,6 @@ impl TcpListener {
             let Some(moto_socket) = runtime.inner.borrow().sockets.get(&socket_id).cloned() else {
                 continue;
             };
-            if !MotoSocket::admit_accepted_tcp_rings(&moto_socket) {
-                MotoSocket::drop_tcp_socket(moto_socket);
-                continue;
-            }
             if let Some((moto_socket, resp)) =
                 Self::prepare_matched_accept(&tcp_listener, moto_socket, remote_addr, msg, sender)
             {

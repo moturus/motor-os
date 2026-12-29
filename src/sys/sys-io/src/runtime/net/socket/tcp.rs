@@ -557,29 +557,37 @@ impl MotoSocket {
         TcpListener::on_socket_accepted(tcp_listener, moto_socket);
     }
 
-    /// Grow a newly accepted socket from its passive floor rings (`16 KiB` RX /
-    /// `0 B` TX) to its configured sizes, reclaiming caches and evicting
-    /// detached orphans on OOM. Returns `false` only when the send ring remains
-    /// `0 B` despite a non-zero target under extreme OOM.
-    pub(in crate::runtime::net) fn admit_accepted_tcp_rings(socket: &Rc<RefCell<Self>>) -> bool {
-        let (runtime, device_notify) = {
-            let s = socket.borrow();
-            (s.base.runtime.clone(), s.base.ip_backend().device_notify())
+    /// Grow a passively accepted socket from its floor rings (`16 KiB` RX /
+    /// `0 B` TX) to its configured sizes on initial `TcpStreamRxAck` or first
+    /// `tcp_tx`, reclaiming caches and evicting detached orphans on OOM.
+    /// Returns `false` only when an open send half remains at `0 B` despite a
+    /// non-zero target under extreme OOM.
+    fn ensure_accepted_tcp_rings(socket: &Rc<RefCell<Self>>) -> bool {
+        let admit_step = |netstack_socket: &mut moto_netstack::socket::tcp::Socket| {
+            let prev_rx = netstack_socket.recv_capacity();
+            let ok = netstack_socket.admit_accepted_rings();
+            let has_tx = !netstack_socket.may_send()
+                || netstack_socket.send_capacity() > 0
+                || netstack_socket.effective_send_capacity() == 0;
+            (ok, netstack_socket.recv_capacity() > prev_rx, has_tx)
         };
-        let try_admit = || {
+        let Some((mut ok, mut rx_grew, mut has_tx)) =
             Self::with_tcp_netstack_socket(socket, |_, netstack_socket, _| {
-                let prev_rx = netstack_socket.recv_capacity();
-                let ok = netstack_socket.admit_accepted_rings();
-                let has_tx = netstack_socket.send_capacity() > 0
-                    || netstack_socket.effective_send_capacity() == 0;
-                (ok, netstack_socket.recv_capacity() > prev_rx, has_tx)
+                netstack_socket
+                    .is_passive_unadmitted()
+                    .then(|| admit_step(netstack_socket))
             })
+        else {
+            return true;
         };
-        let (mut ok, mut rx_grew, mut has_tx) = try_admit();
         if !ok {
+            let runtime = socket.borrow().base.runtime.clone();
             runtime.free_caches.reclaim();
             loop {
-                let (retry_ok, retry_grew, retry_has_tx) = try_admit();
+                let (retry_ok, retry_grew, retry_has_tx) =
+                    Self::with_tcp_netstack_socket(socket, |_, netstack_socket, _| {
+                        admit_step(netstack_socket)
+                    });
                 ok = retry_ok;
                 rx_grew |= retry_grew;
                 has_tx = retry_has_tx;
@@ -590,21 +598,39 @@ impl MotoSocket {
             if !ok {
                 has_tx = Self::with_tcp_netstack_socket(socket, |_, netstack_socket, _| {
                     let target_tx = netstack_socket.effective_send_capacity();
-                    if netstack_socket.send_capacity() == 0 && target_tx > 0 {
-                        netstack_socket.grow_tx_capacity(TcpBufferSizes::FLOOR);
+                    if netstack_socket.may_send()
+                        && netstack_socket.send_capacity() == 0
+                        && target_tx > 0
+                    {
+                        netstack_socket.grow_tx_capacity(TcpBufferSizes::FLOOR.min(target_tx));
                         if target_tx > netstack_socket.send_capacity() {
                             netstack_socket.grow_tx_capacity(target_tx);
                         }
                     }
-                    netstack_socket.send_capacity() > 0
+                    !netstack_socket.may_send()
+                        || netstack_socket.send_capacity() > 0
                         || netstack_socket.effective_send_capacity() == 0
                 });
             }
         }
         if has_tx && rx_grew {
-            device_notify.notify_one();
+            socket
+                .borrow()
+                .base
+                .ip_backend()
+                .device_notify()
+                .notify_one();
         }
         has_tx
+    }
+
+    fn abort_unadmitted_tcp_socket(runtime: &NetRuntime, moto_socket: Rc<RefCell<Self>>) {
+        let device_idx = moto_socket.borrow().base.ip_backend().device_idx;
+        if let Some(notice) = Self::invalidate_ip_socket(moto_socket)
+            && let Err(notice) = notice.try_send()
+        {
+            runtime.spawn_device_task(device_idx, notice.send());
+        }
     }
 
     pub(in crate::runtime::net) fn spawn_tcp_read_task(
@@ -1464,6 +1490,14 @@ impl MotoSocket {
             StreamTxBatch::decode(&msg, sender, true).map_err(|_| ErrorKind::InvalidInput)?;
 
         let moto_socket = Self::lookup_client_tcp_socket(runtime, &msg, sender)?;
+        if moto_socket.borrow().unwrap_tcp().tx_closed {
+            return Err(ErrorKind::NotConnected.into());
+        }
+        if !Self::ensure_accepted_tcp_rings(&moto_socket) {
+            drop(batch);
+            Self::abort_unadmitted_tcp_socket(runtime, moto_socket);
+            return Err(ErrorKind::OutOfMemory.into());
+        }
         let total = batch.total_bytes();
         let sent_any =
             Self::with_tcp_netstack_socket(&moto_socket, |socket_id, netstack_socket, state| {
@@ -1543,6 +1577,10 @@ impl MotoSocket {
             .tcp_rx_acks
             .set(runtime.stats.tcp_rx_acks.get() + 1);
         if let Ok(socket) = Self::lookup_client_tcp_socket(runtime, msg, sender) {
+            if !Self::ensure_accepted_tcp_rings(&socket) {
+                Self::abort_unadmitted_tcp_socket(runtime, socket);
+                return;
+            }
             socket.borrow().unwrap_tcp().rx_ready.notify_one();
         }
     }

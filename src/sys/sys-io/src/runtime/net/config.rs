@@ -141,11 +141,13 @@ pub(crate) struct NetConfig {
     pub auto_icmp_echo_reply: bool,
     pub loopback: bool,
 
-    /// TCP listener backlog caps, applied uniformly to both half-open
-    /// `SYN-RECEIVED` entries in `ListenTable` (before SYN cookies engage) and
-    /// established unaccepted connections waiting for `accept()`. Absent keys
-    /// keep the compiled-in defaults (128 global / 32 per listener, quartered
-    /// below 256 MiB RAM); zero is rejected.
+    /// Server-side TCP listener backlog caps, applied to both half-open
+    /// `SYN-RECEIVED` `SynRequest`s in `ListenTable` (before SYN cookies engage)
+    /// and `sys-io` `CompletedBacklog` sockets prior to an IPC `accept` claim
+    /// (distinct from the client-side SDK/`rt.vdso` ready queue; both hold
+    /// 16 KiB RX / 0 B TX floor rings until application `accept()` or first I/O).
+    /// Defaults to 128 global / 32 per listener (quartered below 256 MiB RAM);
+    /// zero is rejected.
     #[serde(default = "default_max_backlog_global")]
     pub max_backlog_global: NonZeroUsize,
     #[serde(default = "default_max_backlog_per_listener")]

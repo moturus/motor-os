@@ -1,4 +1,11 @@
-//! Bounds established sockets waiting for an application to accept them.
+//! Bounds established passive sockets in `sys-io` prior to an IPC `accept` claim.
+//!
+//! Together with `ListenTable`'s half-open `SynRequest` caps, `max_backlog_global`
+//! and `max_backlog_per_listener` bound server-side queues before `TcpListenerAccept`
+//! matches a request. Matched sockets prefetched into the client-side `moto-sdk` /
+//! `rt.vdso` ready queue leave `CompletedBacklog` (bounded by the listener's posted
+//! accept slots) and likewise keep `16 KiB` RX / `0 B` TX floor rings until
+//! application `accept()` (`TcpStreamRxAck`) or first `tcp_tx`.
 
 use super::stats::NetStats;
 use std::{
@@ -8,10 +15,10 @@ use std::{
     rc::Rc,
 };
 
-/// 128 sockets at 256 KiB of default-sized rings: 32 MiB globally. Guests
+/// 128 sockets at 16 KiB RX / 0 B TX floor rings: 2 MiB globally. Guests
 /// below 256 MiB of RAM get a quarter (see [`super::config::ram_scaled`]).
 pub(crate) const DEFAULT_MAX_GLOBAL: NonZeroUsize = NonZeroUsize::new(128).unwrap();
-/// One listener may hold at most 8 MiB of default-sized completed sockets.
+/// 32 floor-ring sockets per listener: 512 KiB (quartered below 256 MiB RAM).
 pub(crate) const DEFAULT_MAX_PER_LISTENER: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
 pub(crate) struct CompletedBacklog {

@@ -3478,6 +3478,37 @@ fn passive_batch_floors_rings_until_admission_and_bounds_promotions() {
     assert!(rst_tx[0].meta.tcp_reset);
     let (_, rst99) = parse_tcp_ip(&rst_tx[0].bytes);
     assert_eq!((rst99.dst_port, rst99.control), (50_099, TcpControl::Rst));
+
+    // OOM during passive admission returns false with 0 B TX and allows floor recovery.
+    let sock4 = sockets.get_mut::<tcp::Socket>(accepted[4].handle);
+    assert!(sock4.is_passive_unadmitted());
+    sock4.grow_tx_capacity(usize::MAX);
+    assert!(sock4.is_passive_unadmitted());
+    assert_eq!(caps(sock4), (16_384, 0));
+    assert!(!sock4.admit_accepted_rings());
+    assert!(!sock4.is_passive_unadmitted());
+    assert_eq!(caps(sock4), (131_072, 0));
+    sock4.grow_tx_capacity(16_384);
+    assert_eq!(caps(sock4), (131_072, 16_384));
+
+    // Local write-close before passive admission grows RX without allocating TX.
+    assert!(
+        sockets
+            .get::<tcp::Socket>(accepted[5].handle)
+            .is_passive_unadmitted()
+    );
+    sockets.tcp_close(accepted[5].handle);
+    let sock5 = sockets.get_mut::<tcp::Socket>(accepted[5].handle);
+    assert!(sock5.is_passive_unadmitted());
+    assert!(sock5.admit_accepted_rings());
+    assert!(!sock5.is_passive_unadmitted());
+    assert_eq!(caps(sock5), (131_072, 0));
+    assert_eq!(eff_caps(sock5), (131_072, 131_072));
+    for acc in &accepted[6..] {
+        let sock = sockets.get::<tcp::Socket>(acc.handle);
+        assert!(sock.is_passive_unadmitted());
+        assert_eq!(caps(sock), (16_384, 0));
+    }
 }
 
 #[test]
