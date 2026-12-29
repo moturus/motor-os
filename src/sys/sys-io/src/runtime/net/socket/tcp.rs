@@ -101,10 +101,10 @@ use super::SocketBase;
 use super::SocketState;
 
 /// For how long detached orphans linger upon close.
-const DEFAULT_LINGER_SECS: u32 = 60;
+const DEFAULT_LINGER_MS: u32 = 60_000;
 /// Bound explicit linger to the same interval as an ordinary close. This is
 /// enforced here, at the service boundary, so every client ABI gets the cap.
-const MAX_LINGER_SECS: u32 = DEFAULT_LINGER_SECS;
+const MAX_LINGER_MS: u32 = DEFAULT_LINGER_MS;
 
 /// Six SYN retransmissions with the netstack's 1, 2, 4, 8, 16, 32, then
 /// 60-second RTO schedule exhaust at 123 seconds.
@@ -242,7 +242,7 @@ pub struct TcpState {
     tx_closed: bool,
 
     // See SO_LINGER in Linux and TcpStream::set_linger() in Rust.
-    linger_secs: Option<u32>,
+    linger_ms: Option<u32>,
 }
 
 impl TcpState {
@@ -462,7 +462,7 @@ impl MotoSocket {
                 rx_closed: false,
                 rx_watching: false,
                 tx_closed: false,
-                linger_secs: None,
+                linger_ms: None,
             }),
         )?;
 
@@ -542,7 +542,7 @@ impl MotoSocket {
                 rx_closed: false,
                 rx_watching: false,
                 tx_closed: false,
-                linger_secs: None,
+                linger_ms: None,
             }),
         ) else {
             tcp_listener.borrow().sync_accept_budgets();
@@ -1275,7 +1275,7 @@ impl MotoSocket {
         enum Decision {
             Abort,
             DropTimeWait,
-            Orphan { tail_bytes: usize, linger_secs: u32 },
+            Orphan { tail_bytes: usize, linger_ms: u32 },
         }
 
         let (runtime, socket_id, device_idx, client_handle, handle) = {
@@ -1299,7 +1299,7 @@ impl MotoSocket {
                     state.tx_queue.clear();
                     return Decision::Abort;
                 }
-                if Some(0) == state.linger_secs {
+                if Some(0) == state.linger_ms {
                     return Decision::Abort;
                 }
                 if netstack_socket.state() == NetstackTcpState::TimeWait {
@@ -1332,14 +1332,14 @@ impl MotoSocket {
                     remaining
                 };
 
-                let linger_secs = state.linger_secs.take().unwrap_or(DEFAULT_LINGER_SECS);
+                let linger_ms = state.linger_ms.take().unwrap_or(DEFAULT_LINGER_MS);
                 Decision::Orphan {
                     tail_bytes,
-                    linger_secs,
+                    linger_ms,
                 }
             });
 
-        let (tail_bytes, linger_secs) = match decision {
+        let (tail_bytes, linger_ms) = match decision {
             Decision::Abort => {
                 log::debug!("TCP socket 0x{socket_id:x}: aborting on close.");
                 Self::drop_tcp_socket_evicting_time_wait(moto_socket);
@@ -1352,8 +1352,8 @@ impl MotoSocket {
             }
             Decision::Orphan {
                 tail_bytes,
-                linger_secs,
-            } => (tail_bytes, linger_secs),
+                linger_ms,
+            } => (tail_bytes, linger_ms),
         };
 
         // Flatten any staged TX bytes outside the runtime/socket borrows so OOM
@@ -1381,7 +1381,7 @@ impl MotoSocket {
             let ok = device.tcp_close_orphaned(
                 handle,
                 &tail,
-                std::time::Duration::from_secs(linger_secs as u64),
+                std::time::Duration::from_millis(u64::from(linger_ms)),
             );
             let still_open = ok
                 && device
@@ -1429,7 +1429,7 @@ impl MotoSocket {
         {
             runtime.evict_orphan_socket(evicted);
         }
-        log::debug!("TCP socket 0x{socket_id:x}: detached orphan ({linger_secs}s deadline).");
+        log::debug!("TCP socket 0x{socket_id:x}: detached orphan ({linger_ms}ms deadline).");
     }
 
     /// Channel teardown is a resource boundary: a small dead-client orphan
@@ -1714,10 +1714,10 @@ impl MotoSocket {
                 resp.payload.args_64_mut()[0] = if nodelay { 1 } else { 0 };
             }
             api_net::TCP_OPTION_LINGER => {
-                let linger = moto_socket.borrow().unwrap_tcp().linger_secs;
-                if let Some(secs) = linger {
+                let linger = moto_socket.borrow().unwrap_tcp().linger_ms;
+                if let Some(ms) = linger {
                     resp.payload.args_32_mut()[2] = 1;
-                    resp.payload.args_32_mut()[3] = secs;
+                    resp.payload.args_32_mut()[3] = ms;
                 } else {
                     resp.payload.args_32_mut()[2] = 0;
                 }
@@ -1789,14 +1789,14 @@ impl MotoSocket {
                 netstack_socket.set_nagle_enabled(!nodelay);
             });
         } else if options == api_net::TCP_OPTION_LINGER {
-            let linger_secs = if msg.payload.args_32()[2] == 0 {
+            let linger_ms = if msg.payload.args_32()[2] == 0 {
                 None
             } else {
-                Some(msg.payload.args_32()[3].min(MAX_LINGER_SECS))
+                Some(msg.payload.args_32()[3].min(MAX_LINGER_MS))
             };
 
-            log::debug!("TCP setsockopt LINGER({linger_secs:?}) for socket 0x{socket_id:x}.");
-            moto_socket.borrow_mut().unwrap_tcp_mut().linger_secs = linger_secs;
+            log::debug!("TCP setsockopt LINGER({linger_ms:?}) for socket 0x{socket_id:x}.");
+            moto_socket.borrow_mut().unwrap_tcp_mut().linger_ms = linger_ms;
         } else if options == api_net::TCP_OPTION_TTL {
             let ttl = msg.payload.args_32()[2];
             if ttl == 0 || ttl > 255 {

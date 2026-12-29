@@ -682,7 +682,7 @@ fn test_client_death_reclaims_tcp_sockets() {
     set_linger.handle = handle;
     set_linger.payload.args_64_mut()[0] = api_net::TCP_OPTION_LINGER;
     set_linger.payload.args_32_mut()[2] = 1;
-    set_linger.payload.args_32_mut()[3] = 60;
+    set_linger.payload.args_32_mut()[3] = 60_000;
     connection.send(set_linger).unwrap();
     recv_raw_net_response(&connection).status().unwrap();
 
@@ -1696,12 +1696,18 @@ fn test_tcp_buffer_sizes() {
 fn test_tcp_linger() {
     use std::os::fd::AsRawFd;
 
+    const PAYLOAD_500MS: &[u8] = b"subsecond-500ms-linger";
+    const PAYLOAD_SUB_MS: &[u8] = b"sub-millisecond-linger";
+
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+
+    // 1. Posix/moto-rt SO_LINGER round-trips and subsecond graceful close.
     std::thread::scope(|scope| {
-        let accept = scope.spawn(move || listener.accept().unwrap().0);
-        let client = std::net::TcpStream::connect(addr).unwrap();
-        let peer = accept.join().unwrap();
+        let accept = scope.spawn(|| listener.accept().unwrap().0);
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let mut peer = accept.join().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let fd = client.as_raw_fd();
 
         assert_eq!(moto_rt::net::linger(fd).unwrap(), None);
@@ -1724,9 +1730,135 @@ fn test_tcp_linger() {
         moto_rt::net::set_linger(fd, None).unwrap();
         assert_eq!(moto_rt::net::linger(fd).unwrap(), None);
 
+        moto_rt::net::set_linger(fd, Some(Duration::from_millis(500))).unwrap();
+        assert_eq!(
+            moto_rt::net::linger(fd).unwrap(),
+            Some(Duration::from_millis(500))
+        );
+
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(client.read(&mut [0_u8; 1]).unwrap(), 0);
+        client.write_all(PAYLOAD_500MS).unwrap();
         drop(client);
-        drop(peer);
+
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert_eq!(received, PAYLOAD_500MS);
+        assert_eq!(peer.read(&mut [0_u8; 1]).unwrap(), 0);
     });
+
+    // 2. Native sub-millisecond linger rounds up to 1 ms and closes gracefully.
+    std::thread::scope(|scope| {
+        let accept = scope.spawn(|| listener.accept().unwrap().0);
+        let mut peer = None;
+        moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+            let (client, driver_task) = crate::net_harness::host_channel().await;
+            let stream = NativeTcpStream::connect_reserved(
+                client.try_reserve().unwrap(),
+                &addr,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+            let accepted = accept.join().unwrap();
+            accepted
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            accepted.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut eof = [0_u8; 1];
+            assert_eq!(stream.read_future(&mut [&mut eof], false).await.unwrap(), 0);
+
+            assert_eq!(stream.linger_async().await.unwrap(), None);
+            stream.set_linger_async(Some(Duration::MAX)).await.unwrap();
+            assert_eq!(
+                stream.linger_async().await.unwrap(),
+                Some(Duration::from_secs(60))
+            );
+            stream
+                .set_linger_async(Some(Duration::from_micros(500)))
+                .await
+                .unwrap();
+            assert_eq!(
+                stream.linger_async().await.unwrap(),
+                Some(Duration::from_millis(1))
+            );
+
+            assert_eq!(
+                stream.try_write(&[PAYLOAD_SUB_MS]),
+                Ok(PAYLOAD_SUB_MS.len())
+            );
+            drop(stream);
+            crate::net_harness::drain_host_channel(client, driver_task).await;
+            peer = Some(accepted);
+        });
+
+        let mut peer = peer.unwrap();
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert_eq!(received, PAYLOAD_SUB_MS);
+        assert_eq!(peer.read(&mut [0_u8; 1]).unwrap(), 0);
+    });
+
+    // 3. Explicit Duration::ZERO still aborts immediately without orphan retention.
+    std::thread::scope(|scope| {
+        let accept = scope.spawn(|| listener.accept().unwrap().0);
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let mut peer = accept.join().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        moto_rt::net::set_linger(client.as_raw_fd(), Some(Duration::ZERO)).unwrap();
+        assert_eq!(
+            moto_rt::net::linger(client.as_raw_fd()).unwrap(),
+            Some(Duration::ZERO)
+        );
+        client.write_all(b"abort-zero").unwrap();
+        drop(client);
+
+        wait_for_sockets_released(client_addr);
+        let mut received = Vec::new();
+        let err = peer.read_to_end(&mut received).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+    });
+
+    std::thread::scope(|scope| {
+        let accept = scope.spawn(|| listener.accept().unwrap().0);
+        let mut peer_and_addr = None;
+        moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+            let (client, driver_task) = crate::net_harness::host_channel().await;
+            let stream = NativeTcpStream::connect_reserved(
+                client.try_reserve().unwrap(),
+                &addr,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let stream_addr = stream.socket_addr().unwrap();
+            let accepted = accept.join().unwrap();
+            accepted
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+
+            stream.set_linger_async(Some(Duration::ZERO)).await.unwrap();
+            assert_eq!(stream.linger_async().await.unwrap(), Some(Duration::ZERO));
+            assert_eq!(stream.try_write(&[b"native-abort"]), Ok(12));
+            drop(stream);
+            crate::net_harness::drain_host_channel(client, driver_task).await;
+            peer_and_addr = Some((accepted, stream_addr));
+        });
+
+        let (mut peer, stream_addr) = peer_and_addr.unwrap();
+        wait_for_sockets_released(stream_addr);
+        let mut received = Vec::new();
+        let err = peer.read_to_end(&mut received).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+    });
+
     println!("test_tcp_linger() PASS");
 }
 
@@ -2516,7 +2648,7 @@ fn test_blocking_accept_is_not_starved() {
 // gracefully. A reset cannot truncate a stream that carried nothing, and the
 // peer must learn at once that nobody will read what it is still sending --
 // otherwise the abandoned socket sits in FinWait2 absorbing that data into a
-// buffer with no reader, for the whole `DEFAULT_LINGER_SECS`. That is what
+// buffer with no reader, for the whole `DEFAULT_LINGER_MS`. That is what
 // made mio's `tcp::test_write_error` take exactly 60 seconds.
 //
 // Bounded rather than open-ended: the failure this guards against is a stall,

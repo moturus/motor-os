@@ -1217,7 +1217,13 @@ impl TcpStream {
         req.payload.args_64_mut()[0] = api_net::TCP_OPTION_LINGER;
         if let Some(duration) = duration {
             req.payload.args_32_mut()[2] = 1;
-            req.payload.args_32_mut()[3] = u32::try_from(duration.as_secs()).unwrap_or(u32::MAX);
+            req.payload.args_32_mut()[3] = if duration.is_zero() {
+                0
+            } else {
+                u32::try_from(duration.as_millis())
+                    .unwrap_or(u32::MAX)
+                    .max(1)
+            };
         }
         let resp = self.channel().rpc(req).await;
         if resp.status().is_ok() {
@@ -1240,7 +1246,9 @@ impl TcpStream {
         if resp.payload.args_32()[2] == 0 {
             Ok(None)
         } else {
-            Ok(Some(Duration::from_secs(resp.payload.args_32()[3] as u64)))
+            Ok(Some(Duration::from_millis(u64::from(
+                resp.payload.args_32()[3],
+            ))))
         }
     }
 

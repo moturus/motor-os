@@ -95,6 +95,10 @@ pub const TCP_OPTION_SHUT_RD: u64 = 1 << 0;
 pub const TCP_OPTION_SHUT_WR: u64 = 1 << 1;
 pub const TCP_OPTION_NODELAY: u64 = 1 << 2;
 pub const TCP_OPTION_TTL: u64 = 1 << 3;
+/// Linger option: `payload.args_32[2]` is `0` (`None`) or `1` (`Some(ms)`),
+/// and `payload.args_32[3]` carries the linger timeout in milliseconds (`0`
+/// is reserved exclusively for explicit `Duration::ZERO` abortive close;
+/// `sys-io` clamps values at `60_000` ms).
 pub const TCP_OPTION_LINGER: u64 = 1 << 4;
 // Buffer sizes: u64 byte counts in payload args_64[1]. Setting grows only
 // (the netstack applies at drain points); getting reports the effective
