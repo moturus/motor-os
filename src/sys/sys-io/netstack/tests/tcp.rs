@@ -5102,3 +5102,281 @@ fn listen_table_batch_retransmit_mid_exhaustion_and_snapshot_filter() {
     assert_eq!(iface.tcp_half_open_len(), 0);
     assert_eq!(iface.poll_at(secs(17), &sockets), None);
 }
+
+#[test]
+fn rx_shutdown_half_close_accounts_for_payload_and_fin_and_preserves_unread_close() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    ib.tcp_listen(1, 8080, TcpListenConfig::new(4096, 4096))
+        .unwrap();
+
+    // 1. After set_rx_shutdown() in Established, a combined payload + FIN
+    //    segment (both 1-byte and 8-byte replies) stores the unread bytes
+    //    before entering CloseWait, ACKs data + FIN so the peer leaves
+    //    FIN-WAIT-1, and preserves unread-close RST semantics via recv_queue().
+    let mut buf = [0u8; 32];
+    for (idx, reply) in [&b"x"[..], &b"12345678"[..]].into_iter().enumerate() {
+        let t0 = (idx as i64) * 1000;
+        let client = sa.add(10 + idx as u64, tcp_sock(4096, 4096));
+        sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), 41_000 + idx as u16)
+            .unwrap();
+        let t = millis(t0);
+        let server = accept_one(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+        assert!(sb.get_mut::<tcp::Socket>(server).admit_accepted_rings());
+
+        sa.get_mut::<tcp::Socket>(client).set_rx_shutdown();
+        assert_eq!(sa.get::<tcp::Socket>(client).recv_capacity(), 4096);
+
+        sb.get_mut::<tcp::Socket>(server).send_slice(reply).unwrap();
+        sb.tcp_close(server);
+        ib.poll(millis(t0 + 10), &mut db, &mut sb);
+        let frames = db.drain_tx();
+        assert_eq!(frames.len(), 1);
+        let (_, seg) = parse_tcp_ip(&frames[0]);
+        assert_eq!((seg.payload, seg.control), (reply, TcpControl::Fin));
+        da.push_rx(frames.into_iter().next().unwrap());
+
+        ia.poll(millis(t0 + 10), &mut da, &mut sa);
+        let c_sock = sa.get::<tcp::Socket>(client);
+        assert_eq!(c_sock.state(), tcp::State::CloseWait);
+        assert_eq!(c_sock.recv_queue(), reply.len());
+        assert_eq!(c_sock.recv_capacity(), 4096);
+
+        // Flush delayed ACK: peer must advance FinWait1 -> FinWait2 with no RTO left.
+        let t = millis(t0 + 25);
+        settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+        assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::FinWait2);
+        assert_eq!(ib.poll_at(t, &sb), None);
+
+        // Send half stays open in CloseWait; closing with unread recv_queue() resets.
+        assert_eq!(sa.get_mut::<tcp::Socket>(client).send_slice(b"tail"), Ok(4));
+        let t = millis(t0 + 40);
+        settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+        assert_eq!(
+            sb.get_mut::<tcp::Socket>(server).recv_slice(&mut buf),
+            Ok(4)
+        );
+        assert_eq!(&buf[..4], b"tail");
+
+        assert_eq!(sa.get::<tcp::Socket>(client).recv_queue(), reply.len());
+        assert!(ia.tcp_abort_and_remove(&mut sa, client));
+        let t = millis(t0 + 50);
+        settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+        assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::Closed);
+        assert!(sb.get::<tcp::Socket>(server).reset_received());
+    }
+
+    // 2. Bare FIN after set_rx_shutdown() with zero unread bytes reclaims the
+    //    RX ring to 0 bytes immediately and allows a clean LastAck -> Closed close.
+    let c2 = sa.add(20, tcp_sock(65_536, 4096));
+    sa.tcp_connect(c2, ia.context(), (PEER_V4, 8080), 41_010)
+        .unwrap();
+    let s2 = accept_one(
+        secs(20),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    sa.get_mut::<tcp::Socket>(c2).set_rx_shutdown();
+    sb.tcp_close(s2);
+    let t = millis(20_010);
+    settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::CloseWait);
+    assert_eq!(sa.get::<tcp::Socket>(c2).recv_queue(), 0);
+    assert_eq!(sa.get::<tcp::Socket>(c2).recv_capacity(), 0);
+    assert_eq!(sb.get::<tcp::Socket>(s2).state(), tcp::State::FinWait2);
+
+    assert!(ia.tcp_close_orphaned(&mut sa, c2, b"ok", secs(50)));
+    let t = millis(20_020);
+    settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::Closed);
+    assert_eq!(sb.get::<tcp::Socket>(s2).state(), tcp::State::TimeWait);
+    assert!(!sb.get::<tcp::Socket>(s2).reset_received());
+    assert_eq!(sb.get_mut::<tcp::Socket>(s2).recv_slice(&mut buf), Ok(2));
+    assert_eq!(&buf[..2], b"ok");
+
+    // 3. Out-of-order data + mid-stream FIN rejection + coalesced gap-fill FIN
+    //    after set_rx_shutdown(), followed by ring release when drained.
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |_| {},
+    );
+    let mut sockets = SocketSet::new();
+    let ooo = sockets.add(1, tcp_sock(4096, 4096));
+    sockets
+        .tcp_connect(ooo, iface.context(), (PEER_V4, 8080), 41_020)
+        .unwrap();
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    let syn_tx = dev.drain_tx();
+    let ack = parse_tcp_ip(&syn_tx[0]).1.seq_number + 1;
+
+    let peer_seg = |control, seq: i32, payload: &'static [u8]| {
+        build_tcp_ip(
+            PEER_V4.into(),
+            LOCAL_V4.into(),
+            TcpRepr {
+                src_port: 8080,
+                dst_port: 41_020,
+                control,
+                seq_number: TcpSeqNumber(seq),
+                ack_number: Some(ack),
+                window_len: 4096,
+                window_scale: None,
+                max_seg_size: (control == TcpControl::Syn).then_some(1460),
+                sack_permitted: control == TcpControl::Syn,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload,
+            },
+        )
+    };
+    dev.push_rx(peer_seg(TcpControl::Syn, 5000, &[]));
+    iface.poll(millis(1), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 1);
+    sockets.get_mut::<tcp::Socket>(ooo).set_rx_shutdown();
+
+    // Out-of-order [5005..5009] with FIN: payload SACKed, FIN deferred.
+    dev.push_rx(peer_seg(TcpControl::Fin, 5005, b"5678"));
+    iface.poll(millis(2), &mut dev, &mut sockets);
+    let tx = dev.drain_tx();
+    let (_, ack1) = parse_tcp_ip(&tx[0]);
+    assert_eq!(ack1.ack_number, Some(TcpSeqNumber(5001)));
+    assert_eq!(ack1.sack_ranges[0], Some((5005, 5009)));
+    assert_eq!(
+        sockets.get::<tcp::Socket>(ooo).state(),
+        tcp::State::Established
+    );
+
+    // Mid-stream FINs on [5001..5003] and [5003..5005] before already-held [5005..5009]:
+    // bytes coalesce to 5009, but FIN is refused because segment_end < RCV.NXT (5009).
+    dev.push_rx(peer_seg(TcpControl::Fin, 5001, b"12"));
+    iface.poll(millis(3), &mut dev, &mut sockets);
+    let _ = dev.drain_tx();
+    assert_eq!(
+        sockets.get::<tcp::Socket>(ooo).state(),
+        tcp::State::Established
+    );
+
+    dev.push_rx(peer_seg(TcpControl::Fin, 5003, b"34"));
+    iface.poll(millis(4), &mut dev, &mut sockets);
+    let tx = dev.drain_tx();
+    assert_eq!(parse_tcp_ip(&tx[0]).1.ack_number, Some(TcpSeqNumber(5009)));
+    assert_eq!(
+        sockets.get::<tcp::Socket>(ooo).state(),
+        tcp::State::Established
+    );
+    assert_eq!(sockets.get::<tcp::Socket>(ooo).recv_queue(), 8);
+
+    // Out-of-order [5013..5017], then coalesced [5009..5017] + FIN -> CloseWait + ACK 5018.
+    dev.push_rx(peer_seg(TcpControl::None, 5013, b"efgh"));
+    iface.poll(millis(5), &mut dev, &mut sockets);
+    let _ = dev.drain_tx();
+
+    dev.push_rx(peer_seg(TcpControl::Fin, 5009, b"abcdefgh"));
+    iface.poll(millis(6), &mut dev, &mut sockets);
+    let tx = dev.drain_tx();
+    assert_eq!(parse_tcp_ip(&tx[0]).1.ack_number, Some(TcpSeqNumber(5018)));
+    assert_eq!(
+        sockets.get::<tcp::Socket>(ooo).state(),
+        tcp::State::CloseWait
+    );
+    assert_eq!(sockets.get::<tcp::Socket>(ooo).recv_queue(), 16);
+
+    assert_eq!(
+        sockets.get_mut::<tcp::Socket>(ooo).recv_slice(&mut buf),
+        Ok(16)
+    );
+    assert_eq!(&buf[..16], b"12345678abcdefgh");
+    assert_eq!(sockets.get::<tcp::Socket>(ooo).recv_capacity(), 0);
+    assert_eq!(
+        sockets.get_mut::<tcp::Socket>(ooo).recv_slice(&mut buf),
+        Err(tcp::RecvError::Finished)
+    );
+
+    // 4. Active FinWait1 receiving simultaneous ACK-of-FIN + 8-byte payload + FIN
+    //    queues payload, enters TimeWait, and ACKs data + FIN immediately;
+    //    SHUT_RD + SHUT_WR in FinWait2 resets on late payload + FIN.
+    let c3 = sa.add(30, tcp_sock(4096, 4096));
+    sa.tcp_connect(c3, ia.context(), (PEER_V4, 8080), 41_030)
+        .unwrap();
+    let s3 = accept_one(
+        secs(30),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert!(sb.get_mut::<tcp::Socket>(s3).admit_accepted_rings());
+
+    sa.tcp_close(c3);
+    ia.poll(millis(30_010), &mut da, &mut sa);
+    assert_eq!(sa.get::<tcp::Socket>(c3).state(), tcp::State::FinWait1);
+    for pkt in da.drain_tx() {
+        db.push_rx(pkt);
+    }
+    sb.get_mut::<tcp::Socket>(s3)
+        .send_slice(b"88888888")
+        .unwrap();
+    sb.tcp_close(s3);
+    ib.poll(millis(30_010), &mut db, &mut sb);
+    let reply_frames = db.drain_tx();
+    assert_eq!(reply_frames.len(), 1);
+    let (_, rseg) = parse_tcp_ip(&reply_frames[0]);
+    assert_eq!(
+        (rseg.payload, rseg.control),
+        (&b"88888888"[..], TcpControl::Fin)
+    );
+    da.push_rx(reply_frames.into_iter().next().unwrap());
+
+    let t = millis(30_011);
+    settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    assert_eq!(sa.get::<tcp::Socket>(c3).state(), tcp::State::TimeWait);
+    assert_eq!(sb.get::<tcp::Socket>(s3).state(), tcp::State::TimeWait);
+    assert_eq!(sa.get_mut::<tcp::Socket>(c3).recv_slice(&mut buf), Ok(8));
+    assert_eq!(&buf[..8], b"88888888");
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(c3).recv_slice(&mut buf),
+        Err(tcp::RecvError::Finished)
+    );
+
+    let c4 = sa.add(31, tcp_sock(65_536, 4096));
+    sa.tcp_connect(c4, ia.context(), (PEER_V4, 8080), 41_031)
+        .unwrap();
+    let s4 = accept_one(
+        secs(40),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert!(sb.get_mut::<tcp::Socket>(s4).admit_accepted_rings());
+    sa.get_mut::<tcp::Socket>(c4).set_rx_shutdown();
+    sa.tcp_close(c4);
+    let t = millis(40_010);
+    settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    assert_eq!(sa.get::<tcp::Socket>(c4).state(), tcp::State::FinWait2);
+    assert_eq!(sa.get::<tcp::Socket>(c4).recv_capacity(), 16 * 1024);
+
+    sb.get_mut::<tcp::Socket>(s4).send_slice(b"late").unwrap();
+    sb.tcp_close(s4);
+    let t = millis(40_020);
+    settle(t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db);
+    assert_eq!(sa.get::<tcp::Socket>(c4).state(), tcp::State::Closed);
+    assert!(sa.get::<tcp::Socket>(c4).closed_with_error());
+    assert_eq!(sa.get::<tcp::Socket>(c4).recv_capacity(), 0);
+    assert_eq!(sb.get::<tcp::Socket>(s4).state(), tcp::State::Closed);
+    assert!(sb.get::<tcp::Socket>(s4).reset_received());
+}

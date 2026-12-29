@@ -1984,7 +1984,16 @@ impl Socket {
     fn rx_ring_reclaimable(&self) -> bool {
         match self.rx_closure {
             RxClosure::Open => false,
-            RxClosure::Shutdown => !self.may_send() || self.state == State::CloseWait,
+            RxClosure::Shutdown => matches!(
+                self.state,
+                State::FinWait1
+                    | State::FinWait2
+                    | State::CloseWait
+                    | State::Closing
+                    | State::LastAck
+                    | State::TimeWait
+                    | State::Closed
+            ),
             RxClosure::Orphaned => true,
         }
     }
@@ -2177,8 +2186,11 @@ impl Socket {
                 _old_length - size
             );
         }
-        if self.rx_buffer.is_empty() && self.pending_rx_capacity.is_some() {
-            self.apply_pending_rx_growth();
+        if self.rx_buffer.is_empty() {
+            self.release_orphan_rings();
+            if self.pending_rx_capacity.is_some() {
+                self.apply_pending_rx_growth();
+            }
         }
         Ok(result)
     }
@@ -3236,20 +3248,12 @@ impl Socket {
             self.tx_waker.wake();
         }
 
-        // Apply state transitions.
+        // Apply SYN and ACK transitions first; FIN is applied after segment
+        // text is queued so ring reclamation sees any final payload octets.
         match (self.state, control) {
             // ACK packets in the SYN-RECEIVED state (simultaneous open) change it to ESTABLISHED.
-            (State::SynReceived, TcpControl::None) => {
+            (State::SynReceived, TcpControl::None | TcpControl::Fin) => {
                 self.set_state(State::Established);
-            }
-
-            // FIN packets in the SYN-RECEIVED state change it to CLOSE-WAIT.
-            // It's not obvious from RFC 793 that this is permitted, but
-            // 7th and 8th steps in the "SEGMENT ARRIVES" event describe this behavior.
-            (State::SynReceived, TcpControl::Fin) => {
-                self.remote_seq_no += 1;
-                self.rx_fin_received = true;
-                self.set_state(State::CloseWait);
             }
 
             // SYN|ACK packets in the SYN-SENT state change it to ESTABLISHED.
@@ -3286,43 +3290,17 @@ impl Socket {
                 }
             }
 
-            (State::Established, TcpControl::None) => {}
-
-            // FIN packets in ESTABLISHED state indicate the remote side has closed.
-            (State::Established, TcpControl::Fin) => {
-                self.remote_seq_no += 1;
-                self.rx_fin_received = true;
-                self.set_state(State::CloseWait);
-            }
+            (State::Established, TcpControl::None | TcpControl::Fin) => {}
 
             // ACK packets in FIN-WAIT-1 state change it to FIN-WAIT-2, if we've already
             // sent everything in the transmit buffer. If not, they reset the retransmit timer.
-            (State::FinWait1, TcpControl::None) => {
+            (State::FinWait1, TcpControl::None | TcpControl::Fin) => {
                 if ack_of_fin {
                     self.set_state(State::FinWait2);
                 }
             }
 
-            // FIN packets in FIN-WAIT-1 state change it to CLOSING, or to TIME-WAIT
-            // if they also acknowledge our FIN.
-            (State::FinWait1, TcpControl::Fin) => {
-                self.remote_seq_no += 1;
-                self.rx_fin_received = true;
-                if ack_of_fin {
-                    self.set_state(State::TimeWait);
-                } else {
-                    self.set_state(State::Closing);
-                }
-            }
-
-            (State::FinWait2, TcpControl::None) => {}
-
-            // FIN packets in FIN-WAIT-2 state change it to TIME-WAIT.
-            (State::FinWait2, TcpControl::Fin) => {
-                self.remote_seq_no += 1;
-                self.rx_fin_received = true;
-                self.set_state(State::TimeWait);
-            }
+            (State::FinWait2, TcpControl::None | TcpControl::Fin) => {}
 
             // ACK packets in CLOSING state change it to TIME-WAIT.
             (State::Closing, TcpControl::None) => {
@@ -3653,89 +3631,116 @@ impl Socket {
         }
 
         let payload_len = payload.len();
+        let assembler_was_empty = self.assembler.is_empty();
+        if payload_len > 0 {
+            // The acceptance test above already bounds the payload by the ring's
+            // free space; check again before the assembler records the octets.
+            // Two invariants rest on this single bound. A short write must never
+            // make us acknowledge data we did not store, and the assembler has no
+            // notion of the ring's capacity: a hole recorded past it can never be
+            // filled, so `is_empty()` would stay false and a phantom SACK block
+            // would be advertised for the rest of the connection. Assert it in
+            // debug builds -- the acceptance arithmetic is what upholds it, and a
+            // later change there is caught here rather than silently dropping
+            // every segment.
+            let rx_window = self.rx_buffer.window();
+            debug_assert!(
+                payload_offset + payload_len <= rx_window,
+                "receive window admitted {payload_len} octets at offset {payload_offset}, \
+                 but the receive ring can hold only {rx_window} more"
+            );
+            if payload_offset + payload_len > rx_window {
+                net_debug!(
+                    "rx buffer: no room for {} octets at offset {}, dropping",
+                    payload_len,
+                    payload_offset
+                );
+                return None;
+            }
+
+            // RFC 2883: an arrival entirely inside out-of-order data already
+            // held is a duplicate to report, not new state. Offsets here and
+            // in the assembler share the same base, RCV.NXT.
+            if self.remote_has_sack
+                && self.assembler.iter_data().any(|(left, right)| {
+                    left <= payload_offset && payload_offset + payload_len <= right
+                })
+            {
+                let base = self.remote_seq_no + self.rx_buffer.len();
+                self.pending_dsack =
+                    Some((base + payload_offset, base + payload_offset + payload_len));
+            }
+
+            // Try adding payload octets to the assembler.
+            let Ok(contig_len) = self
+                .assembler
+                .add_then_remove_front(payload_offset, payload_len)
+            else {
+                net_debug!(
+                    "assembler: too many holes to add {} octets at offset {}",
+                    payload_len,
+                    payload_offset
+                );
+                return None;
+            };
+
+            // Place payload octets into the buffer.
+            tcp_trace!(
+                "rx buffer: receiving {} octets at offset {}",
+                payload_len,
+                payload_offset
+            );
+            let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
+            debug_assert!(len_written == payload_len);
+
+            if contig_len != 0 {
+                // Enqueue the contiguous data octets in front of the buffer.
+                tcp_trace!(
+                    "rx buffer: enqueueing {} octets (now {})",
+                    contig_len,
+                    self.rx_buffer.len() + contig_len
+                );
+                self.rx_buffer.enqueue_unallocated(contig_len);
+
+                // There's new data in rx_buffer, notify waiting task if any.
+                #[cfg(feature = "async")]
+                self.rx_waker.wake();
+            }
+
+            if !self.assembler.is_empty() {
+                // Print the ranges recorded in the assembler.
+                tcp_trace!("assembler: {}", self.assembler);
+            }
+        }
+
+        // RFC 9293 §3.10.7.4 step 8: apply FIN only after segment text is
+        // queued and every preceding octet is contiguous in rx_buffer.
+        if control == TcpControl::Fin
+            && self.assembler.is_empty()
+            && segment_end == self.remote_seq_no + self.rx_buffer.len()
+        {
+            match self.state {
+                State::Established => {
+                    self.remote_seq_no += 1;
+                    self.rx_fin_received = true;
+                    self.set_state(State::CloseWait);
+                }
+                State::FinWait1 => {
+                    self.remote_seq_no += 1;
+                    self.rx_fin_received = true;
+                    self.set_state(State::Closing);
+                }
+                State::FinWait2 => {
+                    self.remote_seq_no += 1;
+                    self.rx_fin_received = true;
+                    self.set_state(State::TimeWait);
+                }
+                _ => {}
+            }
+        }
+
         if payload_len == 0 {
             return None;
-        }
-
-        // The acceptance test above already bounds the payload by the ring's
-        // free space; check again before the assembler records the octets.
-        // Two invariants rest on this single bound. A short write must never
-        // make us acknowledge data we did not store, and the assembler has no
-        // notion of the ring's capacity: a hole recorded past it can never be
-        // filled, so `is_empty()` would stay false and a phantom SACK block
-        // would be advertised for the rest of the connection. Assert it in
-        // debug builds -- the acceptance arithmetic is what upholds it, and a
-        // later change there is caught here rather than silently dropping
-        // every segment.
-        let rx_window = self.rx_buffer.window();
-        debug_assert!(
-            payload_offset + payload_len <= rx_window,
-            "receive window admitted {payload_len} octets at offset {payload_offset}, \
-             but the receive ring can hold only {rx_window} more"
-        );
-        if payload_offset + payload_len > rx_window {
-            net_debug!(
-                "rx buffer: no room for {} octets at offset {}, dropping",
-                payload_len,
-                payload_offset
-            );
-            return None;
-        }
-
-        let assembler_was_empty = self.assembler.is_empty();
-
-        // RFC 2883: an arrival entirely inside out-of-order data already
-        // held is a duplicate to report, not new state. Offsets here and
-        // in the assembler share the same base, RCV.NXT.
-        if self.remote_has_sack
-            && payload_len > 0
-            && self.assembler.iter_data().any(|(left, right)| {
-                left <= payload_offset && payload_offset + payload_len <= right
-            })
-        {
-            let base = self.remote_seq_no + self.rx_buffer.len();
-            self.pending_dsack = Some((base + payload_offset, base + payload_offset + payload_len));
-        }
-
-        // Try adding payload octets to the assembler.
-        let Ok(contig_len) = self
-            .assembler
-            .add_then_remove_front(payload_offset, payload_len)
-        else {
-            net_debug!(
-                "assembler: too many holes to add {} octets at offset {}",
-                payload_len,
-                payload_offset
-            );
-            return None;
-        };
-
-        // Place payload octets into the buffer.
-        tcp_trace!(
-            "rx buffer: receiving {} octets at offset {}",
-            payload_len,
-            payload_offset
-        );
-        let len_written = self.rx_buffer.write_unallocated(payload_offset, payload);
-        debug_assert!(len_written == payload_len);
-
-        if contig_len != 0 {
-            // Enqueue the contiguous data octets in front of the buffer.
-            tcp_trace!(
-                "rx buffer: enqueueing {} octets (now {})",
-                contig_len,
-                self.rx_buffer.len() + contig_len
-            );
-            self.rx_buffer.enqueue_unallocated(contig_len);
-
-            // There's new data in rx_buffer, notify waiting task if any.
-            #[cfg(feature = "async")]
-            self.rx_waker.wake();
-        }
-
-        if !self.assembler.is_empty() {
-            // Print the ranges recorded in the assembler.
-            tcp_trace!("assembler: {}", self.assembler);
         }
 
         // Handle delayed acks
