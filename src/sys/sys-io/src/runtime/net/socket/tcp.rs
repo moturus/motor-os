@@ -1275,7 +1275,7 @@ impl MotoSocket {
         enum Decision {
             Abort,
             DropTimeWait,
-            Orphan { tail_bytes: usize, linger_ms: u32 },
+            Orphan { linger_ms: u32 },
         }
 
         let (runtime, socket_id, device_idx, client_handle, handle) = {
@@ -1317,29 +1317,16 @@ impl MotoSocket {
                 if state.drain_tx(netstack_socket).is_err() {
                     return Decision::Abort;
                 }
-
-                let tail_bytes = if state.tx_queue.is_empty() || !netstack_socket.may_send() {
+                if !netstack_socket.may_send() {
                     state.tx_queue.clear();
-                    0
-                } else {
-                    let Some(remaining) = state
-                        .tx_queue
-                        .iter()
-                        .try_fold(0usize, |n, buf| n.checked_add(buf.bytes().len()))
-                    else {
-                        return Decision::Abort;
-                    };
-                    remaining
-                };
+                }
 
-                let linger_ms = state.linger_ms.take().unwrap_or(DEFAULT_LINGER_MS);
                 Decision::Orphan {
-                    tail_bytes,
-                    linger_ms,
+                    linger_ms: state.linger_ms.take().unwrap_or(DEFAULT_LINGER_MS),
                 }
             });
 
-        let (tail_bytes, linger_ms) = match decision {
+        let linger_ms = match decision {
             Decision::Abort => {
                 log::debug!("TCP socket 0x{socket_id:x}: aborting on close.");
                 Self::drop_tcp_socket_evicting_time_wait(moto_socket);
@@ -1350,57 +1337,47 @@ impl MotoSocket {
                 Self::drop_tcp_socket(moto_socket);
                 return;
             }
-            Decision::Orphan {
-                tail_bytes,
-                linger_ms,
-            } => (tail_bytes, linger_ms),
+            Decision::Orphan { linger_ms } => linger_ms,
         };
 
-        // Flatten any staged TX bytes outside the runtime/socket borrows so OOM
-        // can reclaim caches and synchronously evict older orphans.
-        let mut tail = Vec::new();
-        if tail_bytes > 0 {
-            if tail.try_reserve_exact(tail_bytes).is_err() {
+        let linger = std::time::Duration::from_millis(u64::from(linger_ms));
+        let try_enroll = || -> Option<bool> {
+            let mut socket_ref = moto_socket.borrow_mut();
+            let state = socket_ref.unwrap_tcp_mut();
+            let mut inner = runtime.inner.borrow_mut();
+            let device = &mut inner.devices[device_idx];
+            if !device.try_tcp_close_orphaned_slices(
+                handle,
+                state.tx_queue.iter().map(StreamTxPage::bytes),
+                linger,
+            ) {
+                return None;
+            }
+            state.tx_queue.clear();
+            Some(
+                device
+                    .sockets
+                    .get::<moto_netstack::socket::tcp::Socket>(handle)
+                    .is_open(),
+            )
+        };
+
+        let still_open = match try_enroll() {
+            Some(still_open) => still_open,
+            None => {
                 runtime.free_caches.reclaim();
-                while tail.try_reserve_exact(tail_bytes).is_err() {
+                loop {
+                    if let Some(still_open) = try_enroll() {
+                        break still_open;
+                    }
                     if !runtime.evict_detached_for_pressure() {
                         Self::drop_tcp_socket_evicting_time_wait(moto_socket);
                         return;
                     }
                 }
             }
-            let mut socket_ref = moto_socket.borrow_mut();
-            for buf in socket_ref.unwrap_tcp_mut().tx_queue.drain(..) {
-                tail.extend_from_slice(buf.bytes());
-            }
-        }
-
-        let (enrolled_ok, still_open) = {
-            let mut inner = runtime.inner.borrow_mut();
-            let device = &mut inner.devices[device_idx];
-            let ok = device.tcp_close_orphaned(
-                handle,
-                &tail,
-                std::time::Duration::from_millis(u64::from(linger_ms)),
-            );
-            let still_open = ok
-                && device
-                    .sockets
-                    .get::<moto_netstack::socket::tcp::Socket>(handle)
-                    .is_open();
-            (ok, still_open)
         };
-        drop(tail);
 
-        if !enrolled_ok {
-            moto_socket
-                .borrow_mut()
-                .base
-                .ip_backend_mut()
-                .netstack_removed = true;
-            Self::drop_tcp_socket(moto_socket);
-            return;
-        }
         if !still_open {
             Self::drop_tcp_socket(moto_socket);
             return;
@@ -1416,7 +1393,6 @@ impl MotoSocket {
             state.cancel_rx.take();
             state.rx_ready.notify_one();
             state.tx_queue_notify.notify_one();
-            state.tx_queue.clear();
         }
         if let Some(client) = runtime.inner.borrow_mut().clients.get_mut(&client_handle) {
             client.sockets.remove(&socket_id);

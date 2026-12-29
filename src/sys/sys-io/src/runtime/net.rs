@@ -294,31 +294,21 @@ impl NetRuntime {
         if self.orphans.is_empty() {
             return;
         }
-        let mut finished = Vec::new();
-        {
-            let inner = self.inner.borrow();
-            let device = inner.devices.get(device_idx);
-            self.orphans.take_finished_for_device(
-                device_idx,
-                |socket_id| {
-                    let Some(device) = device else {
-                        return true;
-                    };
-                    if !inner.sockets.contains_key(&socket_id) {
-                        return true;
-                    }
-                    let handle: moto_netstack::iface::SocketHandle = socket_id.into();
-                    !device
+        self.orphans.reap_finished_for_device(
+            device_idx,
+            |socket_id| {
+                let inner = self.inner.borrow();
+                let Some(device) = inner.devices.get(device_idx) else {
+                    return true;
+                };
+                !inner.sockets.contains_key(&socket_id)
+                    || !device
                         .sockets
-                        .get::<moto_netstack::socket::tcp::Socket>(handle)
+                        .get::<moto_netstack::socket::tcp::Socket>(socket_id.into())
                         .is_open()
-                },
-                &mut finished,
-            );
-        }
-        for socket_id in finished {
-            self.evict_orphan_socket(socket_id);
-        }
+            },
+            |socket_id| self.evict_orphan_socket(socket_id),
+        );
     }
 
     pub(super) fn refresh_tcp_half_open(&self) {
@@ -897,12 +887,8 @@ impl NetRuntime {
 
         // Account already-detached orphans from this client against the
         // dead-client orphan cap, aborting any excess synchronously.
-        let mut evicted_orphans = Vec::new();
         self.orphans
-            .mark_dead_client_and_take_excess(conn_id, &mut evicted_orphans);
-        for socket_id in evicted_orphans {
-            self.evict_orphan_socket(socket_id);
-        }
+            .evict_dead_client_excess(conn_id, |socket_id| self.evict_orphan_socket(socket_id));
 
         // Then remove sockets. Client death reclaims active TCP sockets
         // synchronously within the dead-client orphan cap.

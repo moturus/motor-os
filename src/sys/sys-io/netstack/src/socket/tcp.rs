@@ -1639,13 +1639,18 @@ impl Socket {
 
     /// Detach the socket as a closing orphan bounded by `deadline`.
     ///
-    /// Fallibly appends `tail` to `tx_buffer` when the send half is still open,
-    /// transitions `SynReceived | Established -> FinWait1` and `CloseWait ->
-    /// LastAck`, shrinks empty rings (`rx_buffer` to `ORPHAN_RING_FLOOR` or `0`
-    /// once peer `FIN` is received, empty send-closed `tx_buffer` to `0`), and
-    /// arms `orphan_deadline`. Returns `false` without mutating protocol state
-    /// if `tail` cannot be allocated.
-    pub(crate) fn close_orphaned(&mut self, tail: &[u8], deadline: Instant) -> bool {
+    /// Fallibly appends `tail` slices in order to `tx_buffer` when the send
+    /// half is still open, transitions `SynReceived | Established -> FinWait1`
+    /// and `CloseWait -> LastAck`, shrinks empty rings (`rx_buffer` to
+    /// `ORPHAN_RING_FLOOR` or `0` once peer `FIN` is received, empty
+    /// send-closed `tx_buffer` to `0`), and arms `orphan_deadline`. Returns
+    /// `false` without mutating protocol state if `tail` cannot be allocated.
+    #[must_use]
+    pub(crate) fn close_orphaned_slices<'a, I>(&mut self, tail: I, deadline: Instant) -> bool
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+        I::IntoIter: Clone,
+    {
         match self.state {
             State::Closed | State::TimeWait => {
                 self.passive_unadmitted = false;
@@ -1667,13 +1672,16 @@ impl Socket {
             | State::LastAck => {}
         }
 
-        if !tail.is_empty() && self.may_send() {
+        if self.may_send() {
             let old_length = self.tx_buffer.len();
-            if !self.tx_buffer.try_append_slice(tail) {
+            if !self.tx_buffer.try_append_slices(tail) {
                 return false;
             }
-            self.pending_tx_capacity = None;
-            self.on_tx_enqueued(old_length, tail.len());
+            let added = self.tx_buffer.len() - old_length;
+            if added > 0 {
+                self.pending_tx_capacity = None;
+                self.on_tx_enqueued(old_length, added);
+            }
         }
 
         self.passive_unadmitted = false;

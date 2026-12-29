@@ -62,6 +62,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             tcp_tx_fast_path_backpressure_fifo_and_shut_wr,
         ),
         (
+            "net::tcp_multi_page_staged_orphan_close_and_batch_reap",
+            tcp_multi_page_staged_orphan_close_and_batch_reap,
+        ),
+        (
             "net::passive_backlog_keeps_floor_rings_until_accept",
             passive_backlog_keeps_floor_rings_until_accept,
         ),
@@ -2899,6 +2903,202 @@ fn wildcard_accept_reports_concrete_local_addr() -> Result<(), String> {
         runtime.remove_device(dev_b).await;
         runtime.remove_device(dev_a).await;
         st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
+        Ok(())
+    })
+}
+
+fn tcp_multi_page_staged_orphan_close_and_batch_reap() -> Result<(), String> {
+    use moto_netstack::socket::tcp::{Socket as NetstackTcpSocket, State as TcpProtoState};
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now};
+    use moto_sdk::ipc::io_channel::{IoPage, PAGE_SIZE};
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let device = add_device(&runtime, "lo", "127.0.0.1/8");
+        let (sender, client, mut replies, _requests) = channel(&runtime).await;
+
+        let tx_mask = api_net::io_subchannel_mask(0);
+        let free_pages = |client: &io_channel::Sender| -> usize {
+            let mut held = Vec::new();
+            while let Some(Ok(page)) = client.alloc_page(tx_mask).now_or_never() {
+                held.push(page);
+            }
+            held.len()
+        };
+        let total_pages = free_pages(&client);
+        st_assert_eq!(total_pages, 16);
+
+        let mut bind_req =
+            api_net::bind_tcp_listener_request(&"127.0.0.1:0".parse().unwrap(), Some(1));
+        bind_req.id = 1;
+        tcp_listener::TcpListener::bind(&runtime, bind_req, &sender)
+            .await
+            .unwrap();
+        let bound = replies.recv().await.unwrap();
+        st_assert_eq!(bound.status, moto_rt::E_OK);
+        let (listener_id, listen_addr) = (bound.handle, api_net::get_socket_addr(&bound.payload));
+
+        let mut next_id = 10u64;
+        // Round 0 closes and reaps a 2-socket batch; round 1 reaps a 1-socket batch
+        // reusing `OrphanQueue`'s scratch `Vec<u64>`.
+        for (round, batch_len) in [(0u8, 2usize), (1u8, 1usize)] {
+            let mut ids = Vec::with_capacity(batch_len);
+            for _ in 0..batch_len {
+                let accept_id = next_id;
+                let connect_id = next_id + 1;
+                next_id += 2;
+
+                let mut accept_req = api_net::accept_tcp_listener_request(
+                    listener_id,
+                    api_net::io_subchannel_mask(1),
+                );
+                accept_req.id = accept_id;
+                tcp_listener::TcpListener::accept(&runtime, accept_req, &sender)
+                    .await
+                    .unwrap();
+
+                let mut connect_req = api_net::tcp_stream_connect_request(&listen_addr, 0);
+                connect_req.id = connect_id;
+                connect_req.payload.args_8_mut()[api_net::TCP_BUF_SIZE_POS_TX] =
+                    api_net::tcp_buf_size_to_code(32 * 1024);
+                MotoSocket::tcp_connect(&runtime, connect_req, &sender)
+                    .await
+                    .unwrap();
+
+                let (mut client_id, mut server_id) = (None, None);
+                for _ in 0..2 {
+                    let reply = replies.recv().await.unwrap();
+                    st_assert_eq!(reply.status, moto_rt::E_OK);
+                    if reply.id == accept_id {
+                        server_id = Some(reply.handle);
+                    } else if reply.id == connect_id {
+                        client_id = Some(reply.handle);
+                    }
+                }
+                ids.push((client_id.unwrap(), server_id.unwrap()));
+            }
+
+            // Stage multi-page TX spills across all sockets synchronously (no `.await`
+            // before `tcp_close`, so `tcp_write_task` cannot pre-drain `tx_queue`).
+            let mut pairs = Vec::with_capacity(batch_len);
+            for (slot, (client_id, server_id)) in ids.into_iter().enumerate() {
+                let seed = (round as usize * 17) + (slot * 53) + 7;
+                let mut expected = Vec::new();
+                let mut alloc_patterned = |tag: usize, len: usize| -> u16 {
+                    let page = client.alloc_page(tx_mask).now_or_never().unwrap().unwrap();
+                    for (i, b) in page.bytes_mut()[..len].iter_mut().enumerate() {
+                        *b = ((seed + tag * 31 + i) % 251) as u8;
+                    }
+                    expected.extend_from_slice(&page.bytes()[..len]);
+                    IoPage::into_u16(page)
+                };
+
+                // Fill 29,696 B of the 32 KiB TX ring synchronously (leaving 3,072 B free).
+                let mut head_pages = Vec::with_capacity(8);
+                for p in 0..7 {
+                    head_pages.push(alloc_patterned(p, PAGE_SIZE));
+                }
+                head_pages.push(alloc_patterned(7, 1024));
+                MotoSocket::tcp_tx(
+                    &runtime,
+                    api_net::tcp_stream_tx_multi_msg(
+                        client_id,
+                        &head_pages,
+                        (7 * PAGE_SIZE + 1024) as u32,
+                        0,
+                    ),
+                    &sender,
+                )
+                .unwrap();
+
+                // Spill 3 pages (9,692 B): 3,072 B of page 0 enter the ring, leaving a
+                // 1,024 B unconsumed tail on page 0 + full page 1 + 1,500 B page 2 in tx_queue.
+                let s0 = alloc_patterned(8, PAGE_SIZE);
+                let s1 = alloc_patterned(9, PAGE_SIZE);
+                let s2 = alloc_patterned(10, 1500);
+                MotoSocket::tcp_tx(
+                    &runtime,
+                    api_net::tcp_stream_tx_multi_msg(
+                        client_id,
+                        &[s0, s1, s2],
+                        (2 * PAGE_SIZE + 1500) as u32,
+                        0,
+                    ),
+                    &sender,
+                )
+                .unwrap();
+
+                pairs.push((client_id, server_id, expected));
+            }
+
+            st_assert_eq!(free_pages(&client), total_pages - 3 * batch_len);
+
+            // Close every client socket synchronously: staged IoPages must append
+            // directly into the netstack TX ring and return to the pool immediately.
+            for &(client_id, _, ref expected) in &pairs {
+                let mut close_msg = Msg::new();
+                close_msg.command = NetCmd::TcpStreamClose as u16;
+                close_msg.handle = client_id;
+                MotoSocket::tcp_close(&runtime, &close_msg, &sender);
+                let inner = runtime.inner.borrow();
+                let sock = inner.devices[device]
+                    .sockets
+                    .get::<NetstackTcpSocket>(client_id.into());
+                st_assert_eq!(sock.state(), TcpProtoState::FinWait1);
+                st_assert_eq!(sock.send_capacity(), expected.len());
+            }
+            st_assert_eq!(free_pages(&client), total_pages);
+            st_assert!(!runtime.orphans.is_empty());
+
+            // Drain every byte + EOF on each server socket in exact order.
+            for &(_, server_id, ref expected) in &pairs {
+                let mut rx_ack = Msg::new();
+                rx_ack.command = NetCmd::TcpStreamRxAck as u16;
+                rx_ack.handle = server_id;
+                MotoSocket::tcp_rx_ack_received(&runtime, &rx_ack, &sender);
+
+                let mut got = Vec::with_capacity(expected.len());
+                let mut saw_eof = false;
+                while !saw_eof {
+                    let msg = replies.recv().await.unwrap();
+                    if msg.command == NetCmd::TcpStreamRx as u16 && msg.handle == server_id {
+                        let page = client
+                            .get_remote_page(msg.payload.shared_pages()[0])
+                            .unwrap();
+                        let sz = msg.payload.args_64()[1] as usize;
+                        got.extend_from_slice(&page.bytes()[..sz]);
+                    } else if msg.command == NetCmd::EvtTcpStreamStateChanged as u16
+                        && msg.handle == server_id
+                        && msg.payload.args_32()[0] == api_net::TcpState::WriteOnly as u32
+                    {
+                        saw_eof = true;
+                    }
+                }
+                st_assert_eq!(got.len(), expected.len());
+                st_assert_eq!(&got, expected);
+            }
+
+            // Close all server sockets back-to-back so the detached client orphans
+            // reach TimeWait and reap together via OrphanQueue's reused scratch buffer.
+            for &(_, server_id, ref expected) in &pairs {
+                let mut srv_close = Msg::new();
+                srv_close.command = NetCmd::TcpStreamClose as u16;
+                srv_close.handle = server_id;
+                srv_close.payload.args_64_mut()[0] = expected.len() as u64;
+                MotoSocket::tcp_close(&runtime, &srv_close, &sender);
+            }
+            while !runtime.orphans.is_empty() {
+                yield_now().await;
+            }
+            st_assert!(runtime.inner.borrow().sockets.is_empty());
+        }
+
+        runtime.on_connection_done(sender.remote_handle()).await;
+        drop((client, replies, sender));
+        runtime.remove_device(device).await;
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
         Ok(())
     })
 }

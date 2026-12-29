@@ -2425,6 +2425,158 @@ fn close_orphaned_appends_tail_shrinks_rings_and_enters_time_wait() {
 }
 
 #[test]
+fn try_tcp_close_orphaned_slices_wrapped_growth_in_place_fit_and_demux_sync() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    macro_rules! step {
+        ($t:expr) => {
+            settle($t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db)
+        };
+    }
+    macro_rules! accept {
+        ($t:expr) => {
+            accept_one($t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db)
+        };
+    }
+    ib.tcp_listen(1, 8080, TcpListenConfig::new(65_536, 4096))
+        .unwrap();
+
+    // Closing an unsynchronized SynSent socket via try_tcp_close_orphaned_slices
+    // resets it and updates DemuxIndex so the 4-tuple is immediately reusable.
+    let syn_only = sa.add(9, tcp_sock(4096, 1024));
+    sa.tcp_connect(syn_only, ia.context(), (PEER_V4, 8080), 44_010)
+        .unwrap();
+    assert!(ia.try_tcp_close_orphaned_slices(&mut sa, syn_only, [&b"ignored"[..]], secs(5)));
+    assert_eq!(sa.get::<tcp::Socket>(syn_only).state(), tcp::State::Closed);
+
+    let client = sa.add(10, tcp_sock(65_536, 1024));
+    sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), 44_010)
+        .unwrap();
+    let server = accept!(secs(0));
+
+    // Send 700 B (triggering server's 10ms delayed ACK), queue 324 B behind it so
+    // `tx_buffer` stays non-empty across the 700 B ACK (`read_at = 700, len = 324`),
+    // then wrap 276 B into `0..276` (`read_at = 700, len = 600`) before orphan growth.
+    let warmup = vec![b'W'; 700];
+    let wrapped_head: Vec<u8> = (0..600).map(|i| (i % 199) as u8).collect();
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(client).send_slice(&warmup),
+        Ok(700)
+    );
+    step!(millis(100));
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(client)
+            .send_slice(&wrapped_head[..324]),
+        Ok(324)
+    );
+    ib.poll(millis(120), &mut db, &mut sb);
+    for pkt in db.drain_tx() {
+        da.push_rx(pkt);
+    }
+    let _ = ia.poll_ingress_single(millis(120), &mut da, &mut sa);
+    assert_eq!(sa.get::<tcp::Socket>(client).send_queue(), 324);
+    assert_eq!(
+        sa.get_mut::<tcp::Socket>(client)
+            .send_slice(&wrapped_head[324..]),
+        Ok(276)
+    );
+
+    let mut got = vec![0u8; 8192];
+    assert_eq!(
+        sb.get_mut::<tcp::Socket>(server)
+            .recv_slice(&mut got)
+            .unwrap(),
+        700
+    );
+    assert_eq!(&got[..700], &warmup[..]);
+
+    let s1: Vec<u8> = (0..500).map(|i| ((i + 17) % 211) as u8).collect();
+    let s2: Vec<u8> = (0..800).map(|i| ((i + 53) % 223) as u8).collect();
+    let s3: Vec<u8> = (0..300).map(|i| ((i + 97) % 239) as u8).collect();
+    assert!(ia.try_tcp_close_orphaned_slices(
+        &mut sa,
+        client,
+        [&b""[..], &s1, b"", &s2, &s3, b""],
+        secs(30),
+    ));
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::FinWait1);
+    assert_eq!(sa.get::<tcp::Socket>(client).send_capacity(), 2200);
+
+    step!(secs(1));
+    step!(millis(1020));
+    let n = sb
+        .get_mut::<tcp::Socket>(server)
+        .recv_slice(&mut got)
+        .unwrap();
+    assert_eq!(n, 2200);
+    assert_eq!(&got[..600], &wrapped_head[..]);
+    assert_eq!(&got[600..1100], &s1[..]);
+    assert_eq!(&got[1100..1900], &s2[..]);
+    assert_eq!(&got[1900..2200], &s3[..]);
+    assert_eq!(sb.get::<tcp::Socket>(server).state(), tcp::State::CloseWait);
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::FinWait2);
+    assert_eq!(sa.get::<tcp::Socket>(client).send_capacity(), 0);
+    sb.tcp_close(server);
+    step!(millis(1100));
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::TimeWait);
+
+    // Half-closed live client (`c2`) + server in CloseWait (`tx_cap = 4096`):
+    // send 3000 B (2920 B ACKed immediately, 80 B pending delayed ACK at `2920..3000`),
+    // enqueue 500 B at `3000..3500`, then append 700 B + 500 B wrapping across `4096`
+    // in place (`1200 <= window 3516`) with zero ring reallocation.
+    let c2 = sa.add(11, tcp_sock(65_536, 4096));
+    sa.tcp_connect(c2, ia.context(), (PEER_V4, 8080), 44_011)
+        .unwrap();
+    let s2_handle = accept!(secs(2));
+    assert!(sb.get_mut::<tcp::Socket>(s2_handle).admit_accepted_rings());
+    sa.tcp_close(c2);
+    step!(millis(2100));
+    assert_eq!(
+        sb.get::<tcp::Socket>(s2_handle).state(),
+        tcp::State::CloseWait
+    );
+
+    let prefix = vec![b'X'; 3000];
+    let p0 = vec![b'0'; 500];
+    let p1 = vec![b'1'; 700];
+    let p2 = vec![b'2'; 500];
+    assert_eq!(
+        sb.get_mut::<tcp::Socket>(s2_handle).send_slice(&prefix),
+        Ok(3000)
+    );
+    step!(millis(2200));
+    assert!(sb.get::<tcp::Socket>(s2_handle).send_queue() > 0);
+    assert_eq!(
+        sb.get_mut::<tcp::Socket>(s2_handle).send_slice(&p0),
+        Ok(500)
+    );
+    assert!(ib.try_tcp_close_orphaned_slices(
+        &mut sb,
+        s2_handle,
+        [&p1[..], b"", &p2[..]],
+        secs(30),
+    ));
+    assert_eq!(
+        sb.get::<tcp::Socket>(s2_handle).state(),
+        tcp::State::LastAck
+    );
+    assert_eq!(sb.get::<tcp::Socket>(s2_handle).send_capacity(), 4096);
+
+    step!(secs(3));
+    step!(millis(3020));
+    let n2 = sa.get_mut::<tcp::Socket>(c2).recv_slice(&mut got).unwrap();
+    assert_eq!(n2, 4700);
+    assert_eq!(&got[..3000], &prefix[..]);
+    assert_eq!(&got[3000..3500], &p0[..]);
+    assert_eq!(&got[3500..4200], &p1[..]);
+    assert_eq!(&got[4200..4700], &p2[..]);
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::TimeWait);
+    assert_eq!(sb.get::<tcp::Socket>(s2_handle).state(), tcp::State::Closed);
+}
+
+#[test]
 fn orphan_deadline_auto_aborts_into_rst_outbox_open_and_tx_exhausted() {
     let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
         IpCidr::new(LOCAL_V4.into(), 24),

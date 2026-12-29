@@ -132,6 +132,52 @@ fn ring_buffer_grow_to_and_release_to() {
 }
 
 #[test]
+fn ring_buffer_try_append_slices_wraparound_growth_and_overflow() {
+    let mut ring = RingBuffer::new(vec![0u8; 8]);
+    assert_eq!(ring.enqueue_slice(b"abcde"), 5);
+    let mut scratch = [0u8; 16];
+    assert_eq!(ring.dequeue_slice(&mut scratch[..3]), 3);
+    assert_eq!(&scratch[..3], b"abc");
+
+    // In-place multi-slice fit across wrap boundary (`read_at = 3, len = 2, window = 6`)
+    // with empty slices interspersed and zero reallocation.
+    assert!(ring.try_append_slices([&b""[..], b"1234", b"", b"56", b""]));
+    assert_eq!(ring.capacity(), 8);
+    assert_eq!(ring.len(), 8);
+    assert!(ring.try_append_slices(core::iter::empty()));
+    assert!(ring.try_append_slices([&b""[..], b""]));
+    assert_eq!(ring.capacity(), 8);
+
+    // Dequeue 4 bytes so `"3456"` wraps across `7..8` and `0..3` (`len = 4, window = 4`).
+    assert_eq!(ring.dequeue_slice(&mut scratch[..4]), 4);
+    assert_eq!(&scratch[..4], b"de12");
+
+    // Multi-slice growth across wrapped ring contents reserves `4 + 9 = 13` once.
+    assert!(ring.try_append_slices([&b"78"[..], b"", b"9abc", b"def"]));
+    assert_eq!(ring.capacity(), 13);
+    assert_eq!(ring.len(), 13);
+    assert_eq!(ring.dequeue_slice(&mut scratch[..13]), 13);
+    assert_eq!(&scratch[..13], b"3456789abcdef");
+
+    // Zero-capacity ring handles empty slices without allocating and grows on data.
+    ring.release_to(0);
+    assert!(ring.try_append_slices([&b""[..], b""]));
+    assert_eq!(ring.capacity(), 0);
+    assert!(ring.try_append_slices([&b"xy"[..], b"", b"z"]));
+    assert_eq!((ring.len(), ring.capacity()), (3, 3));
+    assert_eq!(ring.dequeue_slice(&mut scratch[..3]), 3);
+    assert_eq!(&scratch[..3], b"xyz");
+
+    // Overflow refusal (both slice-sum overflow and `len + total` overflow) leaves ring intact.
+    let mut zring = RingBuffer::new(vec![(); 4]);
+    assert_eq!(zring.enqueue_slice(&[(); 2]), 2);
+    assert!(!zring.try_append_slices([&[(); usize::MAX][..], &[(); 1][..]]));
+    assert_eq!((zring.len(), zring.capacity()), (2, 4));
+    assert!(!zring.try_append_slices([&[(); usize::MAX - 1][..]]));
+    assert_eq!((zring.len(), zring.capacity()), (2, 4));
+}
+
+#[test]
 fn packet_buffer_enqueue_dequeue_padding_and_limits() {
     let mut pb = PacketBuffer::new(vec![PacketMetadata::EMPTY; 3], vec![0u8; 12]);
     assert!(pb.is_empty());

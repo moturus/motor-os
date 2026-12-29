@@ -1417,23 +1417,31 @@ impl NetDev {
         }
     }
 
-    /// Detach `handle` into a netstack-owned closing orphan bounded by `linger`,
-    /// appending `tail` onto its transmit ring. Returns `false` if OOM aborted
-    /// and removed `handle` via `RstOutbox`.
-    pub(super) fn tcp_close_orphaned(
+    /// Try to detach `handle` into a netstack-owned closing orphan bounded by
+    /// `linger`, appending `tail` slices in order onto its transmit ring.
+    /// Returns `false`, leaving `handle` un-aborted in `self.sockets`, on OOM
+    /// or length overflow.
+    #[must_use]
+    pub(super) fn try_tcp_close_orphaned_slices<'a, I>(
         &mut self,
         handle: moto_netstack::iface::SocketHandle,
-        tail: &[u8],
+        tail: I,
         linger: std::time::Duration,
-    ) -> bool {
+    ) -> bool
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+        I::IntoIter: Clone,
+    {
         let now = netstack_now();
         let delta_us = linger.as_micros().min(i64::MAX as u128) as i64;
         let deadline =
             moto_netstack::time::Instant::from_micros(now.total_micros().saturating_add(delta_us));
-        let ok = self
-            .iface
-            .tcp_close_orphaned(&mut self.sockets, handle, tail, deadline);
-        self.device_runtime_notify.notify_one();
+        let ok =
+            self.iface
+                .try_tcp_close_orphaned_slices(&mut self.sockets, handle, tail, deadline);
+        if ok {
+            self.device_runtime_notify.notify_one();
+        }
         ok
     }
 

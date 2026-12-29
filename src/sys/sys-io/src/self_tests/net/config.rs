@@ -179,9 +179,9 @@ fn orphan_single_pass_reap_and_dead_client_accounting() -> Result<(), String> {
     st_assert!(queue.can_admit_dead_client());
 
     // Disconnecting conn_a admits its oldest MAX_DEAD_CLIENT_ORPHANS entries in
-    // place and returns the remaining 3 in FIFO order in one pass.
+    // place and evicts the remaining 3 in FIFO order in one pass.
     let mut evicted = Vec::new();
-    queue.mark_dead_client_and_take_excess(conn_a, &mut evicted);
+    queue.evict_dead_client_excess(conn_a, |id| evicted.push(id));
     let expected_excess: Vec<u64> = ((MAX_DEAD_CLIENT_ORPHANS + 1)..=total_a)
         .map(|i| i as u64)
         .collect();
@@ -190,24 +190,22 @@ fn orphan_single_pass_reap_and_dead_client_accounting() -> Result<(), String> {
 
     // Re-running on conn_a is a no-op; disconnecting conn_b while full evicts all of conn_b.
     let mut repeat = Vec::new();
-    queue.mark_dead_client_and_take_excess(conn_a, &mut repeat);
+    queue.evict_dead_client_excess(conn_a, |id| repeat.push(id));
     st_assert!(repeat.is_empty());
-    st_assert_eq!(repeat.capacity(), 0);
     let mut evicted_b = Vec::new();
-    queue.mark_dead_client_and_take_excess(conn_b, &mut evicted_b);
+    queue.evict_dead_client_excess(conn_b, |id| evicted_b.push(id));
     st_assert_eq!(evicted_b, vec![101, 102]);
     st_assert!(!queue.can_admit_dead_client());
 
-    // Zero-match reap leaves `finished` unallocated and keeps dead_client_count at cap.
+    // Zero-match reap invokes no eviction and keeps dead_client_count at cap.
     let mut finished = Vec::new();
-    queue.take_finished_for_device(0, |_| false, &mut finished);
+    queue.reap_finished_for_device(0, |_| false, |id| finished.push(id));
     st_assert!(finished.is_empty());
-    st_assert_eq!(finished.capacity(), 0);
     st_assert!(!queue.can_admit_dead_client());
 
     // Reaping multiple finished sockets on device 0 leaves device 1 untouched and
     // decrements dead_client_count by the exact reaped count (ids 1, 3, 5 -> 3 slots).
-    queue.take_finished_for_device(0, |id| id <= 6, &mut finished);
+    queue.reap_finished_for_device(0, |id| id <= 6, |id| finished.push(id));
     st_assert_eq!(finished, vec![1, 3, 5]);
     st_assert!(queue.can_admit_dead_client());
 
@@ -227,9 +225,29 @@ fn orphan_single_pass_reap_and_dead_client_accounting() -> Result<(), String> {
     st_assert_eq!(queue.pop_oldest(), Some(2));
     st_assert!(queue.can_admit_dead_client());
 
+    // Re-entrant `remove` and nested `reap_finished_for_device` inside `evict`
+    // succeed without RefCell conflict and preserve scratch reuse for the final pass.
+    let mut batch1 = Vec::new();
+    let mut nested = Vec::new();
+    let mut removed_6 = true;
+    queue.reap_finished_for_device(
+        1,
+        |id| id <= 8,
+        |id| {
+            batch1.push(id);
+            if id == 4 {
+                removed_6 = queue.remove(6);
+                queue.reap_finished_for_device(1, |nid| nid == 204, |nid| nested.push(nid));
+            }
+        },
+    );
+    st_assert!(!removed_6);
+    st_assert_eq!(batch1, vec![4, 6, 8]);
+    st_assert_eq!(nested, vec![204]);
+
     let mut rest_dev1 = Vec::new();
-    queue.take_finished_for_device(1, |_| true, &mut rest_dev1);
-    st_assert_eq!(rest_dev1, vec![4, 6, 8, 201, 202, 203, 204]);
+    queue.reap_finished_for_device(1, |_| true, |id| rest_dev1.push(id));
+    st_assert_eq!(rest_dev1, vec![201, 202, 203]);
     st_assert!(queue.is_empty());
     Ok(())
 }

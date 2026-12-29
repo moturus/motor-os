@@ -142,27 +142,41 @@ impl<T> RingBuffer<T> {
         self.read_at = 0;
     }
 
-    /// Append `tail` to the ring, growing its backing fallibly if needed.
+    /// Append `slices` in order to the ring, growing its backing fallibly if
+    /// needed.
     ///
-    /// When `tail` fits in the current window, writes in place with zero
-    /// allocation. Otherwise reserves a contiguous buffer of `len + tail.len()`
-    /// fallibly, copies existing allocated elements followed by `tail`, and
-    /// swaps the storage. Returns `false`, leaving the ring unchanged, on
-    /// arithmetic overflow or OOM.
+    /// When the combined length fits in the current window, writes in place
+    /// with zero allocation. Otherwise reserves a contiguous buffer of
+    /// `len + total` fallibly in one allocation, copies existing allocated
+    /// elements followed by `slices`, and swaps the storage. Returns `false`,
+    /// leaving the ring unchanged, on arithmetic overflow or OOM.
     #[must_use]
-    pub fn try_append_slice(&mut self, tail: &[T]) -> bool
+    pub fn try_append_slices<'a, I>(&mut self, slices: I) -> bool
     where
-        T: Copy,
+        T: Copy + 'a,
+        I: IntoIterator<Item = &'a [T]>,
+        I::IntoIter: Clone,
     {
-        if tail.is_empty() {
+        let iter = slices.into_iter();
+        let Some(total) = iter
+            .clone()
+            .try_fold(0usize, |acc, slice| acc.checked_add(slice.len()))
+        else {
+            return false;
+        };
+        if total == 0 {
             return true;
         }
-        if tail.len() <= self.window() {
-            let written = self.enqueue_slice(tail);
-            debug_assert_eq!(written, tail.len());
+        if total <= self.window() {
+            for slice in iter {
+                if !slice.is_empty() {
+                    let written = self.enqueue_slice(slice);
+                    debug_assert_eq!(written, slice.len());
+                }
+            }
             return true;
         }
-        let Some(new_cap) = self.len().checked_add(tail.len()) else {
+        let Some(new_cap) = self.len().checked_add(total) else {
             return false;
         };
         let mut new_storage = Vec::new();
@@ -173,12 +187,28 @@ impl<T> RingBuffer<T> {
         let second = self.get_allocated(first.len(), self.len() - first.len());
         new_storage.extend_from_slice(first);
         new_storage.extend_from_slice(second);
-        new_storage.extend_from_slice(tail);
-        debug_assert_eq!(new_storage.len(), new_cap);
+        for slice in iter {
+            if slice.len() > new_cap - new_storage.len() {
+                return false;
+            }
+            new_storage.extend_from_slice(slice);
+        }
+        if new_storage.len() != new_cap {
+            return false;
+        }
         self.storage = new_storage;
         self.read_at = 0;
         self.length = new_cap;
         true
+    }
+
+    /// Append `tail` to the ring, growing its backing fallibly if needed.
+    #[must_use]
+    pub fn try_append_slice(&mut self, tail: &[T]) -> bool
+    where
+        T: Copy,
+    {
+        self.try_append_slices(core::iter::once(tail))
     }
 
     /// Return the current number of elements in the ring buffer.

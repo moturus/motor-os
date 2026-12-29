@@ -812,6 +812,40 @@ impl Interface {
         self.inner.queue_abort_rst(rst)
     }
 
+    /// Try to close TCP socket `handle` as a netstack-owned closing orphan
+    /// bounded by `deadline`, fallibly appending `tail` slices in order onto
+    /// its transmit buffer.
+    ///
+    /// Returns `true` after updating `sockets`'s demux index if `handle`
+    /// transitioned cleanly, or `false` leaving `handle` un-aborted in
+    /// `sockets` if overflow or OOM prevented growing its transmit buffer.
+    ///
+    /// # Panics
+    /// Panics if `handle` does not refer to a live TCP socket in `sockets`.
+    #[cfg(feature = "socket-tcp")]
+    #[must_use]
+    pub fn try_tcp_close_orphaned_slices<'a, I>(
+        &mut self,
+        sockets: &mut SocketSet,
+        handle: crate::iface::SocketHandle,
+        tail: I,
+        deadline: Instant,
+    ) -> bool
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+        I::IntoIter: Clone,
+    {
+        if sockets
+            .get_mut::<crate::socket::tcp::Socket>(handle)
+            .close_orphaned_slices(tail, deadline)
+        {
+            sockets.sync_demux(handle);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Close TCP socket `handle` as a netstack-owned closing orphan bounded by
     /// `deadline`, fallibly appending `tail` onto its transmit buffer.
     ///
@@ -830,11 +864,7 @@ impl Interface {
         tail: &[u8],
         deadline: Instant,
     ) -> bool {
-        let ok = sockets
-            .get_mut::<crate::socket::tcp::Socket>(handle)
-            .close_orphaned(tail, deadline);
-        if ok {
-            sockets.sync_demux(handle);
+        if self.try_tcp_close_orphaned_slices(sockets, handle, core::iter::once(tail), deadline) {
             true
         } else {
             let _ = self.tcp_abort_and_remove(sockets, handle);
