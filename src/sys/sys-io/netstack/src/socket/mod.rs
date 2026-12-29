@@ -120,7 +120,7 @@ impl Socket {
             #[cfg(feature = "socket-dhcpv4")]
             Socket::Dhcpv4(s) => s.maintenance_poll_at(),
             #[cfg(feature = "socket-dhcpv6")]
-            Socket::Dhcpv6(s) => s.maintenance_poll_at(),
+            Socket::Dhcpv6(s) => s.maintenance_poll_at(_cx),
             #[allow(unreachable_patterns)]
             _ => None,
         }
