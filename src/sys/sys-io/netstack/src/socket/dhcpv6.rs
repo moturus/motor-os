@@ -246,6 +246,45 @@ impl OfferSet {
     }
 }
 
+/// Per-option `SOL_MAX_RT`/`INF_MAX_RT` consensus during one `Solicit` exchange
+/// (RFC 9915 §18.2.9): a sole server may update its value, agreeing servers keep
+/// it, and conflicting values from distinct servers lock to the RFC default.
+#[derive(Debug, Clone, Copy, Default)]
+enum MaxRtConsensus {
+    #[default]
+    None,
+    Single {
+        server_id: Dhcpv6Duid,
+        value: Duration,
+    },
+    Multiple(Duration),
+    Conflict,
+}
+
+impl MaxRtConsensus {
+    fn record(&mut self, server_id: Dhcpv6Duid, value: Duration, default: Duration) -> Duration {
+        match *self {
+            Self::None => {
+                *self = Self::Single { server_id, value };
+                value
+            }
+            Self::Single { server_id: sid, .. } if sid == server_id => {
+                *self = Self::Single { server_id, value };
+                value
+            }
+            Self::Single { value: prev, .. } if prev == value => {
+                *self = Self::Multiple(value);
+                value
+            }
+            Self::Multiple(prev) if prev == value => value,
+            Self::Single { .. } | Self::Multiple(_) | Self::Conflict => {
+                *self = Self::Conflict;
+                default
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 enum State {
     Idle,
@@ -256,6 +295,8 @@ enum State {
     Soliciting {
         exchange: Exchange,
         offers: OfferSet,
+        sol_max_rt: MaxRtConsensus,
+        inf_max_rt: MaxRtConsensus,
     },
     Requesting {
         exchange: Exchange,
@@ -284,6 +325,8 @@ impl State {
         Self::Soliciting {
             exchange: Exchange::new(now, SOL_TIMEOUT),
             offers: OfferSet::default(),
+            sol_max_rt: MaxRtConsensus::default(),
+            inf_max_rt: MaxRtConsensus::default(),
         }
     }
 
@@ -931,6 +974,7 @@ impl Socket {
                     State::Soliciting {
                         exchange: ex,
                         offers,
+                        ..
                     },
                     Some(Mode::Stateful),
                 ) => {
@@ -1244,14 +1288,27 @@ impl Socket {
                     && ex.started_at.is_some()
                     && repr.transaction_id == self.xid =>
             {
-                self.apply_max_rt_options(&repr);
+                let State::Soliciting {
+                    offers,
+                    sol_max_rt,
+                    inf_max_rt,
+                    ..
+                } = &mut self.state
+                else {
+                    unreachable!();
+                };
+                if let Some(d) = parse_max_rt(repr.sol_max_rt) {
+                    self.sol_max_rt = sol_max_rt.record(server_id, d, SOL_MAX_RT_DEFAULT);
+                }
+                if let Some(d) = parse_max_rt(repr.inf_max_rt) {
+                    self.inf_max_rt = inf_max_rt.record(server_id, d, INF_MAX_RT_DEFAULT);
+                }
                 // RFC 9915 §18.2.1 & §18.2.9: collect eligible offers through the first RT,
                 // keeping one distinct fallback server alongside the winner.
                 if top_status == Dhcpv6StatusCode::Success
                     && let Ok(Some(ia)) = pkt.scan_ia_na(iaid, None, None)
                     && ia.status == Dhcpv6StatusCode::Success
                     && let Some(ia_addr) = ia.candidate
-                    && let State::Soliciting { offers, .. } = &mut self.state
                 {
                     offers.record(OfferedLease {
                         server_id,
@@ -1616,6 +1673,7 @@ impl Socket {
                             best: Some(best),
                             fallback,
                         },
+                    ..
                 },
                 Some(Mode::Stateful),
             ) if best.preference == 255

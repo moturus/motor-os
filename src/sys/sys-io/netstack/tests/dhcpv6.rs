@@ -4037,6 +4037,263 @@ fn request_fallback_across_silence_errors_and_offer_updates() {
     }
 }
 
+#[test]
+fn advertise_max_rt_consensus_and_reply_override() {
+    struct Env {
+        dev: TestDevice,
+        iface: Interface,
+        sockets: SocketSet,
+        h: moto_netstack::iface::SocketHandle,
+    }
+    impl Env {
+        fn new(mode: Mode) -> Self {
+            let mut dev = TestDevice::new(Medium::Ethernet);
+            let iface = make_eth_iface(&mut dev, true, false);
+            let mut sockets = SocketSet::new();
+            let mut sock = dhcpv6::Socket::new();
+            sock.set_mode(mode);
+            let h = sockets.add(1, sock);
+            Self {
+                dev,
+                iface,
+                sockets,
+                h,
+            }
+        }
+
+        fn start_solicit(&mut self, at: Instant) -> (u32, Instant) {
+            self.iface.poll(at, &mut self.dev, &mut self.sockets);
+            let xid = parse_dhcpv6_tx(&self.dev.drain_tx())[0].3.transaction_id;
+            let first_rt = self.iface.poll_at(at, &self.sockets).unwrap();
+            (xid, first_rt)
+        }
+
+        fn no_addrs_adv(
+            &mut self,
+            at: Instant,
+            xid: u32,
+            sid: Dhcpv6Duid,
+            sol_opt: Option<u32>,
+            inf_opt: Option<u32>,
+        ) {
+            let mut adv = server_msg(Dhcpv6MessageType::Advertise, xid, sid, None, &[]);
+            adv.status = Some(Dhcpv6StatusCode::NoAddrsAvail);
+            adv.sol_max_rt = sol_opt;
+            adv.inf_max_rt = inf_opt;
+            self.dev
+                .push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &adv, false));
+            self.iface.poll(at, &mut self.dev, &mut self.sockets);
+            assert!(parse_dhcpv6_tx(&self.dev.drain_tx()).is_empty());
+        }
+
+        fn step_until_cap(
+            &mut self,
+            mut now: Instant,
+            expected: Dhcpv6MessageType,
+            mut xid: Option<u32>,
+            cap_s: u64,
+            steps: usize,
+        ) -> (Instant, u32, Vec<u64>) {
+            let mut intervals = Vec::with_capacity(steps);
+            for _ in 0..steps {
+                self.iface.poll(now, &mut self.dev, &mut self.sockets);
+                let tx = parse_dhcpv6_tx(&self.dev.drain_tx());
+                assert_eq!(tx.len(), 1);
+                assert_eq!(tx[0].3.msg_type, expected);
+                match xid {
+                    None => xid = Some(tx[0].3.transaction_id),
+                    Some(id) => assert_eq!(tx[0].3.transaction_id, id),
+                }
+                let next = self.iface.poll_at(now, &self.sockets).unwrap();
+                intervals.push((next - now).total_micros());
+                now = next;
+            }
+            let last = *intervals.last().unwrap();
+            let (lo, hi) = (cap_s * 900_000, cap_s * 1_100_000);
+            assert!(
+                (lo..=hi).contains(&last),
+                "last RT {last}us outside [{lo}, {hi}] for {cap_s}s cap"
+            );
+            (now, xid.unwrap(), intervals)
+        }
+    }
+
+    let (sid_1, sid_2, sid_3) = (server_duid(1), server_duid(2), server_duid(3));
+
+    // 1. Reversing disagreeing SOL_MAX_RT Advertises (60s vs 120s, followed by a 3rd server)
+    //    locks SOL_MAX_RT to the 3,600s default in both orders with identical retransmission
+    //    intervals, while agreeing INF_MAX_RT (90s) is preserved independently.
+    let mut sol_runs = Vec::new();
+    for pair in [[(sid_1, 60u32), (sid_2, 120)], [(sid_2, 120), (sid_1, 60)]] {
+        let mut e = Env::new(Mode::Stateful);
+        let (sol_xid, first_rt) = e.start_solicit(secs(0));
+        for (i, (sid, sol_v)) in pair
+            .into_iter()
+            .chain([(sid_3, 60), (sid_3, 180)])
+            .enumerate()
+        {
+            e.no_addrs_adv(
+                millis(100 * (i as i64 + 1)),
+                sol_xid,
+                sid,
+                Some(sol_v),
+                Some(90),
+            );
+        }
+        let (t, _, iv) = e.step_until_cap(
+            first_rt,
+            Dhcpv6MessageType::Solicit,
+            Some(sol_xid),
+            3_600,
+            15,
+        );
+        sol_runs.push(iv);
+
+        e.sockets
+            .get_mut::<dhcpv6::Socket>(e.h)
+            .set_mode(Mode::Stateless);
+        let _ = e.step_until_cap(t, Dhcpv6MessageType::InformationRequest, None, 90, 10);
+    }
+    assert_eq!(sol_runs[0], sol_runs[1]);
+
+    // 2. Reversing disagreeing INF_MAX_RT Advertises (60s vs 120s + 3rd server) resets even a
+    //    previously learned non-default INF_MAX_RT (180s) to the 3,600s default in both orders,
+    //    while agreeing SOL_MAX_RT (75s) applies independently.
+    let mut inf_runs = Vec::new();
+    for pair in [[(sid_1, 60u32), (sid_2, 120)], [(sid_2, 120), (sid_1, 60)]] {
+        let mut e = Env::new(Mode::Stateless);
+        e.iface.poll(secs(0), &mut e.dev, &mut e.sockets);
+        let inf_xid = parse_dhcpv6_tx(&e.dev.drain_tx())[0].3.transaction_id;
+        let mut rep = server_msg(Dhcpv6MessageType::Reply, inf_xid, sid_1, None, &[DNS_1]);
+        (rep.sol_max_rt, rep.inf_max_rt) = (Some(180), Some(180));
+        e.dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+        e.iface.poll(millis(10), &mut e.dev, &mut e.sockets);
+
+        e.sockets
+            .get_mut::<dhcpv6::Socket>(e.h)
+            .set_mode(Mode::Stateful);
+        let (sol_xid, first_rt) = e.start_solicit(secs(1));
+        for (i, (sid, inf_v)) in pair.into_iter().chain([(sid_3, 60)]).enumerate() {
+            e.no_addrs_adv(
+                millis(1_100 + 100 * i as i64),
+                sol_xid,
+                sid,
+                Some(75),
+                Some(inf_v),
+            );
+        }
+        let (t, _, _) =
+            e.step_until_cap(first_rt, Dhcpv6MessageType::Solicit, Some(sol_xid), 75, 10);
+        e.sockets
+            .get_mut::<dhcpv6::Socket>(e.h)
+            .set_mode(Mode::Stateless);
+        let (_, _, iv) =
+            e.step_until_cap(t, Dhcpv6MessageType::InformationRequest, None, 3_600, 15);
+        inf_runs.push(iv);
+    }
+    assert_eq!(inf_runs[0], inf_runs[1]);
+
+    // 3. Omission and out-of-range options do not cause false disagreement; a sole server
+    //    repeating then updating its value succeeds, whereas diverging after a second server
+    //    agreed falls back to the 3,600s default.
+    {
+        let mut e = Env::new(Mode::Stateful);
+        let (sol_xid, first_rt) = e.start_solicit(secs(0));
+        for (ms, sid, opt) in [
+            (100, sid_1, Some(60)),
+            (200, sid_2, None),
+            (300, sid_3, Some(59)),
+            (400, sid_3, Some(86_401)),
+        ] {
+            e.no_addrs_adv(millis(ms), sol_xid, sid, opt, None);
+        }
+        let (t, _, _) =
+            e.step_until_cap(first_rt, Dhcpv6MessageType::Solicit, Some(sol_xid), 60, 9);
+
+        // Same sole server repeating 60 then updating to 90 still updates cleanly.
+        e.no_addrs_adv(t - Duration::from_secs(2), sol_xid, sid_1, Some(60), None);
+        e.no_addrs_adv(t - Duration::from_secs(1), sol_xid, sid_1, Some(90), None);
+        let (t, _, _) = e.step_until_cap(t, Dhcpv6MessageType::Solicit, Some(sol_xid), 90, 4);
+
+        // Second server agrees on 90, then first server diverges to 150 -> default 3,600s.
+        e.no_addrs_adv(t - Duration::from_secs(2), sol_xid, sid_2, Some(90), None);
+        let (t, _, _) = e.step_until_cap(t, Dhcpv6MessageType::Solicit, Some(sol_xid), 90, 2);
+        e.no_addrs_adv(t - Duration::from_secs(1), sol_xid, sid_1, Some(150), None);
+        let _ = e.step_until_cap(t, Dhcpv6MessageType::Solicit, Some(sol_xid), 3_600, 10);
+    }
+
+    // 4. Eligible offers with conflicting MAX_RT leave defaults unless the selected server's
+    //    Reply overrides them, and a later Solicit exchange starts with fresh consensus.
+    for with_reply_override in [false, true] {
+        let mut e = Env::new(Mode::Stateful);
+        let (sol_xid, first_rt) = e.start_solicit(secs(0));
+        for (at, sid, addr, pref, mrt) in [
+            (millis(100), sid_1, LEASE_A, 100u8, 60u32),
+            (millis(200), sid_2, LEASE_B, 200, 120),
+        ] {
+            let mut adv = server_msg(
+                Dhcpv6MessageType::Advertise,
+                sol_xid,
+                sid,
+                Some(ia_na_lease(addr, 10, 20, 30, 30)),
+                &[DNS_1],
+            );
+            (adv.preference, adv.sol_max_rt, adv.inf_max_rt) = (Some(pref), Some(mrt), Some(mrt));
+            e.dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &adv, false));
+            e.iface.poll(at, &mut e.dev, &mut e.sockets);
+        }
+
+        e.iface.poll(first_rt, &mut e.dev, &mut e.sockets);
+        let req = parse_dhcpv6_tx(&e.dev.drain_tx())[0].3;
+        assert_eq!(
+            (req.msg_type, req.server_id),
+            (Dhcpv6MessageType::Request, Some(sid_2))
+        );
+
+        let mut rep = server_msg(
+            Dhcpv6MessageType::Reply,
+            req.transaction_id,
+            sid_2,
+            Some(ia_na_lease(LEASE_B, 10, 20, 30, 30)),
+            &[DNS_2],
+        );
+        if with_reply_override {
+            (rep.sol_max_rt, rep.inf_max_rt) = (Some(90), Some(150));
+        }
+        let t_rep = first_rt + Duration::from_millis(10);
+        e.dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+        e.iface.poll(t_rep, &mut e.dev, &mut e.sockets);
+        let _ = e.dev.drain_tx();
+        e.iface
+            .poll(t_rep + Duration::from_secs(1), &mut e.dev, &mut e.sockets);
+        assert!(matches!(
+            e.sockets.get_mut::<dhcpv6::Socket>(e.h).poll(),
+            Some(Dhcpv6Event::Configured(_))
+        ));
+
+        let (expected_sol, steps) = if with_reply_override {
+            (90, 10)
+        } else {
+            (3_600, 15)
+        };
+        let (t, new_xid, _) = e.step_until_cap(
+            t_rep + Duration::from_secs(30),
+            Dhcpv6MessageType::Solicit,
+            None,
+            expected_sol,
+            steps,
+        );
+        if with_reply_override {
+            e.no_addrs_adv(t - Duration::from_secs(1), new_xid, sid_1, Some(75), None);
+            let (t, _, _) = e.step_until_cap(t, Dhcpv6MessageType::Solicit, Some(new_xid), 75, 4);
+            e.sockets
+                .get_mut::<dhcpv6::Socket>(e.h)
+                .set_mode(Mode::Stateless);
+            let _ = e.step_until_cap(t, Dhcpv6MessageType::InformationRequest, None, 150, 11);
+        }
+    }
+}
+
 #[cfg(feature = "socket-tcp")]
 #[test]
 fn overlap_preserves_established_tcp_and_prefers_new_lease() {
