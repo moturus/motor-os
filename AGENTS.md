@@ -96,6 +96,14 @@ patches** (and never run `git commit` or `git add` unless commits were explicitl
      `src/tests/core-test.sh`, and run the full `3+3` (`3 debug + 3 release`)
      `src/tests/core-test.sh` gate at phase/series completion (unless instructed otherwise).
 
+In both workflows use the following structure if your harness allows this:
+   - spawn a coding subagent to implement the changes; the coding subagent should be
+     Gemini Neon xhigh, Claude Opus 5.6 xhigh, or similar;
+   - spawn a review subagent to adversarily review the changes; the review subagent should be
+     Gemini Carbon high, Claude Fable 5.3 max, or similar;
+   - repeat the coding/review cycle until the review agent is satisfied;
+   - in multi-patch workflow, each new patch should get a new pair of agents.
+
 ## Test organization
 
 All test code should follow a strict separation of tests from runtime modules:
