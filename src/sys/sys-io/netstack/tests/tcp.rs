@@ -5873,3 +5873,366 @@ fn single_segment_egress_parks_in_one_pass_while_burst_stays_ready() {
     assert_eq!(da.tx_queue.len(), 3);
     assert!(ia.poll_at(now, &sa).is_some_and(|at| at > now));
 }
+
+#[cfg(feature = "medium-ethernet")]
+#[test]
+fn time_wait_final_ack_parks_during_neighbor_resolution_without_blocking_egress() {
+    use common::{LOCAL_MAC, PEER_MAC, ROUTER_MAC, eth_wrap};
+
+    type Node = (Interface, SocketSet, TestDevice);
+    const WARM_V4: Ipv4Address = Ipv4Address::new(192, 0, 2, 3);
+    const WARM_MAC: EthernetAddress = EthernetAddress([0x52, 0x54, 0, 0, 0, 3]);
+    const GW_V4: Ipv4Address = Ipv4Address::new(192, 0, 2, 254);
+    const OFFLINK_V4: Ipv4Address = Ipv4Address::new(203, 0, 113, 5);
+
+    let mk = |mac, cidr, listen: bool, rate_limit: u32| -> Node {
+        let mut dev = TestDevice::new(Medium::Ethernet);
+        let mut iface = make_iface(
+            &mut dev,
+            HardwareAddress::Ethernet(mac),
+            &[cidr],
+            secs(0),
+            |c| {
+                c.discovery_silent_time = Duration::from_secs(1);
+                c.neighbor_solicit_rate_limit = rate_limit;
+            },
+        );
+        if listen {
+            iface
+                .tcp_listen(1, 8080, TcpListenConfig::new(4096, 4096))
+                .unwrap();
+        }
+        (iface, SocketSet::new(), dev)
+    };
+    let relay = |t, src: &mut Node, dst: &mut Node| {
+        for f in src.2.drain_tx() {
+            dst.2.push_rx(f);
+        }
+        dst.0.poll(t, &mut dst.2, &mut dst.1);
+    };
+    let arp_reply = |src_mac, src_ip| {
+        let repr = ArpRepr::EthernetIpv4 {
+            operation: ArpOperation::Reply,
+            source_hardware_addr: src_mac,
+            source_protocol_addr: src_ip,
+            target_hardware_addr: LOCAL_MAC,
+            target_protocol_addr: LOCAL_V4,
+        };
+        let mut buf = vec![0u8; repr.buffer_len()];
+        repr.emit(&mut ArpPacket::new_unchecked(&mut buf));
+        eth_wrap(src_mac, LOCAL_MAC, EthernetProtocol::Arp, &buf)
+    };
+    let tcp_eth = |src_mac, src_ip: Ipv4Address, dst_port, ctl, seq, ack| {
+        let ip = build_tcp_ip(
+            src_ip.into(),
+            LOCAL_V4.into(),
+            TcpRepr {
+                src_port: 8080,
+                dst_port,
+                control: ctl,
+                seq_number: seq,
+                ack_number: ack,
+                window_len: 4096,
+                window_scale: None,
+                max_seg_size: None,
+                sack_permitted: false,
+                sack_ranges: [None; 3],
+                timestamp: None,
+                payload: &[],
+            },
+        );
+        eth_wrap(src_mac, LOCAL_MAC, EthernetProtocol::Ipv4, &ip)
+    };
+    let half_close_fin = |t, id, port, peer: IpAddress, a: &mut Node, b: &mut Node| {
+        let c = a.1.add(id, tcp_sock(4096, 4096));
+        a.1.tcp_connect(c, a.0.context(), (peer, 8080), port)
+            .unwrap();
+        let s = accept_one(
+            t, &mut a.0, &mut a.1, &mut a.2, &mut b.0, &mut b.1, &mut b.2,
+        );
+        a.1.tcp_close(c);
+        settle(
+            t + Duration::from_millis(10),
+            &mut a.0,
+            &mut a.1,
+            &mut a.2,
+            &mut b.0,
+            &mut b.1,
+            &mut b.2,
+        );
+        b.1.tcp_close(s);
+        b.0.poll(t + Duration::from_millis(20), &mut b.2, &mut b.1);
+        assert_eq!(b.1.get::<tcp::Socket>(s).state(), tcp::State::LastAck);
+        (c, s, b.2.drain_tx().into_iter().next().unwrap())
+    };
+    let eth_type = |f: &[u8]| EthernetFrame::new_checked(f).unwrap().ethertype();
+
+    // 1. IPv4: unrelated address flush, non-blocking warm egress, parked ingress-error
+    //    preservation, 3-probe cap, re-arm on FIN RTO, and split ingress/egress wake.
+    let v4 = |ip: Ipv4Address| IpCidr::new(ip.into(), 24);
+    let (mut a, mut b, mut c) = (
+        mk(LOCAL_MAC, v4(LOCAL_V4), false, 0),
+        mk(PEER_MAC, v4(PEER_V4), true, 0),
+        mk(WARM_MAC, v4(WARM_V4), true, 0),
+    );
+    let (c1, s1, fin1) = half_close_fin(secs(0), 1, 46_000, PEER_V4.into(), &mut a, &mut b);
+    a.0.update_ip_addrs(|addrs| addrs.push(v4(Ipv4Address::new(198, 51, 100, 1))));
+    let c2 = a.1.add(2, tcp_sock(4096, 4096));
+    a.1.tcp_connect(c2, a.0.context(), (WARM_V4, 8080), 46_001)
+        .unwrap();
+    let s2 = accept_one(
+        millis(15),
+        &mut a.0,
+        &mut a.1,
+        &mut a.2,
+        &mut c.0,
+        &mut c.1,
+        &mut c.2,
+    );
+    a.1.get_mut::<tcp::Socket>(c2).set_nagle_enabled(false);
+    c.1.get_mut::<tcp::Socket>(s2).set_ack_delay(None);
+
+    a.2.push_rx(fin1.clone());
+    a.0.poll(millis(20), &mut a.2, &mut a.1);
+    assert_eq!(a.1.get::<tcp::Socket>(c1).state(), tcp::State::TimeWait);
+    assert_eq!(eth_type(&a.2.drain_tx()[0]), EthernetProtocol::Arp);
+    assert_eq!(a.0.poll_at(millis(20), &a.1), Some(millis(1_020)));
+    assert_eq!(
+        a.0.poll_maintenance_at(millis(20), &a.1),
+        Some(millis(10_020))
+    );
+
+    // Warm socket c2 transmits unblocked; unrelated ARP & duplicate FIN preserve parked state.
+    assert_eq!(a.1.get_mut::<tcp::Socket>(c2).send_slice(b"ok"), Ok(2));
+    settle(
+        millis(25),
+        &mut a.0,
+        &mut a.1,
+        &mut a.2,
+        &mut c.0,
+        &mut c.1,
+        &mut c.2,
+    );
+    assert_eq!(
+        c.1.get_mut::<tcp::Socket>(s2).recv_slice(&mut [0u8; 4]),
+        Ok(2)
+    );
+    a.2.push_rx(arp_reply(
+        EthernetAddress([0x52, 0x54, 0, 0, 0, 4]),
+        Ipv4Address::new(192, 0, 2, 4),
+    ));
+    a.0.poll(millis(30), &mut a.2, &mut a.1);
+    for (cap, oom, at) in [
+        (Some(0), false, millis(400)),
+        (None, true, millis(450)),
+        (None, false, millis(500)),
+    ] {
+        a.2.tx_capacity = cap;
+        a.2.tx_buffer_oom = oom;
+        a.2.push_rx(fin1.clone());
+        a.0.poll(at, &mut a.2, &mut a.1);
+        assert!(a.2.drain_tx().is_empty());
+        assert_eq!(a.0.poll_at(at, &a.1), Some(millis(1_020)));
+    }
+
+    // 3-probe cap: probes #2 and #3 go out; 3_020ms retires pending ACK back to 10s expiry.
+    for (at, next_at) in [
+        (millis(1_020), millis(2_020)),
+        (millis(2_020), millis(3_020)),
+    ] {
+        assert_eq!(a.0.poll_at(at, &a.1), Some(Instant::ZERO));
+        a.0.poll(at, &mut a.2, &mut a.1);
+        assert_eq!(a.2.drain_tx().len(), 1);
+        assert_eq!(a.0.poll_at(at, &a.1), Some(next_at));
+    }
+    a.0.poll(millis(3_020), &mut a.2, &mut a.1);
+    assert!(a.2.drain_tx().is_empty());
+    assert_eq!(a.0.poll_at(millis(3_020), &a.1), Some(millis(10_020)));
+
+    // Retransmitted FIN re-arms fresh discovery; split ingress/egress closes B immediately.
+    a.2.push_rx(fin1);
+    a.0.poll(secs(4), &mut a.2, &mut a.1);
+    relay(millis(25), &mut a, &mut b);
+    a.2.push_rx(b.2.drain_tx().into_iter().next().unwrap());
+    a.0.poll_ingress_single(millis(4_005), &mut a.2, &mut a.1);
+    assert_eq!(a.0.poll_at(millis(4_005), &a.1), Some(Instant::ZERO));
+    assert_eq!(
+        a.0.poll_egress(millis(4_005), &mut a.2, &mut a.1),
+        PollResult::SocketStateChanged
+    );
+    relay(millis(30), &mut a, &mut b);
+    assert_eq!(b.1.get::<tcp::Socket>(s1).state(), tcp::State::Closed);
+
+    // 2. IPv6 NDP cold-cache final ACK after unrelated address flush.
+    #[cfg(feature = "proto-ipv6")]
+    {
+        let (a6_ip, b6_ip) = (
+            IpAddress::v6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            IpAddress::v6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2),
+        );
+        let (mut a6, mut b6) = (
+            mk(LOCAL_MAC, IpCidr::new(a6_ip, 64), false, 0),
+            mk(PEER_MAC, IpCidr::new(b6_ip, 64), true, 0),
+        );
+        let (_c6, s6, fin6) = half_close_fin(secs(0), 1, 46_100, b6_ip, &mut a6, &mut b6);
+        a6.0.update_ip_addrs(|addrs| {
+            addrs.push(IpCidr::new(
+                IpAddress::v6(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1),
+                64,
+            ))
+        });
+        a6.2.push_rx(fin6);
+        a6.0.poll(millis(20), &mut a6.2, &mut a6.1);
+        assert_eq!(a6.0.poll_at(millis(20), &a6.1), Some(millis(1_020)));
+        relay(millis(25), &mut a6, &mut b6);
+        relay(millis(30), &mut b6, &mut a6);
+        relay(millis(35), &mut a6, &mut b6);
+        assert_eq!(b6.1.get::<tcp::Socket>(s6).state(), tcp::State::Closed);
+    }
+
+    // 3. Off-link peer routed via gateway wakes when the gateway's ARP completes.
+    let mut g = mk(LOCAL_MAC, v4(LOCAL_V4), false, 0);
+    let _ = g.0.routes_mut().add_default_ipv4_route(GW_V4);
+    g.2.push_rx(arp_reply(ROUTER_MAC, GW_V4));
+    g.0.poll(secs(0), &mut g.2, &mut g.1);
+    let cg = g.1.add(1, tcp_sock(4096, 4096));
+    g.1.tcp_connect(cg, g.0.context(), (OFFLINK_V4, 8080), 46_200)
+        .unwrap();
+    g.0.poll(secs(0), &mut g.2, &mut g.1);
+    let syn_seq = parse_tcp_ip(
+        EthernetFrame::new_checked(&g.2.drain_tx()[0])
+            .unwrap()
+            .payload(),
+    )
+    .1
+    .seq_number;
+    g.2.push_rx(tcp_eth(
+        ROUTER_MAC,
+        OFFLINK_V4,
+        46_200,
+        TcpControl::Syn,
+        TcpSeqNumber(500),
+        Some(syn_seq + 1),
+    ));
+    g.0.poll(millis(5), &mut g.2, &mut g.1);
+    g.2.drain_tx();
+    g.1.tcp_close(cg);
+    g.0.poll(millis(10), &mut g.2, &mut g.1);
+    g.2.drain_tx();
+    g.0.update_ip_addrs(|_| {});
+    g.2.push_rx(tcp_eth(
+        ROUTER_MAC,
+        OFFLINK_V4,
+        46_200,
+        TcpControl::Fin,
+        TcpSeqNumber(501),
+        Some(syn_seq + 2),
+    ));
+    g.0.poll(millis(20), &mut g.2, &mut g.1);
+    assert_eq!(eth_type(&g.2.drain_tx()[0]), EthernetProtocol::Arp);
+    g.2.push_rx(arp_reply(ROUTER_MAC, GW_V4));
+    g.0.poll(millis(25), &mut g.2, &mut g.1);
+    assert_eq!(
+        EthernetFrame::new_checked(&g.2.drain_tx()[0])
+            .unwrap()
+            .dst_addr(),
+        ROUTER_MAC
+    );
+
+    // 4. Mixed ready queue + Deferred rate-limit recovery, plus Ready/Parked cleanup.
+    let (mut m, mut p1, mut p2) = (
+        mk(LOCAL_MAC, v4(LOCAL_V4), false, 1),
+        mk(PEER_MAC, v4(PEER_V4), true, 0),
+        mk(WARM_MAC, v4(WARM_V4), true, 0),
+    );
+    let (_mc1, ms1, mfin1) = half_close_fin(secs(0), 1, 47_000, PEER_V4.into(), &mut m, &mut p1);
+    m.0.update_ip_addrs(|_| {});
+    let (_mc2, ms2, mfin2) = half_close_fin(secs(1), 2, 47_001, WARM_V4.into(), &mut m, &mut p2);
+    let probe = m.1.add(3, tcp_sock(512, 512));
+    m.1.tcp_connect(
+        probe,
+        m.0.context(),
+        (Ipv4Address::new(192, 0, 2, 99), 80),
+        47_002,
+    )
+    .unwrap();
+    m.0.poll(secs(2), &mut m.2, &mut m.1);
+    assert_eq!(m.2.drain_tx().len(), 1);
+    let _ = m.1.remove(probe);
+
+    m.2.tx_capacity = Some(0);
+    m.2.push_rx(mfin1);
+    m.2.push_rx(mfin2);
+    m.0.poll(millis(2_010), &mut m.2, &mut m.1);
+    m.2.tx_capacity = None;
+    m.0.poll(millis(2_015), &mut m.2, &mut m.1);
+    assert_eq!(m.0.take_neighbor_solicit_suppressed(), 1);
+    assert_eq!(m.0.poll_at(millis(2_015), &m.1), Some(millis(3_015)));
+    relay(secs(2), &mut m, &mut p2);
+    assert_eq!(p2.1.get::<tcp::Socket>(ms2).state(), tcp::State::Closed);
+
+    m.0.poll(millis(3_015), &mut m.2, &mut m.1);
+    relay(millis(25), &mut m, &mut p1);
+    relay(millis(3_020), &mut p1, &mut m);
+    relay(millis(30), &mut m, &mut p1);
+    assert_eq!(p1.1.get::<tcp::Socket>(ms1).state(), tcp::State::Closed);
+
+    for mode in 0..5u8 {
+        let (mut x, mut y) = (
+            mk(LOCAL_MAC, v4(LOCAL_V4), false, 0),
+            mk(PEER_MAC, v4(PEER_V4), true, 0),
+        );
+        let (cx, _sy, fin) = half_close_fin(
+            secs(0),
+            10 + u64::from(mode),
+            47_200 + u16::from(mode),
+            PEER_V4.into(),
+            &mut x,
+            &mut y,
+        );
+        let fin_seq = parse_tcp_ip(EthernetFrame::new_checked(&fin).unwrap().payload())
+            .1
+            .seq_number;
+        if mode == 0 {
+            x.2.tx_capacity = Some(0);
+            x.2.push_rx(fin);
+            x.0.poll(millis(20), &mut x.2, &mut x.1);
+            assert_eq!(x.0.poll_at(millis(20), &x.1), Some(Instant::ZERO));
+            x.0.update_ip_addrs(|addrs| addrs.clear());
+            assert_eq!(x.0.poll_at(millis(20), &x.1), Some(millis(10_020)));
+            continue;
+        }
+        x.0.update_ip_addrs(|_| {});
+        x.2.push_rx(fin);
+        x.0.poll(millis(20), &mut x.2, &mut x.1);
+        assert_eq!(x.2.drain_tx().len(), 1);
+        match mode {
+            1 => {
+                x.0.update_ip_addrs(|addrs| addrs.clear());
+                assert_eq!(x.0.poll_at(millis(30), &x.1), Some(millis(10_020)));
+            }
+            2 => {
+                assert!(x.0.remove_time_wait_by_id(u64::from(cx)));
+                assert_eq!(x.0.poll_at(millis(30), &x.1), None);
+            }
+            3 => {
+                x.2.push_rx(tcp_eth(
+                    PEER_MAC,
+                    PEER_V4,
+                    47_203,
+                    TcpControl::Rst,
+                    fin_seq + 1,
+                    None,
+                ));
+                x.0.poll(millis(30), &mut x.2, &mut x.1);
+                assert_eq!(x.0.poll_at(millis(30), &x.1), None);
+            }
+            4 => {
+                x.0.poll_egress(millis(10_020), &mut x.2, &mut x.1);
+                assert!(x.2.drain_tx().is_empty());
+                assert_eq!(x.0.poll_at(millis(10_020), &x.1), None);
+            }
+            _ => unreachable!(),
+        }
+    }
+}

@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 use std::collections::HashMap;
 
-use crate::time::{Duration, Instant};
+use crate::time::{Duration, Instant, earlier_instant};
 use crate::wire::{
     IpEndpoint, IpProtocol, IpRepr, TcpControl, TcpRepr, TcpSeqNumber, TcpTimestampGenerator,
     TcpTimestampRepr,
@@ -12,6 +12,9 @@ pub(crate) const TIME_WAIT_DURATION: Duration = Duration::from_secs(10);
 
 /// RFC 5961 per-entry challenge-ACK rate limit.
 const CHALLENGE_ACK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// RFC 4861 §7.2.2 neighbor discovery probe cap per pending TIME-WAIT ACK.
+const MAX_NEIGHBOR_ATTEMPTS: u8 = 3;
 
 const NONE_IDX: u32 = u32::MAX;
 
@@ -41,7 +44,6 @@ pub(crate) struct TimeWaitEntry {
     pub(crate) hop_limit: u8,
     pub(crate) expires_at: Instant,
     pub(crate) challenge_ack_at: Instant,
-    pub(crate) pending_ack: bool,
 }
 
 impl TimeWaitEntry {
@@ -101,10 +103,27 @@ impl TimeWaitEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingAck {
+    None,
+    Ready { attempts: u8 },
+    Parked { retry_at: Instant, attempts: u8 },
+}
+
+impl PendingAck {
+    pub(crate) const fn attempts(self) -> u8 {
+        match self {
+            PendingAck::None => 0,
+            PendingAck::Ready { attempts } | PendingAck::Parked { attempts, .. } => attempts,
+        }
+    }
+}
+
 struct Slot {
     entry: TimeWaitEntry,
     prev: u32,
     next: u32,
+    pending_ack: PendingAck,
 }
 
 /// Fixed-capacity pre-allocated FIFO table of TCP connections in `TIME-WAIT`.
@@ -120,8 +139,10 @@ pub(crate) struct TimeWaitTable {
     head: u32,
     tail: u32,
     len: usize,
-    pending_acks: usize,
-    pending_ack_cursor: u32,
+    ready_acks: usize,
+    ready_cursor: u32,
+    parked_acks: usize,
+    next_parked_retry_at: Option<Instant>,
 }
 
 impl TimeWaitTable {
@@ -152,12 +173,83 @@ impl TimeWaitTable {
             head: NONE_IDX,
             tail: NONE_IDX,
             len: 0,
-            pending_acks: 0,
-            pending_ack_cursor: NONE_IDX,
+            ready_acks: 0,
+            ready_cursor: NONE_IDX,
+            parked_acks: 0,
+            next_parked_retry_at: None,
         })
     }
 
-    pub(crate) fn insert(&mut self, entry: TimeWaitEntry) -> Option<u32> {
+    fn recompute_next_parked_retry_at(&mut self) {
+        if self.parked_acks == 0 {
+            self.next_parked_retry_at = None;
+            return;
+        }
+        let mut min_retry = None;
+        let mut cur = self.head;
+        while cur != NONE_IDX {
+            let slot = self.slots[cur as usize].as_ref().unwrap();
+            if let PendingAck::Parked { retry_at, .. } = slot.pending_ack {
+                min_retry = earlier_instant(min_retry, Some(retry_at));
+            }
+            cur = slot.next;
+        }
+        self.next_parked_retry_at = min_retry;
+    }
+
+    pub(crate) fn pending_ack(&self, idx: u32) -> PendingAck {
+        self.slots
+            .get(idx as usize)
+            .and_then(Option::as_ref)
+            .map_or(PendingAck::None, |slot| slot.pending_ack)
+    }
+
+    pub(crate) fn set_pending_ack(&mut self, idx: u32, state: PendingAck) {
+        let Some(slot) = self.slots.get_mut(idx as usize).and_then(Option::as_mut) else {
+            return;
+        };
+        let prev = slot.pending_ack;
+        if prev == state {
+            return;
+        }
+        let next = slot.next;
+        slot.pending_ack = state;
+        match prev {
+            PendingAck::None => {}
+            PendingAck::Ready { .. } => {
+                self.ready_acks -= 1;
+                if self.ready_acks == 0 {
+                    self.ready_cursor = NONE_IDX;
+                } else if self.ready_cursor == idx {
+                    self.ready_cursor = if next != NONE_IDX { next } else { self.head };
+                }
+            }
+            PendingAck::Parked { retry_at, .. } => {
+                self.parked_acks -= 1;
+                if self.parked_acks == 0 {
+                    self.next_parked_retry_at = None;
+                } else if self.next_parked_retry_at == Some(retry_at) {
+                    self.recompute_next_parked_retry_at();
+                }
+            }
+        }
+        match state {
+            PendingAck::None => {}
+            PendingAck::Ready { .. } => {
+                if self.ready_acks == 0 {
+                    self.ready_cursor = idx;
+                }
+                self.ready_acks += 1;
+            }
+            PendingAck::Parked { retry_at, .. } => {
+                self.parked_acks += 1;
+                self.next_parked_retry_at =
+                    earlier_instant(self.next_parked_retry_at, Some(retry_at));
+            }
+        }
+    }
+
+    pub(crate) fn insert(&mut self, entry: TimeWaitEntry, defer_ack: bool) -> Option<u32> {
         if self.capacity == 0 {
             return None;
         }
@@ -175,25 +267,24 @@ impl TimeWaitTable {
             self.head = idx;
         }
         self.tail = idx;
-        if entry.pending_ack {
-            if self.pending_acks == 0 {
-                self.pending_ack_cursor = idx;
-            }
-            self.pending_acks += 1;
-        }
         self.slots[idx as usize] = Some(Slot {
             entry,
             prev,
             next: NONE_IDX,
+            pending_ack: PendingAck::None,
         });
         let evicted = self.by_tuple.insert((entry.local, entry.remote), idx);
         debug_assert!(evicted.is_none());
         *self.local_ports.entry(entry.local.port).or_insert(0) += 1;
         self.len += 1;
+        if defer_ack {
+            self.set_pending_ack(idx, PendingAck::Ready { attempts: 0 });
+        }
         Some(idx)
     }
 
     fn remove_slot(&mut self, idx: u32) {
+        self.set_pending_ack(idx, PendingAck::None);
         let slot = self.slots[idx as usize]
             .take()
             .expect("TimeWaitTable removing empty slot");
@@ -205,9 +296,6 @@ impl TimeWaitTable {
                 self.local_ports.remove(&slot.entry.local.port);
             }
             None => debug_assert!(false, "TimeWaitTable missing local_ports count"),
-        }
-        if slot.entry.pending_ack {
-            self.pending_acks -= 1;
         }
 
         if slot.prev != NONE_IDX {
@@ -221,10 +309,10 @@ impl TimeWaitTable {
             self.tail = slot.prev;
         }
         self.len -= 1;
-        if self.pending_acks == 0 {
-            self.pending_ack_cursor = NONE_IDX;
-        } else if self.pending_ack_cursor == idx {
-            self.pending_ack_cursor = if slot.next != NONE_IDX {
+        if self.ready_acks == 0 {
+            self.ready_cursor = NONE_IDX;
+        } else if self.ready_cursor == idx {
+            self.ready_cursor = if slot.next != NONE_IDX {
                 slot.next
             } else {
                 self.head
@@ -265,6 +353,10 @@ impl TimeWaitTable {
         })
     }
 
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        earlier_instant(self.next_expiry(), self.next_parked_retry_at)
+    }
+
     pub(crate) fn remove_expired(&mut self, now: Instant) {
         while self.head != NONE_IDX {
             if self.slots[self.head as usize]
@@ -281,62 +373,108 @@ impl TimeWaitTable {
         }
     }
 
-    pub(crate) fn has_pending_ack(&self) -> bool {
-        self.pending_acks > 0
+    pub(crate) fn has_ready_ack(&self) -> bool {
+        self.ready_acks > 0
     }
 
-    /// Inspect the next deferred FIN-ACK waiting for TX capacity without clearing it.
-    pub(crate) fn peek_pending_ack(
+    pub(crate) fn has_pending_ack(&self) -> bool {
+        self.ready_acks > 0 || self.parked_acks > 0
+    }
+
+    pub(crate) fn has_due_ack(&self, now: Instant) -> bool {
+        self.ready_acks > 0 || self.next_parked_retry_at.is_some_and(|at| at <= now)
+    }
+
+    /// Inspect the next ready FIN-ACK waiting for TX capacity without clearing it.
+    pub(crate) fn peek_ready_ack(
         &mut self,
     ) -> Option<(u32, crate::wire::IpAddress, IpRepr, TcpRepr<'static>)> {
-        if self.pending_acks == 0 {
-            debug_assert_eq!(self.pending_ack_cursor, NONE_IDX);
+        if self.ready_acks == 0 {
+            debug_assert_eq!(self.ready_cursor, NONE_IDX);
             return None;
         }
-        let start = self.pending_ack_cursor;
+        let start = self.ready_cursor;
         debug_assert_ne!(start, NONE_IDX);
         let mut cur = start;
-        while cur != NONE_IDX {
+        loop {
             let slot = self.slots[cur as usize].as_ref().unwrap();
-            if slot.entry.pending_ack {
-                self.pending_ack_cursor = cur;
+            if matches!(slot.pending_ack, PendingAck::Ready { .. }) {
+                self.ready_cursor = cur;
                 let (ip_repr, tcp_repr) = slot.entry.build_ack_with_tsecr(None);
                 return Some((cur, slot.entry.local.addr, ip_repr, tcp_repr));
             }
-            cur = slot.next;
-        }
-        cur = self.head;
-        while cur != start {
-            let slot = self.slots[cur as usize].as_ref().unwrap();
-            if slot.entry.pending_ack {
-                self.pending_ack_cursor = cur;
-                let (ip_repr, tcp_repr) = slot.entry.build_ack_with_tsecr(None);
-                return Some((cur, slot.entry.local.addr, ip_repr, tcp_repr));
+            cur = if slot.next != NONE_IDX {
+                slot.next
+            } else {
+                self.head
+            };
+            if cur == start {
+                break;
             }
-            cur = slot.next;
         }
-        debug_assert!(false, "TimeWaitTable pending_acks > 0 without pending slot");
+        debug_assert!(false, "TimeWaitTable ready_acks > 0 without ready slot");
         None
     }
 
-    pub(crate) fn clear_pending_ack(&mut self, idx: u32) {
-        let mut next = NONE_IDX;
-        let mut cleared = false;
-        if let Some(slot) = self.slots.get_mut(idx as usize).and_then(Option::as_mut)
-            && slot.entry.pending_ack
-        {
-            slot.entry.pending_ack = false;
-            next = slot.next;
-            self.pending_acks -= 1;
-            cleared = true;
+    pub(crate) fn wake_due_parked_acks(&mut self, now: Instant) {
+        if !self.next_parked_retry_at.is_some_and(|at| at <= now) {
+            return;
         }
-        if cleared {
-            if self.pending_acks == 0 {
-                self.pending_ack_cursor = NONE_IDX;
-            } else if self.pending_ack_cursor == idx {
-                self.pending_ack_cursor = if next != NONE_IDX { next } else { self.head };
+        let mut min_retry = None;
+        let mut cur = self.head;
+        while cur != NONE_IDX {
+            let slot = self.slots[cur as usize].as_mut().unwrap();
+            let next = slot.next;
+            if let PendingAck::Parked { retry_at, attempts } = slot.pending_ack {
+                if retry_at <= now {
+                    self.parked_acks -= 1;
+                    if attempts >= MAX_NEIGHBOR_ATTEMPTS {
+                        slot.pending_ack = PendingAck::None;
+                    } else {
+                        slot.pending_ack = PendingAck::Ready { attempts };
+                        if self.ready_acks == 0 {
+                            self.ready_cursor = cur;
+                        }
+                        self.ready_acks += 1;
+                    }
+                } else {
+                    min_retry = earlier_instant(min_retry, Some(retry_at));
+                }
             }
+            cur = next;
         }
+        self.next_parked_retry_at = min_retry;
+    }
+
+    pub(crate) fn first_slot(&self) -> u32 {
+        self.head
+    }
+
+    pub(crate) fn next_pending_ack(
+        &self,
+        mut cur: u32,
+    ) -> Option<(
+        u32,
+        u32,
+        PendingAck,
+        crate::wire::IpAddress,
+        crate::wire::IpAddress,
+    )> {
+        while cur != NONE_IDX {
+            let slot = self.slots[cur as usize].as_ref().unwrap();
+            let next = slot.next;
+            if slot.pending_ack != PendingAck::None {
+                return Some((
+                    cur,
+                    next,
+                    slot.pending_ack,
+                    slot.entry.local.addr,
+                    slot.entry.remote.addr,
+                ));
+            }
+            cur = next;
+        }
+        None
     }
 
     pub(crate) fn iter_at(&self, now: Instant) -> impl Iterator<Item = TimeWaitInfo> + '_ {
@@ -377,6 +515,7 @@ impl TimeWaitTable {
         }
 
         let entry = &mut self.slots[idx as usize].as_mut().unwrap().entry;
+        let mut arm_pending_ack = false;
 
         let reply = if repr.control == TcpControl::Rst {
             // RFC 5961 §3: RST at exact RCV.NXT retires TIME-WAIT; in-window RST
@@ -427,13 +566,7 @@ impl TimeWaitTable {
                 {
                     entry.ts_recent = Some(ts.tsval);
                 }
-                if !entry.pending_ack {
-                    entry.pending_ack = true;
-                    if self.pending_acks == 0 {
-                        self.pending_ack_cursor = idx;
-                    }
-                    self.pending_acks += 1;
-                }
+                arm_pending_ack = true;
                 can_reply.then(|| entry.build_ack(repr))
             } else if repr.payload.is_empty() && repr.seq_number == entry.rcv_nxt {
                 // Pure duplicate ACK at RCV.NXT: drop silently to avoid ACK loops.
@@ -444,7 +577,17 @@ impl TimeWaitTable {
             }
         };
 
-        let commit_slot = (reply.is_some() && entry.pending_ack).then_some(idx);
+        if arm_pending_ack
+            && reply.is_none()
+            && self.slots[idx as usize].as_ref().unwrap().pending_ack == PendingAck::None
+        {
+            self.set_pending_ack(idx, PendingAck::Ready { attempts: 0 });
+        }
+
+        let commit_slot = (reply.is_some()
+            && (arm_pending_ack
+                || self.slots[idx as usize].as_ref().unwrap().pending_ack != PendingAck::None))
+            .then_some(idx);
         Some(TimeWaitOutcome { reply, commit_slot })
     }
 }

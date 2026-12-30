@@ -1542,9 +1542,11 @@ impl Interface {
         }
 
         #[cfg(feature = "socket-tcp")]
+        self.inner.time_wait.remove_expired(timestamp);
+        #[cfg(feature = "socket-tcp")]
         let tw_ack_emitted = self.time_wait_ack_egress(device);
         #[cfg(feature = "socket-tcp")]
-        if self.inner.time_wait.has_pending_ack() {
+        if self.inner.time_wait.has_ready_ack() {
             if !tw_ack_emitted {
                 self.egress_exhausted = true;
             }
@@ -1698,7 +1700,7 @@ impl Interface {
 
         #[cfg(feature = "socket-tcp")]
         if !self.inner.rst_outbox.is_empty()
-            || self.inner.time_wait.has_pending_ack()
+            || self.inner.time_wait.has_due_ack(timestamp)
             || self.inner.listen_table.has_due_retransmit(timestamp)
         {
             return Some(Instant::from_millis(0));
@@ -1740,7 +1742,7 @@ impl Interface {
 
         #[cfg(feature = "socket-tcp")]
         {
-            res = earlier_instant(res, self.inner.time_wait.next_expiry());
+            res = earlier_instant(res, self.inner.time_wait.next_deadline());
             res = earlier_instant(res, self.inner.listen_table.next_deadline());
         }
 
@@ -1938,40 +1940,46 @@ impl Interface {
 
     #[cfg(feature = "socket-tcp")]
     fn time_wait_ack_egress(&mut self, device: &mut (impl Device + ?Sized)) -> bool {
+        self.inner.time_wait.wake_due_parked_acks(self.inner.now);
         let mut sent_any = false;
         while let Some((slot_idx, local_addr, ip_repr, tcp_repr)) =
-            self.inner.time_wait.peek_pending_ack()
+            self.inner.time_wait.peek_ready_ack()
         {
             #[cfg(feature = "_proto-fragmentation")]
             if !self.fragmenter.is_empty() {
                 break;
             }
             if !self.inner.has_ip_addr(local_addr) {
-                self.inner.time_wait.clear_pending_ack(slot_idx);
+                self.inner
+                    .time_wait
+                    .set_pending_ack(slot_idx, time_wait::PendingAck::None);
                 continue;
             }
             let Some(tx_token) = device.transmit(self.inner.now) else {
                 net_debug!("failed to transmit deferred TIME-WAIT ACK: device exhausted");
                 break;
             };
-            match self.inner.dispatch_ip(
+            let res = self.inner.dispatch_ip_with_neighbor_reserve(
                 tx_token,
                 PacketMeta::default(),
                 Packet::new(ip_repr, IpPayload::Tcp(tcp_repr)),
                 &mut self.fragmenter,
-            ) {
-                Ok(()) => {
-                    self.inner.time_wait.clear_pending_ack(slot_idx);
-                    sent_any = true;
-                }
-                Err(DispatchError::TxBufferExhausted) => {
-                    net_debug!("failed to transmit deferred TIME-WAIT ACK: TX buffer exhausted");
-                    break;
-                }
-                Err(err) => {
-                    self.inner.time_wait.clear_pending_ack(slot_idx);
-                    Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err);
-                }
+                true,
+            );
+            let retry_later = match res {
+                Err(DispatchError::TxBufferExhausted) => true,
+                #[cfg(feature = "_proto-fragmentation")]
+                Err(DispatchError::FragmenterBusy) => true,
+                _ => false,
+            };
+            if self
+                .inner
+                .finish_time_wait_ack_dispatch(slot_idx, false, res)
+            {
+                sent_any = true;
+            } else if retry_later {
+                net_debug!("failed to transmit deferred TIME-WAIT ACK: TX buffer exhausted");
+                break;
             }
         }
         sent_any
@@ -2026,7 +2034,7 @@ impl Interface {
         }
         #[cfg(feature = "socket-tcp")]
         if !self.inner.rst_outbox.is_empty()
-            || self.inner.time_wait.has_pending_ack()
+            || self.inner.time_wait.has_due_ack(self.inner.now)
             || self.inner.listen_table.has_due_retransmit(self.inner.now)
         {
             return true;
@@ -2100,20 +2108,20 @@ impl Interface {
                         )
                     }),
             };
-            match dispatched {
+            match (dispatched, &self.inner.ingress_reply) {
                 #[cfg(feature = "socket-tcp")]
-                Some(Ok(())) => match self.inner.ingress_reply {
-                    IngressReply::Tcp(handle, control, sacks) => {
-                        sockets
-                            .get_mut::<crate::socket::tcp::Socket>(handle)
-                            .commit_ingress_reply(control, sacks);
-                    }
-                    IngressReply::TimeWaitAck(slot_idx) => {
-                        self.inner.time_wait.clear_pending_ack(slot_idx);
-                    }
-                    IngressReply::Unavailable | IngressReply::Available => {}
-                },
-                Some(Err(err)) => {
+                (Some(res), &IngressReply::TimeWaitAck(slot_idx)) => {
+                    let _ = self
+                        .inner
+                        .finish_time_wait_ack_dispatch(slot_idx, true, res);
+                }
+                #[cfg(feature = "socket-tcp")]
+                (Some(Ok(())), &IngressReply::Tcp(handle, control, sacks)) => {
+                    sockets
+                        .get_mut::<crate::socket::tcp::Socket>(handle)
+                        .commit_ingress_reply(control, sacks);
+                }
+                (Some(Err(err)), _) => {
                     Self::record_socketless_dispatch_error(&mut self.inner.ip_packet_stats, err)
                 }
                 _ => {}
@@ -2368,7 +2376,7 @@ impl Interface {
                     break;
                 }
                 Err(EgressError::Dispatch(DispatchError::NeighborPending(
-                    pending @ (NeighborPending::Solicited | NeighborPending::Waiting),
+                    pending @ (NeighborPending::Solicited(_) | NeighborPending::Waiting(_)),
                 ))) => {
                     // The cache limits discovery per destination; the socket
                     // delay prevents every waiter on it from spinning.
@@ -2377,7 +2385,7 @@ impl Interface {
                         neighbor_addr.expect("non-IP response packet"),
                         self.inner.discovery_silent_time,
                     );
-                    if pending == NeighborPending::Solicited && first_served.is_none() {
+                    if matches!(pending, NeighborPending::Solicited(_)) && first_served.is_none() {
                         first_served = Some(id);
                     }
                     refresh_poll_at(&mut self.inner, poll_index, item);
@@ -2488,6 +2496,71 @@ impl InterfaceInner {
 
     pub(super) fn mark_neighbor_learned(&mut self) {
         self.neighbor_learned = true;
+        #[cfg(feature = "socket-tcp")]
+        self.reconcile_pending_time_wait_acks();
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    fn reconcile_pending_time_wait_acks(&mut self) {
+        if !self.time_wait.has_pending_ack() {
+            return;
+        }
+        let mut cur = self.time_wait.first_slot();
+        while let Some((slot_idx, next, state, local_addr, remote_addr)) =
+            self.time_wait.next_pending_ack(cur)
+        {
+            if !self.has_ip_addr(local_addr) {
+                self.time_wait
+                    .set_pending_ack(slot_idx, time_wait::PendingAck::None);
+            } else if let time_wait::PendingAck::Parked { attempts, .. } = state
+                && self.has_neighbor(&remote_addr)
+            {
+                self.time_wait
+                    .set_pending_ack(slot_idx, time_wait::PendingAck::Ready { attempts });
+            }
+            cur = next;
+        }
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    fn finish_time_wait_ack_dispatch(
+        &mut self,
+        slot_idx: u32,
+        from_ingress: bool,
+        result: Result<(), DispatchError>,
+    ) -> bool {
+        let current = self.time_wait.pending_ack(slot_idx);
+        let next = match result {
+            Ok(()) => time_wait::PendingAck::None,
+            Err(err @ DispatchError::NoRoute) => {
+                Interface::record_socketless_dispatch_error(&mut self.ip_packet_stats, err);
+                time_wait::PendingAck::None
+            }
+            Err(_) if from_ingress && matches!(current, time_wait::PendingAck::Parked { .. }) => {
+                return false;
+            }
+            Err(DispatchError::TxBufferExhausted) => time_wait::PendingAck::Ready {
+                attempts: current.attempts(),
+            },
+            #[cfg(feature = "_proto-fragmentation")]
+            Err(DispatchError::FragmenterBusy) => time_wait::PendingAck::Ready {
+                attempts: current.attempts(),
+            },
+            Err(DispatchError::NeighborPending(pending)) => {
+                let attempts = match pending {
+                    NeighborPending::Solicited(_) | NeighborPending::Waiting(_) => {
+                        current.attempts().saturating_add(1)
+                    }
+                    NeighborPending::Deferred => current.attempts(),
+                };
+                time_wait::PendingAck::Parked {
+                    retry_at: pending.retry_at(self.now, self.discovery_silent_time),
+                    attempts,
+                }
+            }
+        };
+        self.time_wait.set_pending_ack(slot_idx, next);
+        result.is_ok()
     }
 
     fn take_neighbor_learned(&mut self) -> bool {
@@ -2678,7 +2751,18 @@ impl InterfaceInner {
                 })
             }
             EthernetPacket::Ip(packet) => {
-                self.dispatch_ip(tx_token, PacketMeta::default(), packet, frag)
+                #[cfg(feature = "socket-tcp")]
+                let can_use_neighbor_reserve =
+                    matches!(self.ingress_reply, IngressReply::TimeWaitAck(_));
+                #[cfg(not(feature = "socket-tcp"))]
+                let can_use_neighbor_reserve = false;
+                self.dispatch_ip_with_neighbor_reserve(
+                    tx_token,
+                    PacketMeta::default(),
+                    packet,
+                    frag,
+                    can_use_neighbor_reserve,
+                )
             }
         }
     }
@@ -2788,8 +2872,10 @@ impl InterfaceInner {
 
         match self.neighbor_cache.lookup(&dst_addr, self.now) {
             NeighborAnswer::Found(hardware_addr) => return Ok((hardware_addr, tx_token)),
-            NeighborAnswer::RateLimited => {
-                return Err(DispatchError::NeighborPending(NeighborPending::Waiting));
+            NeighborAnswer::RateLimited(silent_until) => {
+                return Err(DispatchError::NeighborPending(NeighborPending::Waiting(
+                    silent_until,
+                )));
             }
             _ => (), // XXX
         }
@@ -2882,9 +2968,12 @@ impl InterfaceInner {
 
         // The request got dispatched; hold back further requests for this
         // destination, and for this destination only.
-        self.neighbor_cache
-            .limit_rate(dst_addr, self.now, self.discovery_silent_time);
-        Err(DispatchError::NeighborPending(NeighborPending::Solicited))
+        let silent_until =
+            self.neighbor_cache
+                .limit_rate(dst_addr, self.now, self.discovery_silent_time);
+        Err(DispatchError::NeighborPending(NeighborPending::Solicited(
+            silent_until,
+        )))
     }
 
     fn flush_neighbor_cache(&mut self) {
@@ -2908,7 +2997,7 @@ impl InterfaceInner {
         {
             self.neighbor_admission_refused = self.neighbor_admission_refused.wrapping_add(1);
         } else {
-            self.neighbor_learned = true;
+            self.mark_neighbor_learned();
         }
     }
 
@@ -2927,7 +3016,7 @@ impl InterfaceInner {
             .fill_solicited(protocol_addr, hardware_addr, timestamp, |addr| {
                 routes.is_active_router(addr, timestamp)
             });
-        self.neighbor_learned = true;
+        self.mark_neighbor_learned();
     }
 
     #[cfg(any(
@@ -3162,11 +3251,21 @@ impl InterfaceInner {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NeighborPending {
     /// This dispatch emitted the request for the shared response window.
-    Solicited,
+    Solicited(Instant),
     /// Another dispatch already emitted the request for this destination.
-    Waiting,
+    Waiting(Instant),
     /// No request went out; retry without consuming a socket attempt.
     Deferred,
+}
+
+impl NeighborPending {
+    #[cfg(feature = "socket-tcp")]
+    fn retry_at(self, now: Instant, discovery_silent_time: Duration) -> Instant {
+        match self {
+            NeighborPending::Solicited(until) | NeighborPending::Waiting(until) => until,
+            NeighborPending::Deferred => now.saturating_add(discovery_silent_time),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

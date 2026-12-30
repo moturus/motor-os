@@ -25,8 +25,9 @@ pub(crate) enum Answer {
     /// The neighbor address is not in the cache, or has expired.
     NotFound,
     /// The neighbor address is not in the cache, or has expired, and a
-    /// discovery request for *this* address was sent recently.
-    RateLimited,
+    /// discovery request for *this* address was sent recently; holds the
+    /// instant the per-destination silence expires.
+    RateLimited(Instant),
 }
 
 impl Answer {
@@ -207,7 +208,7 @@ impl Cache {
         if let Some(&silent_until) = self.silent.get(protocol_addr)
             && timestamp < silent_until
         {
-            Answer::RateLimited
+            Answer::RateLimited(silent_until)
         } else {
             Answer::NotFound
         }
@@ -223,8 +224,8 @@ impl Cache {
         protocol_addr: IpAddress,
         timestamp: Instant,
         delay: Duration,
-    ) {
-        let silent_until = timestamp + delay;
+    ) -> Instant {
+        let silent_until = timestamp.saturating_add(delay);
         if !self.silent.contains_key(&protocol_addr)
             && self.silent.len() >= IFACE_NEIGHBOR_CACHE_COUNT
         {
@@ -241,6 +242,7 @@ impl Cache {
             self.silent.remove(&earliest);
         }
         self.silent.insert(protocol_addr, silent_until);
+        silent_until
     }
 
     /// Consume a live record that a discovery request went out for this

@@ -315,14 +315,14 @@ impl InterfaceInner {
         let reply = socket.process(self, ip_repr, tcp_repr);
         let new_state = socket.state();
         if prev_state != State::TimeWait && new_state == State::TimeWait {
-            let tw_reply = if let Some((mut entry, need_ack)) =
+            let tw_reply = if let Some((entry, need_ack)) =
                 socket.detach_to_time_wait(u64::from(handle), self.now)
             {
                 let ack = reply.or_else(|| {
                     (need_ack && self.ingress_can_reply()).then(|| entry.build_ack(tcp_repr))
                 });
-                entry.pending_ack = need_ack;
-                if let Some(slot_idx) = self.time_wait.insert(entry)
+                let defer_ack = need_ack && ack.is_none();
+                if let Some(slot_idx) = self.time_wait.insert(entry, defer_ack)
                     && need_ack
                     && ack.is_some()
                 {

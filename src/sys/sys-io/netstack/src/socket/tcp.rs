@@ -1788,7 +1788,6 @@ impl Socket {
             hop_limit,
             expires_at: crate::iface::TimeWaitEntry::expires_from(now),
             challenge_ack_at: crate::iface::TimeWaitEntry::INITIAL_CHALLENGE_ACK_AT,
-            pending_ack: false,
         };
         Some((entry, need_ack))
     }
