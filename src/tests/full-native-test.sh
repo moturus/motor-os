@@ -160,6 +160,7 @@ native_crates() {
   # here from their repositories, which src/tests/full-test.sh fetches.
   test_crate external-sources/gix --features native-test-support --lib --test native-port --test cli
   test_crate external-sources/motor-os-tar
+  test_crate src/qcow2
   test_crate src/bin/rnetbench
   test_crate src/sys/tools/wg
   # The image and toolchain checks exercise Git. The unit fixtures use local files.

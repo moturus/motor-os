@@ -380,6 +380,7 @@ clippy: vdso
 	$(cargo_job)cd src/bin/rnetbench && $(DO_CLIPPY)
 	$(cargo_job)cd src/bin/lorry && $(DO_CLIPPY)
 	$(cargo_job)cd src/bin/packager && $(DO_CLIPPY)
+	$(cargo_job)cd src/qcow2 && $(DO_CLIPPY)
 	$(cargo_job)cd src/imager && $(call cargo_dirs,$(IMAGER_TARGET_DIR)) cargo clippy $(CARGO_RELEASE)
 
 clean:
