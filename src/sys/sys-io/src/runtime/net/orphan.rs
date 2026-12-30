@@ -4,8 +4,8 @@
 //! `orphan_deadline` auto-abort into `RstOutbox` (and `Interface::time_wait`
 //! owns `TIME-WAIT`). This queue bounds how many pre-`TIME-WAIT` orphans
 //! `sys-io` retains — both globally (`256` / `64` below 256 MiB RAM) and for
-//! disconnected clients (`MAX_DEAD_CLIENT_ORPHANS = 8`) — with a pre-allocated
-//! entry ring, a reusable batch scratch vector, and no per-socket linger tasks.
+//! disconnected clients (`MAX_DEAD_CLIENT_ORPHANS = 8`) — with pre-allocated
+//! entry and batch scratch buffers and no per-socket linger tasks.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -51,35 +51,39 @@ pub(crate) struct OrphanQueue {
 
 impl OrphanQueue {
     pub(crate) fn new(max_orphans: NonZeroUsize) -> Self {
+        let max_orphans = max_orphans.get();
         Self {
-            max_orphans: max_orphans.get(),
+            max_orphans,
             inner: RefCell::new(OrphanQueueInner {
-                entries: VecDeque::with_capacity(max_orphans.get()),
+                entries: VecDeque::with_capacity(max_orphans),
                 dead_client_count: 0,
             }),
-            scratch: RefCell::new(Vec::new()),
+            scratch: RefCell::new(Vec::with_capacity(max_orphans)),
         }
     }
 
     fn run_with_scratch(
         &self,
-        collect: impl FnOnce(&mut OrphanQueueInner, &mut Vec<u64>),
+        collect: impl FnOnce(&mut VecDeque<OrphanEntry>, &mut usize, &mut Vec<u64>),
         mut evict: impl FnMut(u64),
     ) {
-        let mut batch = core::mem::take(&mut *self.scratch.borrow_mut());
+        let mut batch = self.scratch.borrow_mut();
+        let cap = batch.capacity();
+        debug_assert!(cap >= self.max_orphans);
         batch.clear();
         {
             let mut inner = self.inner.borrow_mut();
-            collect(&mut inner, &mut batch);
+            let OrphanQueueInner {
+                entries,
+                dead_client_count,
+            } = &mut *inner;
+            collect(entries, dead_client_count, &mut batch);
         }
-        for &socket_id in &batch {
+        debug_assert_eq!(batch.capacity(), cap);
+        for &socket_id in &*batch {
             evict(socket_id);
         }
         batch.clear();
-        let mut scratch = self.scratch.borrow_mut();
-        if batch.capacity() > scratch.capacity() {
-            *scratch = batch;
-        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -134,11 +138,7 @@ impl OrphanQueue {
     /// `socket_id`s after releasing internal borrows.
     pub(crate) fn evict_dead_client_excess(&self, conn_id: SysHandle, evict: impl FnMut(u64)) {
         self.run_with_scratch(
-            |inner, evicted| {
-                let OrphanQueueInner {
-                    entries,
-                    dead_client_count,
-                } = inner;
+            |entries, dead_client_count, evicted| {
                 entries.retain_mut(|entry| {
                     if entry.client_handle != conn_id || entry.dead_client {
                         return true;
@@ -167,11 +167,7 @@ impl OrphanQueue {
         evict: impl FnMut(u64),
     ) {
         self.run_with_scratch(
-            |inner, finished| {
-                let OrphanQueueInner {
-                    entries,
-                    dead_client_count,
-                } = inner;
+            |entries, dead_client_count, finished| {
                 entries.retain(|entry| {
                     if entry.device_idx != device_idx || !is_finished(entry.socket_id) {
                         return true;

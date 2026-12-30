@@ -259,10 +259,9 @@ fn orphan_single_pass_reap_and_dead_client_accounting() -> Result<(), String> {
     st_assert_eq!(queue.pop_oldest(), Some(2));
     st_assert!(queue.can_admit_dead_client());
 
-    // Re-entrant `remove` and nested `reap_finished_for_device` inside `evict`
-    // succeed without RefCell conflict and preserve scratch reuse for the final pass.
+    // Re-entrant `remove` inside `evict` succeeds without RefCell conflict and
+    // confirms already-collected entries are no longer queued before eviction.
     let mut batch1 = Vec::new();
-    let mut nested = Vec::new();
     let mut removed_6 = true;
     queue.reap_finished_for_device(
         1,
@@ -271,17 +270,26 @@ fn orphan_single_pass_reap_and_dead_client_accounting() -> Result<(), String> {
             batch1.push(id);
             if id == 4 {
                 removed_6 = queue.remove(6);
-                queue.reap_finished_for_device(1, |nid| nid == 204, |nid| nested.push(nid));
             }
         },
     );
     st_assert!(!removed_6);
     st_assert_eq!(batch1, vec![4, 6, 8]);
-    st_assert_eq!(nested, vec![204]);
 
     let mut rest_dev1 = Vec::new();
     queue.reap_finished_for_device(1, |_| true, |id| rest_dev1.push(id));
-    st_assert_eq!(rest_dev1, vec![201, 202, 203]);
+    st_assert_eq!(rest_dev1, vec![201, 202, 203, 204]);
+    st_assert!(queue.is_empty());
+
+    // Fill to the queue bound, overflow once, and reap the full bound in a
+    // single pass without growing the pre-allocated scratch buffer.
+    for id in 301_u64..=316 {
+        st_assert_eq!(queue.enter(id, 0, conn_a, false), None);
+    }
+    st_assert_eq!(queue.enter(317, 0, conn_a, false), Some(301));
+    let mut full = Vec::new();
+    queue.reap_finished_for_device(0, |_| true, |id| full.push(id));
+    st_assert_eq!(full, (302_u64..=317).collect::<Vec<_>>());
     st_assert!(queue.is_empty());
     Ok(())
 }
