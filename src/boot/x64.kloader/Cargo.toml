@@ -18,6 +18,7 @@ x86_64    = { path = "../../third_party/x86_64"    }
 
 [profile.dev]
 panic = "abort"
+incremental = false
 
 [profile.release]
 panic = "abort"

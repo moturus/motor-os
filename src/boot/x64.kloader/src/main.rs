@@ -16,18 +16,8 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     util::vmm_exit()
 }
 
-// The VMM loads this ELF directly into writable kernel RAM. Never create
-// an immutable static alias of pages that will be relocated in place.
-core::arch::global_asm!(
-    concat!(
-        r#".pushsection .kernel_image,"a"
-.incbin ""#,
-        env!("MOTO_KERNEL_ELF"),
-        r#""
-.popsection"#
-    ),
-    options(raw)
-);
+// build.rs assembles .kernel_image into a linked object so the VMM loads it
+// directly into writable kernel RAM without a Rust immutable static alias.
 const KERNEL_IMAGE_LEN: usize = include_bytes!(env!("MOTO_KERNEL_ELF")).len();
 
 // Keep the wire layout consumed in src/sys/kernel/src/init.rs.

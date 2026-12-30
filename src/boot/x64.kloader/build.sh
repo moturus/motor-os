@@ -36,6 +36,15 @@ check_sizes() {
         echo "kloader: the kloader ELF is over 4 MB: .kernel_image shares a segment (see layout.ld)"
         exit 1
     fi
+    local extracted
+    extracted="$(mktemp "${TARGET_DIR}/kernel_image.XXXXXX")"
+    if ! objcopy -O binary --only-section=.kernel_image "${BIN_DIR}/kloader" "$extracted" \
+        || ! cmp -s "$MOTO_KERNEL_ELF" "$extracted" ; then
+        rm -f "$extracted"
+        echo "kloader: embedded .kernel_image in ${BIN_DIR}/kloader does not match $MOTO_KERNEL_ELF" >&2
+        exit 1
+    fi
+    rm -f "$extracted"
 }
 
 if [[ $# == 0 ]] ; then
