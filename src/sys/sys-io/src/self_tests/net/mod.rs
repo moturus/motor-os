@@ -2365,10 +2365,11 @@ fn tcp_idle_writer_notified_on_reset_after_rx_exit() -> Result<(), String> {
 }
 
 fn waiting_accept_stays_local_and_revokes_on_disconnect() -> Result<(), String> {
+    use ipnetwork::IpNetwork;
     use moto_netstack::phy::ChecksumCapabilities;
     use moto_netstack::wire::{
-        IpAddress, IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr,
-        TcpSeqNumber,
+        IpAddress, IpCidr, IpProtocol, Ipv4Address, Ipv4Cidr, Ipv4Packet, Ipv4Repr, TcpControl,
+        TcpPacket, TcpRepr, TcpSeqNumber,
     };
     use moto_sdk::async_runtime::{LocalRuntime, yield_now};
     use moto_sdk::sys_io::api_ip_device::{Cidr, Registration};
@@ -2377,12 +2378,14 @@ fn waiting_accept_stays_local_and_revokes_on_disconnect() -> Result<(), String> 
     const PEER_IP: Ipv4Address = Ipv4Address::new(10, 54, 0, 2);
 
     fn tcp_v4_packet(
+        addrs: (Ipv4Address, Ipv4Address),
         src_port: u16,
         dst_port: u16,
         control: TcpControl,
         seq_number: TcpSeqNumber,
         ack_number: Option<TcpSeqNumber>,
     ) -> Vec<u8> {
+        let (src_addr, dst_addr) = addrs;
         let csum = ChecksumCapabilities::default();
         let tcp = TcpRepr {
             src_port,
@@ -2399,8 +2402,8 @@ fn waiting_accept_stays_local_and_revokes_on_disconnect() -> Result<(), String> 
             payload: &[],
         };
         let ip = Ipv4Repr {
-            src_addr: PEER_IP,
-            dst_addr: LOCAL_IP,
+            src_addr,
+            dst_addr,
             next_header: IpProtocol::Tcp,
             payload_len: tcp.buffer_len(),
             hop_limit: 64,
@@ -2412,14 +2415,16 @@ fn waiting_accept_stays_local_and_revokes_on_disconnect() -> Result<(), String> 
         );
         tcp.emit(
             &mut TcpPacket::new_unchecked(&mut bytes[ip.buffer_len()..]),
-            &IpAddress::Ipv4(PEER_IP),
-            &IpAddress::Ipv4(LOCAL_IP),
+            &IpAddress::Ipv4(src_addr),
+            &IpAddress::Ipv4(dst_addr),
             &csum,
         );
         bytes
     }
 
-    fn parse_tcp_v4(bytes: &[u8]) -> (u16, u16, TcpControl, TcpSeqNumber, Option<TcpSeqNumber>) {
+    fn parse_tcp_v4(
+        bytes: &[u8],
+    ) -> (u8, u16, u16, TcpControl, TcpSeqNumber, Option<TcpSeqNumber>) {
         let csum = ChecksumCapabilities::default();
         let ip_pkt = Ipv4Packet::new_checked(bytes).unwrap();
         let ip = Ipv4Repr::parse(&ip_pkt, &csum).unwrap();
@@ -2434,6 +2439,7 @@ fn waiting_accept_stays_local_and_revokes_on_disconnect() -> Result<(), String> 
         )
         .unwrap();
         (
+            ip.hop_limit,
             tcp.src_port,
             tcp.dst_port,
             tcp.control,
@@ -2462,7 +2468,7 @@ fn waiting_accept_stays_local_and_revokes_on_disconnect() -> Result<(), String> 
             .await
             .unwrap();
 
-        let (sender_1, client_1, mut replies_1, _req_1) = channel(&runtime).await;
+        let (sender_1, client_1, mut replies_1, req_1) = channel(&runtime).await;
         let (sender_2, client_2, replies_2, _req_2) = channel(&runtime).await;
 
         let mut listeners = [0u64; 3];
@@ -2510,6 +2516,7 @@ fn waiting_accept_stays_local_and_revokes_on_disconnect() -> Result<(), String> 
         // Open half-open SYN requests on B (8002), C (8003), and A (8001).
         for (peer_port, local_port) in [(50_001u16, 8002u16), (50_002, 8003), (50_003, 8001)] {
             packet.submit(&tcp_v4_packet(
+                (PEER_IP, LOCAL_IP),
                 peer_port,
                 local_port,
                 TcpControl::Syn,
@@ -2533,12 +2540,13 @@ fn waiting_accept_stays_local_and_revokes_on_disconnect() -> Result<(), String> 
         // at ListenTable (neither A's live waiter nor channel 2's revoked waiter
         // leaks into shared space), and A promotes into channel 1's accept.
         for local_port in [8002u16, 8003, 8001] {
-            let &(src_port, dst_port, ctrl, seq, ack) = synacks
+            let &(_, src_port, dst_port, ctrl, seq, ack) = synacks
                 .iter()
-                .find(|&&(s, _, _, _, _)| s == local_port)
+                .find(|&&(_, s, _, _, _, _)| s == local_port)
                 .unwrap();
             st_assert_eq!(ctrl, TcpControl::Syn);
             packet.submit(&tcp_v4_packet(
+                (PEER_IP, LOCAL_IP),
                 dst_port,
                 src_port,
                 TcpControl::None,
@@ -2557,7 +2565,7 @@ fn waiting_accept_stays_local_and_revokes_on_disconnect() -> Result<(), String> 
         let rst = packet
             .take_outbound()
             .ok_or_else(|| "expected AcceptOverflow RST for listener C".to_owned())?;
-        let (rst_src, rst_dst, rst_ctrl, _, _) = parse_tcp_v4(rst.bytes());
+        let (_, rst_src, rst_dst, rst_ctrl, _, _) = parse_tcp_v4(rst.bytes());
         st_assert_eq!(
             (rst_src, rst_dst, rst_ctrl),
             (8003, 50_002, TcpControl::Rst)
@@ -2577,6 +2585,125 @@ fn waiting_accept_stays_local_and_revokes_on_disconnect() -> Result<(), String> 
                 .is_empty()
         );
 
+        // With listener B still holding the sole global backlog slot, exercise
+        // per-device grouped budgets & options on a middle device (`0 < 1 < 2`)
+        // across bind, set_option, accept, partial/full removal, and re-add.
+        let ip2 = |host| Ipv4Address::new(10, 54, 1, host);
+        let (device_2, packet_2) = runtime
+            .register_packet_device(Registration {
+                name: "wg-acc2".into(),
+                mtu: 1420,
+                addresses: [ip2(1), ip2(2)]
+                    .map(|ip| Cidr {
+                        address: ip.into(),
+                        prefix_len: 24,
+                    })
+                    .into(),
+                routes: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let tail = add_device(&runtime, "wg-tail", "10.54.2.1/24");
+        st_assert!(device < device_2 && device_2 < tail);
+
+        let mut bind_w =
+            api_net::bind_tcp_listener_request(&"0.0.0.0:8004".parse().unwrap(), Some(2));
+        bind_w.id = 13;
+        tcp_listener::TcpListener::bind(&runtime, bind_w, &sender_1)
+            .await
+            .unwrap();
+        let bound_w = replies_1.recv().await.unwrap();
+        st_assert_eq!((bound_w.id, bound_w.status), (13, moto_rt::E_OK));
+        let wildcard = bound_w.handle;
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 7);
+
+        let mut set_ttl = Msg::new();
+        (set_ttl.id, set_ttl.command, set_ttl.handle) =
+            (14, NetCmd::TcpListenerSetOption as u16, wildcard);
+        set_ttl.payload.args_64_mut()[0] = api_net::TCP_OPTION_TTL;
+        set_ttl.payload.args_8_mut()[23] = 42;
+        let server_1 = serve(&runtime, sender_1.clone(), set_ttl, req_1);
+        let ttl_resp = replies_1.recv().await.unwrap();
+        st_assert_eq!((ttl_resp.id, ttl_resp.status), (14, moto_rt::E_OK));
+
+        let set_dev2_addrs = |addrs: &[Ipv4Address]| {
+            let mut inner = runtime.inner.borrow_mut();
+            let dev = &mut inner.devices[device_2];
+            dev.config.cidrs = addrs
+                .iter()
+                .map(|&ip| IpNetwork::new(ip.into(), 24).unwrap())
+                .collect();
+            dev.iface.update_ip_addrs(|ip_addrs| {
+                ip_addrs.clear();
+                ip_addrs.extend(addrs.iter().map(|&ip| IpCidr::Ipv4(Ipv4Cidr::new(ip, 24))));
+            });
+            drop(inner);
+            runtime.rebuild_ip_addresses();
+        };
+        let post_accept = async |id| {
+            let mut req =
+                api_net::accept_tcp_listener_request(wildcard, api_net::io_subchannel_mask(0));
+            req.id = id;
+            tcp_listener::TcpListener::accept(&runtime, req, &sender_1)
+                .await
+                .unwrap();
+        };
+        let mut accept_dev2 = async |id, dst: Ipv4Address, peer_port| -> Result<u64, String> {
+            let addrs = (ip2(9), dst);
+            let seq = TcpSeqNumber(20_000 + i32::from(peer_port));
+            packet_2.submit(&tcp_v4_packet(
+                addrs,
+                peer_port,
+                8004,
+                TcpControl::Syn,
+                seq,
+                None,
+            ));
+            let (sp, dp, s, a) = loop {
+                if let Some(out) = packet_2.take_outbound() {
+                    let (ttl, sp, dp, ctrl, s, a) = parse_tcp_v4(out.bytes());
+                    if dp == peer_port && ctrl == TcpControl::Syn {
+                        st_assert_eq!(ttl, 42);
+                        break (sp, dp, s, a.unwrap());
+                    }
+                } else {
+                    yield_now().await;
+                }
+            };
+            packet_2.submit(&tcp_v4_packet(
+                addrs,
+                dp,
+                sp,
+                TcpControl::None,
+                a,
+                Some(s + 1),
+            ));
+            let acc = replies_1.recv().await.unwrap();
+            st_assert_eq!((acc.id, acc.status), (id, moto_rt::E_OK));
+            st_assert_eq!(
+                api_net::get_accepted_local_addr(&acc),
+                Some(SocketAddr::new(dst.into(), 8004))
+            );
+            Ok(acc.handle)
+        };
+
+        // 2 -> 1 on middle device preserves waiting accept and updated TTL.
+        post_accept(204).await;
+        set_dev2_addrs(&[ip2(2)]);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 6);
+        let h_w1 = accept_dev2(204, ip2(2), 50_004).await?;
+        let mut close_w1 = Msg::new();
+        (close_w1.command, close_w1.handle) = (NetCmd::TcpStreamClose as u16, h_w1);
+        MotoSocket::tcp_close(&runtime, &close_w1, &sender_1);
+
+        // 1 -> 0 clears device_2; 0 -> 2 re-initializes budget on 1st add and keeps it on 2nd.
+        post_accept(205).await;
+        set_dev2_addrs(&[]);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 5);
+        set_dev2_addrs(&[ip2(3), ip2(4)]);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 7);
+        accept_dev2(205, ip2(4), 50_005).await?;
+
         let mut accept_b =
             api_net::accept_tcp_listener_request(listener_b, api_net::io_subchannel_mask(1));
         accept_b.id = 203;
@@ -2592,9 +2719,12 @@ fn waiting_accept_stays_local_and_revokes_on_disconnect() -> Result<(), String> 
         st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 0);
         st_assert!(replies_1.recv().now_or_never().is_none());
 
-        drop(packet);
-        runtime.on_connection_done(sender_1.remote_handle()).await;
-        drop((client_1, replies_1, sender_1));
+        drop((packet, packet_2));
+        drop((client_1, replies_1));
+        server_1.await;
+        drop(sender_1);
+        runtime.remove_device(tail).await;
+        runtime.remove_device(device_2).await;
         runtime.remove_device(device).await;
         st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 0);
         st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);

@@ -44,7 +44,7 @@ pub(crate) struct TcpListener {
     // in multi-device listeners this value is None.
     ephemeral_tcp_port: Option<Rc<super::EphemeralTcpPort>>,
 
-    // All specific IPs this listener listens on, with their devices and `ss` ids.
+    // All specific IPs this listener listens on, grouped by `device_idx` (sorted).
     listening_on: Vec<BoundEndpoint>,
     unreconciled: bool,
 
@@ -74,10 +74,29 @@ impl TcpListener {
         self.ephemeral_tcp_port.clone()
     }
 
-    pub(super) fn listens_on(&self, socket_addr: SocketAddr, device_idx: usize) -> bool {
+    /// Return the start index and contiguous slice of endpoints bound on `device_idx`.
+    fn device_range(&self, device_idx: usize) -> (usize, &[BoundEndpoint]) {
+        debug_assert!(self.listening_on.is_sorted_by_key(|bound| bound.device_idx));
+        let start = self
+            .listening_on
+            .partition_point(|bound| bound.device_idx < device_idx);
+        let rest = &self.listening_on[start..];
+        let len = rest.partition_point(|bound| bound.device_idx == device_idx);
+        (start, &rest[..len])
+    }
+
+    fn distinct_devices(&self) -> impl Iterator<Item = usize> + '_ {
+        debug_assert!(self.listening_on.is_sorted_by_key(|bound| bound.device_idx));
         self.listening_on
+            .chunk_by(|a, b| a.device_idx == b.device_idx)
+            .map(|group| group[0].device_idx)
+    }
+
+    pub(super) fn listens_on(&self, socket_addr: SocketAddr, device_idx: usize) -> bool {
+        self.device_range(device_idx)
+            .1
             .iter()
-            .any(|bound| bound.endpoint == socket_addr && bound.device_idx == device_idx)
+            .any(|bound| bound.endpoint == socket_addr)
     }
 
     pub(super) fn accepts_address(&self, address: IpAddr) -> bool {
@@ -86,9 +105,7 @@ impl TcpListener {
     }
 
     pub(crate) fn has_device(&self, device_idx: usize) -> bool {
-        self.listening_on
-            .iter()
-            .any(|bound| bound.device_idx == device_idx)
+        !self.device_range(device_idx).1.is_empty()
     }
 
     pub(super) fn sync_accept_budgets(&self) {
@@ -105,8 +122,8 @@ impl TcpListener {
             .runtime
             .completed
             .remaining_for_listener(self.pending_sockets.len());
-        for bound in &self.listening_on {
-            if let Some(device) = inner.devices.get_mut(bound.device_idx) {
+        for device_idx in self.distinct_devices() {
+            if let Some(device) = inner.devices.get_mut(device_idx) {
                 device
                     .iface
                     .set_tcp_listener_accept_budgets(self.listener_id, waiting, rem);
@@ -200,32 +217,39 @@ impl TcpListener {
             return Err(ErrorKind::NotConnected.into());
         }
         let endpoint = SocketAddr::new(address, self.socket_addr.port());
-        if self.listens_on(endpoint, device_idx) {
+        let (insert_at, existing) = self.device_range(device_idx);
+        if existing.iter().any(|bound| bound.endpoint == endpoint) {
             return Ok(());
         }
+        let first_on_device = existing.is_empty();
         self.listening_on
             .try_reserve(1)
             .map_err(|_| ErrorKind::OutOfMemory)?;
         let cfg = self.listen_config();
-        let waiting = self.pending_accepts.len();
-        let rem = self
-            .runtime
-            .completed
-            .remaining_for_listener(self.pending_sockets.len());
         let device = devices.get_mut(device_idx).ok_or(ErrorKind::NotConnected)?;
         device
             .iface
             .tcp_listen(self.listener_id, endpoint, cfg)
             .map_err(Self::map_listen_error)?;
-        device
-            .iface
-            .set_tcp_listener_accept_budgets(self.listener_id, waiting, rem);
+        if first_on_device {
+            let waiting = self.pending_accepts.len();
+            let rem = self
+                .runtime
+                .completed
+                .remaining_for_listener(self.pending_sockets.len());
+            device
+                .iface
+                .set_tcp_listener_accept_budgets(self.listener_id, waiting, rem);
+        }
         let stats_id = id_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.listening_on.push(BoundEndpoint {
-            endpoint,
-            device_idx,
-            stats_id,
-        });
+        self.listening_on.insert(
+            insert_at,
+            BoundEndpoint {
+                endpoint,
+                device_idx,
+                stats_id,
+            },
+        );
         self.runtime
             .stats
             .tcp_listening_sockets
@@ -255,14 +279,11 @@ impl TcpListener {
     pub(super) fn remove_address(this: &Rc<RefCell<Self>>, address: IpAddr, device_idx: usize) {
         let mut listener = this.borrow_mut();
         let endpoint = SocketAddr::new(address, listener.socket_addr.port());
-        let Some(position) = listener
-            .listening_on
-            .iter()
-            .position(|bound| bound.endpoint == endpoint && bound.device_idx == device_idx)
-        else {
+        let (start, existing) = listener.device_range(device_idx);
+        let Some(offset) = existing.iter().position(|bound| bound.endpoint == endpoint) else {
             return;
         };
-        listener.listening_on.swap_remove(position);
+        listener.listening_on.remove(start + offset);
         let mut inner = listener.runtime.inner.borrow_mut();
         if inner.devices[device_idx]
             .iface
@@ -403,20 +424,27 @@ impl TcpListener {
     }
 
     fn unregister_endpoints_locked(&mut self, inner: &mut super::NetRuntimeInner) {
-        for bound in self.listening_on.drain(..) {
-            if inner.devices[bound.device_idx]
-                .iface
-                .tcp_unlisten_endpoint(bound.endpoint)
-            {
+        debug_assert!(self.listening_on.is_sorted_by_key(|bound| bound.device_idx));
+        for group in self
+            .listening_on
+            .chunk_by(|a, b| a.device_idx == b.device_idx)
+        {
+            let device = &mut inner.devices[group[0].device_idx];
+            let mut removed = 0u64;
+            for bound in group {
+                if device.iface.tcp_unlisten_endpoint(bound.endpoint) {
+                    removed += 1;
+                }
+            }
+            if removed > 0 {
                 self.runtime
                     .stats
                     .tcp_listening_sockets
-                    .set(self.runtime.stats.tcp_listening_sockets.get() - 1);
+                    .set(self.runtime.stats.tcp_listening_sockets.get() - removed);
             }
-            inner.devices[bound.device_idx]
-                .device_runtime_notify
-                .notify_one();
+            device.device_runtime_notify.notify_one();
         }
+        self.listening_on.clear();
     }
 
     fn resolve_bind_addresses(
@@ -444,6 +472,7 @@ impl TcpListener {
             if listening_on.is_empty() {
                 return Err(ErrorKind::InvalidInput.into());
             }
+            listening_on.sort_unstable_by_key(|&(_, device_idx)| device_idx);
 
             (listening_on, None)
         } else {
@@ -640,6 +669,7 @@ impl TcpListener {
             bound_endpoints
                 .try_reserve_exact(listening_on.len())
                 .map_err(|_| ErrorKind::OutOfMemory)?;
+            let mut last_device = None;
             for (addr, device_idx) in listening_on {
                 if let Err(err) =
                     runtime_mut.devices[device_idx]
@@ -659,9 +689,12 @@ impl TcpListener {
                     }
                     return Err(Self::map_listen_error(err).into());
                 }
-                runtime_mut.devices[device_idx]
-                    .iface
-                    .set_tcp_listener_accept_budgets(listener_id, 0, rem);
+                if last_device != Some(device_idx) {
+                    runtime_mut.devices[device_idx]
+                        .iface
+                        .set_tcp_listener_accept_budgets(listener_id, 0, rem);
+                    last_device = Some(device_idx);
+                }
                 let stats_id = runtime_mut.next_socket_id();
                 runtime
                     .stats
@@ -911,7 +944,7 @@ impl TcpListener {
 
         let options = msg.payload.args_64()[0];
         let mut resp = msg;
-        let update = {
+        {
             let mut listener = tcp_listener.borrow_mut();
             let mut config_changed = false;
             match options {
@@ -947,24 +980,16 @@ impl TcpListener {
                 }
                 _ => return Err(ErrorKind::InvalidInput.into()),
             }
-            config_changed.then(|| {
-                (
-                    listener.listener_id,
-                    listener.listen_config(),
-                    listener
-                        .listening_on
-                        .iter()
-                        .map(|bound| bound.device_idx)
-                        .collect::<Vec<_>>(),
-                )
-            })
-        };
-        if let Some((listener_id, config, devices)) = update {
-            let mut inner = runtime.inner.borrow_mut();
-            for device_idx in devices {
-                inner.devices[device_idx]
-                    .iface
-                    .tcp_update_listen_config(listener_id, config);
+            if config_changed && !listener.listening_on.is_empty() {
+                let config = listener.listen_config();
+                let mut inner = runtime.inner.borrow_mut();
+                for device_idx in listener.distinct_devices() {
+                    if let Some(device) = inner.devices.get_mut(device_idx) {
+                        device
+                            .iface
+                            .tcp_update_listen_config(listener.listener_id, config);
+                    }
+                }
             }
         }
         resp.status = moto_rt::E_OK;
