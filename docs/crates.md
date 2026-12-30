@@ -66,8 +66,6 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
 - `std`, on by default. On Motor OS it adds the `moto_sdk::rt` and
   `moto_sdk::sys` re-exports, the `log` module and other std-only parts.
   rt.vdso builds the SDK with `default-features = false`, on core and alloc.
-- `test-support`, off by default: hooks for systest only. Production builds
-  never enable it.
 - On Unix, `iobuf::IoBuf` and `tooling::mode2048` are available with or without
   `std`; `async_fs` additionally requires `std`. The imager, motor-fs, memfs
   and russhd use these on the Linux host. Everything else is Motor OS-only.
@@ -90,7 +88,7 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
 - Crates the SDK replaced, such as moto-ipc 0.2.4, stay on crates.io. New code
   does not use them.
 
-### moto-rt 0.17.11, moto-sys 0.5.0 and moto-sdk 0.3.0
+### moto-rt 0.17.11, moto-sys 0.5.0 and moto-sdk 0.3.1
 
 - `moto-rt 0.17.11` rounds positive sub-millisecond `Duration` values in
   `moto_rt::net::set_linger` up to `1 ms` instead of truncating them to
@@ -108,6 +106,17 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
   It removes `UserThreadControlBlock::get`, `get_mut`, and `get_thread_name`;
   use `this_thread_handle`, `this_thread_tid`, and `current_cpu` for individual
   values, or `thread_name()` on a `SysRay::dbg_get_thread_data_v1` snapshot.
+- `moto-sdk 0.3.1` requires `moto-rt 0.17.11` and `moto-sys 0.5.0`. It updates
+  the `sys-io` TCP/UDP IPC wire protocol (consumed RX byte count on
+  `TcpStreamClose` for unread-close `RST` handling, millisecond
+  `TCP_OPTION_LINGER` precision with `0` reserved for abortive close, concrete
+  accepted local endpoints on `TcpListenerAccept`, and `UDP_OPTION_LOCAL_ADDR`
+  wildcard/connected endpoint resolution), so direct `moto-sdk` networking
+  clients must upgrade to `0.3.1` with the matching `sys-io` service
+  (image-matched `std::net` and `rt.vdso` programs use it automatically). It
+  adds `TcpStream::pending_error`, `UdpSocket::is_wildcard_bind`, and
+  `UdpSocket::resolve_local_addr_async`, returns immediately on zero-length TCP
+  reads, and removes the internal `test-support` feature.
 - `moto-sdk 0.3.0` requires `moto-sys 0.5.0`, removes `get_page` from channel
   endpoints, and removes `StdioPipe::read_timeout`, `StdioPipe::write_timeout`,
   and `IoStatsService::run_self_tests`. Use `get_remote_page` once per page

@@ -681,7 +681,7 @@ version = "0.17.11"
 
 [[package]]
 name = "moto-sdk"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "bytemuck",
