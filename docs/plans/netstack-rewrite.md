@@ -339,8 +339,8 @@ Temporary gaps are allowed during Phases 1–4; all items below must hold by the
     behind accepted writes (including against zero-window peers and 100%-full send rings), delivery
     of all received data to a client whose connection has already entered `TIME-WAIT`,
     `SO_LINGER(0)` reset, positive/default `SO_LINGER` detached `FIN-WAIT` timeout, unread-RX reset
-    on `close()`, zero-TX-byte reset on `close()`, and `SO_RCVTIMEO`/`SO_SNDTIMEO`/`SO_RCVBUF`/
-    `SO_SNDBUF`/`TCP_NODELAY`/`IP_TTL`.
+    on `close()`, graceful `FIN` on zero-TX-byte `close()` (with `RST` on subsequent peer payload),
+    and `SO_RCVTIMEO`/`SO_SNDTIMEO`/`SO_RCVBUF`/`SO_SNDBUF`/`TCP_NODELAY`/`IP_TTL`.
   - Accurate `CMD_TCP_STATS` (`sysbox ss`) reporting across `Listen`, `SynReceived`, active/closing
     `MotoSocket` states, and `TimeWait`.
 - **Resource & OOM resilience**:

@@ -2577,6 +2577,79 @@ fn try_tcp_close_orphaned_slices_wrapped_growth_in_place_fit_and_demux_sync() {
 }
 
 #[test]
+fn close_orphaned_zero_tx_established_and_close_wait_emit_fin_and_shrink_rings() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    macro_rules! step {
+        ($t:expr) => {
+            settle($t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db)
+        };
+    }
+    macro_rules! accept {
+        ($t:expr) => {
+            accept_one($t, &mut ia, &mut sa, &mut da, &mut ib, &mut sb, &mut db)
+        };
+    }
+    ib.tcp_listen(1, 8080, TcpListenConfig::new(128 * 1024, 128 * 1024))
+        .unwrap();
+
+    // 1. Passive unadmitted Established socket (0 TX bytes) closes via FIN at
+    // (16 KiB, 0 B) floor rings; dropping the first FIN proves pure-FIN TLP/RTO
+    // retransmission at send_capacity() == 0, and subsequent peer data triggers RST.
+    let c1 = sa.add(1, tcp_sock(65_536, 4096));
+    sa.tcp_connect(c1, ia.context(), (PEER_V4, 8080), 44_201)
+        .unwrap();
+    let s1 = accept!(secs(0));
+    assert!(sb.get::<tcp::Socket>(s1).is_passive_unadmitted());
+    assert!(ib.try_tcp_close_orphaned_slices(&mut sb, s1, core::iter::empty::<&[u8]>(), secs(30)));
+    assert_eq!(sb.get::<tcp::Socket>(s1).state(), tcp::State::FinWait1);
+    assert!(!sb.get::<tcp::Socket>(s1).is_passive_unadmitted());
+    assert_eq!(sb.get::<tcp::Socket>(s1).recv_capacity(), 16 * 1024);
+    assert_eq!(sb.get::<tcp::Socket>(s1).send_capacity(), 0);
+
+    ib.poll(millis(100), &mut db, &mut sb);
+    let dropped_fin = db.drain_tx();
+    assert_eq!(dropped_fin.len(), 1);
+    assert_eq!(parse_tcp_ip(&dropped_fin[0]).1.control, TcpControl::Fin);
+    assert_eq!(sb.get::<tcp::Socket>(s1).state(), tcp::State::FinWait1);
+    assert_eq!(sa.get::<tcp::Socket>(c1).state(), tcp::State::Established);
+
+    // Advance past TLP/RTO so the 0-byte TX ring retransmits the pure FIN.
+    step!(secs(2));
+    assert_eq!(sb.get::<tcp::Socket>(s1).state(), tcp::State::FinWait2);
+    assert_eq!(sa.get::<tcp::Socket>(c1).state(), tcp::State::CloseWait);
+    assert!(!sa.get::<tcp::Socket>(c1).reset_received());
+
+    sa.get_mut::<tcp::Socket>(c1).send_slice(b"late").unwrap();
+    step!(secs(3));
+    assert_eq!(sa.get::<tcp::Socket>(c1).state(), tcp::State::Closed);
+    assert!(sa.get::<tcp::Socket>(c1).reset_received());
+    assert_eq!(sb.get::<tcp::Socket>(s1).state(), tcp::State::Closed);
+
+    // 2. Active socket in CloseWait with 0 TX bytes enters LastAck, shrinks both
+    // rings to 0 B, emits FIN, and moves peer cleanly into TimeWait.
+    let c2 = sa.add(2, tcp_sock(65_536, 4096));
+    sa.tcp_connect(c2, ia.context(), (PEER_V4, 8080), 44_202)
+        .unwrap();
+    let s2 = accept!(secs(4));
+    assert!(ib.try_tcp_close_orphaned_slices(&mut sb, s2, core::iter::empty::<&[u8]>(), secs(30)));
+    step!(millis(4100));
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::CloseWait);
+
+    assert!(ia.try_tcp_close_orphaned_slices(&mut sa, c2, core::iter::empty::<&[u8]>(), secs(30)));
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::LastAck);
+    assert_eq!(sa.get::<tcp::Socket>(c2).recv_capacity(), 0);
+    assert_eq!(sa.get::<tcp::Socket>(c2).send_capacity(), 0);
+
+    step!(millis(4200));
+    assert_eq!(sa.get::<tcp::Socket>(c2).state(), tcp::State::Closed);
+    assert_eq!(sb.get::<tcp::Socket>(s2).state(), tcp::State::TimeWait);
+    assert!(!sb.get::<tcp::Socket>(s2).reset_received());
+}
+
+#[test]
 fn orphan_deadline_auto_aborts_into_rst_outbox_open_and_tx_exhausted() {
     let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
         IpCidr::new(LOCAL_V4.into(), 24),

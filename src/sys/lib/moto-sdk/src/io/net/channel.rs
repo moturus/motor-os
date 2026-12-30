@@ -173,6 +173,12 @@ pub(super) fn tcp_stream_close_msg(handle: u64, consumed_rx_bytes: u64) -> io_ch
     msg
 }
 
+pub(super) fn tcp_stream_abort_msg(handle: u64) -> io_channel::Msg {
+    let mut msg = tcp_stream_close_msg(handle, 0);
+    msg.flags = api_net::TCP_CLOSE_ABORT;
+    msg
+}
+
 // --------------------------- Inline SubchannelSlot ------------------------- //
 
 struct PendingTxPage {
@@ -811,7 +817,7 @@ impl NetChannel {
                     listener.on_accept_response(msg);
                     None
                 } else if msg.status().is_ok() {
-                    Some(tcp_stream_close_msg(msg.handle, 0))
+                    Some(tcp_stream_abort_msg(msg.handle))
                 } else {
                     None
                 };

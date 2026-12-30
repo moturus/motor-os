@@ -97,11 +97,11 @@ impl Drop for PendingAcceptCleanup {
         let channel = reservation.channel().clone();
         channel.unregister_pending_accept(reservation.slot_idx(), self.handle);
 
-        let consumed_rx_bytes = clear_rx_queue(&recv_queue, &channel, StreamKind::Tcp);
+        let _ = clear_rx_queue(&recv_queue, &channel, StreamKind::Tcp);
         if self.resp.status().is_ok() && !channel.is_failed() {
             channel.enqueue_teardown(
                 reservation,
-                super::channel::tcp_stream_close_msg(self.handle, consumed_rx_bytes),
+                super::channel::tcp_stream_abort_msg(self.handle),
             );
         }
     }

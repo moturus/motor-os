@@ -218,7 +218,6 @@ pub struct TcpState {
     tx_queue: VecDeque<StreamTxPage>,
     tx_queue_notify: Rc<moto_sdk::async_runtime::LocalNotify>,
 
-    stat_tx_bytes: u64,
     stat_rx_bytes: u64,
 
     // The client has closed its RX (in posix sense).
@@ -457,7 +456,6 @@ impl MotoSocket {
                 tx_queue_notify: Rc::new(moto_sdk::async_runtime::LocalNotify::new()),
                 rx_ready: Rc::new(moto_sdk::async_runtime::LocalNotify::new()),
                 cancel_rx: None,
-                stat_tx_bytes: 0,
                 stat_rx_bytes: 0,
                 rx_closed: false,
                 rx_watching: false,
@@ -537,7 +535,6 @@ impl MotoSocket {
                 tx_queue_notify: Rc::new(moto_sdk::async_runtime::LocalNotify::new()),
                 rx_ready: Rc::new(moto_sdk::async_runtime::LocalNotify::new()),
                 cancel_rx: None,
-                stat_tx_bytes: 0,
                 stat_rx_bytes: 0,
                 rx_closed: false,
                 rx_watching: false,
@@ -1295,7 +1292,13 @@ impl MotoSocket {
             Self::with_tcp_socket_set(&moto_socket, |_socket_id, sockets, handle, state| {
                 let netstack_socket = sockets.get_mut::<moto_netstack::socket::tcp::Socket>(handle);
 
-                if netstack_socket.state() == NetstackTcpState::Closed {
+                if matches!(
+                    netstack_socket.state(),
+                    NetstackTcpState::Closed
+                        | NetstackTcpState::Listen
+                        | NetstackTcpState::SynSent
+                        | NetstackTcpState::SynReceived
+                ) {
                     state.tx_queue.clear();
                     return Decision::Abort;
                 }
@@ -1308,10 +1311,13 @@ impl MotoSocket {
                 }
                 let unread_rx = netstack_socket.recv_queue() > 0
                     || consumed_rx.is_some_and(|read| read < state.stat_rx_bytes);
-                if unread_rx || state.stat_tx_bytes == 0 {
+                if unread_rx {
                     return Decision::Abort;
                 }
-                if dead_client && !runtime.orphans.can_admit_dead_client() {
+                if dead_client
+                    && (netstack_socket.is_passive_unadmitted()
+                        || !runtime.orphans.can_admit_dead_client())
+                {
                     return Decision::Abort;
                 }
                 if state.drain_tx(netstack_socket).is_err() {
@@ -1546,7 +1552,6 @@ impl MotoSocket {
                 if state.tx_closed {
                     return Err(ErrorKind::NotConnected.into());
                 }
-                state.stat_tx_bytes += total as u64;
                 runtime
                     .stats
                     .tcp_tx_msgs
@@ -1857,6 +1862,10 @@ impl MotoSocket {
         sender: &moto_sdk::ipc::io_channel::Sender,
     ) {
         if let Ok(moto_socket) = Self::lookup_client_tcp_socket(runtime, msg, sender) {
+            if msg.flags & api_net::TCP_CLOSE_ABORT != 0 {
+                Self::drop_tcp_socket(moto_socket);
+                return;
+            }
             let consumed_rx = msg.payload.args_64()[0];
             Self::close_tcp_socket_sync(moto_socket, Some(consumed_rx), false);
         }

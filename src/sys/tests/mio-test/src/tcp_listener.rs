@@ -281,6 +281,37 @@ fn start_connections(
     })
 }
 
+fn test_drop_listener_resets_unaccepted_prefetched_connection() {
+    let (mut poll, mut events) = init_with_poll();
+
+    let mut listener = TcpListener::bind(any_local_address()).unwrap();
+    let address = listener.local_addr().unwrap();
+    poll.registry()
+        .register(&mut listener, ID1, Interest::READABLE)
+        .unwrap();
+
+    let mut client = net::TcpStream::connect(address).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    // Wait until the listener is readable, proving the connection was
+    // prefetched into the listener's ready queue before dropping without accept.
+    expect_events(
+        &mut poll,
+        &mut events,
+        vec![ExpectEvent::new(ID1, Interest::READABLE)],
+    );
+
+    drop(listener);
+
+    let err = client
+        .read(&mut [0_u8; 1])
+        .expect_err("dropping listener with unaccepted connection must reset peer");
+    assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    println!("tcp_listener::test_drop_listener_resets_unaccepted_prefetched_connection PASS");
+}
+
 pub fn run_all_tests() {
     test_is_send_and_sync();
     test_tcp_listener();
@@ -293,6 +324,7 @@ pub fn run_all_tests() {
     test_reregister();
     test_no_events_after_deregister();
     test_tcp_listener_two_streams();
+    test_drop_listener_resets_unaccepted_prefetched_connection();
 
     std::thread::sleep(Duration::from_millis(1000));
     println!("tcp_listener ALL PASS");

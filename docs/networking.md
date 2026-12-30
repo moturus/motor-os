@@ -227,8 +227,7 @@ rejected; omit a key to use its compiled default.
 Exposed socket options include `TCP_NODELAY`, TTL, `SO_LINGER`, receive and send
 buffer sizes, `IPV6_V6ONLY`, and directional shutdown. TCP buffers default to
 128 KiB per direction (64 KiB below 256 MiB of RAM, 32 KiB below 128 MiB) and
-can be set between 16 KiB and 8 MiB. A graceful close of a connection that never
-sent a byte sends RST rather than FIN; this is an accepted non-POSIX exception.
+can be set between 16 KiB and 8 MiB.
 
 ## Capacity and performance
 

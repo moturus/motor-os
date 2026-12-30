@@ -58,12 +58,8 @@ impl TestHandler {
 
                 let mut buf = [0; 1024];
                 match self.cli.read(&mut buf) {
-                    Ok(0) => self.shutdown = true,
-                    Err(err)
-                        if cfg!(target_os = "motor")
-                            && err.kind() == std::io::ErrorKind::ConnectionReset =>
-                    {
-                        // Motor resets a never-used connection when its peer drops.
+                    Ok(0) => {
+                        assert!(self.cli.take_error().unwrap().is_none());
                         self.shutdown = true;
                     }
                     Ok(_) => panic!("the client socket should not be readable"),

@@ -60,6 +60,10 @@ pub const CMD_MAX: u16 = NetCmd::NetCmdMax as u16;
 /// `EvtTcpStreamStateChanged` args_32[1]: reset by the peer or device removal.
 pub const TCP_STATE_CHANGE_CAUSE_RESET: u32 = 1;
 
+/// `TcpStreamClose` `msg.flags`: abort immediately with `RST` instead of
+/// graceful `FIN` (used when dropping unclaimed prefetched accepts).
+pub const TCP_CLOSE_ABORT: u32 = 1;
+
 impl NetCmd {
     pub const fn try_from(val: u16) -> Result<Self, u16> {
         if val < CMD_MIN {

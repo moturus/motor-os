@@ -212,8 +212,8 @@ fn drain_request(
 ) -> Result<()> {
     let (socket, mut response) = begin_echo(addr, body.len(), &body[..1024])?;
     if let Some(shutdown) = shutdown {
-        // A zero-transmit control connection may reset on Motor; accept is the
-        // shutdown protocol. No response is required from the control listener.
+        // Accept is the shutdown protocol; no response is required from the
+        // control listener.
         drop(connect(shutdown)?);
     } else {
         job.ctrl_c()?;

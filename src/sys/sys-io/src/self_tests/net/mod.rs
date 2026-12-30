@@ -1469,12 +1469,13 @@ fn passive_backlog_keeps_floor_rings_until_accept() -> Result<(), String> {
         MotoSocket::tcp_rx_ack_received(&runtime, &rx_ack1, &sender);
         st_assert_eq!(ring_caps(prefetched[1]), (128 * 1024, 128 * 1024, 0, false));
 
-        // 3. Unclaimed prefetched socket 2 closed via TcpStreamClose aborts immediately
-        // without allocating 128 KiB rings or entering OrphanQueue.
-        let mut unclaimed_close = Msg::new();
-        unclaimed_close.command = NetCmd::TcpStreamClose as u16;
-        unclaimed_close.handle = prefetched[2];
-        MotoSocket::tcp_close(&runtime, &unclaimed_close, &sender);
+        // 3a. Unclaimed prefetched socket 2 closed with TCP_CLOSE_ABORT aborts
+        // immediately without allocating 128 KiB rings or entering OrphanQueue.
+        let mut unclaimed_abort = Msg::new();
+        unclaimed_abort.command = NetCmd::TcpStreamClose as u16;
+        unclaimed_abort.handle = prefetched[2];
+        unclaimed_abort.flags = api_net::TCP_CLOSE_ABORT;
+        MotoSocket::tcp_close(&runtime, &unclaimed_abort, &sender);
         st_assert!(
             !runtime
                 .inner
@@ -1506,6 +1507,81 @@ fn passive_backlog_keeps_floor_rings_until_accept() -> Result<(), String> {
         st_assert_eq!(
             rst_ev.payload.args_32()[1],
             api_net::TCP_STATE_CHANGE_CAUSE_RESET
+        );
+
+        // 3b. Accepted unadmitted 0-TX socket closed gracefully (flags == 0)
+        // sends FIN at (16 KiB, 0 B) floor rings; peer sees clean EOF and its
+        // 0-TX CloseWait close completes into TimeWait and reaps both orphans.
+        let mut accept_req =
+            api_net::accept_tcp_listener_request(listener_id, api_net::io_subchannel_mask(1));
+        accept_req.id = 106;
+        tcp_listener::TcpListener::accept(&runtime, accept_req, &sender)
+            .await
+            .unwrap();
+        let acc = replies.recv().await.unwrap();
+        st_assert_eq!((acc.id, acc.status), (106, moto_rt::E_OK));
+        let accepted_zero_tx = acc.handle;
+        known_handles.insert(accepted_zero_tx);
+        st_assert_eq!(ring_caps(accepted_zero_tx), (16 * 1024, 0, 0, true));
+
+        let mut graceful_close = Msg::new();
+        graceful_close.command = NetCmd::TcpStreamClose as u16;
+        graceful_close.handle = accepted_zero_tx;
+        MotoSocket::tcp_close(&runtime, &graceful_close, &sender);
+        st_assert!(
+            runtime
+                .inner
+                .borrow()
+                .sockets
+                .contains_key(&accepted_zero_tx)
+        );
+        st_assert!(!runtime.orphans.is_empty());
+        st_assert_eq!(ring_caps(accepted_zero_tx), (16 * 1024, 0, 0, false));
+        loop {
+            let peer_close_wait = {
+                let inner = runtime.inner.borrow();
+                let peer = inner.devices[device]
+                    .sockets
+                    .get::<NetstackTcpSocket>(client_handles[6].into());
+                peer.state() == TcpProtoState::CloseWait && !peer.reset_received()
+            };
+            if peer_close_wait {
+                break;
+            }
+            yield_now().await;
+        }
+        let mut rx_ack_c6 = Msg::new();
+        rx_ack_c6.command = NetCmd::TcpStreamRxAck as u16;
+        rx_ack_c6.handle = client_handles[6];
+        MotoSocket::tcp_rx_ack_received(&runtime, &rx_ack_c6, &sender);
+        let eof_ev = replies.recv().await.unwrap();
+        st_assert_eq!(eof_ev.command, NetCmd::EvtTcpStreamStateChanged as u16);
+        st_assert_eq!(eof_ev.handle, client_handles[6]);
+        st_assert_eq!(
+            eof_ev.payload.args_32()[0],
+            api_net::TcpState::WriteOnly as u32
+        );
+        st_assert_eq!(eof_ev.payload.args_32()[1], 0);
+        let mut peer_close = Msg::new();
+        peer_close.command = NetCmd::TcpStreamClose as u16;
+        peer_close.handle = client_handles[6];
+        MotoSocket::tcp_close(&runtime, &peer_close, &sender);
+        while !runtime.orphans.is_empty() {
+            yield_now().await;
+        }
+        st_assert!(
+            !runtime
+                .inner
+                .borrow()
+                .sockets
+                .contains_key(&accepted_zero_tx)
+        );
+        st_assert!(
+            !runtime
+                .inner
+                .borrow()
+                .sockets
+                .contains_key(&client_handles[6])
         );
 
         // 4. Write arriving before TcpStreamRxAck on socket 3 admits (128 KiB, 128 KiB) rings;
@@ -1585,8 +1661,8 @@ fn passive_backlog_keeps_floor_rings_until_accept() -> Result<(), String> {
         );
         st_assert_eq!(ring_caps(prefetched[5]), (128 * 1024, 16 * 1024, 0, false));
 
-        st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 3);
-        assert_backlogged(&known_handles, 3)?;
+        st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 2);
+        assert_backlogged(&known_handles, 2)?;
 
         runtime.on_connection_done(sender.remote_handle()).await;
         drop((client, replies, sender));

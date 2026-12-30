@@ -181,11 +181,14 @@ fn wait_for_tcp_socket_state(
 }
 
 fn cancelled_connects_reclaimed(pairs: &[(SocketAddr, SocketAddr)]) -> bool {
+    use moto_sdk::sys_io::stats::TcpProtocolState;
+
     let sockets = read_tcp_socket_stats();
     pairs.iter().all(|(listener_addr, client_addr)| {
-        let server_is_live = sockets.iter().any(|socket| {
+        let server_in_close_wait = sockets.iter().any(|socket| {
             socket.local_addr() == Some(*listener_addr)
                 && socket.remote_addr() == Some(*client_addr)
+                && socket.protocol_state == TcpProtocolState::CloseWait
         });
         // The server half is held open by the caller, so the abandoned
         // connect is reclaimed only after it lets go; until then closing
@@ -195,7 +198,7 @@ fn cancelled_connects_reclaimed(pairs: &[(SocketAddr, SocketAddr)]) -> bool {
                 && socket.remote_addr() == Some(*listener_addr)
                 && !is_closing(socket.protocol_state)
         });
-        server_is_live && !abandoned_connect_is_live
+        server_in_close_wait && !abandoned_connect_is_live
     })
 }
 
@@ -254,19 +257,22 @@ fn test_cancelled_native_connect_closes_socket() {
         })
         .await;
 
-        // Releasing the server halves answers the abandoned sockets' FINs,
-        // which is what lets sys-io finally drop them. The close having been
-        // *started* is what the wait above checks; this is the resource
-        // actually coming back.
+        // Releasing the server halves answers the abandoned sockets' FINs with
+        // passive FINs: each server closes outright and each abandoned client
+        // socket completes into compact TIME-WAIT (releasing its MotoSocket).
         drop(servers);
         for (_, client_addr) in &pairs {
-            crate::net_harness::wait_until("cancelled connect release", || {
-                sockets_on_addr_released(*client_addr)
+            crate::net_harness::wait_until("cancelled connect time-wait", || {
+                in_time_wait(*client_addr)
             })
             .await;
         }
 
         drop(listener);
+        crate::net_harness::wait_until("cancelled connect listener release", || {
+            sockets_on_addr_released(listener_addr)
+        })
+        .await;
         drop(keeper);
         crate::net_harness::drain_host_channel(client, driver_task).await;
     });
@@ -277,14 +283,10 @@ fn test_native_async_shutdown() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let listener_addr = listener.local_addr().unwrap();
     let expected = vec![0x5a_u8; 256 * 1024];
-    let (release_peer, peer_release) = std::sync::mpsc::channel();
     let peer = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut received = Vec::new();
         stream.read_to_end(&mut received).unwrap();
-        // A socket that sent no bytes closes with a reset. Keep that unrelated
-        // reset from racing the local shutdown error checked below.
-        let _ = peer_release.recv();
         received
     });
 
@@ -313,7 +315,6 @@ fn test_native_async_shutdown() {
             Err(moto_rt::E_NOT_CONNECTED)
         );
 
-        release_peer.send(()).unwrap();
         drop(stream);
         crate::net_harness::drain_host_channel(client, driver_task).await;
     });
@@ -703,9 +704,15 @@ fn test_client_death_reclaims_tcp_sockets() {
         TcpProtocolState::FinWait2,
     );
     drop(peer);
-    // This peer never sent application data, so its own drop is intentionally
-    // abortive; the retained FIN-WAIT-2 socket consumes that reset and closes.
-    wait_for_sockets_released(client_addr);
+    // The peer closes gracefully with FIN, moving the retained FIN-WAIT-2
+    // orphan into compact TIME-WAIT (releasing its MotoSocket) and closing
+    // the passive peer immediately.
+    wait_for_tcp_socket_state(
+        client_addr,
+        Some(listener_addr),
+        api_net::TcpState::Closed,
+        TcpProtocolState::TimeWait,
+    );
 
     // A channel that dies before issuing close must not turn its active
     // socket into a default 60-second orphan either.
@@ -737,7 +744,12 @@ fn test_client_death_reclaims_tcp_sockets() {
     );
 
     drop(peer);
-    wait_for_sockets_released(client_addr);
+    wait_for_tcp_socket_state(
+        client_addr,
+        Some(listener_addr),
+        api_net::TcpState::Closed,
+        TcpProtocolState::TimeWait,
+    );
     drop(listener);
     wait_for_sockets_released(listener_addr);
     println!("test_client_death_reclaims_tcp_sockets() PASS");
@@ -1059,7 +1071,7 @@ pub fn time_wait_child() {
     let addr = listener.local_addr().unwrap();
     let mut client = TcpStream::connect(addr).unwrap();
     let (mut server, _) = listener.accept().unwrap();
-    // Each end sends a byte: a close that never sent one is a reset.
+    // Exchange a byte each way to model a short request/response.
     client.write_all(b"x").unwrap();
     let mut byte = [0_u8];
     server.read_exact(&mut byte).unwrap();
@@ -2721,15 +2733,14 @@ fn test_blocking_accept_is_not_starved() {
     println!("test_blocking_accept_is_not_starved() PASS");
 }
 
-// A socket its client drops without ever writing a byte is reset, not closed
-// gracefully. A reset cannot truncate a stream that carried nothing, and the
-// peer must learn at once that nobody will read what it is still sending --
-// otherwise the abandoned socket sits in FinWait2 absorbing that data into a
-// buffer with no reader, for the whole `DEFAULT_LINGER_MS`. That is what
-// made mio's `tcp::test_write_error` take exactly 60 seconds.
+// A socket its client drops without ever writing a byte closes gracefully
+// with FIN (clean EOF and no SO_ERROR, including across a concurrent
+// nonblocking connect), while subsequent peer payload hitting that orphaned
+// socket still triggers a prompt RST via `RxClosure::Orphaned` instead of
+// stalling for `DEFAULT_LINGER_MS`.
 //
-// Bounded rather than open-ended: the failure this guards against is a stall,
-// so an unfixed build must fail an assertion instead of parking the suite.
+// Bounded rather than open-ended: the failure this guards against is either a
+// spurious reset on read/connect or a write stall for the orphan linger.
 fn test_write_to_dropped_peer_fails_fast() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2739,9 +2750,17 @@ fn test_write_to_dropped_peer_fails_fast() {
     });
 
     let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
     peer.join().unwrap();
+
+    // Clean EOF from peer's FIN, with no pending socket error.
+    assert_eq!(stream.read(&mut [0_u8; 1]).unwrap(), 0);
+    assert!(stream.take_error().unwrap().is_none());
+
     // Without this a blocking write parks inside the kernel once the send
-    // buffer fills, and the stall arrives as a hang rather than as this
+    // buffer fills, and a stall arrives as a hang rather than as this
     // assertion.
     stream
         .set_write_timeout(Some(Duration::from_millis(200)))
@@ -2753,7 +2772,7 @@ fn test_write_to_dropped_peer_fails_fast() {
         match stream.write(&buf) {
             Ok(_) => assert!(
                 std::time::Instant::now() < deadline,
-                "writing to a dropped peer kept succeeding: it was closed gracefully, not reset"
+                "writing to a dropped peer kept succeeding: orphaned peer did not reset"
             ),
             Err(err)
                 if err.kind() == std::io::ErrorKind::WouldBlock
@@ -2764,9 +2783,87 @@ fn test_write_to_dropped_peer_fails_fast() {
                     "writing to a dropped peer never failed: its data was absorbed for the linger"
                 );
             }
-            Err(_) => break, // Reset: terminal and prompt, which is the point.
+            Err(err) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+                assert_eq!(
+                    err.raw_os_error(),
+                    Some(i32::from(moto_rt::E_CONNECTION_RESET))
+                );
+                break;
+            }
         }
     }
+
+    // Concurrent nonblocking connect racing an acceptor that immediately drops
+    // the 0-TX-byte socket: must observe clean EOF and no SO_ERROR, while
+    // writing subsequent payload still trips ConnectionReset promptly.
+    const ITERS: usize = 16;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = std::thread::spawn(move || {
+        for _ in 0..ITERS {
+            let (conn, _) = listener.accept().unwrap();
+            drop(conn);
+        }
+    });
+
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let (client, driver_task) = crate::net_harness::host_channel().await;
+        let keeper = client.try_reserve().unwrap();
+        for iter in 0..ITERS {
+            let reserve_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let reservation = loop {
+                match client.try_reserve() {
+                    Ok(res) => break res,
+                    Err(_) => {
+                        assert!(
+                            std::time::Instant::now() < reserve_deadline,
+                            "timed out reserving channel slot on iteration {iter}"
+                        );
+                        moto_sdk::async_runtime::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+            };
+            let stream =
+                NativeTcpStream::connect_nonblocking_reserved(reservation, &addr, None, None)
+                    .unwrap();
+            assert!(
+                crate::net_harness::bounded(stream.writable(), 5).await,
+                "nonblocking connect {iter} did not complete"
+            );
+            assert_eq!(stream.take_error(), moto_rt::E_OK);
+            let mut byte = [0_u8; 1];
+            let mut bufs: [&mut [u8]; 1] = [&mut byte];
+            let read_res =
+                crate::net_harness::bounded_output(stream.read_future(&mut bufs, false), 5)
+                    .await
+                    .expect("nonblocking connect read timed out");
+            assert_eq!(read_res, Ok(0));
+            assert_eq!(stream.take_error(), moto_rt::E_OK);
+
+            if iter == 0 {
+                let payload = [0x55_u8; 4096];
+                let bufs: [&[u8]; 1] = [&payload];
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    let res = crate::net_harness::bounded_output(stream.write_future(&bufs), 2)
+                        .await
+                        .expect("write to dropped 0-TX peer stalled");
+                    match res {
+                        Ok(_) => assert!(std::time::Instant::now() < deadline),
+                        Err(err) => {
+                            assert_eq!(err, moto_rt::E_CONNECTION_RESET);
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(stream);
+        }
+        drop(keeper);
+        crate::net_harness::drain_host_channel(client, driver_task).await;
+    });
+    peer.join().unwrap();
 
     println!("test_write_to_dropped_peer_fails_fast() PASS");
 }
@@ -2822,8 +2919,8 @@ fn test_write_after_peer_graceful_close_resets() {
         }
     }
 
-    // A byte each way makes the close a graceful FIN rather than the
-    // never-used-connection abort, with nothing left unread on the peer.
+    // Exchange a byte each way before graceful close, leaving nothing unread
+    // on the peer.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let peer = std::thread::spawn(move || {

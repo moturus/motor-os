@@ -60,7 +60,7 @@ fn slow_reader(addr: SocketAddr, body: &[u8]) -> Result<()> {
 
 fn disconnect(addr: SocketAddr, body: &[u8], stage: &str) -> Result<()> {
     match stage {
-        // Zero-transmit close may reset on Motor; it is not an HTTP response.
+        // Close immediately without sending an HTTP request.
         "no-bytes" => drop(connect(addr)?),
         "headers" => {
             let mut socket = connect(addr)?;
