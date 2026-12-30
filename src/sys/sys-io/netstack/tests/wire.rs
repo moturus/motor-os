@@ -1081,6 +1081,124 @@ fn dhcpv6_roundtrip_and_malformed_rejection() {
         assert_eq!(rm.candidate.unwrap().addr, lease_ip);
     }
 
+    // Duplicate new addresses in one IA_NA deduplicate to their highest-ranked entry,
+    // and equal-preference ties honor keep_addr, valid_lifetime, then wire order.
+    let ip_a = Ipv6Address::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 1);
+    let ip_b = Ipv6Address::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 2);
+    let mut dup_pkt = vec![7, 0x01, 0x02, 0x07];
+    push_tlv(
+        &mut dup_pkt,
+        DHCPV6_OPT_IA_NA,
+        &mk_ia_na(
+            7,
+            100,
+            200,
+            &[
+                mk_iaaddr(ip_a, 100, 200),
+                mk_iaaddr(ip_b, 300, 600),
+                mk_iaaddr(ip_a, 400, 800),
+            ],
+        ),
+    );
+    let dm = Dhcpv6Packet::new_checked(&dup_pkt)
+        .unwrap()
+        .scan_ia_na(7, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dm.candidate,
+        Some(Dhcpv6IaAddr {
+            addr: ip_a,
+            preferred_lifetime: 400,
+            valid_lifetime: 800,
+            status: Dhcpv6StatusCode::Success,
+        })
+    );
+
+    let mut tie_pkt = vec![7, 0x01, 0x02, 0x08];
+    push_tlv(
+        &mut tie_pkt,
+        DHCPV6_OPT_IA_NA,
+        &mk_ia_na(
+            7,
+            100,
+            200,
+            &[mk_iaaddr(ip_a, 300, 600), mk_iaaddr(ip_b, 300, 600)],
+        ),
+    );
+    let tie = Dhcpv6Packet::new_checked(&tie_pkt).unwrap();
+    assert_eq!(
+        tie.scan_ia_na(7, None, None)
+            .unwrap()
+            .unwrap()
+            .candidate
+            .unwrap()
+            .addr,
+        ip_a
+    );
+    assert_eq!(
+        tie.scan_ia_na(7, None, Some(ip_b))
+            .unwrap()
+            .unwrap()
+            .candidate
+            .unwrap()
+            .addr,
+        ip_b
+    );
+
+    // Same-IA_NA withdrawal of an untracked address excludes it in either wire order
+    // (including NotOnLink) and never lets it displace lower-ranked candidates.
+    let mut nol_a = mk_iaaddr(ip_a, 300, 600);
+    push_tlv(
+        &mut nol_a,
+        DHCPV6_OPT_STATUS_CODE,
+        &u16::from(Dhcpv6StatusCode::NotOnLink).to_be_bytes(),
+    );
+    for addrs in [
+        vec![mk_iaaddr(ip_a, 300, 600), mk_iaaddr(ip_a, 0, 0)],
+        vec![mk_iaaddr(ip_a, 0, 0), mk_iaaddr(ip_a, 300, 600)],
+        vec![mk_iaaddr(ip_a, 300, 600), nol_a.clone()],
+        vec![nol_a, mk_iaaddr(ip_a, 300, 600)],
+    ] {
+        let mut p = vec![7, 0x01, 0x02, 0x09];
+        push_tlv(&mut p, DHCPV6_OPT_IA_NA, &mk_ia_na(7, 100, 200, &addrs));
+        assert_eq!(
+            Dhcpv6Packet::new_checked(&p)
+                .unwrap()
+                .scan_ia_na(7, None, None)
+                .unwrap()
+                .unwrap()
+                .candidate,
+            None
+        );
+    }
+    for addrs in [
+        vec![
+            mk_iaaddr(ip_a, 400, 600),
+            mk_iaaddr(ip_b, 300, 600),
+            mk_iaaddr(ip_a, 0, 0),
+        ],
+        vec![
+            mk_iaaddr(ip_a, 0, 0),
+            mk_iaaddr(ip_a, 400, 600),
+            mk_iaaddr(ip_b, 300, 600),
+        ],
+    ] {
+        let mut p = vec![7, 0x01, 0x02, 0x0a];
+        push_tlv(&mut p, DHCPV6_OPT_IA_NA, &mk_ia_na(7, 100, 200, &addrs));
+        assert_eq!(
+            Dhcpv6Packet::new_checked(&p)
+                .unwrap()
+                .scan_ia_na(7, None, None)
+                .unwrap()
+                .unwrap()
+                .candidate
+                .unwrap()
+                .addr,
+            ip_b
+        );
+    }
+
     // 3. Strict validation rejections.
     assert!(Dhcpv6Packet::new_checked(&[1, 0, 0]).is_err());
     assert!(Dhcpv6Duid::from_slice(&[0, 3]).is_err());

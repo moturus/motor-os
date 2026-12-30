@@ -247,15 +247,43 @@ impl IaNaMatch {
     }
 }
 
-/// Zero-copy summary of a target `IAID` tracking `N` known addresses alongside candidate choice.
+/// Zero-copy summary of a target `IAID` tracking `N` known addresses alongside up to `M`
+/// distinct new usable addresses sorted best-first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct IaNaTrackedMatch<const N: usize> {
+pub(crate) struct IaNaTrackedMatch<const N: usize, const M: usize> {
     pub iaid: u32,
     pub t1: u32,
     pub t2: u32,
     pub status: StatusCode,
     pub tracked: [CurrentAddrUpdate; N],
-    pub candidate: Option<IaAddr>,
+    pub tracked_order: [u16; N],
+    pub new_addrs: [(IaAddr, u16); M],
+    pub new_addrs_len: u8,
+}
+
+fn is_withdrawn_iaaddr(addr: &IaAddr) -> bool {
+    addr.status == StatusCode::NotOnLink
+        || (addr.valid_lifetime == 0 && addr.preferred_lifetime == 0)
+}
+
+fn ia_addr_rank(addr: &IaAddr, keep_addr: Option<Ipv6Address>) -> (u32, bool, u32) {
+    (
+        addr.preferred_lifetime,
+        Some(addr.addr) == keep_addr,
+        addr.valid_lifetime,
+    )
+}
+
+fn ia_addr_cmp(
+    a: &IaAddr,
+    a_idx: usize,
+    b: &IaAddr,
+    b_idx: usize,
+    keep_addr: Option<Ipv6Address>,
+) -> core::cmp::Ordering {
+    ia_addr_rank(a, keep_addr)
+        .cmp(&ia_addr_rank(b, keep_addr))
+        .then_with(|| b_idx.cmp(&a_idx))
 }
 
 /// A read/write wrapper around a DHCPv6 client/server packet buffer.
@@ -300,26 +328,38 @@ impl<T: AsRef<[u8]>> Packet<T> {
     }
 
     /// Match `target_iaid` across all `OPT_IA_NA` options (ignoring invalid `T1 > T2` timers per
-    /// RFC 9915 §21.4), evaluating each `tracked_addrs` slot independently of selecting the best
-    /// usable `candidate` (highest `preferred_lifetime`, ties broken by `keep_addr`,
-    /// `valid_lifetime`, then wire order).
-    pub(crate) fn scan_ia_na_tracked<const N: usize>(
+    /// RFC 9915 §21.4), evaluating each `tracked_addrs` slot and collecting up to `M` distinct
+    /// new usable addresses ranked by `(preferred_lifetime, keep_addr, valid_lifetime, wire order)`.
+    pub(crate) fn scan_ia_na_tracked<const N: usize, const M: usize>(
         &self,
         target_iaid: u32,
         tracked_addrs: &[Option<Ipv6Address>; N],
         keep_addr: Option<Ipv6Address>,
-    ) -> Result<Option<IaNaTrackedMatch<N>>> {
+    ) -> Result<Option<IaNaTrackedMatch<N, M>>> {
         self.check_len()?;
-        let rank = |a: &IaAddr| {
-            (
-                a.preferred_lifetime,
-                Some(a.addr) == keep_addr,
-                a.valid_lifetime,
-            )
-        };
         let wins = |new: &IaAddr, new_i: usize, old: &IaAddr, old_i: usize| {
-            let (rn, ro) = (rank(new), rank(old));
-            rn > ro || (rn == ro && new_i < old_i)
+            ia_addr_cmp(new, new_i, old, old_i, keep_addr).is_gt()
+        };
+        let admit_new = |buf: &mut [(IaAddr, usize); M], len: &mut usize, a: IaAddr, i: usize| {
+            if M == 0 {
+                return;
+            }
+            if let Some(pos) = buf[..*len].iter().position(|(x, _)| x.addr == a.addr) {
+                let (prev, pi) = buf[pos];
+                if wins(&a, i, &prev, pi) {
+                    buf[pos] = (a, i);
+                }
+            } else if *len < M {
+                buf[*len] = (a, i);
+                *len += 1;
+            } else if let Some((worst_pos, &(worst, wi))) = buf[..M]
+                .iter()
+                .enumerate()
+                .min_by(|(_, (x, xi)), (_, (y, yi))| ia_addr_cmp(x, *xi, y, *yi, keep_addr))
+                && wins(&a, i, &worst, wi)
+            {
+                buf[worst_pos] = (a, i);
+            }
         };
 
         let mut matched = None;
@@ -330,15 +370,15 @@ impl<T: AsRef<[u8]>> Packet<T> {
             }
             let mut tracked = [CurrentAddrUpdate::Omitted; N];
             let mut tracked_idx = [0usize; N];
-            let mut best_other: Option<(IaAddr, usize)> = None;
+            let mut new_buf = [(IaAddr::EMPTY, 0usize); M];
+            let mut new_len = 0usize;
+            let mut any_untracked_withdrawn = false;
             let mut idx = 0usize;
             let (iaid, t1, t2, status) = walk_ia_na(val, |a| {
                 let i = idx;
                 idx += 1;
                 if let Some(slot) = tracked_addrs.iter().position(|&t| t == Some(a.addr)) {
-                    let withdrawn = a.status == StatusCode::NotOnLink
-                        || (a.valid_lifetime == 0 && a.preferred_lifetime == 0);
-                    if withdrawn {
+                    if is_withdrawn_iaaddr(&a) {
                         tracked[slot] = CurrentAddrUpdate::Withdrawn;
                     } else if a.is_usable() {
                         match tracked[slot] {
@@ -351,20 +391,43 @@ impl<T: AsRef<[u8]>> Packet<T> {
                             }
                         }
                     }
-                } else if a.is_usable()
-                    && best_other.is_none_or(|(prev, pi)| wins(&a, i, &prev, pi))
-                {
-                    best_other = Some((a, i));
+                } else if is_withdrawn_iaaddr(&a) {
+                    any_untracked_withdrawn = true;
+                } else if a.is_usable() {
+                    admit_new(&mut new_buf, &mut new_len, a, i);
                 }
             })?;
             if matched.is_none() && iaid == target_iaid && has_valid_ia_timers(t1, t2) {
-                let mut best = best_other;
-                for (u, &ui) in tracked.iter().zip(&tracked_idx) {
-                    if let CurrentAddrUpdate::Updated(cur) = *u
-                        && best.is_none_or(|(prev, pi)| wins(&cur, ui, &prev, pi))
-                    {
-                        best = Some((cur, ui));
-                    }
+                // If any untracked address was withdrawn in this IA_NA, re-scan so
+                // withdrawn duplicates never admit or displace lower-ranked new slots.
+                if any_untracked_withdrawn && M > 0 {
+                    new_buf = [(IaAddr::EMPTY, 0usize); M];
+                    new_len = 0;
+                    idx = 0;
+                    let _ = walk_ia_na(val, |a| {
+                        let i = idx;
+                        idx += 1;
+                        if tracked_addrs.contains(&Some(a.addr)) || !a.is_usable() {
+                            return;
+                        }
+                        let mut withdrawn = false;
+                        let _ = walk_ia_na(val, |b| {
+                            withdrawn |= b.addr == a.addr && is_withdrawn_iaaddr(&b);
+                        });
+                        if !withdrawn {
+                            admit_new(&mut new_buf, &mut new_len, a, i);
+                        }
+                    });
+                }
+                new_buf[..new_len]
+                    .sort_unstable_by(|(a, ai), (b, bi)| ia_addr_cmp(b, *bi, a, *ai, keep_addr));
+                let mut new_addrs = [(IaAddr::EMPTY, 0u16); M];
+                for (dst, &(a, ai)) in new_addrs[..new_len].iter_mut().zip(&new_buf[..new_len]) {
+                    *dst = (a, ai.min(u16::MAX as usize) as u16);
+                }
+                let mut tracked_order = [0u16; N];
+                for (dst, &ti) in tracked_order.iter_mut().zip(&tracked_idx) {
+                    *dst = ti.min(u16::MAX as usize) as u16;
                 }
                 matched = Some(IaNaTrackedMatch {
                     iaid,
@@ -372,7 +435,9 @@ impl<T: AsRef<[u8]>> Packet<T> {
                     t2,
                     status,
                     tracked,
-                    candidate: best.map(|(a, _)| a),
+                    tracked_order,
+                    new_addrs,
+                    new_addrs_len: new_len as u8,
                 });
             }
         }
@@ -390,14 +455,26 @@ impl<T: AsRef<[u8]>> Packet<T> {
         keep_addr: Option<Ipv6Address>,
     ) -> Result<Option<IaNaMatch>> {
         Ok(self
-            .scan_ia_na_tracked(target_iaid, &[current_addr], keep_addr)?
-            .map(|m| IaNaMatch {
-                iaid: m.iaid,
-                t1: m.t1,
-                t2: m.t2,
-                status: m.status,
-                current: m.tracked[0],
-                candidate: m.candidate,
+            .scan_ia_na_tracked::<1, 1>(target_iaid, &[current_addr], keep_addr)?
+            .map(|m| {
+                let mut best = (m.new_addrs_len > 0).then_some(m.new_addrs[0]);
+                if let CurrentAddrUpdate::Updated(cur) = m.tracked[0] {
+                    let ci = m.tracked_order[0];
+                    if best.is_none_or(|(prev, pi)| {
+                        ia_addr_cmp(&cur, usize::from(ci), &prev, usize::from(pi), keep_addr)
+                            .is_gt()
+                    }) {
+                        best = Some((cur, ci));
+                    }
+                }
+                IaNaMatch {
+                    iaid: m.iaid,
+                    t1: m.t1,
+                    t2: m.t2,
+                    status: m.status,
+                    current: m.tracked[0],
+                    candidate: best.map(|(a, _)| a),
+                }
             }))
     }
 }
