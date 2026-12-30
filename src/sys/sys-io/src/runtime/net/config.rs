@@ -235,11 +235,120 @@ fn default_max_syn_cookie_rate() -> NonZeroU32 {
     DEFAULT_MAX_SYN_COOKIE_RATE
 }
 
-fn same_family(left: IpAddr, right: IpAddr) -> bool {
-    matches!(
-        (left, right),
-        (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
-    )
+fn is_unicast_v4(addr: std::net::Ipv4Addr) -> bool {
+    !addr.is_unspecified() && !addr.is_multicast() && !addr.is_broadcast()
+}
+
+fn is_unicast_v6(addr: std::net::Ipv6Addr) -> bool {
+    !addr.is_unspecified() && !addr.is_multicast()
+}
+
+/// Whether `route` is installable on `device`: interface routes are always
+/// usable; gateway routes require a matching-family unicast gateway reachable
+/// through `device`'s own CIDRs (or IPv6 on-link interface routes).
+pub(super) fn route_usable(device: &DeviceCfg, route: &IpRoute) -> bool {
+    match (route.ip_network, route.gateway) {
+        (_, None) => true,
+        (IpNetwork::V4(_), Some(IpAddr::V4(gw))) => {
+            is_unicast_v4(gw)
+                && device.cidrs.iter().all(|cidr| match cidr {
+                    IpNetwork::V4(net) => {
+                        Ipv4Cidr::new(net.ip(), net.prefix()).broadcast() != Some(gw)
+                    }
+                    IpNetwork::V6(_) => true,
+                })
+                && device
+                    .cidrs
+                    .iter()
+                    .any(|cidr| matches!(cidr, IpNetwork::V4(net) if net.contains(gw)))
+        }
+        (IpNetwork::V6(_), Some(IpAddr::V6(gw))) => {
+            is_unicast_v6(gw) && ipv6_gateway_reachable(device, gw)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum RouteKind {
+    Gateway,
+    Interface,
+    Connected,
+}
+
+/// Longest-prefix IPv4 route and source selection on a single device.
+///
+/// Connected CIDRs win ties over interface routes, which win ties over
+/// gateway routes; insertion order breaks remaining ties. A gateway route is
+/// eligible only when a CIDR in `cidrs` contains its gateway.
+pub(super) fn select_ipv4_route_source(
+    cidrs: impl IntoIterator<Item = Ipv4Cidr> + Clone,
+    routes: impl IntoIterator<Item = (Ipv4Cidr, Option<std::net::Ipv4Addr>)>,
+    dst: std::net::Ipv4Addr,
+) -> Option<((u8, RouteKind), std::net::Ipv4Addr)> {
+    let best_containing = |target: std::net::Ipv4Addr| {
+        let mut best: Option<(u8, std::net::Ipv4Addr)> = None;
+        for cidr in cidrs.clone() {
+            if cidr.address() == target {
+                return Some(target);
+            }
+            if cidr.contains_addr(&target) && best.is_none_or(|(p, _)| cidr.prefix_len() > p) {
+                best = Some((cidr.prefix_len(), cidr.address()));
+            }
+        }
+        best.map(|(_, ip)| ip)
+    };
+    let is_subnet_broadcast = |target: std::net::Ipv4Addr| {
+        cidrs
+            .clone()
+            .into_iter()
+            .any(|cidr| cidr.broadcast() == Some(target))
+    };
+
+    let mut best: Option<((u8, RouteKind), std::net::Ipv4Addr)> = None;
+    let mut first_ip = None;
+    for cidr in cidrs.clone() {
+        if first_ip.is_none() {
+            first_ip = Some(cidr.address());
+        }
+        if cidr.address() == dst {
+            return Some(((32, RouteKind::Connected), dst));
+        }
+        if cidr.contains_addr(&dst) {
+            let score = (cidr.prefix_len(), RouteKind::Connected);
+            if best.is_none_or(|(b, _)| score > b) {
+                best = Some((score, cidr.address()));
+            }
+        }
+    }
+
+    let first_ip = first_ip?;
+    let connected_src = best.map(|(_, ip)| ip);
+
+    for (cidr, gateway) in routes {
+        if !cidr.contains_addr(&dst) {
+            continue;
+        }
+        match gateway {
+            Some(gw) if is_unicast_v4(gw) && !is_subnet_broadcast(gw) => {
+                let score = (cidr.prefix_len(), RouteKind::Gateway);
+                if best.is_none_or(|(b, _)| score > b)
+                    && let Some(source) = best_containing(gw)
+                {
+                    best = Some((score, source));
+                }
+            }
+            None => {
+                let score = (cidr.prefix_len(), RouteKind::Interface);
+                if best.is_none_or(|(b, _)| score > b) {
+                    best = Some((score, connected_src.unwrap_or(first_ip)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    best
 }
 
 pub(super) fn select_ipv6_source_from(
@@ -283,16 +392,51 @@ fn select_ipv6_source(device: &DeviceCfg, dst: std::net::Ipv6Addr) -> Option<IpA
     select_ipv6_source_from(candidates, dst).map(IpAddr::V6)
 }
 
-fn gateway_reachable(device: &DeviceCfg, gateway: IpAddr) -> bool {
+fn ipv6_gateway_reachable(device: &DeviceCfg, gateway: std::net::Ipv6Addr) -> bool {
     device
         .cidrs
         .iter()
-        .any(|cidr| same_family(cidr.ip(), gateway) && cidr.contains(gateway))
+        .any(|cidr| matches!(cidr, IpNetwork::V6(net) if net.contains(gateway)))
         || device.routes.iter().any(|route| {
             route.gateway.is_none()
-                && same_family(route.ip_network.ip(), gateway)
-                && route.ip_network.contains(gateway)
+                && matches!(route.ip_network, IpNetwork::V6(net) if net.contains(gateway))
         })
+}
+
+fn find_ipv6_route_score(device: &DeviceCfg, dst: std::net::Ipv6Addr) -> Option<(u8, RouteKind)> {
+    let mut best: Option<(u8, RouteKind)> = None;
+
+    for cidr in &device.cidrs {
+        if let IpNetwork::V6(net) = cidr {
+            if net.ip() == dst {
+                return Some((128, RouteKind::Connected));
+            }
+            if net.contains(dst) {
+                best = best.max(Some((net.prefix(), RouteKind::Connected)));
+            }
+        }
+    }
+
+    for route in &device.routes {
+        let IpNetwork::V6(net) = route.ip_network else {
+            continue;
+        };
+        if !net.contains(dst) {
+            continue;
+        }
+        match route.gateway {
+            Some(IpAddr::V6(gw)) if is_unicast_v6(gw) => {
+                let score = (net.prefix(), RouteKind::Gateway);
+                if best < Some(score) && ipv6_gateway_reachable(device, gw) {
+                    best = Some(score);
+                }
+            }
+            None => best = best.max(Some((net.prefix(), RouteKind::Interface))),
+            _ => {}
+        }
+    }
+
+    best
 }
 
 /// Select an active device and source address for `dst`.
@@ -306,75 +450,44 @@ pub(crate) fn find_route<'a>(
     devices: impl Iterator<Item = (usize, &'a DeviceCfg)>,
     dst: IpAddr,
 ) -> Option<(usize, IpAddr)> {
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    enum Kind {
-        Gateway,
-        Interface,
-        Connected,
+    if dst.is_unspecified() {
+        return None;
     }
-    let mut best: Option<((u8, Kind), usize, IpAddr)> = None;
+    let mut best: Option<((u8, RouteKind), usize, IpAddr)> = None;
 
-    let mut consider = |prefix: u8, kind: Kind, device_idx: usize, source: IpAddr| {
-        if best.is_none_or(|(score, _, _)| (prefix, kind) > score) {
-            best = Some(((prefix, kind), device_idx, source));
-        }
-    };
-
-    for (device_idx, device) in devices {
-        for cidr in &device.cidrs {
-            if same_family(cidr.ip(), dst) && cidr.contains(dst) {
-                let source = match dst {
-                    IpAddr::V4(_) => Some(cidr.ip()),
-                    IpAddr::V6(dst_v6) => select_ipv6_source(device, dst_v6),
-                };
-                if let Some(source) = source {
-                    consider(cidr.prefix(), Kind::Connected, device_idx, source);
+    match dst {
+        IpAddr::V4(dst_v4) => {
+            for (device_idx, device) in devices {
+                let cidrs = device.cidrs.iter().filter_map(|cidr| match cidr {
+                    IpNetwork::V4(net) => Some(Ipv4Cidr::new(net.ip(), net.prefix())),
+                    IpNetwork::V6(_) => None,
+                });
+                let routes = device.routes.iter().filter_map(|route| {
+                    let IpNetwork::V4(net) = route.ip_network else {
+                        return None;
+                    };
+                    let gw = match route.gateway {
+                        Some(IpAddr::V4(gw)) => Some(gw),
+                        None => None,
+                        Some(IpAddr::V6(_)) => return None,
+                    };
+                    Some((Ipv4Cidr::new(net.ip(), net.prefix()), gw))
+                });
+                if let Some((score, source)) = select_ipv4_route_source(cidrs, routes, dst_v4)
+                    && best.is_none_or(|(best_score, _, _)| score > best_score)
+                {
+                    best = Some((score, device_idx, IpAddr::V4(source)));
                 }
             }
         }
-
-        for route in &device.routes {
-            if !same_family(route.ip_network.ip(), dst) || !route.ip_network.contains(dst) {
-                continue;
-            }
-            let (source, kind) = match route.gateway {
-                Some(gateway) if !gateway.is_unspecified() && same_family(gateway, dst) => {
-                    let source = match dst {
-                        IpAddr::V4(_) => device
-                            .cidrs
-                            .iter()
-                            .filter(|cidr| same_family(cidr.ip(), dst) && cidr.contains(gateway))
-                            .max_by_key(|cidr| cidr.prefix())
-                            .map(IpNetwork::ip),
-                        IpAddr::V6(dst_v6) => gateway_reachable(device, gateway)
-                            .then(|| select_ipv6_source(device, dst_v6))
-                            .flatten(),
-                    };
-                    (source, Kind::Gateway)
+        IpAddr::V6(dst_v6) => {
+            for (device_idx, device) in devices {
+                if let Some(score) = find_ipv6_route_score(device, dst_v6)
+                    && best.is_none_or(|(best_score, _, _)| score > best_score)
+                    && let Some(source) = select_ipv6_source(device, dst_v6)
+                {
+                    best = Some((score, device_idx, source));
                 }
-                None => {
-                    let source = match dst {
-                        IpAddr::V4(_) => {
-                            let mut sources = device
-                                .cidrs
-                                .iter()
-                                .filter(|cidr| same_family(cidr.ip(), dst));
-                            sources
-                                .clone()
-                                .filter(|cidr| cidr.contains(dst))
-                                .max_by_key(|cidr| cidr.prefix())
-                                .or_else(|| sources.next())
-                                .map(IpNetwork::ip)
-                        }
-                        IpAddr::V6(dst_v6) => select_ipv6_source(device, dst_v6),
-                    };
-                    (source, Kind::Interface)
-                }
-                _ => continue,
-            };
-
-            if let Some(source) = source {
-                consider(route.ip_network.prefix(), kind, device_idx, source);
             }
         }
     }

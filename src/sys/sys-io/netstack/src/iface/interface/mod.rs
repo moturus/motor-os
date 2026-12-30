@@ -2767,19 +2767,39 @@ impl InterfaceInner {
         }
     }
 
+    fn on_link_prefix_len(&self, addr: &IpAddress, timestamp: Instant) -> Option<u8> {
+        let mut best = None;
+        for cidr in &self.ip_addrs {
+            if cidr.address() == *addr {
+                let host_len = match *addr {
+                    #[cfg(feature = "proto-ipv4")]
+                    IpAddress::Ipv4(_) => 32,
+                    #[cfg(feature = "proto-ipv6")]
+                    IpAddress::Ipv6(_) => 128,
+                };
+                return Some(host_len);
+            }
+            if cidr.contains_addr(addr) {
+                best = Some(best.map_or(cidr.prefix_len(), |p: u8| p.max(cidr.prefix_len())));
+            }
+        }
+        #[cfg(feature = "proto-ipv6-slaac")]
+        if self.slaac_enabled
+            && let IpAddress::Ipv6(v6) = *addr
+        {
+            for cidr in self.slaac.on_link_prefixes(timestamp) {
+                if cidr.contains_addr(&v6) {
+                    best = Some(best.map_or(cidr.prefix_len(), |p: u8| p.max(cidr.prefix_len())));
+                }
+            }
+        }
+        #[cfg(not(feature = "proto-ipv6-slaac"))]
+        let _ = timestamp;
+        best
+    }
+
     pub(crate) fn in_same_network(&self, addr: &IpAddress) -> bool {
-        let on_link = {
-            #[cfg(feature = "proto-ipv6-slaac")]
-            {
-                self.slaac_enabled
-                    && matches!(*addr, IpAddress::Ipv6(v6) if self.slaac.is_on_link(v6, self.now))
-            }
-            #[cfg(not(feature = "proto-ipv6-slaac"))]
-            {
-                false
-            }
-        };
-        on_link || self.ip_addrs.iter().any(|cidr| cidr.contains_addr(addr))
+        self.on_link_prefix_len(addr, self.now).is_some()
     }
 
     fn route(&self, addr: &IpAddress, timestamp: Instant) -> Option<IpAddress> {
@@ -2788,15 +2808,31 @@ impl InterfaceInner {
             return None;
         }
 
-        // Send directly.
-        // note: no need to use `self.is_broadcast()` to check for subnet-local broadcast addrs
-        //       here because `in_same_network` will already return true.
-        if self.in_same_network(addr) || addr.is_broadcast() {
+        if self.is_broadcast(addr) {
             return Some(*addr);
         }
+        if !addr.is_unicast() {
+            return None;
+        }
 
-        // Route via a router.
-        self.routes.lookup(addr, timestamp)
+        // Longest matching prefix wins; connected/on-link prefixes win ties.
+        let on_link = self.on_link_prefix_len(addr, timestamp);
+        let route = self.routes.lookup_route(addr, timestamp, |gw| match gw {
+            #[cfg(feature = "proto-ipv4")]
+            IpAddress::Ipv4(v4) => {
+                !self.is_broadcast_v4(v4) && self.best_ipv4_source_for(&v4).is_some()
+            }
+            #[cfg(feature = "proto-ipv6")]
+            IpAddress::Ipv6(_) => true,
+        });
+        match (on_link, route) {
+            (Some(on_link_len), Some(route)) if route.cidr.prefix_len() > on_link_len => {
+                Some(route.via_router.unwrap_or(*addr))
+            }
+            (Some(_), _) => Some(*addr),
+            (None, Some(route)) => Some(route.via_router.unwrap_or(*addr)),
+            (None, None) => None,
+        }
     }
 
     fn has_neighbor(&self, addr: &IpAddress) -> bool {
@@ -2906,7 +2942,8 @@ impl InterfaceInner {
                     operation: ArpOperation::Request,
                     source_hardware_addr: src_hardware_addr,
                     source_protocol_addr: self
-                        .get_source_address_ipv4(&dst_addr)
+                        .best_ipv4_source_for(&dst_addr)
+                        .or_else(|| self.ipv4_addr())
                         .ok_or(DispatchError::NoRoute)?,
                     target_hardware_addr: EthernetAddress::BROADCAST,
                     target_protocol_addr: dst_addr,

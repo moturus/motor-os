@@ -1871,3 +1871,295 @@ fn poll_index_stale_dedup_cache_coherence_and_removal() {
     );
     assert!(iface_a.has_time_wait_tuple(IpEndpoint::new(ip_a.into(), 50000), (ip_b, 7000).into()));
 }
+
+#[cfg(all(
+    feature = "medium-ethernet",
+    feature = "proto-ipv4",
+    feature = "proto-ipv6",
+    feature = "proto-ipv6-slaac",
+    feature = "socket-udp"
+))]
+#[test]
+fn longest_prefix_gateway_within_connected_subnet_and_ties() {
+    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use moto_netstack::socket::udp;
+
+    let v4 = Ipv4Address::new;
+    let v6 = |net, host| Ipv6Address::new(0x2001, 0xdb8, net, 0, 0, 0, 0, host);
+    let gw = |addr, len, via, expires_at| Route {
+        cidr: IpCidr::new(addr, len),
+        via_router: Some(via),
+        preferred_until: None,
+        expires_at,
+    };
+    let make_udp = || {
+        let b = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 256]);
+        udp::Socket::new(b(), b())
+    };
+
+    let (local_a, local_b) = (v4(10, 0, 0, 2), v4(192, 168, 1, 2));
+    let (gw_a, gw_b) = (v4(10, 0, 0, 1), v4(192, 168, 1, 1));
+    let gw_b_mac = EthernetAddress([0x02, 0, 0, 0, 0, 0xee]);
+    let (host_a, host_b, host_tie) = (v4(10, 0, 0, 99), v4(10, 0, 0, 98), v4(10, 0, 0, 97));
+    let (host_exp, host_bad, peer_v4) = (v4(10, 0, 0, 77), v4(10, 0, 0, 66), v4(10, 0, 0, 50));
+    let ll = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+    let router_ll = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+    let router2_ll = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x22);
+    let (local_v6, v6_gw, v6_dir, ol_gw, ol_dir) =
+        (v6(1, 2), v6(1, 0x99), v6(1, 0x50), v6(2, 0x99), v6(2, 0x50));
+
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ethernet(LOCAL_MAC),
+        &[
+            IpCidr::new(local_a.into(), 24),
+            IpCidr::new(local_b.into(), 24),
+            IpCidr::new(ll.into(), 64),
+            IpCidr::new(local_v6.into(), 64),
+        ],
+        secs(0),
+        |cfg| cfg.slaac = true,
+    );
+    let mut sockets = SocketSet::new();
+    // Teach SLAAC L=1, A=0 on-link prefix 2001:db8:2::/64 without caching router_ll's MAC.
+    let ra = build_icmpv6(
+        router_ll,
+        IPV6_LINK_LOCAL_ALL_NODES,
+        255,
+        Icmpv6Repr::Ndisc(NdiscRepr::RouterAdvert {
+            hop_limit: 64,
+            flags: NdiscRouterFlags::empty(),
+            router_lifetime: Duration::ZERO,
+            reachable_time: Duration::ZERO,
+            retrans_time: Duration::ZERO,
+            lladdr: None,
+            mtu: None,
+            prefix_info: [
+                Some(NdiscPrefixInformation {
+                    prefix_len: 64,
+                    flags: NdiscPrefixInfoFlags::ON_LINK,
+                    valid_lifetime: Duration::from_secs(600),
+                    preferred_lifetime: Duration::from_secs(600),
+                    prefix: v6(2, 0),
+                }),
+                None,
+                None,
+                None,
+            ],
+        }),
+    );
+    dev.push_rx(eth_wrap(ROUTER_MAC, LOCAL_MAC, EthernetProtocol::Ipv6, &ra));
+    iface.poll(secs(0), &mut dev, &mut sockets);
+    dev.drain_tx();
+
+    iface.routes_mut().update(|routes| {
+        for (dst, len, via) in [
+            (host_a.into(), 32, gw_a.into()),
+            (host_b.into(), 32, gw_b.into()),
+            // Equal-prefix gateways: first-inserted (gw_a) beats gw_b.
+            (host_tie.into(), 32, gw_a.into()),
+            (host_tie.into(), 32, gw_b.into()),
+            // Unusable /32 gateways (off-link, wrong-family, unspecified, subnet broadcast).
+            (host_bad.into(), 32, v4(172, 16, 0, 1).into()),
+            (host_bad.into(), 32, router_ll.into()),
+            (host_bad.into(), 32, Ipv4Address::UNSPECIFIED.into()),
+            (host_bad.into(), 32, v4(10, 0, 0, 255).into()),
+            // Tying /24, shorter /16, and bogus own-IP /32 routes lose to connected.
+            (v4(10, 0, 0, 0).into(), 24, gw_b.into()),
+            (v4(10, 0, 0, 0).into(), 16, gw_b.into()),
+            (local_a.into(), 32, gw_b.into()),
+            // IPv6: wrong-family skipped; first valid /128 beats second; /64 ties lose.
+            (v6_gw.into(), 128, gw_a.into()),
+            (v6_gw.into(), 128, router_ll.into()),
+            (v6_gw.into(), 128, router2_ll.into()),
+            (v6(1, 0).into(), 64, router_ll.into()),
+            (ol_gw.into(), 128, router_ll.into()),
+            (v6(2, 0).into(), 64, router_ll.into()),
+        ] {
+            routes.push(gw(dst, len, via, None));
+        }
+        routes.push(gw(host_exp.into(), 32, gw_a.into(), Some(secs(5))));
+    });
+
+    for (dst, expected) in [
+        (host_a, local_a),
+        (host_b, local_b),
+        (host_tie, local_a),
+        (host_bad, local_a),
+        (peer_v4, local_a),
+        (local_a, local_a),
+    ] {
+        assert_eq!(iface.get_source_address_ipv4(&dst), Some(expected));
+    }
+
+    let (v4_sock, v6_sock) = (sockets.add(1, make_udp()), sockets.add(2, make_udp()));
+    sockets
+        .udp_bind(v4_sock, SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 4000))
+        .unwrap();
+    sockets
+        .udp_bind(v6_sock, SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 4000))
+        .unwrap();
+
+    let arp_reply = |mac, src, dst| {
+        let repr = ArpRepr::EthernetIpv4 {
+            operation: ArpOperation::Reply,
+            source_hardware_addr: mac,
+            source_protocol_addr: src,
+            target_hardware_addr: LOCAL_MAC,
+            target_protocol_addr: dst,
+        };
+        let mut buf = vec![0u8; repr.buffer_len()];
+        repr.emit(&mut ArpPacket::new_unchecked(&mut buf));
+        eth_wrap(mac, LOCAL_MAC, EthernetProtocol::Arp, &buf)
+    };
+    let peer_na = |mac: EthernetAddress, src, dst| {
+        let na = NdiscRepr::NeighborAdvert {
+            flags: NdiscNeighborFlags::SOLICITED | NdiscNeighborFlags::OVERRIDE,
+            target_addr: src,
+            lladdr: Some(mac.into()),
+        };
+        eth_wrap(
+            mac,
+            LOCAL_MAC,
+            EthernetProtocol::Ipv6,
+            &build_icmpv6(src, dst, 255, Icmpv6Repr::Ndisc(na)),
+        )
+    };
+    let udp_tx = |frames: &[Vec<u8>]| -> Vec<_> {
+        frames
+            .iter()
+            .filter_map(|f| {
+                let eth = EthernetFrame::new_checked(f.as_slice()).ok()?;
+                matches!(
+                    eth.ethertype(),
+                    EthernetProtocol::Ipv4 | EthernetProtocol::Ipv6
+                )
+                .then(|| parse_ip_packet(eth.payload()).0)
+                .filter(|r| r.next_header() == IpProtocol::Udp)
+                .map(|r| (eth.dst_addr(), r.src_addr(), r.dst_addr()))
+            })
+            .collect()
+    };
+    let expect_arp = |frames: &[Vec<u8>], src, target| {
+        assert_eq!(frames.len(), 1);
+        let eth = EthernetFrame::new_checked(frames[0].as_slice()).unwrap();
+        assert_eq!(eth.ethertype(), EthernetProtocol::Arp);
+        assert_eq!(
+            ArpRepr::parse(&ArpPacket::new_checked(eth.payload()).unwrap()).unwrap(),
+            ArpRepr::EthernetIpv4 {
+                operation: ArpOperation::Request,
+                source_hardware_addr: LOCAL_MAC,
+                source_protocol_addr: src,
+                target_hardware_addr: EthernetAddress::BROADCAST,
+                target_protocol_addr: target,
+            }
+        );
+    };
+    let ns_tx = |frames: &[Vec<u8>]| -> Vec<_> {
+        frames
+            .iter()
+            .filter_map(|f| {
+                let ip6 =
+                    Ipv6Packet::new_checked(EthernetFrame::new_checked(f).ok()?.payload()).ok()?;
+                let icmp = (ip6.next_header() == IpProtocol::Icmpv6)
+                    .then(|| Icmpv6Packet::new_checked(ip6.payload()).ok())??;
+                match Icmpv6Repr::parse(
+                    &ip6.src_addr(),
+                    &ip6.dst_addr(),
+                    &icmp,
+                    &Default::default(),
+                )
+                .ok()?
+                {
+                    Icmpv6Repr::Ndisc(NdiscRepr::NeighborSolicit { target_addr, .. }) => {
+                        Some((ip6.src_addr(), target_addr))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    };
+
+    // IPv4: /32 via gw_a, /32 via gw_b, tying /24 on-link, and unusable /32 fallback.
+    for (idx, (dst, src, target, mac)) in [
+        (host_a, local_a, gw_a, ROUTER_MAC),
+        (host_b, local_b, gw_b, gw_b_mac),
+        (peer_v4, local_a, peer_v4, PEER_MAC),
+        (host_bad, local_a, host_bad, PEER_MAC),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = secs(idx as i64);
+        sockets
+            .get_mut::<udp::Socket>(v4_sock)
+            .send_slice(b"v4", (dst, 5000 + idx as u16))
+            .unwrap();
+        iface.poll(t, &mut dev, &mut sockets);
+        expect_arp(&dev.drain_tx(), src, target);
+        dev.push_rx(arp_reply(mac, target, src));
+        iface.poll(t, &mut dev, &mut sockets);
+        assert_eq!(udp_tx(&dev.drain_tx()), vec![(mac, src.into(), dst.into())]);
+    }
+
+    // Equal-prefix /32 gateways pick first-inserted gw_a; expiring /32 falls back at t=6.
+    for dst in [host_tie, host_exp] {
+        sockets
+            .get_mut::<udp::Socket>(v4_sock)
+            .send_slice(b"gw", (dst, 5010))
+            .unwrap();
+        iface.poll(secs(4), &mut dev, &mut sockets);
+        assert_eq!(
+            udp_tx(&dev.drain_tx()),
+            vec![(ROUTER_MAC, local_a.into(), dst.into())]
+        );
+    }
+    sockets
+        .get_mut::<udp::Socket>(v4_sock)
+        .send_slice(b"exp", (host_exp, 5011))
+        .unwrap();
+    iface.poll(secs(6), &mut dev, &mut sockets);
+    expect_arp(&dev.drain_tx(), local_a, host_exp);
+
+    // IPv6: /128 beats connected /64 (wrong-family skipped, first-match router_ll) and SLAAC L=1 /64.
+    sockets
+        .get_mut::<udp::Socket>(v6_sock)
+        .send_slice(b"v6", (v6_gw, 6000))
+        .unwrap();
+    iface.poll(secs(7), &mut dev, &mut sockets);
+    assert_eq!(ns_tx(&dev.drain_tx()), vec![(ll, router_ll)]);
+    dev.push_rx(peer_na(ROUTER_MAC, router_ll, ll));
+    iface.poll(secs(7), &mut dev, &mut sockets);
+    assert_eq!(
+        udp_tx(&dev.drain_tx()),
+        vec![(ROUTER_MAC, local_v6.into(), v6_gw.into())]
+    );
+
+    sockets
+        .get_mut::<udp::Socket>(v6_sock)
+        .send_slice(b"ol", (ol_gw, 6001))
+        .unwrap();
+    iface.poll(secs(7), &mut dev, &mut sockets);
+    assert_eq!(
+        udp_tx(&dev.drain_tx()),
+        vec![(ROUTER_MAC, local_v6.into(), ol_gw.into())]
+    );
+
+    // Tying /64 gateway loses to both connected /64 and SLAAC L=1 /64 on-link.
+    for (idx, dst) in [v6_dir, ol_dir].into_iter().enumerate() {
+        let t = secs(8 + idx as i64);
+        sockets
+            .get_mut::<udp::Socket>(v6_sock)
+            .send_slice(b"dir", (dst, 6010 + idx as u16))
+            .unwrap();
+        iface.poll(t, &mut dev, &mut sockets);
+        assert_eq!(ns_tx(&dev.drain_tx()), vec![(local_v6, dst)]);
+        dev.push_rx(peer_na(PEER_MAC, dst, local_v6));
+        iface.poll(t, &mut dev, &mut sockets);
+        assert_eq!(
+            udp_tx(&dev.drain_tx()),
+            vec![(PEER_MAC, local_v6.into(), dst.into())]
+        );
+    }
+}

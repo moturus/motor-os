@@ -69,6 +69,10 @@ pub(super) const TESTS: &[SelfTest] = &[
         route_selection_prefers_the_longest_prefix,
     ),
     (
+        "net::config::route_selection_host_gateway_within_connected_subnet_and_ties",
+        route_selection_host_gateway_within_connected_subnet_and_ties,
+    ),
+    (
         "net::config::route_selection_rejects_wrong_family_and_off_link_gateway",
         route_selection_rejects_wrong_family_and_off_link_gateway,
     ),
@@ -510,6 +514,143 @@ fn route_selection_prefers_the_longest_prefix() -> Result<(), String> {
         find_route(devices.into_iter(), "203.0.113.7".parse().unwrap()),
         Some((1, "192.168.6.2".parse().unwrap()))
     );
+    Ok(())
+}
+
+fn route_selection_host_gateway_within_connected_subnet_and_ties() -> Result<(), String> {
+    // Single device with two IPv4 subnets: /32 gateway via second subnet wins over
+    // connected /24; tying /24 gateway, own IP, and unreachable /32 stay on connected.
+    let mut multi = device_cfg(
+        "10.0.0.2/24",
+        &[
+            ("10.0.0.99/32", "192.168.1.1"),
+            ("10.0.0.0/24", "192.168.1.1"),
+            ("10.0.0.2/32", "192.168.1.1"),
+            ("10.0.0.88/32", "172.16.0.1"),
+        ],
+    );
+    multi.cidrs.push("192.168.1.2/24".parse().unwrap());
+    st_assert_eq!(
+        find_route([(0, &multi)].into_iter(), "10.0.0.99".parse().unwrap()),
+        Some((0, "192.168.1.2".parse().unwrap()))
+    );
+    st_assert_eq!(
+        find_route([(0, &multi)].into_iter(), "10.0.0.50".parse().unwrap()),
+        Some((0, "10.0.0.2".parse().unwrap()))
+    );
+    st_assert_eq!(
+        find_route([(0, &multi)].into_iter(), "10.0.0.2".parse().unwrap()),
+        Some((0, "10.0.0.2".parse().unwrap()))
+    );
+    st_assert_eq!(
+        find_route([(0, &multi)].into_iter(), "10.0.0.88".parse().unwrap()),
+        Some((0, "10.0.0.2".parse().unwrap()))
+    );
+
+    // Across two devices (IPv4 and IPv6): host gateway wins over connected subnet,
+    // while equal-prefix connected wins ties regardless of device order.
+    let v4_conn = device_cfg("10.0.0.2/24", &[]);
+    let v4_gw = device_cfg(
+        "192.168.1.2/24",
+        &[
+            ("10.0.0.99/32", "192.168.1.1"),
+            ("10.0.0.0/24", "192.168.1.1"),
+        ],
+    );
+    for devices in [[(0, &v4_conn), (1, &v4_gw)], [(1, &v4_gw), (0, &v4_conn)]] {
+        st_assert_eq!(
+            find_route(devices.into_iter(), "10.0.0.99".parse().unwrap()),
+            Some((1, "192.168.1.2".parse().unwrap()))
+        );
+        st_assert_eq!(
+            find_route(devices.into_iter(), "10.0.0.50".parse().unwrap()),
+            Some((0, "10.0.0.2".parse().unwrap()))
+        );
+    }
+
+    let v6_conn = device_cfg("2001:db8::2/64", &[]);
+    let mut v6_gw = device_cfg(
+        "fe80::2/64",
+        &[
+            ("2001:db8::99/128", "fe80::1"),
+            ("2001:db8::/64", "fe80::1"),
+        ],
+    );
+    // Link-local-only device with /128 gateway for global dst cannot supply a source.
+    for devices in [[(0, &v6_conn), (1, &v6_gw)], [(1, &v6_gw), (0, &v6_conn)]] {
+        st_assert_eq!(
+            find_route(devices.into_iter(), "2001:db8::99".parse().unwrap()),
+            Some((0, "2001:db8::2".parse().unwrap()))
+        );
+    }
+    v6_gw.cidrs.push("2001:db8:2::2/64".parse().unwrap());
+    for devices in [[(0, &v6_conn), (1, &v6_gw)], [(1, &v6_gw), (0, &v6_conn)]] {
+        st_assert_eq!(
+            find_route(devices.into_iter(), "2001:db8::99".parse().unwrap()),
+            Some((1, "2001:db8:2::2".parse().unwrap()))
+        );
+        st_assert_eq!(
+            find_route(devices.into_iter(), "2001:db8::50".parse().unwrap()),
+            Some((0, "2001:db8::2".parse().unwrap()))
+        );
+    }
+
+    // NetDev::new filters unusable static routes (off-link, wrong-family, unspecified,
+    // subnet-broadcast) out of iface.routes() while keeping valid gateway and interface routes.
+    let mut mixed = device_cfg(
+        "10.0.0.2/24",
+        &[
+            ("10.0.0.99/32", "10.0.0.1"),
+            ("10.0.0.88/32", "172.16.0.1"),
+            ("10.0.0.87/32", "0.0.0.0"),
+            ("10.0.0.86/32", "10.0.0.255"),
+            ("10.0.0.85/32", "fe80::1"),
+            ("2001:db8::99/128", "fe80::1"),
+            ("2001:db8::88/128", "2001:db8:9::1"),
+        ],
+    );
+    mixed.cidrs.push("fe80::2/64".parse().unwrap());
+    mixed.routes.push(IpRoute {
+        ip_network: "198.51.100.0/24".parse().unwrap(),
+        gateway: None,
+    });
+    let dev = NetDev::new(
+        "route-filter",
+        &mixed,
+        &parse_cfg(MINIMAL)?,
+        NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
+            moto_netstack::phy::Medium::Ip,
+        )),
+        Arc::new(AtomicU64::new(1)),
+    );
+    st_assert_eq!(dev.iface.routes().entries().len(), 3);
+    st_assert!(dev.iface.routes().entries().iter().any(|r| {
+        r.cidr
+            == moto_netstack::wire::IpCidr::new(
+                moto_netstack::wire::IpAddress::v4(10, 0, 0, 99),
+                32,
+            )
+            && r.via_router == Some(moto_netstack::wire::IpAddress::v4(10, 0, 0, 1))
+    }));
+    st_assert!(dev.iface.routes().entries().iter().any(|r| {
+        r.cidr
+            == moto_netstack::wire::IpCidr::new(
+                moto_netstack::wire::IpAddress::v6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x99),
+                128,
+            )
+            && r.via_router
+                == Some(moto_netstack::wire::IpAddress::v6(
+                    0xfe80, 0, 0, 0, 0, 0, 0, 1,
+                ))
+    }));
+    st_assert!(dev.iface.routes().entries().iter().any(|r| {
+        r.cidr
+            == moto_netstack::wire::IpCidr::new(
+                moto_netstack::wire::IpAddress::v4(198, 51, 100, 0),
+                24,
+            )
+            && r.via_router.is_none()
+    }));
     Ok(())
 }
 

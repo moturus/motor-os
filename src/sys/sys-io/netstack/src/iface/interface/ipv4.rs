@@ -132,29 +132,39 @@ impl Interface {
 }
 
 impl InterfaceInner {
-    /// Get an IPv4 source address based on a destination address.
-    ///
-    /// This function tries to find the first IPv4 address from the interface
-    /// that is in the same subnet as the destination address. If no such
-    /// address is found, the first IPv4 address from the interface is returned.
+    /// Longest-prefix IPv4 address on this interface covering `target`.
     #[allow(unused)]
-    pub(crate) fn get_source_address_ipv4(&self, dst_addr: &Ipv4Address) -> Option<Ipv4Address> {
-        let mut first_ipv4 = None;
+    pub(super) fn best_ipv4_source_for(&self, target: &Ipv4Address) -> Option<Ipv4Address> {
+        let mut best: Option<(u8, Ipv4Address)> = None;
         for cidr in self.ip_addrs.iter() {
             #[allow(irrefutable_let_patterns)] // if only ipv4 is enabled
             if let IpCidr::Ipv4(cidr) = cidr {
-                // Return immediately if we find an address in the same subnet
-                if cidr.contains_addr(dst_addr) {
-                    return Some(cidr.address());
+                if cidr.address() == *target {
+                    return Some(*target);
                 }
-
-                // Remember the first IPv4 address as fallback
-                if first_ipv4.is_none() {
-                    first_ipv4 = Some(cidr.address());
+                if cidr.contains_addr(target) && best.is_none_or(|(p, _)| cidr.prefix_len() > p) {
+                    best = Some((cidr.prefix_len(), cidr.address()));
                 }
             }
         }
-        first_ipv4
+        best.map(|(_, addr)| addr)
+    }
+
+    /// Get an IPv4 source address based on a destination address.
+    ///
+    /// Follows the longest-prefix route for `dst_addr` (connected prefixes win
+    /// ties) so a more-specific gateway route inside a connected subnet picks
+    /// the gateway's subnet address, falling back to the longest matching
+    /// connected address or the first IPv4 address on the interface.
+    #[allow(unused)]
+    pub(crate) fn get_source_address_ipv4(&self, dst_addr: &Ipv4Address) -> Option<Ipv4Address> {
+        if let Some(IpAddress::Ipv4(next_hop)) = self.route(&IpAddress::Ipv4(*dst_addr), self.now)
+            && let Some(src) = self.best_ipv4_source_for(&next_hop)
+        {
+            return Some(src);
+        }
+        self.best_ipv4_source_for(dst_addr)
+            .or_else(|| self.ipv4_addr())
     }
 
     /// Checks if an address is broadcast, taking into account ipv4 subnet-local

@@ -415,7 +415,12 @@ impl Routes {
         })
     }
 
-    pub(crate) fn lookup(&self, addr: &IpAddress, timestamp: Instant) -> Option<IpAddress> {
+    pub(crate) fn lookup_route(
+        &self,
+        addr: &IpAddress,
+        timestamp: Instant,
+        mut gateway_ok: impl FnMut(IpAddress) -> bool,
+    ) -> Option<&Route> {
         assert!(addr.is_unicast());
 
         #[cfg(feature = "proto-ipv6")]
@@ -424,11 +429,11 @@ impl Routes {
         }
 
         // Most-specific-first, with interface routes ahead of gateways at an
-        // equal prefix length. Preserve the last-match tie rule for gateways.
+        // equal prefix length and first-inserted winning ties within each kind.
         let mut best: Option<&Route> = None;
         for route in &self.storage {
             if let Some(found) = best
-                && route.cidr.prefix_len() < found.cidr.prefix_len()
+                && (route.cidr.prefix_len() < found.cidr.prefix_len() || found.via_router.is_none())
             {
                 break;
             }
@@ -437,12 +442,24 @@ impl Routes {
             {
                 continue;
             }
-            if route.cidr.contains_addr(addr)
-                && best.is_none_or(|found| route.via_router.is_none() || found.via_router.is_some())
-            {
-                best = Some(route);
+            if !route.cidr.contains_addr(addr) {
+                continue;
             }
+            if best.is_some() && route.via_router.is_some() {
+                continue;
+            }
+            if let Some(gw) = route.via_router
+                && (gw.version() != addr.version() || !gw.is_unicast() || !gateway_ok(gw))
+            {
+                continue;
+            }
+            best = Some(route);
         }
-        best.map(|route| route.via_router.unwrap_or(*addr))
+        best
+    }
+
+    pub(crate) fn lookup(&self, addr: &IpAddress, timestamp: Instant) -> Option<IpAddress> {
+        self.lookup_route(addr, timestamp, |_| true)
+            .map(|route| route.via_router.unwrap_or(*addr))
     }
 }

@@ -1075,18 +1075,19 @@ pub(crate) fn apply_dhcp_update(
     let new_lease = match update {
         DhcpUpdate::Deconfigured => None,
         DhcpUpdate::Configured { address, router } => {
+            config.cidrs.push(address);
             let route = router.and_then(|gateway| {
-                if address.contains(IpAddr::V4(gateway)) {
-                    Some(config::IpRoute {
-                        ip_network: "0.0.0.0/0".parse().unwrap(),
-                        gateway: Some(IpAddr::V4(gateway)),
-                    })
+                let candidate = config::IpRoute {
+                    ip_network: "0.0.0.0/0".parse().unwrap(),
+                    gateway: Some(IpAddr::V4(gateway)),
+                };
+                if config::route_usable(config, &candidate) {
+                    Some(candidate)
                 } else {
                     log::warn!("{name}: DHCP router {gateway} is outside {address}; ignoring it.");
                     None
                 }
             });
-            config.cidrs.push(address);
             if let Some(route) = &route {
                 config.routes.push(route.clone());
             }
@@ -1113,7 +1114,9 @@ pub(crate) fn apply_dhcp_update(
                 config
                     .routes
                     .iter()
-                    .filter(|route| route.ip_network.is_ipv4())
+                    .filter(|route| {
+                        route.ip_network.is_ipv4() && config::route_usable(config, route)
+                    })
                     .map(|route| moto_netstack::iface::Route {
                         cidr: config::ip_network_to_cidr(&route.ip_network),
                         via_router: route.gateway.map(Into::into),
@@ -1321,14 +1324,30 @@ impl NetDev {
             .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
         addresses.extend(dev_cfg.cidrs.iter().map(config::ip_network_to_cidr));
         iface.update_ip_addrs(|storage| *storage = addresses);
+        let usable_count = dev_cfg
+            .routes
+            .iter()
+            .filter(|route| config::route_usable(&dev_cfg, route))
+            .count();
         let mut routes = Vec::new();
         routes
-            .try_reserve_exact(dev_cfg.routes.len())
+            .try_reserve_exact(usable_count)
             .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
         routes.extend(
             dev_cfg
                 .routes
                 .iter()
+                .filter(|route| {
+                    let ok = config::route_usable(&dev_cfg, route);
+                    if !ok {
+                        log::warn!(
+                            "{name}: ignoring route {} via {:?} with unreachable or invalid gateway.",
+                            route.ip_network,
+                            route.gateway
+                        );
+                    }
+                    ok
+                })
                 .map(|route| moto_netstack::iface::Route {
                     cidr: config::ip_network_to_cidr(&route.ip_network),
                     via_router: route.gateway.map(Into::into),
@@ -1854,53 +1873,43 @@ impl NetDev {
                     .map(IpAddr::V6)
             }
             IpAddr::V4(dst_v4) => {
-                let v4_cidrs = || {
-                    self.iface.ip_addrs().iter().filter_map(|cidr| match cidr {
+                let allow_loopback = local_delivery || !self.external;
+                let v4_cidrs = self
+                    .iface
+                    .ip_addrs()
+                    .iter()
+                    .filter_map(move |cidr| match cidr {
                         moto_netstack::wire::IpCidr::Ipv4(c) => {
                             let src = c.address();
                             let ok = !src.is_unspecified()
                                 && !src.is_multicast()
                                 && !src.is_broadcast()
-                                && (!src.is_loopback() || local_delivery || !self.external);
+                                && (!src.is_loopback() || allow_loopback);
                             ok.then_some(*c)
                         }
                         moto_netstack::wire::IpCidr::Ipv6(_) => None,
-                    })
-                };
-                if v4_cidrs().any(|c| c.address() == dst_v4) {
-                    return Some(IpAddr::V4(dst_v4));
-                }
-                let best_containing = |target: Ipv4Addr| {
-                    let mut best: Option<(u8, Ipv4Addr)> = None;
-                    for c in v4_cidrs() {
-                        if c.contains_addr(&target) && best.is_none_or(|(p, _)| c.prefix_len() > p)
-                        {
-                            best = Some((c.prefix_len(), c.address()));
-                        }
+                    });
+                let v4_routes = self.iface.routes().entries().iter().filter_map(|route| {
+                    if route.expires_at.is_some_and(|exp| netstack_now() > exp) {
+                        return None;
                     }
-                    best.map(|(_, ip)| ip)
-                };
-                if let Some(src) = best_containing(dst_v4) {
-                    return Some(IpAddr::V4(src));
-                }
-                let mut best_gw: Option<(u8, Ipv4Addr)> = None;
-                for route in self.iface.routes().entries() {
-                    if let (
-                        moto_netstack::wire::IpCidr::Ipv4(cidr),
-                        Some(moto_netstack::wire::IpAddress::Ipv4(gw)),
-                    ) = (route.cidr, route.via_router)
-                        && cidr.contains_addr(&dst_v4)
-                        && let Some(src) = best_containing(gw)
-                        && best_gw.is_none_or(|(p, _)| cidr.prefix_len() > p)
-                    {
-                        best_gw = Some((cidr.prefix_len(), src));
-                    }
-                }
-                if let Some((_, src)) = best_gw {
+                    let moto_netstack::wire::IpCidr::Ipv4(cidr) = route.cidr else {
+                        return None;
+                    };
+                    let gw = match route.via_router {
+                        Some(moto_netstack::wire::IpAddress::Ipv4(gw)) => Some(gw),
+                        None => None,
+                        Some(moto_netstack::wire::IpAddress::Ipv6(_)) => return None,
+                    };
+                    Some((cidr, gw))
+                });
+                if let Some((_, src)) =
+                    config::select_ipv4_route_source(v4_cidrs.clone(), v4_routes, dst_v4)
+                {
                     return Some(IpAddr::V4(src));
                 }
                 let mut fallback: Option<((bool, bool), Ipv4Addr)> = None;
-                for c in v4_cidrs() {
+                for c in v4_cidrs {
                     let src = c.address();
                     let rank = (!src.is_loopback(), !src.is_link_local());
                     if fallback.is_none_or(|(best_rank, _)| rank > best_rank) {

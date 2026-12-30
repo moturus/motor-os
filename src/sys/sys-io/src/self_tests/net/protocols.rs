@@ -1132,7 +1132,90 @@ fn wildcard_representative_addr_demux_and_per_destination_source() -> Result<(),
             let pkt = Ipv6Packet::new_checked(wire.tx.pop().unwrap()).unwrap();
             st_assert_eq!(pkt.src_addr(), pinned_src);
         }
-        let _ = wild_v4;
+        // Wildcard IPv4 applies the same longest-prefix rule as `find_route`:
+        // a /32 gateway via a second subnet beats connected /24, while a tying
+        // /24 gateway loses to connected /24.
+        {
+            let mut inner = runtime.inner.borrow_mut();
+            let dev = &mut inner.devices[index];
+            let second_net: ipnetwork::IpNetwork = "192.168.1.2/24".parse().unwrap();
+            let host_route = IpRoute {
+                ip_network: "10.80.0.99/32".parse().unwrap(),
+                gateway: Some("192.168.1.1".parse().unwrap()),
+            };
+            let tie_route = IpRoute {
+                ip_network: "10.80.0.0/24".parse().unwrap(),
+                gateway: Some("192.168.1.1".parse().unwrap()),
+            };
+            dev.config.cidrs.push(second_net);
+            dev.config.routes.push(host_route);
+            dev.config.routes.push(tie_route);
+            dev.iface.update_ip_addrs(|addrs| {
+                addrs.push(IpCidr::Ipv4(moto_netstack::wire::Ipv4Cidr::new(
+                    Ipv4Addr::new(192, 168, 1, 2),
+                    24,
+                )));
+            });
+            dev.iface.routes_mut().update(|routes| {
+                routes.push(moto_netstack::iface::Route {
+                    cidr: IpCidr::Ipv4(moto_netstack::wire::Ipv4Cidr::new(
+                        Ipv4Addr::new(10, 80, 0, 99),
+                        32,
+                    )),
+                    via_router: Some(IpAddress::v4(192, 168, 1, 1)),
+                    preferred_until: None,
+                    expires_at: None,
+                });
+                routes.push(moto_netstack::iface::Route {
+                    cidr: IpCidr::Ipv4(moto_netstack::wire::Ipv4Cidr::new(
+                        Ipv4Addr::new(10, 80, 0, 0),
+                        24,
+                    )),
+                    via_router: Some(IpAddress::v4(192, 168, 1, 1)),
+                    preferred_until: None,
+                    expires_at: None,
+                });
+            });
+        }
+        runtime.rebuild_ip_addresses();
+        for (remote, expected_src) in [
+            ("10.80.0.99:9006", Ipv4Addr::new(192, 168, 1, 2)),
+            ("10.80.0.50:9007", Ipv4Addr::new(10, 80, 0, 2)),
+            ("10.80.0.2:9008", Ipv4Addr::new(10, 80, 0, 2)),
+        ] {
+            let peer: SocketAddr = remote.parse().unwrap();
+            st_assert_eq!(
+                runtime.find_route(&peer.ip()),
+                Some((index, IpAddr::V4(expected_src)))
+            );
+            let mut req = api_net::udp_get_local_addr_request(wild_v4.handle, Some(&peer));
+            req.id = 1;
+            MotoSocket::udp_getsockopt(&runtime, req, &sender)
+                .await
+                .unwrap();
+            let resp = receiver.recv().await.unwrap();
+            st_assert_eq!(resp.command, api_net::NetCmd::UdpSocketGetOption as u16);
+            st_assert_eq!(
+                api_net::get_socket_addr(&resp.payload),
+                SocketAddr::new(IpAddr::V4(expected_src), 5301)
+            );
+            if peer.ip() != IpAddr::V4(Ipv4Addr::new(10, 80, 0, 2)) {
+                udp_send_and_ack(
+                    &runtime,
+                    &sender,
+                    &client,
+                    &mut receiver,
+                    wild_v4.handle,
+                    remote,
+                )
+                .await?;
+                poll_wire(&mut wire);
+                st_assert_eq!(wire.tx.len(), 1);
+                let pkt =
+                    moto_netstack::wire::Ipv4Packet::new_checked(wire.tx.pop().unwrap()).unwrap();
+                st_assert_eq!(pkt.src_addr(), expected_src);
+            }
+        }
 
         // Withdrawing every IPv6 address on the bound device invalidates the
         // concrete physical transport and never reports a dead bind-time IP for

@@ -178,12 +178,6 @@ impl Slaac {
             .map(|(cidr, _)| *cidr)
     }
 
-    /// Query whether `addr` falls inside a currently valid `L=1` on-link prefix.
-    pub(crate) fn is_on_link(&self, addr: Ipv6Address, now: Instant) -> bool {
-        self.on_link_prefixes(now)
-            .any(|cidr| cidr.contains_addr(&addr))
-    }
-
     /// Query whether `prefix` is currently an active `L=1` on-link prefix.
     pub(crate) fn has_on_link_prefix(&self, prefix: &Ipv6Cidr, now: Instant) -> bool {
         self.on_link
