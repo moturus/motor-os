@@ -63,6 +63,7 @@ impl Drop for WaiterGuard {
 pub static NET_POOL: NetPool = NetPool {
     inner: Mutex::new(PoolInner {
         clients: Vec::new(),
+        next_client_idx: 0,
         waiters: VecDeque::new(),
         next_waiter_id: 0,
         provisions_in_flight: 0,
@@ -75,6 +76,9 @@ pub struct NetPool {
 
 struct PoolInner {
     clients: Vec<Arc<NetClient>>,
+    /// Rotating start index in `clients`. Stays on the last-hit or freshly
+    /// published partially-filled channel to pack remaining free slots first.
+    next_client_idx: usize,
     /// Parked `reserve` callers, oldest first. Every waiter is covered by
     /// in-flight supply: `reserve` starts a channel whenever demand
     /// exceeds `provisions_in_flight * IO_SUBCHANNELS`, and a channel's
@@ -117,9 +121,19 @@ impl NetPool {
         let (rx, need_spawn, id) = {
             let mut inner = self.inner.lock();
             let mut out_of_memory = false;
-            for client in &inner.clients {
-                match try_reserve(client) {
-                    Ok(Some(reservation)) => return Ok(reservation),
+            let len = inner.clients.len();
+            debug_assert!(inner.next_client_idx == 0 || inner.next_client_idx < len);
+            let start = if inner.next_client_idx < len {
+                inner.next_client_idx
+            } else {
+                0
+            };
+            for idx in (start..len).chain(0..start) {
+                match try_reserve(&inner.clients[idx]) {
+                    Ok(Some(reservation)) => {
+                        inner.next_client_idx = idx;
+                        return Ok(reservation);
+                    }
                     Ok(None) => {}
                     Err(_) => out_of_memory = true,
                 }
@@ -163,9 +177,16 @@ impl NetPool {
 
     fn remove(&self, client: &Arc<NetClient>) {
         let mut inner = self.inner.lock();
-        let len_before = inner.clients.len();
-        inner.clients.retain(|c| !Arc::ptr_eq(c, client));
-        debug_assert_eq!(len_before, inner.clients.len() + 1);
+        let pos = inner.clients.iter().position(|c| Arc::ptr_eq(c, client));
+        debug_assert!(pos.is_some());
+        if let Some(pos) = pos {
+            inner.clients.remove(pos);
+            if pos < inner.next_client_idx {
+                inner.next_client_idx -= 1;
+            } else if inner.next_client_idx >= inner.clients.len() {
+                inner.next_client_idx = 0;
+            }
+        }
     }
 }
 
@@ -231,7 +252,11 @@ async fn run_channel(pool: &'static NetPool) {
         if deliveries[0].is_none() {
             return;
         }
+        let new_idx = inner.clients.len();
         inner.clients.push(client.clone());
+        if deliveries[IO_SUBCHANNELS - 1].is_none() {
+            inner.next_client_idx = new_idx;
+        }
     }
 
     for (tx, reservation) in deliveries.into_iter().flatten() {

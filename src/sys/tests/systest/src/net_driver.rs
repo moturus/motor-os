@@ -1978,13 +1978,13 @@ fn test_vdso_accept_pump_reentrant_pool_spawn() {
 /// Verify concurrent `NET_POOL.reserve()` deliveries, immediate drops after
 /// delivery, and mid-provision `AcceptPump` cancellations neither strand
 /// sibling waiters nor leak pool channels.
-fn test_vdso_pool_waiter_delivery_and_cancel() {
+fn test_vdso_pool_waiter_delivery_and_cancel(baseline_clients: u64) {
     use std::io::{Read, Write};
 
     const LISTENERS: usize = 24;
     const UDP_THREADS: usize = 16;
 
-    let clients_before = crate::tcp::read_sys_io_metric("net.active_clients");
+    crate::tcp::wait_for_sys_io_metric("net.active_clients", |n| n == baseline_clients);
 
     for _ in 0..3 {
         let mut listeners: Vec<_> = (0..LISTENERS)
@@ -2066,16 +2066,163 @@ fn test_vdso_pool_waiter_delivery_and_cancel() {
         drop(listeners);
     }
 
-    crate::tcp::wait_for_sys_io_metric("net.active_clients", |n| n <= clients_before);
+    crate::tcp::wait_for_sys_io_metric("net.active_clients", |n| n == baseline_clients);
     println!("net_driver::test_vdso_pool_waiter_delivery_and_cancel PASS");
+}
+
+/// Verify `NET_POOL`'s rotating start index (`next_client_idx`) deterministically:
+/// partial publication targets the new channel ahead of an earlier free channel,
+/// hits keep the cursor on `idx` (neither rescanning from 0 nor advancing past
+/// `idx`), `remove` adjusts `pos < idx`, non-tail `pos == idx`, tail `>= len`,
+/// and `pos > idx`, and misses wrap around via `(start..len).chain(0..start)`.
+fn test_vdso_pool_rotating_reuse_and_retire(baseline_clients: u64) {
+    const SLOTS: usize = moto_sdk::sys_io::api_net::IO_SUBCHANNELS as usize;
+
+    crate::tcp::wait_for_sys_io_metric("net.active_clients", |n| n == baseline_clients);
+    let total_before = crate::tcp::read_sys_io_metric("net.total_clients");
+
+    let bind = || std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let full_batch = || -> Vec<std::net::UdpSocket> { (0..SLOTS).map(|_| bind()).collect() };
+    let free_slots = |batch: &mut Vec<std::net::UdpSocket>, keep: usize| {
+        batch.truncate(keep);
+        // Drain prior `UdpSocketDrop`s and release their reservations in
+        // control-TX FIFO order on this channel before any rebind.
+        let _ = batch[0].ttl().unwrap();
+    };
+    let retire =
+        |batch: Vec<std::net::UdpSocket>, active_delta: u64, sync: Option<&std::net::UdpSocket>| {
+            drop(batch);
+            crate::tcp::wait_for_sys_io_metric("net.active_clients", |n| {
+                n == baseline_clients + active_delta
+            });
+            // A live RPC on the single-threaded `rt::io_runtime` completes only
+            // after `run_channel`'s `pool.remove` finishes in the exiting poll turn.
+            if let Some(sock) = sync {
+                let _ = sock.ttl().unwrap();
+            }
+        };
+    let assert_clients = |active_delta: u64, total_delta: u64| {
+        assert_eq!(
+            crate::tcp::read_sys_io_metric("net.active_clients"),
+            baseline_clients + active_delta
+        );
+        assert_eq!(
+            crate::tcp::read_sys_io_metric("net.total_clients"),
+            total_before + total_delta
+        );
+    };
+
+    // 1. Partial publication sets `next_client_idx = new_idx`: with both `c0`
+    //    (index 0) and freshly published `c1` (index 1) partially free, the
+    //    next bind must land on `c1` so dropping `c0` retires `c0`.
+    let mut c0 = full_batch();
+    let mut c1 = vec![bind()];
+    assert_clients(2, 2);
+    free_slots(&mut c0, SLOTS - 1);
+    c1.push(bind());
+    retire(c0, 1, Some(&c1[0]));
+    c1.extend((c1.len()..SLOTS).map(|_| bind()));
+    assert_clients(1, 2);
+
+    // 2. Wrap-around hit and sticky `next_client_idx = idx`: wrap from `c3`
+    //    (index 2) to `c2` (index 1), then open 1 slot on `c1` (0) and `c3` (2)
+    //    too. Staying on index 1 packs `c2` so both `c1` and `c3` retire.
+    let mut c2 = full_batch();
+    let mut c3 = full_batch();
+    assert_clients(3, 4);
+    free_slots(&mut c2, 2);
+    c2.push(bind());
+    assert_clients(3, 4);
+    free_slots(&mut c1, SLOTS - 1);
+    free_slots(&mut c3, SLOTS - 1);
+    c2.push(bind());
+    assert_clients(3, 4);
+    retire(c1, 2, Some(&c2[0]));
+    retire(c3, 1, Some(&c2[0]));
+
+    // 3. `remove` with `pos < next_client_idx` decrements `next_client_idx`:
+    //    retiring `d1` (1) while cursor is on `d2` (2) shifts `d2` to index 1;
+    //    the next bind must still hit `d2` so both `c2` (0) and `d3` (2) retire.
+    let d1 = full_batch();
+    let mut d2 = full_batch();
+    let mut d3 = full_batch();
+    assert_clients(4, 7);
+    free_slots(&mut d2, 2);
+    d2.push(bind());
+    assert_clients(4, 7);
+    retire(d1, 3, Some(&c2[0]));
+    free_slots(&mut c2, SLOTS - 1);
+    free_slots(&mut d3, SLOTS - 1);
+    d2.push(bind());
+    assert_clients(3, 7);
+    retire(c2, 2, Some(&d2[0]));
+    retire(d3, 1, Some(&d2[0]));
+
+    // 4. `remove` at non-tail `pos == next_client_idx < len_after` keeps the
+    //    shifted successor: retiring `e1` (1) shifts `e2` into index 1, so the
+    //    next bind lands on `e2` rather than `d2` (0), letting `d2` retire.
+    let mut e1 = full_batch();
+    let mut e2 = full_batch();
+    assert_clients(3, 9);
+    free_slots(&mut e1, SLOTS - 1);
+    e1.push(bind());
+    assert_clients(3, 9);
+    retire(e1, 2, Some(&d2[0]));
+    free_slots(&mut d2, SLOTS - 1);
+    free_slots(&mut e2, SLOTS - 1);
+    e2.push(bind());
+    assert_clients(2, 9);
+    retire(d2, 1, Some(&e2[0]));
+
+    // 5. Tail retirement (`pos == next_client_idx >= len_after`) resets to 0,
+    //    followed by `pos > next_client_idx`, live traffic, and empty-pool reset.
+    let mut f1 = full_batch();
+    let f2 = full_batch();
+    assert_clients(3, 11);
+    retire(f2, 2, Some(&e2[0]));
+    free_slots(&mut e2, SLOTS - 1);
+    free_slots(&mut f1, SLOTS - 1);
+    e2.push(bind());
+    assert_clients(2, 11);
+    retire(f1, 1, Some(&e2[0]));
+
+    let sink = &e2[0];
+    sink.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+    for sock in &e2[1..] {
+        sock.send_to(b"rot", sink_addr).unwrap();
+        let mut buf = [0u8; 3];
+        let (n, from) = sink.recv_from(&mut buf).unwrap();
+        assert_eq!((n, &buf, from), (3, b"rot", sock.local_addr().unwrap()));
+    }
+
+    retire(e2, 0, None);
+    let fresh = bind();
+    assert_clients(1, 12);
+    fresh
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let addr = fresh.local_addr().unwrap();
+    fresh.send_to(b"ok", addr).unwrap();
+    let mut buf = [0u8; 2];
+    let (n, from) = fresh.recv_from(&mut buf).unwrap();
+    assert_eq!((n, &buf, from), (2, b"ok", addr));
+    retire(vec![fresh], 0, None);
+
+    println!("net_driver::test_vdso_pool_rotating_reuse_and_retire PASS");
 }
 
 /// Requires the test harness's standard image with a NIC and no vsock device.
 pub fn test_vsock_discovery_on_standard_image() {
+    let clients_before = crate::tcp::read_sys_io_metric("net.active_clients");
     test_vsock_discovery_inner("absent", true);
+    // Wait for discovery's channels (and its child's) to finish closing before
+    // `net_driver::run_all_tests()` snapshots the quiescent client baseline.
+    crate::tcp::wait_for_sys_io_metric("net.active_clients", |n| n == clients_before);
 }
 
 pub fn run_all_tests() {
+    let baseline_clients = crate::tcp::read_sys_io_metric("net.active_clients");
     test_connect_drive_shutdown();
     test_drop_driver_immediately_after_connect();
     test_threads_that_start_together_all_connect();
@@ -2090,6 +2237,7 @@ pub fn run_all_tests() {
     test_vdso_accept_pump_reentrant_pool_spawn();
     test_partial_write_raises_writable();
     test_connected_udp_ignores_foreign_datagrams();
-    test_vdso_pool_waiter_delivery_and_cancel();
+    test_vdso_pool_waiter_delivery_and_cancel(baseline_clients);
+    test_vdso_pool_rotating_reuse_and_retire(baseline_clients);
     crate::net_caps::test_admission();
 }
