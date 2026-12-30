@@ -1707,7 +1707,6 @@ fn test_tcp_buffer_sizes() {
 fn test_tcp_linger() {
     use std::os::fd::AsRawFd;
 
-    const PAYLOAD_500MS: &[u8] = b"subsecond-500ms-linger";
     const PAYLOAD_SUB_MS: &[u8] = b"sub-millisecond-linger";
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1725,6 +1724,18 @@ fn test_tcp_linger() {
 
         moto_rt::net::set_linger(fd, Some(Duration::ZERO)).unwrap();
         assert_eq!(moto_rt::net::linger(fd).unwrap(), Some(Duration::ZERO));
+
+        moto_rt::net::set_linger(fd, Some(Duration::new(0, 1))).unwrap();
+        assert_eq!(
+            moto_rt::net::linger(fd).unwrap(),
+            Some(Duration::from_millis(1))
+        );
+
+        moto_rt::net::set_linger(fd, Some(Duration::from_micros(500))).unwrap();
+        assert_eq!(
+            moto_rt::net::linger(fd).unwrap(),
+            Some(Duration::from_millis(1))
+        );
 
         moto_rt::net::set_linger(fd, Some(Duration::from_secs(7))).unwrap();
         assert_eq!(
@@ -1747,14 +1758,20 @@ fn test_tcp_linger() {
             Some(Duration::from_millis(500))
         );
 
+        moto_rt::net::set_linger(fd, Some(Duration::from_micros(500))).unwrap();
+        assert_eq!(
+            moto_rt::net::linger(fd).unwrap(),
+            Some(Duration::from_millis(1))
+        );
+
         peer.shutdown(std::net::Shutdown::Write).unwrap();
         assert_eq!(client.read(&mut [0_u8; 1]).unwrap(), 0);
-        client.write_all(PAYLOAD_500MS).unwrap();
+        client.write_all(PAYLOAD_SUB_MS).unwrap();
         drop(client);
 
         let mut received = Vec::new();
         peer.read_to_end(&mut received).unwrap();
-        assert_eq!(received, PAYLOAD_500MS);
+        assert_eq!(received, PAYLOAD_SUB_MS);
         assert_eq!(peer.read(&mut [0_u8; 1]).unwrap(), 0);
     });
 

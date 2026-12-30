@@ -558,7 +558,10 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   first copying its old contents. <code>BlockCache::check_write_error</code>
   reports the first checkpoint, write or flush failure even if the caller cancelled
   the flush. Devices without flush support still wait for write completions.</li>
-  <li><strong><code>moto-rt 0.17.10</code> and <code>moto-sys 0.5.0</code> changes.</strong>
+  <li><strong><code>moto-rt 0.17.11</code>, <code>0.17.10</code>, and <code>moto-sys 0.5.0</code> changes.</strong>
+  <code>moto-rt 0.17.11</code> rounds positive sub-millisecond
+  <code>Duration</code> values in <code>moto_rt::net::set_linger</code> up to
+  <code>1 ms</code> instead of truncating them to abortive <code>0</code>.
   <code>moto-rt 0.17.10</code> keeps its documented Motor OS runtime API unchanged,
   marks hidden VDSO hooks (<code>RtVdsoVtable::get</code>, <code>init</code>, and
   <code>internal_helper</code>) <code>unsafe</code>, removes <code>unsafe</code>

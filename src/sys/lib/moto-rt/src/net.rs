@@ -317,11 +317,10 @@ pub fn shutdown(rt_fd: RtFd, shutdown: u8) -> Result<()> {
 const MAX_LINGER_MS: u64 = 60_000; // 60 sec.
 pub fn set_linger(rt_fd: RtFd, timeout: Option<Duration>) -> Result<()> {
     let linger_millis: u64 = if let Some(timo) = timeout {
-        let millis = timo.as_millis();
-        if millis > (MAX_LINGER_MS as u128) {
-            MAX_LINGER_MS
+        if timo.is_zero() {
+            0
         } else {
-            millis as u64
+            timo.as_millis().min(MAX_LINGER_MS as u128).max(1) as u64
         }
     } else {
         u64::MAX

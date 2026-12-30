@@ -22,7 +22,7 @@ The other libraries in `src/sys/lib` are internal and not published:
 - Crates in `src/sys` (including workspace test crates under `src/sys/tests/`:
   `systest`, `mio-test`, `tokio-tests`, and `virtio-task-tests`) use each other
   by path. When a published crate has a path dependency, it also names a
-  version, for example `moto-rt = { version = "0.17.10", path = "../moto-rt" }`.
+  version, for example `moto-rt = { version = "0.17.11", path = "../moto-rt" }`.
   The published package then takes that crate from crates.io.
 - Other crates take Motor OS crates from crates.io only. That covers `src/bin`,
   standalone test crates under `src/sys/tests/` (`toolchain`, `wasmtime-smoke`,
@@ -90,8 +90,11 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
 - Crates the SDK replaced, such as moto-ipc 0.2.4, stay on crates.io. New code
   does not use them.
 
-### moto-rt 0.17.10, moto-sys 0.5.0 and moto-sdk 0.3.0
+### moto-rt 0.17.11, moto-sys 0.5.0 and moto-sdk 0.3.0
 
+- `moto-rt 0.17.11` rounds positive sub-millisecond `Duration` values in
+  `moto_rt::net::set_linger` up to `1 ms` instead of truncating them to
+  abortive `0`.
 - `moto-rt 0.17.10` keeps its documented Motor OS runtime API unchanged, marks
   the hidden VDSO hooks (`RtVdsoVtable::get`, `init`, and `internal_helper`)
   `unsafe`, removes `unsafe` from `to_result!`, and rejects non-Motor targets

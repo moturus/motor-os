@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "moto-rt"
-version = "0.17.10"
+version = "0.17.11"
 
 [[package]]
 name = "moto-sdk"
