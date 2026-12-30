@@ -26,13 +26,21 @@ pub(crate) struct RefcountTable {
 }
 
 impl RefcountTable {
-    pub fn load(file: &mut File, header: &Header, writable: bool) -> io::Result<Self> {
+    pub fn load(
+        file: &mut File,
+        header: &Header,
+        host_len: u64,
+        writable: bool,
+    ) -> io::Result<Self> {
         let cluster_size = header.cluster_size();
         let max_cluster = MAX_HOST_OFFSET >> header.cluster_bits;
         let rpb = (cluster_size * 8) >> header.refcount_order;
-        let rt_bytes = (u64::from(header.refcount_table_clusters) * cluster_size) as usize;
-        let mut raw = vec![0u8; rt_bytes];
-        read_padded_at(file, header.refcount_table_offset, &mut raw)?;
+        let rt_bytes = u64::from(header.refcount_table_clusters) * cluster_size;
+        if header.refcount_table_offset + rt_bytes > host_len {
+            return Err(invalid_data(
+                "QCOW2 refcount table lies beyond the end of the file",
+            ));
+        }
 
         let rt_start = header.refcount_table_offset >> header.cluster_bits;
         let rt_end = rt_start + u64::from(header.refcount_table_clusters);
@@ -42,7 +50,10 @@ impl RefcountTable {
             return Err(invalid_data("QCOW2 refcount table overlaps L1 table"));
         }
 
-        let mut table = Vec::with_capacity(rt_bytes / 8);
+        let mut raw = vec![0u8; rt_bytes as usize];
+        read_padded_at(file, header.refcount_table_offset, &mut raw)?;
+
+        let mut table = Vec::with_capacity((rt_bytes / 8) as usize);
         let mut refblock_slots = HashMap::new();
         for (rt_idx, &chunk) in raw.as_chunks::<8>().0.iter().enumerate() {
             let entry = u64::from_be_bytes(chunk);
@@ -56,6 +67,11 @@ impl RefcountTable {
                 if (rt_idx as u64).saturating_mul(rpb) >= max_cluster {
                     return Err(invalid_data(
                         "QCOW2 refcount block covers beyond addressable host offset",
+                    ));
+                }
+                if entry + cluster_size > host_len {
+                    return Err(invalid_data(
+                        "QCOW2 refcount block lies beyond the end of the file",
                     ));
                 }
                 let rb_cluster = entry >> header.cluster_bits;

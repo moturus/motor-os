@@ -772,8 +772,15 @@ fn rejects_hostile_metadata_overlap_refcount_zero_shared_l2_and_v2_zero_flag() {
     }
     let hbytes = fs::read(&huge_rt).unwrap();
     let h_rt_off = u64::from_be_bytes(hbytes[48..56].try_into().unwrap());
-    // Place a refblock pointer at rt_idx = 2048 (covers cluster 2^35 == MAX_HOST_OFFSET >> 21).
+    // Place a refblock pointer at rt_idx = 2048 (covers cluster 2^35 == MAX_HOST_OFFSET >> 21),
+    // extending the file so the block sits within host_len and only the coverage limit fires.
     let fake_rb_off = 4u64 << 21;
+    OpenOptions::new()
+        .write(true)
+        .open(&huge_rt)
+        .unwrap()
+        .set_len(fake_rb_off + (1u64 << 21))
+        .unwrap();
     patch_be_u64(&huge_rt, h_rt_off + 2048 * 8, fake_rb_off);
     assert_eq!(
         Qcow2File::open(&huge_rt).err().unwrap().kind(),
@@ -872,4 +879,166 @@ fn format_file_from_file_tail_zero_free_and_grow_over_stale_l2() {
     regrown.read_at(65536, &mut tail).unwrap();
     assert!(tail.iter().all(|&b| b == 0));
     assert_eq!(regrown.next_allocated_offset(65536).unwrap(), None);
+}
+
+#[test]
+fn rejects_metadata_tables_beyond_host_eof() {
+    let dir = TempDir::new("meta-eof");
+    let opts = CreateOptions {
+        cluster_bits: MIN_CLUSTER_BITS, // 512 B clusters
+        refcount_order: 0,              // 1-bit refcounts: rb0 tracks 4,096 clusters
+    };
+    let assert_invalid = |path: &Path| {
+        assert_eq!(
+            Qcow2File::open(path).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            Qcow2File::open_rw(path).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+    };
+    let set_file_len = |path: &Path, len: u64| {
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+    };
+    let set_rc1 = |path: &Path, rb0: u64, cluster: u64| {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let byte_off = rb0 + cluster / 8;
+        let mut b = [0u8; 1];
+        f.seek(SeekFrom::Start(byte_off)).unwrap();
+        f.read_exact(&mut b).unwrap();
+        b[0] |= 1 << (cluster % 8);
+        f.seek(SeekFrom::Start(byte_off)).unwrap();
+        f.write_all(&b).unwrap();
+    };
+
+    // 1. Refcount table and refcount block bounds (virtual_size = 0 -> no L1 table).
+    let zero_base = dir.path("zero.qcow2");
+    {
+        let mut img = Qcow2File::create_with_options(&zero_base, 0, opts).unwrap();
+        img.flush().unwrap();
+    }
+    let zbytes = fs::read(&zero_base).unwrap();
+    let host_len = zbytes.len() as u64;
+    let rt_off = u64::from_be_bytes(zbytes[48..56].try_into().unwrap());
+    let rb0_off = u64::from_be_bytes(
+        zbytes[rt_off as usize..rt_off as usize + 8]
+            .try_into()
+            .unwrap(),
+    );
+
+    // 1a. Refcount table placed at tail: exact cluster span succeeds, 1 byte short,
+    // past-EOF offset, and multi-cluster span past EOF (8 MiB raw buffer) all fail.
+    let rt_tail = dir.path("rt-tail.qcow2");
+    fs::copy(&zero_base, &rt_tail).unwrap();
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&rt_tail)
+            .unwrap();
+        // Swap rb0 into cluster 1 and RT into cluster 2 so RT is the final cluster.
+        f.seek(SeekFrom::Start(rt_off)).unwrap();
+        f.write_all(&zbytes[rb0_off as usize..rb0_off as usize + 512])
+            .unwrap();
+        let mut new_rt = [0u8; 512];
+        new_rt[..8].copy_from_slice(&rt_off.to_be_bytes());
+        f.seek(SeekFrom::Start(rb0_off)).unwrap();
+        f.write_all(&new_rt).unwrap();
+    }
+    patch_be_u64(&rt_tail, 48, rb0_off);
+    assert!(Qcow2File::open(&rt_tail).is_ok());
+    assert!(Qcow2File::open_rw(&rt_tail).is_ok());
+
+    let rt_trunc = dir.path("rt-trunc.qcow2");
+    fs::copy(&rt_tail, &rt_trunc).unwrap();
+    patch_be_u32(&rt_trunc, 56, 16384);
+    assert_invalid(&rt_trunc);
+
+    set_file_len(&rt_tail, host_len - 1);
+    assert_invalid(&rt_tail);
+    patch_be_u64(&rt_tail, 48, host_len);
+    assert_invalid(&rt_tail);
+
+    // 1b. Refcount block past EOF whose cluster is marked referenced in rb0 (would otherwise
+    // pass require_referenced and drive unbounded zero-padded reads in scan_highest_used).
+    let rb_eof = dir.path("rb-eof.qcow2");
+    fs::copy(&zero_base, &rb_eof).unwrap();
+    patch_be_u64(&rb_eof, rt_off + 8, host_len);
+    set_rc1(&rb_eof, rb0_off, host_len >> MIN_CLUSTER_BITS);
+    assert_invalid(&rb_eof);
+    // Truncated mid-refblock (1 byte short of a full cluster) is still rejected;
+    // once the full cluster exists in the file, open succeeds.
+    set_file_len(&rb_eof, host_len + 511);
+    assert_invalid(&rb_eof);
+    set_file_len(&rb_eof, host_len + 512);
+    assert!(Qcow2File::open(&rb_eof).is_ok());
+    assert!(Qcow2File::open_rw(&rb_eof).is_ok());
+
+    // 2. L1 table bounds: 64 KiB virtual size with 512 B clusters -> l1_size = 2 (16 active bytes).
+    let l1_base = dir.path("l1.qcow2");
+    {
+        let mut img = Qcow2File::create_with_options(&l1_base, 64 * 1024, opts).unwrap();
+        img.flush().unwrap();
+    }
+    let lbytes = fs::read(&l1_base).unwrap();
+    let l1_size = u32::from_be_bytes(lbytes[36..40].try_into().unwrap());
+    let l1_off = u64::from_be_bytes(lbytes[40..48].try_into().unwrap());
+    let l1_end = l1_off + u64::from(l1_size) * 8;
+    assert!(l1_end < lbytes.len() as u64);
+
+    // 2a. Valid QEMU-style sparse L1 ending at l1_off + l1_size * 8 (unpadded final cluster).
+    let l1_exact = dir.path("l1-exact.qcow2");
+    fs::copy(&l1_base, &l1_exact).unwrap();
+    set_file_len(&l1_exact, l1_end);
+    assert!(Qcow2File::open(&l1_exact).is_ok());
+    assert!(Qcow2File::open_rw(&l1_exact).is_ok());
+
+    // 2b. Truncated active L1 table (1 byte short) and completely past-EOF L1 table.
+    let l1_short = dir.path("l1-short.qcow2");
+    fs::copy(&l1_exact, &l1_short).unwrap();
+    set_file_len(&l1_short, l1_end - 1);
+    assert_invalid(&l1_short);
+    set_file_len(&l1_short, l1_off);
+    assert_invalid(&l1_short);
+
+    // 2c. Tiny file claiming a 1 MiB L1 table whose clusters are all marked referenced in rb0
+    // (would otherwise succeed after allocating 2 MiB from a 1.5 KiB file).
+    let l1_huge = dir.path("l1-huge.qcow2");
+    fs::copy(&l1_exact, &l1_huge).unwrap();
+    let l1_rt_off = u64::from_be_bytes(lbytes[48..56].try_into().unwrap());
+    let l1_rb0_off = u64::from_be_bytes(
+        lbytes[l1_rt_off as usize..l1_rt_off as usize + 8]
+            .try_into()
+            .unwrap(),
+    );
+    {
+        let mut f = OpenOptions::new().write(true).open(&l1_huge).unwrap();
+        f.seek(SeekFrom::Start(l1_rb0_off)).unwrap();
+        f.write_all(&[0xffu8; 512]).unwrap();
+    }
+    patch_be_u32(&l1_huge, 36, 128_000);
+    assert_invalid(&l1_huge);
+
+    // 3. L2 table truncated mid-cluster (1 byte short of a full cluster) fails;
+    // once the full cluster is present in the file, open succeeds.
+    let l2_trunc = dir.path("l2-trunc.qcow2");
+    fs::copy(&l1_base, &l2_trunc).unwrap();
+    let l2_off = lbytes.len() as u64;
+    patch_be_u64(&l2_trunc, l1_off, (1u64 << 63) | l2_off);
+    set_rc1(&l2_trunc, l1_rb0_off, l2_off >> MIN_CLUSTER_BITS);
+    set_file_len(&l2_trunc, l2_off + 511);
+    assert_invalid(&l2_trunc);
+    set_file_len(&l2_trunc, l2_off + 512);
+    assert!(Qcow2File::open(&l2_trunc).is_ok());
+    assert!(Qcow2File::open_rw(&l2_trunc).is_ok());
 }

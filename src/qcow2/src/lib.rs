@@ -186,13 +186,21 @@ impl Qcow2File {
         let header = Header::read_from(&mut file, writable)?;
         let cluster_size = header.cluster_size();
         let host_len = file.seek(SeekFrom::End(0))?;
-        let mut refcounts = RefcountTable::load(&mut file, &header, writable)?;
+        // QEMU writes only the active `l1_size * 8` bytes for a sparse L1 table
+        // rather than padding the final L1 cluster to `cluster_size`.
+        let l1_bytes = u64::from(header.l1_size) * 8;
+        if header.l1_size > 0 && header.l1_table_offset + l1_bytes > host_len {
+            return Err(invalid_data(
+                "QCOW2 L1 table lies beyond the end of the file",
+            ));
+        }
+        let mut refcounts = RefcountTable::load(&mut file, &header, host_len, writable)?;
         let mut l2_clusters = HashSet::new();
 
         let l1_table = if header.l1_size == 0 {
             Vec::new()
         } else {
-            let mut raw = vec![0u8; header.l1_size as usize * 8];
+            let mut raw = vec![0u8; l1_bytes as usize];
             read_padded_at(&mut file, header.l1_table_offset, &mut raw)?;
             let mut table = Vec::with_capacity(header.l1_size as usize);
             for &chunk in raw.as_chunks::<8>().0 {
@@ -206,7 +214,7 @@ impl Qcow2File {
                     }
                     // Every L2 table is its own cluster inside the file, so the
                     // work of scanning them is bounded by the file's size.
-                    if l2_off >= host_len {
+                    if l2_off + cluster_size > host_len {
                         return Err(invalid_data(
                             "QCOW2 L2 table lies beyond the end of the file",
                         ));
