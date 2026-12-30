@@ -18,6 +18,8 @@ use moto_rt::mutex::Mutex;
 use moto_sdk::io::net::NetClient;
 use moto_sdk::io::net::{Reservation, ReserveError};
 
+const IO_SUBCHANNELS: usize = moto_sdk::sys_io::api_net::IO_SUBCHANNELS as usize;
+
 type WaiterTx = moto_sdk::async_runtime::oneshot::Sender<Result<Reservation, moto_rt::Error>>;
 
 struct Waiter {
@@ -25,17 +27,32 @@ struct Waiter {
     tx: WaiterTx,
 }
 
-/// Removes its waiter from the queue when a `reserve` future is dropped.
-/// After ordinary delivery the entry is already gone (the satisfier pops
-/// it under the pool lock before sending), so the sweep finds nothing.
+/// Removes its waiter from the queue when a `reserve` future is dropped before
+/// delivery. Disarmed after `rx.await` completes so delivered waiters skip the
+/// pool lock; cancelled waiters already popped from the FIFO queue skip the
+/// lookup via the front ID check.
 struct WaiterGuard {
-    pool: &'static NetPool,
+    pool: Option<&'static NetPool>,
     id: u64,
+}
+
+impl WaiterGuard {
+    fn disarm(&mut self) {
+        self.pool = None;
+    }
 }
 
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
-        self.pool.inner.lock().waiters.retain(|w| w.id != self.id);
+        let Some(pool) = self.pool else {
+            return;
+        };
+        let mut inner = pool.inner.lock();
+        if inner.waiters.front().is_some_and(|w| w.id <= self.id)
+            && let Ok(idx) = inner.waiters.binary_search_by_key(&self.id, |w| w.id)
+        {
+            inner.waiters.remove(idx);
+        }
     }
 }
 
@@ -119,15 +136,17 @@ impl NetPool {
             let id = inner.next_waiter_id;
             inner.next_waiter_id += 1;
             inner.waiters.push_back(Waiter { id, tx });
-            let supply =
-                inner.provisions_in_flight * (moto_sdk::sys_io::api_net::IO_SUBCHANNELS as usize);
+            let supply = inner.provisions_in_flight * IO_SUBCHANNELS;
             let need_spawn = inner.waiters.len() > supply;
             if need_spawn {
                 inner.provisions_in_flight += 1;
             }
             (rx, need_spawn, id)
         };
-        let _guard = WaiterGuard { pool: self, id };
+        let mut guard = WaiterGuard {
+            pool: Some(self),
+            id,
+        };
 
         // Spawn onto `rt::io_runtime` outside the pool lock (re-entrant when
         // called from an `io_runtime` resident such as `AcceptPump`).
@@ -135,8 +154,11 @@ impl NetPool {
             crate::io_runtime::spawn(move || run_channel(self));
         }
 
-        rx.await
-            .expect("the pool dropped a parked reservation waiter")
+        let res = rx
+            .await
+            .expect("the pool dropped a parked reservation waiter");
+        guard.disarm();
+        res
     }
 
     fn remove(&self, client: &Arc<NetClient>) {
@@ -169,9 +191,15 @@ async fn run_channel(pool: &'static NetPool) {
             return;
         }
     };
-    let satisfied = {
+    let mut deliveries: [Option<(WaiterTx, Reservation)>; IO_SUBCHANNELS] =
+        [const { None }; IO_SUBCHANNELS];
+    {
         let mut inner = pool.inner.lock();
         inner.provisions_in_flight -= 1;
+
+        if inner.waiters.is_empty() {
+            return;
+        }
 
         // Publication must not allocate after handing out reservations.
         if inner.clients.try_reserve(1).is_err() {
@@ -179,44 +207,37 @@ async fn run_channel(pool: &'static NetPool) {
             return;
         }
 
-        // Satisfy up to the channel's capacity of waiters. `next` pins the
-        // channel open between sends so a reservation bounced by a cancelled
-        // waiter is reused instead of dropping the channel to zero mid-loop.
-        let mut next = Some(
-            client
-                .try_reserve()
-                .expect("fresh channel cleanup storage was preallocated"),
-        );
-        let mut satisfied = 0usize;
-        while let Some(reservation) = next.take() {
-            let Some(waiter) = inner.waiters.pop_front() else {
+        // Reserve up to the channel's capacity of slots and publish `client`
+        // before sending any oneshot: sibling reservations keep `client` open
+        // even if an earlier waiter drops immediately, and the oneshot's
+        // Release/Acquire edge synchronizes woken waiters with publication so
+        // `WaiterGuard::drop` needs no pool lock after delivery.
+        for slot in &mut deliveries {
+            if inner.waiters.is_empty() {
                 break;
-            };
-            match waiter.tx.send(Ok(reservation)) {
-                Ok(()) => {
-                    satisfied += 1;
-                    next = match try_reserve(&client) {
-                        Ok(next) => next,
-                        Err(err) => {
-                            inner.fail_waiters(err);
-                            None
-                        }
-                    };
-                }
-                Err(returned) => {
-                    next = returned.ok();
-                }
             }
+            let reservation = match try_reserve(&client) {
+                Ok(Some(res)) => res,
+                Ok(None) => unreachable!("fresh unpublished channel refused reservation"),
+                Err(err) => {
+                    inner.fail_waiters(err);
+                    break;
+                }
+            };
+            let waiter = inner.waiters.pop_front().unwrap();
+            *slot = Some((waiter.tx, reservation));
         }
 
-        if satisfied > 0 {
-            inner.clients.push(client.clone());
+        if deliveries[0].is_none() {
+            return;
         }
-        satisfied
-    };
+        inner.clients.push(client.clone());
+    }
+
+    for (tx, reservation) in deliveries.into_iter().flatten() {
+        let _ = tx.send(Ok(reservation));
+    }
 
     driver.run().await;
-    if satisfied > 0 {
-        pool.remove(&client);
-    }
+    pool.remove(&client);
 }

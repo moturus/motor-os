@@ -1975,6 +1975,101 @@ fn test_vdso_accept_pump_reentrant_pool_spawn() {
     println!("net_driver::test_vdso_accept_pump_reentrant_pool_spawn PASS");
 }
 
+/// Verify concurrent `NET_POOL.reserve()` deliveries, immediate drops after
+/// delivery, and mid-provision `AcceptPump` cancellations neither strand
+/// sibling waiters nor leak pool channels.
+fn test_vdso_pool_waiter_delivery_and_cancel() {
+    use std::io::{Read, Write};
+
+    const LISTENERS: usize = 24;
+    const UDP_THREADS: usize = 16;
+
+    let clients_before = crate::tcp::read_sys_io_metric("net.active_clients");
+
+    for _ in 0..3 {
+        let mut listeners: Vec<_> = (0..LISTENERS)
+            .map(|_| Some(std::net::TcpListener::bind("127.0.0.1:0").unwrap()))
+            .collect();
+
+        let start = Arc::new(std::sync::Barrier::new(UDP_THREADS + 1));
+        let threads: Vec<_> = (0..UDP_THREADS)
+            .map(|idx| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                    if idx % 2 == 0 {
+                        // Drop immediately after `NET_POOL.reserve()` returns so
+                        // sibling waiters sharing this channel batch stay live.
+                        drop(sock);
+                        None
+                    } else {
+                        Some(sock)
+                    }
+                })
+            })
+            .collect();
+
+        // Arm every listener's AcceptPump to park waiters on `NET_POOL`, then
+        // immediately cancel half while the UDP threads also contend on misses.
+        start.wait();
+        for listener in &listeners {
+            listener.as_ref().unwrap().set_nonblocking(true).unwrap();
+        }
+        for slot in listeners.iter_mut().step_by(2) {
+            slot.take();
+        }
+
+        let udp_sockets: Vec<_> = threads
+            .into_iter()
+            .filter_map(|t| t.join().unwrap())
+            .collect();
+        assert_eq!(udp_sockets.len(), UDP_THREADS / 2);
+
+        let sink = &udp_sockets[0];
+        sink.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        for sock in &udp_sockets[1..] {
+            sock.send_to(b"pool", sink_addr).unwrap();
+            let mut buf = [0u8; 4];
+            let (n, from) = sink.recv_from(&mut buf).unwrap();
+            assert_eq!(n, 4);
+            assert_eq!(&buf, b"pool");
+            assert_eq!(from, sock.local_addr().unwrap());
+        }
+
+        for listener in listeners.iter().flatten() {
+            let addr = listener.local_addr().unwrap();
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut server = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "timed out accepting after concurrent pool delivery/cancel"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("accept failed: {err:?}"),
+                }
+            };
+            server.set_nonblocking(false).unwrap();
+            client.write_all(b"ok").unwrap();
+            let mut buf = [0u8; 2];
+            server.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"ok");
+        }
+
+        drop(udp_sockets);
+        drop(listeners);
+    }
+
+    crate::tcp::wait_for_sys_io_metric("net.active_clients", |n| n <= clients_before);
+    println!("net_driver::test_vdso_pool_waiter_delivery_and_cancel PASS");
+}
+
 /// Requires the test harness's standard image with a NIC and no vsock device.
 pub fn test_vsock_discovery_on_standard_image() {
     test_vsock_discovery_inner("absent", true);
@@ -1995,5 +2090,6 @@ pub fn run_all_tests() {
     test_vdso_accept_pump_reentrant_pool_spawn();
     test_partial_write_raises_writable();
     test_connected_udp_ignores_foreign_datagrams();
+    test_vdso_pool_waiter_delivery_and_cancel();
     crate::net_caps::test_admission();
 }
