@@ -1133,17 +1133,11 @@ pub(crate) fn apply_dhcp_update(
 }
 
 /// Mirror post-DAD IPv6 addresses, deprecation state, and RA/on-link routes
-/// from `iface` into `config` without disturbing IPv4 state. Returns whether
-/// the set of active IPv6 addresses changed.
+/// from `iface` into `config` without disturbing IPv4 state. Returns
+/// `(addresses_changed, slaac_synced)`, where `addresses_changed` reports
+/// active IPv6 address additions or withdrawals and `slaac_synced` is set on
+/// any autoconf state change or unchanged SLAAC RA refresh.
 pub(crate) fn sync_ipv6_autoconf(
-    name: &str,
-    config: &mut config::DeviceCfg,
-    iface: &mut moto_netstack::iface::Interface,
-) -> bool {
-    sync_ipv6_autoconf_full(name, config, iface).0
-}
-
-fn sync_ipv6_autoconf_full(
     name: &str,
     config: &mut config::DeviceCfg,
     iface: &mut moto_netstack::iface::Interface,
@@ -1615,8 +1609,7 @@ impl NetDev {
         let dhcp_changed = dhcp_update.is_some() || dhcpv6_changed;
         let v4_addresses_changed = dhcp_update
             .is_some_and(|update| apply_dhcp_update(name, config, iface, dhcp_lease, update));
-        let (v6_addresses_changed, v6_autoconf_touched) =
-            sync_ipv6_autoconf_full(name, config, iface);
+        let (v6_addresses_changed, v6_autoconf_touched) = sync_ipv6_autoconf(name, config, iface);
         let addresses_changed = v4_addresses_changed || v6_addresses_changed;
         let addresses_renewed = dhcp_changed || v6_autoconf_touched;
 

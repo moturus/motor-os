@@ -729,14 +729,23 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
     st_assert!(iface.add_autoconf_ipv6_cidr(ll));
     iface.poll(Instant::from_secs(0), &mut loopback, &mut sockets);
     st_assert_eq!(iface.ipv6_dad_state(ll.address()), Ipv6DadState::Tentative);
-    st_assert!(!sync_ipv6_autoconf("net0", &mut cfg, &mut iface));
+    st_assert_eq!(
+        sync_ipv6_autoconf("net0", &mut cfg, &mut iface),
+        (false, false)
+    );
     st_assert!(cfg.cidrs.is_empty());
 
     // After 1s synthetic DAD promotion (no real sleep), sync mirrors fe80::/64.
     iface.poll(Instant::from_secs(1), &mut loopback, &mut sockets);
     st_assert_eq!(iface.ipv6_dad_state(ll.address()), Ipv6DadState::Assigned);
-    st_assert!(sync_ipv6_autoconf("net0", &mut cfg, &mut iface));
-    st_assert!(!sync_ipv6_autoconf("net0", &mut cfg, &mut iface));
+    st_assert_eq!(
+        sync_ipv6_autoconf("net0", &mut cfg, &mut iface),
+        (true, true)
+    );
+    st_assert_eq!(
+        sync_ipv6_autoconf("net0", &mut cfg, &mut iface),
+        (false, false)
+    );
     st_assert_eq!(
         &cfg.cidrs,
         &vec![IpNetwork::new(IpAddr::V6(ll.address()), 64).unwrap()]
@@ -763,7 +772,10 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
         &mut dhcp_lease,
         v4_on
     ));
-    st_assert!(!sync_ipv6_autoconf("net0", &mut cfg, &mut iface));
+    st_assert_eq!(
+        sync_ipv6_autoconf("net0", &mut cfg, &mut iface),
+        (false, false)
+    );
     st_assert_eq!(iface.ipv6_dad_state(ll.address()), Ipv6DadState::Assigned);
     st_assert_eq!(
         iface.ipv6_dad_state(dhcp_v6.address()),
@@ -775,7 +787,10 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
         iface.ipv6_dad_state(dhcp_v6.address()),
         Ipv6DadState::Assigned
     );
-    st_assert!(sync_ipv6_autoconf("net0", &mut cfg, &mut iface));
+    st_assert_eq!(
+        sync_ipv6_autoconf("net0", &mut cfg, &mut iface),
+        (true, true)
+    );
     st_assert!(cfg.cidrs.contains(&"192.0.2.10/24".parse().unwrap()));
     st_assert!(cfg.cidrs.contains(&"2001:db8:2::42/128".parse().unwrap()));
 
@@ -786,7 +801,10 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
         &mut dhcp_lease,
         DhcpUpdate::Deconfigured,
     ));
-    st_assert!(!sync_ipv6_autoconf("net0", &mut cfg, &mut iface));
+    st_assert_eq!(
+        sync_ipv6_autoconf("net0", &mut cfg, &mut iface),
+        (false, false)
+    );
     st_assert!(!cfg.cidrs.contains(&"192.0.2.10/24".parse().unwrap()));
     st_assert!(cfg.cidrs.contains(&"2001:db8:2::42/128".parse().unwrap()));
     st_assert_eq!(
@@ -801,12 +819,18 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
     inject_ra(&mut loopback, Instant::from_secs(3), 10, both, 10, 7_200);
     iface.poll(Instant::from_secs(3), &mut loopback, &mut sockets);
     st_assert_eq!(iface.ipv6_dad_state(slaac_ip), Ipv6DadState::Tentative);
-    st_assert!(!sync_ipv6_autoconf("net0", &mut cfg, &mut iface));
+    st_assert_eq!(
+        sync_ipv6_autoconf("net0", &mut cfg, &mut iface),
+        (false, true)
+    );
     st_assert_eq!(cfg.routes.len(), 2);
 
-    // DAD completion promotes SLAAC /64 -> returns `true` for address rebuild.
+    // DAD completion promotes SLAAC /64 -> returns `(true, true)` for address rebuild.
     iface.poll(Instant::from_secs(4), &mut loopback, &mut sockets);
-    st_assert!(sync_ipv6_autoconf("net0", &mut cfg, &mut iface));
+    st_assert_eq!(
+        sync_ipv6_autoconf("net0", &mut cfg, &mut iface),
+        (true, true)
+    );
     st_assert!(
         cfg.cidrs
             .contains(&IpNetwork::new(IpAddr::V6(slaac_ip), 64).unwrap())
@@ -820,7 +844,10 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
     // Coincident route expiry and address deprecation at t=13s updates both `routes`
     // and `deprecated_ipv6`, switching source selection to preferred `dhcp_v6`.
     iface.poll(Instant::from_secs(13), &mut loopback, &mut sockets);
-    st_assert!(!sync_ipv6_autoconf("net0", &mut cfg, &mut iface));
+    st_assert_eq!(
+        sync_ipv6_autoconf("net0", &mut cfg, &mut iface),
+        (false, true)
+    );
     st_assert_eq!(cfg.routes.len(), 1);
     st_assert_eq!(cfg.deprecated_ipv6.clone(), vec![slaac_ip]);
     st_assert_eq!(
@@ -829,7 +856,7 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
     );
 
     // Prefix-length downgrade (/64 -> /128) + on-link withdrawal + un-deprecation
-    // updates `cidrs`, `deprecated_ipv6`, and `routes` while returning `false`.
+    // updates `cidrs`, `deprecated_ipv6`, and `routes` while returning `(false, true)`.
     inject_ra(
         &mut loopback,
         Instant::from_secs(14),
@@ -847,7 +874,10 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
         7_200,
     );
     iface.poll(Instant::from_secs(14), &mut loopback, &mut sockets);
-    st_assert!(!sync_ipv6_autoconf("net0", &mut cfg, &mut iface));
+    st_assert_eq!(
+        sync_ipv6_autoconf("net0", &mut cfg, &mut iface),
+        (false, true)
+    );
     st_assert!(
         cfg.cidrs
             .contains(&IpNetwork::new(IpAddr::V6(slaac_ip), 128).unwrap())
@@ -859,9 +889,27 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
         Some((0, IpAddr::V6(slaac_ip)))
     );
 
-    // Withdrawing an assigned address returns `true` and purges it from `cidrs`.
+    // Unchanged RA refresh reports `(false, true)` so unreconciled listeners retry.
+    inject_ra(
+        &mut loopback,
+        Instant::from_secs(15),
+        600,
+        NdiscPrefixInfoFlags::ADDRCONF,
+        100,
+        7_200,
+    );
+    iface.poll(Instant::from_secs(15), &mut loopback, &mut sockets);
+    st_assert_eq!(
+        sync_ipv6_autoconf("net0", &mut cfg, &mut iface),
+        (false, true)
+    );
+
+    // Withdrawing an assigned address returns `(true, true)` and purges it from `cidrs`.
     st_assert!(iface.remove_autoconf_ipv6_addr(dhcp_v6.address()));
-    st_assert!(sync_ipv6_autoconf("net0", &mut cfg, &mut iface));
+    st_assert_eq!(
+        sync_ipv6_autoconf("net0", &mut cfg, &mut iface),
+        (true, true)
+    );
     st_assert!(!cfg.cidrs.contains(&"2001:db8:2::42/128".parse().unwrap()));
     Ok(())
 }
