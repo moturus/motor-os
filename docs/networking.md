@@ -73,7 +73,12 @@ DNS option 23; `M=0, O=1` runs stateless `Information-Request` for DNS option
 23). Stateless DNS refreshes on its RFC 9915 information-refresh timer while
 `O=1` and is withdrawn when RA clears both `M` and `O`, whereas an unexpired
 stateful `IA_NA` address on `M=1` to `M=0` stops renewing and remains valid
-until its own lease expires. Every autoconfigured IPv6 address undergoes
+until its own lease expires. On stateful address cutover, valid previous
+`IA_NA` leases stay assigned as deprecated until expiry or server withdrawal
+while the replacement becomes preferred after DAD; `Solicit` retains a
+fallback `Advertise` offer across `Request` failures and resets conflicting
+`SOL_MAX_RT`/`INF_MAX_RT` options to the RFC default. Every autoconfigured
+IPv6 address undergoes
 RFC 4862 Duplicate Address Detection (DAD) while tentative, never enters use if
 a duplicate is detected (sending DHCPv6 `Decline` for a duplicate lease), and
 withdraws automatically when its address or router lifetime expires; SLAAC
@@ -116,8 +121,10 @@ expires_at_unix_ms = 1794003601000
 
 Before acquisition and after loss, the corresponding `lease` or `ipv6_lease`
 table is absent (stateless DHCPv6 replies omit `address` and renewal/expiry
-timestamps). Renewal republishes deadlines even when the address and DNS list
-are unchanged. The [DNS service](dns.md) reads this snapshot with
+timestamps; retiring non-renewing stateful leases omit `renew_at_unix_ms`
+and `rebind_at_unix_ms` while keeping `expires_at_unix_ms`). Renewal and
+retained-lease updates republish deadlines even when the address and DNS
+list are unchanged. The [DNS service](dns.md) reads this snapshot with
 `sys-net.toml`, filters IPv4 and IPv6 leases independently by expiry, and
 deduplicates servers in device-name order. It serves native IPC and loopback
 port 53; `sys-io` does not create `resolv.conf`.
@@ -202,8 +209,9 @@ rejected; omit a key to use its compiled default.
   addresses of their family on the bound interface, perform per-destination
   route and RFC 6724 source selection on send, and report the connected peer's
   selected source (or the interface's current representative address when
-  unconnected) when `local_addr()` is queried. Multicast and broadcast are not
-  supported yet.
+  unconnected) when `local_addr()` is queried. Queued datagrams whose source
+  address has been withdrawn are dropped at dispatch and local delivery.
+  Multicast and broadcast are not supported yet.
 - **ICMP:** Echo request and reply (`ping`), with configurable automatic
   replies; incoming errors are validated before affecting a flow. Raw sockets
   are not supported.
@@ -248,10 +256,11 @@ network calls fail with `NotConnected`; native vsock also requires `CAP_VSOCK`
 `std::net` works (`TcpListener`, `TcpStream`, `UdpSocket`, name resolution,
 nonblocking mode, timeouts, and shutdown). The Motor OS ports of `mio` and Tokio
 sit on an edge-triggered readiness interface in the runtime, so Tokio and crates
-built on it (`hyper`, `axum`, `russh`) work. Reset connections surface real
-error kinds; a few conditions (refused, unreachable, broken pipe) still surface
-as `NotConnected`. A connect through `std` currently tries only the first
-resolved address.
+built on it (`hyper`, `axum`, `russh`) work. Reset connections surface
+`ConnectionReset` on I/O, record `SO_ERROR`, and signal a poll error edge once
+even while unread receive bytes remain queued; a few conditions (refused,
+unreachable, broken pipe) still surface as `NotConnected`. A connect through
+`std` currently tries only the first resolved address.
 
 The client runtime reserves storage for socket close requests and pending TCP
 transmissions before admitting a socket. Closing it uses that storage without

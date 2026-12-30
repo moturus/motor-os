@@ -438,9 +438,9 @@ reads <code>/system/cfg/sys-net.toml</code> and the atomic runtime snapshot
 servers from <code>[devices.NAME.lease]</code>, and devices with
 <code>ipv6_autoconf = true</code> supply unexpired IPv6 servers from
 <code>[devices.NAME.ipv6_lease]</code> (stateless DHCPv6 replies carry no expiry timestamp
-in the snapshot; sys-io refreshes them on the RFC 9915 information-refresh timer and
-withdraws them when Router Advertisements clear <code>M</code> and <code>O</code> or a
-replacement reply omits DNS). Both flags may be enabled together on one
+in the snapshot; sys-io refreshes them on the RFC 9915 information-refresh timer, preserves
+them across incomplete stateful attempts, and withdraws them when Router Advertisements
+clear <code>M</code> and <code>O</code> or a replacement reply omits DNS). Both flags may be enabled together on one
 device, with IPv4 and IPv6 lease lifetimes filtered independently; static
 <code>dns_servers</code> cannot be combined with either flag. Absent interfaces and lost
 or expired leases contribute no servers. At most the first two unique nameservers are used,
@@ -450,9 +450,11 @@ lease servers on a dual-stack device). Unspecified addresses (<code>0.0.0.0</cod
 IPv4-mapped <code>::ffff:127.0.0.1</code>) are excluded so the loopback listener cannot
 forward to itself.</p>
 <p>sys-io atomically replaces the snapshot at boot and on DHCPv4 or DHCPv6 acquisition,
-renewal (including unchanged addresses), and loss. It includes active interface names and
-independent IPv4/IPv6 lease tables with addresses, routers (DHCPv4), DNS servers, server
-identifiers, and lease deadlines (see <a href="networking.html">Networking</a>). System may
+renewal or retained-lease update (including unchanged addresses), and loss. It includes
+active interface names and independent IPv4/IPv6 lease tables with addresses, routers
+(DHCPv4), DNS servers, server identifiers, and lease deadlines (retiring non-renewing
+DHCPv6 leases omit renewal and rebinding timestamps; see
+<a href="networking.html">Networking</a>). System may
 write it, Interactive may read it, and None has no access (<code>rw-r-----</code>);
 <code>/system/tmp</code> and <code>/system/tmp/sys-io</code> permit Interactive traversal.
 Because the resolver runs in the Interactive role with <code>CAP_LOG</code>,

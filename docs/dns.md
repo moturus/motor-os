@@ -52,8 +52,9 @@ other names it reads `/system/cfg/sys-net.toml` and the current
 `[devices.NAME.lease]`, and devices with `ipv6_autoconf = true` read unexpired
 IPv6 servers from `[devices.NAME.ipv6_lease]` (stateless DHCPv6 replies carry
 no expiry timestamp in the snapshot; `sys-io` refreshes them on the RFC 9915
-information-refresh timer and withdraws them when Router Advertisements clear
-`M` and `O` or a replacement reply omits DNS). Both flags may be enabled
+information-refresh timer, preserves them across incomplete stateful attempts,
+and withdraws them when Router Advertisements clear `M` and `O` or a
+replacement reply omits DNS). Both flags may be enabled
 together on one device, with IPv4 and IPv6 lease lifetimes filtered
 independently; static `dns_servers` cannot be combined with either flag.
 Absent interfaces and lost or expired leases supply no servers. At most the
@@ -64,12 +65,14 @@ addresses (`127.0.0.1`, `::1`, and IPv4-mapped `::ffff:127.0.0.1`) are excluded
 so the loopback listener cannot forward to itself.
 
 `sys-io` atomically replaces `/system/tmp/sys-io/dhcp.toml` at boot and on
-DHCPv4 or DHCPv6 acquisition, renewal (including unchanged addresses), and loss.
-It contains `active_devices` and optional `[devices.NAME.lease]` and
-`[devices.NAME.ipv6_lease]` tables with address/prefix, router (DHCPv4), DNS
-servers, server identifiers, and acquisition, renewal, rebinding, and expiry
-timestamps in Unix milliseconds. An unleased dynamic device omits the
-corresponding table. See [networking.md](networking.md).
+DHCPv4 or DHCPv6 acquisition, renewal or retained-lease update (including
+unchanged addresses), and loss. It contains `active_devices` and optional
+`[devices.NAME.lease]` and `[devices.NAME.ipv6_lease]` tables with
+address/prefix, router (DHCPv4), DNS servers, server identifiers, and
+acquisition, renewal, rebinding, and expiry timestamps in Unix milliseconds
+(retiring non-renewing DHCPv6 leases omit renewal and rebinding timestamps).
+An unleased dynamic device omits the corresponding table. See
+[networking.md](networking.md).
 
 The snapshot's mode is `rw-r-----`: System writes, Interactive reads, and None
 has no access. `/system/tmp` and `/system/tmp/sys-io` permit Interactive

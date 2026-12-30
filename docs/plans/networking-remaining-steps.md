@@ -62,9 +62,6 @@ locations under **RN-1**–**RN-10** in [active backlog](active-backlog.md#remot
 - Remove a canceled `TcpListener::accept` waiter from the SDK queue even
   on an idle listener. Make oneshot delivery and concurrent receiver
   closure agree on whether a value was accepted.
-- Make poll registration and delivery agree about write closure after
-  local shutdown and pending errors after connect failure or peer reset.
-  Retain an established connection's reset for `SO_ERROR`.
 - A nonblocking connect can return `NotReady` when the channel staging
   queue fills. Give it a way to queue the request.
 - Preserve refused, reset, unreachable and broken-pipe errors through

@@ -252,13 +252,11 @@ pub fn block_on_sync<F: Future>(fut: F) -> F::Output {
     }
 }
 
-/// `block_on_sync` with a deadline. On timeout the future is handed
-/// back so the caller can extract partial progress (design rule 7:
-/// a blocking write that timed out mid-way returns Ok(written)) and
-/// cancel by dropping it.
+/// `block_on_sync` with a deadline. On timeout the uncompleted future is
+/// returned so the caller can inspect any partial state and cancel by
+/// dropping it.
 ///
-/// `F: Unpin` because the future is returned by value; the intended
-/// consumers are hand-rolled progress-tracking structs, which are.
+/// `F: Unpin` because the future is returned by value.
 pub fn block_on_sync_deadline<F: Future + Unpin>(
     mut fut: F,
     deadline: Instant,
