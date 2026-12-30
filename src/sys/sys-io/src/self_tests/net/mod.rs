@@ -66,6 +66,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             tcp_multi_page_staged_orphan_close_and_batch_reap,
         ),
         (
+            "net::tcp_orphan_prioritizes_unfinished_writes_over_empty_closes",
+            tcp_orphan_prioritizes_unfinished_writes_over_empty_closes,
+        ),
+        (
             "net::passive_backlog_keeps_floor_rings_until_accept",
             passive_backlog_keeps_floor_rings_until_accept,
         ),
@@ -3331,6 +3335,308 @@ fn tcp_multi_page_staged_orphan_close_and_batch_reap() -> Result<(), String> {
         st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
         st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
         st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn tcp_orphan_prioritizes_unfinished_writes_over_empty_closes() -> Result<(), String> {
+    use moto_netstack::socket::tcp::{Socket as NetstackTcpSocket, State as TcpProtoState};
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now};
+    use moto_sdk::ipc::io_channel::{IoPage, PAGE_SIZE};
+
+    const WRITE_PAGES: usize = 5; // 20 KiB > 16 KiB passive floor RX ring
+
+    struct Env {
+        rt: NetRuntime,
+        srv_s: channel_budget::ClientSender,
+        srv_c: io_channel::Sender,
+        srv_r: io_channel::Receiver,
+        listener: (u64, SocketAddr),
+        next_id: u64,
+    }
+
+    impl Env {
+        async fn bind(&mut self, id: u64) -> Result<(), String> {
+            let mut req =
+                api_net::bind_tcp_listener_request(&"127.0.0.1:0".parse().unwrap(), Some(16));
+            req.id = id;
+            tcp_listener::TcpListener::bind(&self.rt, req, &self.srv_s)
+                .await
+                .unwrap();
+            let m = loop {
+                let m = self.srv_r.recv().await.unwrap();
+                if m.id == id {
+                    break m;
+                }
+            };
+            st_assert_eq!(m.status, moto_rt::E_OK);
+            self.listener = (m.handle, api_net::get_socket_addr(&m.payload));
+            Ok(())
+        }
+
+        async fn open(
+            &mut self,
+            cli: Option<(&channel_budget::ClientSender, &mut io_channel::Receiver)>,
+        ) -> Result<(u64, u64), String> {
+            let (aid, cid) = (self.next_id, self.next_id + 1);
+            self.next_id += 2;
+            let mut acc = api_net::accept_tcp_listener_request(
+                self.listener.0,
+                api_net::io_subchannel_mask(1),
+            );
+            acc.id = aid;
+            tcp_listener::TcpListener::accept(&self.rt, acc, &self.srv_s)
+                .await
+                .unwrap();
+            let mut con = api_net::tcp_stream_connect_request(&self.listener.1, 0);
+            con.id = cid;
+            con.payload.args_8_mut()[api_net::TCP_BUF_SIZE_POS_TX] =
+                api_net::tcp_buf_size_to_code(16 * 1024);
+            let cli_s = cli.as_ref().map_or(&self.srv_s, |(s, _)| *s);
+            MotoSocket::tcp_connect(&self.rt, con, cli_s).await.unwrap();
+            let (mut c, mut s) = (None, None);
+            if let Some((_, cli_r)) = cli {
+                while c.is_none() {
+                    let m = cli_r.recv().await.unwrap();
+                    if m.id == cid {
+                        st_assert_eq!(m.status, moto_rt::E_OK);
+                        c = Some(m.handle);
+                    }
+                }
+            }
+            while c.is_none() || s.is_none() {
+                let m = self.srv_r.recv().await.unwrap();
+                if m.id == aid || m.id == cid {
+                    st_assert_eq!(m.status, moto_rt::E_OK);
+                    *(if m.id == aid { &mut s } else { &mut c }) = Some(m.handle);
+                }
+            }
+            Ok((c.unwrap(), s.unwrap()))
+        }
+
+        fn write_20k(
+            &self,
+            sender: &channel_budget::ClientSender,
+            client: &io_channel::Sender,
+            handle: u64,
+            tag: u8,
+        ) -> Vec<u8> {
+            let mut expected = Vec::with_capacity(WRITE_PAGES * PAGE_SIZE);
+            let pages: Vec<u16> = (0..WRITE_PAGES)
+                .map(|p| {
+                    let page = client
+                        .alloc_page(api_net::io_subchannel_mask(0))
+                        .now_or_never()
+                        .unwrap()
+                        .unwrap();
+                    page.bytes_mut().fill(tag.wrapping_add(p as u8));
+                    expected.extend_from_slice(page.bytes());
+                    IoPage::into_u16(page)
+                })
+                .collect();
+            let total = (WRITE_PAGES * PAGE_SIZE) as u32;
+            MotoSocket::tcp_tx(
+                &self.rt,
+                api_net::tcp_stream_tx_multi_msg(handle, &pages, total, 0),
+                sender,
+            )
+            .unwrap();
+            expected
+        }
+
+        fn close(&self, s: &channel_budget::ClientSender, handle: u64, rx: u64, abort: bool) {
+            let mut msg = Msg::new();
+            msg.command = NetCmd::TcpStreamClose as u16;
+            msg.handle = handle;
+            msg.payload.args_64_mut()[0] = rx;
+            msg.flags = if abort { api_net::TCP_CLOSE_ABORT } else { 0 };
+            MotoSocket::tcp_close(&self.rt, &msg, s);
+        }
+
+        async fn drain_eof(&mut self, sid: u64, expected: &[u8]) -> Result<(), String> {
+            let mut ack = Msg::new();
+            ack.command = NetCmd::TcpStreamRxAck as u16;
+            ack.handle = sid;
+            MotoSocket::tcp_rx_ack_received(&self.rt, &ack, &self.srv_s);
+            let mut got = Vec::with_capacity(expected.len());
+            loop {
+                let m = self.srv_r.recv().await.unwrap();
+                if m.handle != sid {
+                    continue;
+                }
+                if m.command == NetCmd::TcpStreamRx as u16 {
+                    let p = self
+                        .srv_c
+                        .get_remote_page(m.payload.shared_pages()[0])
+                        .unwrap();
+                    got.extend_from_slice(&p.bytes()[..m.payload.args_64()[1] as usize]);
+                } else if m.command == NetCmd::EvtTcpStreamStateChanged as u16
+                    && m.payload.args_32()[0] == api_net::TcpState::WriteOnly as u32
+                {
+                    st_assert_eq!(m.payload.args_32()[1], 0);
+                    break;
+                }
+            }
+            st_assert_eq!(got, expected);
+            Ok(())
+        }
+
+        fn has_tx(&self, id: u64, dev: usize) -> bool {
+            let inner = self.rt.inner.borrow();
+            inner.sockets.contains_key(&id)
+                && inner.devices[dev]
+                    .sockets
+                    .get::<NetstackTcpSocket>(id.into())
+                    .send_queue()
+                    > 0
+        }
+
+        async fn wait_fw2(&self, dev: usize, id: u64) {
+            while self.rt.inner.borrow().devices[dev]
+                .sockets
+                .get::<NetstackTcpSocket>(id.into())
+                .state()
+                != TcpProtoState::FinWait2
+            {
+                yield_now().await;
+            }
+        }
+    }
+
+    LocalRuntime::new().block_on(async {
+        let rt = runtime()?;
+        let dev = add_device(&rt, "lo", "127.0.0.1/8");
+        let (srv_s, srv_c, srv_r, _srv_q) = channel(&rt).await;
+        let mut env = Env {
+            rt,
+            srv_s,
+            srv_c,
+            srv_r,
+            listener: (0, "127.0.0.1:0".parse().unwrap()),
+            next_id: 10,
+        };
+        env.bind(1).await?;
+
+        // 1. One channel fills all 8 dead-client slots with FinWait2 zero-TX closes.
+        let (c1s, c1c, mut c1r, _c1q) = channel(&env.rt).await;
+        let mut empty = Vec::with_capacity(orphan::MAX_DEAD_CLIENT_ORPHANS);
+        for _ in 0..orphan::MAX_DEAD_CLIENT_ORPHANS {
+            let p = env.open(Some((&c1s, &mut c1r))).await?;
+            env.close(&c1s, p.0, 0, false);
+            empty.push(p);
+        }
+        env.rt.on_connection_done(c1s.remote_handle()).await;
+        drop((c1s, c1c, c1r));
+        for &(cid, _) in &empty {
+            env.wait_fw2(dev, cid).await;
+            st_assert!(!env.has_tx(cid, dev));
+        }
+
+        // 2. Mixed channel teardown: 1 excess empty aborts, 7 closed unacked writes
+        //    displace empty[0..7] via evict_dead_client_excess, and 1 unclosed unacked
+        //    write (with tx_queue spill) displaces empty[7] via reclaim_tcp_socket.
+        let (c2s, c2c, mut c2r, _c2q) = channel(&env.rt).await;
+        let (mix_e, mix_es) = env.open(Some((&c2s, &mut c2r))).await?;
+        env.close(&c2s, mix_e, 0, false);
+        let mut tx = Vec::with_capacity(orphan::MAX_DEAD_CLIENT_ORPHANS);
+        for i in 0..orphan::MAX_DEAD_CLIENT_ORPHANS {
+            let (cid, sid) = env.open(Some((&c2s, &mut c2r))).await?;
+            let data = env.write_20k(&c2s, &c2c, cid, (i + 1) as u8 * 11);
+            if i + 1 < orphan::MAX_DEAD_CLIENT_ORPHANS {
+                env.close(&c2s, cid, 0, false);
+            }
+            tx.push((cid, sid, data));
+        }
+        env.rt.on_connection_done(c2s.remote_handle()).await;
+        drop((c2s, c2c, c2r));
+        st_assert!(!env.rt.inner.borrow().sockets.contains_key(&mix_e));
+        for &(cid, _) in &empty {
+            st_assert!(!env.rt.inner.borrow().sockets.contains_key(&cid));
+        }
+        for &(cid, _, _) in &tx {
+            st_assert!(env.has_tx(cid, dev));
+        }
+
+        // 3. 9th unacked write aborts synchronously on both closed and direct-reclaim
+        //    paths while all 8 surviving unfinished writes deliver full payloads + EOF.
+        let (c3s, c3c, mut c3r, _c3q) = channel(&env.rt).await;
+        let (n1, ns1) = env.open(Some((&c3s, &mut c3r))).await?;
+        let _ = env.write_20k(&c3s, &c3c, n1, 90);
+        env.close(&c3s, n1, 0, false);
+        let (n2, ns2) = env.open(Some((&c3s, &mut c3r))).await?;
+        let _ = env.write_20k(&c3s, &c3c, n2, 91);
+        env.rt.on_connection_done(c3s.remote_handle()).await;
+        drop((c3s, c3c, c3r));
+        st_assert!(!env.rt.inner.borrow().sockets.contains_key(&n1));
+        st_assert!(!env.rt.inner.borrow().sockets.contains_key(&n2));
+
+        for (cid, sid, data) in tx {
+            st_assert!(env.rt.inner.borrow().sockets.contains_key(&cid));
+            env.drain_eof(sid, &data).await?;
+            env.close(&env.srv_s, sid, data.len() as u64, false);
+        }
+        for sid in empty.into_iter().map(|(_, s)| s).chain([mix_es, ns1, ns2]) {
+            env.close(&env.srv_s, sid, 0, true);
+        }
+        while !env.rt.orphans.is_empty() {
+            yield_now().await;
+        }
+        st_assert!(env.rt.inner.borrow().sockets.is_empty());
+
+        // 4. Reuse rt/srv with max_orphans = 2: empty close aborts when both slots
+        //    hold unacked writes, evicts o2 once ACKed into FinWait2, and yields to
+        //    pop_for_pressure ahead of older unacked o1.
+        env.rt.remove_device(dev).await;
+        env.rt.orphans = Rc::new(orphan::OrphanQueue::new(
+            std::num::NonZeroUsize::new(2).unwrap(),
+        ));
+        let dev = add_device(&env.rt, "lo", "127.0.0.1/8");
+        env.bind(2).await?;
+
+        let (o1, s1) = env.open(None).await?;
+        let p1 = env.write_20k(&env.srv_s, &env.srv_c, o1, 71);
+        env.close(&env.srv_s, o1, 0, false);
+        let (o2, s2) = env.open(None).await?;
+        let p2 = env.write_20k(&env.srv_s, &env.srv_c, o2, 72);
+        env.close(&env.srv_s, o2, 0, false);
+
+        let (rej, s_rej) = env.open(None).await?;
+        env.close(&env.srv_s, rej, 0, false);
+        st_assert!(!env.rt.inner.borrow().sockets.contains_key(&rej));
+        st_assert!(env.has_tx(o1, dev) && env.has_tx(o2, dev));
+
+        env.drain_eof(s2, &p2).await?;
+        env.wait_fw2(dev, o2).await;
+        st_assert!(!env.has_tx(o2, dev));
+
+        let (o3, s3) = env.open(None).await?;
+        env.close(&env.srv_s, o3, 0, false);
+        st_assert!(!env.rt.inner.borrow().sockets.contains_key(&o2));
+        st_assert!(env.rt.inner.borrow().sockets.contains_key(&o1));
+        env.wait_fw2(dev, o3).await;
+
+        st_assert_eq!(
+            env.rt.orphans.pop_for_pressure(|id, d| env.has_tx(id, d)),
+            Some(o3)
+        );
+        let o3_sock = env.rt.inner.borrow().sockets.get(&o3).cloned().unwrap();
+        MotoSocket::drop_tcp_socket(o3_sock);
+
+        env.drain_eof(s1, &p1).await?;
+        env.close(&env.srv_s, s1, p1.len() as u64, false);
+        for sid in [s2, s_rej, s3] {
+            env.close(&env.srv_s, sid, 0, true);
+        }
+        while !env.rt.orphans.is_empty() {
+            yield_now().await;
+        }
+        env.rt.on_connection_done(env.srv_s.remote_handle()).await;
+        let rt = env.rt;
+        drop((env.srv_c, env.srv_r, env.srv_s));
+        rt.remove_device(dev).await;
+        st_assert_eq!(rt.stats.tcp_sockets.get(), 0);
+        st_assert_eq!(rt.stats.tcp_listening_sockets.get(), 0);
+        st_assert!(rt.inner.borrow().sockets.is_empty());
         Ok(())
     })
 }

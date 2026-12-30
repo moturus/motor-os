@@ -43,6 +43,26 @@ struct OrphanQueueInner {
     dead_client_count: usize,
 }
 
+impl OrphanQueueInner {
+    fn oldest_empty(
+        &self,
+        dead_only: bool,
+        mut has_pending_tx: impl FnMut(u64, usize) -> bool,
+    ) -> Option<usize> {
+        self.entries.iter().position(|e| {
+            (!dead_only || e.dead_client) && !has_pending_tx(e.socket_id, e.device_idx)
+        })
+    }
+
+    fn remove_at(&mut self, pos: usize) -> OrphanEntry {
+        let entry = self.entries.remove(pos).unwrap();
+        if entry.dead_client {
+            self.dead_client_count -= 1;
+        }
+        entry
+    }
+}
+
 pub(crate) struct OrphanQueue {
     max_orphans: usize,
     inner: RefCell<OrphanQueueInner>,
@@ -64,7 +84,7 @@ impl OrphanQueue {
 
     fn run_with_scratch(
         &self,
-        collect: impl FnOnce(&mut VecDeque<OrphanEntry>, &mut usize, &mut Vec<u64>),
+        collect: impl FnOnce(&mut OrphanQueueInner, &mut Vec<u64>),
         mut evict: impl FnMut(u64),
     ) {
         let mut batch = self.scratch.borrow_mut();
@@ -73,11 +93,9 @@ impl OrphanQueue {
         batch.clear();
         {
             let mut inner = self.inner.borrow_mut();
-            let OrphanQueueInner {
-                entries,
-                dead_client_count,
-            } = &mut *inner;
-            collect(entries, dead_client_count, &mut batch);
+            let entries_cap = inner.entries.capacity();
+            collect(&mut inner, &mut batch);
+            debug_assert_eq!(inner.entries.capacity(), entries_cap);
         }
         debug_assert_eq!(batch.capacity(), cap);
         for &socket_id in &*batch {
@@ -90,33 +108,59 @@ impl OrphanQueue {
         self.inner.borrow().entries.is_empty()
     }
 
-    pub(crate) fn can_admit_dead_client(&self) -> bool {
-        self.inner.borrow().dead_client_count < MAX_DEAD_CLIENT_ORPHANS
+    /// Whether an incoming close can enter without violating
+    /// `MAX_DEAD_CLIENT_ORPHANS` or evicting a pending-TX orphan for an empty
+    /// close at `max_orphans`.
+    pub(crate) fn can_admit(
+        &self,
+        dead_client: bool,
+        incoming_has_tx: bool,
+        has_pending_tx: impl FnMut(u64, usize) -> bool,
+    ) -> bool {
+        let inner = self.inner.borrow();
+        if dead_client && inner.dead_client_count == MAX_DEAD_CLIENT_ORPHANS {
+            incoming_has_tx && inner.oldest_empty(true, has_pending_tx).is_some()
+        } else if inner.entries.len() == self.max_orphans {
+            incoming_has_tx || inner.oldest_empty(false, has_pending_tx).is_some()
+        } else {
+            true
+        }
     }
 
-    /// Track a newly detached pre-`TIME-WAIT` closing socket and return the
-    /// oldest socket to evict synchronously if the cap was reached. Pops before
-    /// pushing so the pre-allocated `VecDeque` never reallocates at runtime.
-    #[must_use]
+    /// Track a newly detached pre-`TIME-WAIT` closing socket, returning any
+    /// synchronously evicted victim or `Err(())` when admission would exceed
+    /// `MAX_DEAD_CLIENT_ORPHANS` or evict a pending-TX orphan for an empty
+    /// close. Pops before pushing so `entries` never reallocates at runtime.
     pub(crate) fn enter(
         &self,
         socket_id: u64,
         device_idx: usize,
         client_handle: SysHandle,
         dead_client: bool,
-    ) -> Option<u64> {
+        incoming_has_tx: bool,
+        has_pending_tx: impl FnMut(u64, usize) -> bool,
+    ) -> Result<Option<u64>, ()> {
         let mut inner = self.inner.borrow_mut();
         debug_assert!(
             !inner.entries.iter().any(|e| e.socket_id == socket_id),
             "socket 0x{socket_id:x} entered OrphanQueue twice"
         );
         let cap = inner.entries.capacity();
-        let evicted = if inner.entries.len() == self.max_orphans {
-            let old = inner.entries.pop_front().unwrap();
-            if old.dead_client {
-                inner.dead_client_count -= 1;
+        let evicted = if dead_client && inner.dead_client_count == MAX_DEAD_CLIENT_ORPHANS {
+            if !incoming_has_tx {
+                return Err(());
             }
-            Some(old.socket_id)
+            let pos = inner.oldest_empty(true, has_pending_tx).ok_or(())?;
+            Some(inner.remove_at(pos).socket_id)
+        } else if inner.entries.len() == self.max_orphans {
+            let pos = if let Some(pos) = inner.oldest_empty(false, has_pending_tx) {
+                pos
+            } else if incoming_has_tx {
+                0
+            } else {
+                return Err(());
+            };
+            Some(inner.remove_at(pos).socket_id)
         } else {
             None
         };
@@ -130,28 +174,48 @@ impl OrphanQueue {
             inner.dead_client_count += 1;
         }
         debug_assert_eq!(inner.entries.capacity(), cap);
-        evicted
+        debug_assert!(inner.dead_client_count <= MAX_DEAD_CLIENT_ORPHANS);
+        Ok(evicted)
     }
 
     /// Account all live-client orphans belonging to disconnected `conn_id`
-    /// against `MAX_DEAD_CLIENT_ORPHANS` and invoke `evict` on any excess
-    /// `socket_id`s after releasing internal borrows.
-    pub(crate) fn evict_dead_client_excess(&self, conn_id: SysHandle, evict: impl FnMut(u64)) {
+    /// against `MAX_DEAD_CLIENT_ORPHANS` — letting entries with pending TX
+    /// displace older empty dead-client closes — and invoke `evict` on any
+    /// evicted `socket_id`s after releasing internal borrows.
+    pub(crate) fn evict_dead_client_excess(
+        &self,
+        conn_id: SysHandle,
+        mut has_pending_tx: impl FnMut(u64, usize) -> bool,
+        evict: impl FnMut(u64),
+    ) {
         self.run_with_scratch(
-            |entries, dead_client_count, evicted| {
-                entries.retain_mut(|entry| {
+            |inner, evicted| {
+                let mut i = 0;
+                while i < inner.entries.len() {
+                    let entry = inner.entries[i];
                     if entry.client_handle != conn_id || entry.dead_client {
-                        return true;
+                        i += 1;
+                        continue;
                     }
-                    if *dead_client_count < MAX_DEAD_CLIENT_ORPHANS {
-                        entry.dead_client = true;
-                        *dead_client_count += 1;
-                        true
+                    if inner.dead_client_count < MAX_DEAD_CLIENT_ORPHANS {
+                        inner.entries[i].dead_client = true;
+                        inner.dead_client_count += 1;
+                        i += 1;
+                    } else if has_pending_tx(entry.socket_id, entry.device_idx)
+                        && let Some(victim_pos) = inner.oldest_empty(true, &mut has_pending_tx)
+                    {
+                        evicted.push(inner.remove_at(victim_pos).socket_id);
+                        let promoted = if victim_pos < i { i - 1 } else { i };
+                        inner.entries[promoted].dead_client = true;
+                        inner.dead_client_count += 1;
+                        if victim_pos > i {
+                            i += 1;
+                        }
                     } else {
-                        evicted.push(entry.socket_id);
-                        false
+                        evicted.push(inner.remove_at(i).socket_id);
                     }
-                });
+                }
+                debug_assert!(inner.dead_client_count <= MAX_DEAD_CLIENT_ORPHANS);
             },
             evict,
         );
@@ -167,7 +231,11 @@ impl OrphanQueue {
         evict: impl FnMut(u64),
     ) {
         self.run_with_scratch(
-            |entries, dead_client_count, finished| {
+            |inner, finished| {
+                let OrphanQueueInner {
+                    entries,
+                    dead_client_count,
+                } = inner;
                 entries.retain(|entry| {
                     if entry.device_idx != device_idx || !is_finished(entry.socket_id) {
                         return true;
@@ -187,23 +255,24 @@ impl OrphanQueue {
     pub(crate) fn remove(&self, socket_id: u64) -> bool {
         let mut inner = self.inner.borrow_mut();
         if let Some(pos) = inner.entries.iter().position(|e| e.socket_id == socket_id) {
-            let entry = inner.entries.remove(pos).unwrap();
-            if entry.dead_client {
-                inner.dead_client_count -= 1;
-            }
+            inner.remove_at(pos);
             return true;
         }
         false
     }
 
-    /// Pop the oldest tracked orphan, if any.
+    /// Pop the oldest tracked orphan without pending TX, falling back to the
+    /// oldest orphan overall under memory pressure when every orphan has TX.
     #[must_use]
-    pub(crate) fn pop_oldest(&self) -> Option<u64> {
+    pub(crate) fn pop_for_pressure(
+        &self,
+        has_pending_tx: impl FnMut(u64, usize) -> bool,
+    ) -> Option<u64> {
         let mut inner = self.inner.borrow_mut();
-        let entry = inner.entries.pop_front()?;
-        if entry.dead_client {
-            inner.dead_client_count -= 1;
+        if inner.entries.is_empty() {
+            return None;
         }
-        Some(entry.socket_id)
+        let pos = inner.oldest_empty(false, has_pending_tx).unwrap_or(0);
+        Some(inner.remove_at(pos).socket_id)
     }
 }

@@ -1300,7 +1300,10 @@ impl MotoSocket {
         enum Decision {
             Abort,
             DropTimeWait,
-            Orphan { linger_ms: u32 },
+            Orphan {
+                linger_ms: u32,
+                has_pending_tx: bool,
+            },
         }
 
         let (runtime, socket_id, device_idx, client_handle, handle) = {
@@ -1342,10 +1345,7 @@ impl MotoSocket {
                 if unread_rx {
                     return Decision::Abort;
                 }
-                if dead_client
-                    && (netstack_socket.is_passive_unadmitted()
-                        || !runtime.orphans.can_admit_dead_client())
-                {
+                if dead_client && netstack_socket.is_passive_unadmitted() {
                     return Decision::Abort;
                 }
                 if state.drain_tx(netstack_socket).is_err() {
@@ -1357,10 +1357,11 @@ impl MotoSocket {
 
                 Decision::Orphan {
                     linger_ms: state.linger_ms.take().unwrap_or(DEFAULT_LINGER_MS),
+                    has_pending_tx: netstack_socket.send_queue() > 0 || !state.tx_queue.is_empty(),
                 }
             });
 
-        let linger_ms = match decision {
+        let (linger_ms, has_pending_tx) = match decision {
             Decision::Abort => {
                 log::debug!("TCP socket 0x{socket_id:x}: aborting on close.");
                 Self::drop_tcp_socket_evicting_time_wait(moto_socket);
@@ -1371,8 +1372,22 @@ impl MotoSocket {
                 Self::drop_tcp_socket(moto_socket);
                 return;
             }
-            Decision::Orphan { linger_ms } => linger_ms,
+            Decision::Orphan {
+                linger_ms,
+                has_pending_tx,
+            } => (linger_ms, has_pending_tx),
         };
+
+        if !runtime
+            .orphans
+            .can_admit(dead_client, has_pending_tx, |id, dev| {
+                runtime.orphan_has_pending_tx(id, dev)
+            })
+        {
+            log::debug!("TCP socket 0x{socket_id:x}: orphan cap reached; aborting.");
+            Self::drop_tcp_socket_evicting_time_wait(moto_socket);
+            return;
+        }
 
         let linger = std::time::Duration::from_millis(u64::from(linger_ms));
         let try_enroll = || -> Option<bool> {
@@ -1432,12 +1447,24 @@ impl MotoSocket {
             client.sockets.remove(&socket_id);
         }
 
-        if let Some(evicted) =
-            runtime
-                .orphans
-                .enter(socket_id, device_idx, client_handle, dead_client)
-        {
-            runtime.evict_orphan_socket(evicted);
+        debug_assert_eq!(
+            has_pending_tx,
+            runtime.orphan_has_pending_tx(socket_id, device_idx)
+        );
+        match runtime.orphans.enter(
+            socket_id,
+            device_idx,
+            client_handle,
+            dead_client,
+            has_pending_tx,
+            |id, dev| runtime.orphan_has_pending_tx(id, dev),
+        ) {
+            Ok(Some(evicted)) => runtime.evict_orphan_socket(evicted),
+            Ok(None) => {}
+            Err(()) => {
+                Self::drop_tcp_socket_evicting_time_wait(moto_socket);
+                return;
+            }
         }
         log::debug!("TCP socket 0x{socket_id:x}: detached orphan ({linger_ms}ms deadline).");
     }

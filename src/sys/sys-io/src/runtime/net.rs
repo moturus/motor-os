@@ -261,11 +261,27 @@ impl NetRuntime {
         }
     }
 
+    pub(super) fn orphan_has_pending_tx(&self, socket_id: u64, device_idx: usize) -> bool {
+        let inner = self.inner.borrow();
+        let Some(device) = inner.devices.get(device_idx) else {
+            return false;
+        };
+        inner.sockets.contains_key(&socket_id)
+            && device
+                .sockets
+                .get::<moto_netstack::socket::tcp::Socket>(socket_id.into())
+                .send_queue()
+                > 0
+    }
+
     pub(super) fn evict_detached_for_pressure(&self) -> bool {
         let mut evicted_any = false;
         let started_low = moto_sys::low_memory();
         for _ in 0..orphan::LOW_MEMORY_ORPHAN_BATCH {
-            let Some(socket_id) = self.orphans.pop_oldest() else {
+            let Some(socket_id) = self
+                .orphans
+                .pop_for_pressure(|id, dev| self.orphan_has_pending_tx(id, dev))
+            else {
                 break;
             };
             self.evict_orphan_socket(socket_id);
@@ -890,9 +906,12 @@ impl NetRuntime {
         // All listeners should be dropped by now.
 
         // Account already-detached orphans from this client against the
-        // dead-client orphan cap, aborting any excess synchronously.
-        self.orphans
-            .evict_dead_client_excess(conn_id, |socket_id| self.evict_orphan_socket(socket_id));
+        // dead-client orphan cap, prioritizing unfinished writes over empty closes.
+        self.orphans.evict_dead_client_excess(
+            conn_id,
+            |id, dev| self.orphan_has_pending_tx(id, dev),
+            |socket_id| self.evict_orphan_socket(socket_id),
+        );
 
         // Then remove sockets. Client death reclaims active TCP sockets
         // synchronously within the dead-client orphan cap.

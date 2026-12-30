@@ -197,67 +197,73 @@ fn orphan_single_pass_reap_and_dead_client_accounting() -> Result<(), String> {
     let queue = OrphanQueue::new(NonZeroUsize::new(16).unwrap());
     let conn_a = SysHandle::from_u64(0xa1);
     let conn_b = SysHandle::from_u64(0xb2);
+    let no_tx = |_, _| false;
     st_assert!(queue.is_empty());
-    st_assert!(queue.can_admit_dead_client());
+    st_assert!(queue.can_admit(true, false, no_tx));
 
     // Enter MAX_DEAD_CLIENT_ORPHANS + 3 live-client orphans on conn_a across two
     // devices, interleaved with 2 live-client orphans on conn_b.
     let total_a = MAX_DEAD_CLIENT_ORPHANS + 3;
     for idx in 0..total_a {
         let id = (idx + 1) as u64;
-        st_assert_eq!(queue.enter(id, idx % 2, conn_a, false), None);
+        st_assert_eq!(
+            queue.enter(id, idx % 2, conn_a, false, false, no_tx),
+            Ok(None)
+        );
     }
-    st_assert_eq!(queue.enter(101, 0, conn_b, false), None);
-    st_assert_eq!(queue.enter(102, 1, conn_b, false), None);
+    st_assert_eq!(queue.enter(101, 0, conn_b, false, false, no_tx), Ok(None));
+    st_assert_eq!(queue.enter(102, 1, conn_b, false, false, no_tx), Ok(None));
     st_assert!(!queue.is_empty());
-    st_assert!(queue.can_admit_dead_client());
+    st_assert!(queue.can_admit(true, false, no_tx));
 
     // Disconnecting conn_a admits its oldest MAX_DEAD_CLIENT_ORPHANS entries in
     // place and evicts the remaining 3 in FIFO order in one pass.
     let mut evicted = Vec::new();
-    queue.evict_dead_client_excess(conn_a, |id| evicted.push(id));
+    queue.evict_dead_client_excess(conn_a, no_tx, |id| evicted.push(id));
     let expected_excess: Vec<u64> = ((MAX_DEAD_CLIENT_ORPHANS + 1)..=total_a)
         .map(|i| i as u64)
         .collect();
     st_assert_eq!(evicted, expected_excess);
-    st_assert!(!queue.can_admit_dead_client());
+    st_assert!(!queue.can_admit(true, false, no_tx));
+    st_assert!(queue.can_admit(true, true, no_tx));
 
     // Re-running on conn_a is a no-op; disconnecting conn_b while full evicts all of conn_b.
     let mut repeat = Vec::new();
-    queue.evict_dead_client_excess(conn_a, |id| repeat.push(id));
+    queue.evict_dead_client_excess(conn_a, no_tx, |id| repeat.push(id));
     st_assert!(repeat.is_empty());
     let mut evicted_b = Vec::new();
-    queue.evict_dead_client_excess(conn_b, |id| evicted_b.push(id));
+    queue.evict_dead_client_excess(conn_b, no_tx, |id| evicted_b.push(id));
     st_assert_eq!(evicted_b, vec![101, 102]);
-    st_assert!(!queue.can_admit_dead_client());
+    st_assert!(!queue.can_admit(true, false, no_tx));
 
     // Zero-match reap invokes no eviction and keeps dead_client_count at cap.
     let mut finished = Vec::new();
     queue.reap_finished_for_device(0, |_| false, |id| finished.push(id));
     st_assert!(finished.is_empty());
-    st_assert!(!queue.can_admit_dead_client());
+    st_assert!(!queue.can_admit(true, false, no_tx));
 
     // Reaping multiple finished sockets on device 0 leaves device 1 untouched and
     // decrements dead_client_count by the exact reaped count (ids 1, 3, 5 -> 3 slots).
     queue.reap_finished_for_device(0, |id| id <= 6, |id| finished.push(id));
     st_assert_eq!(finished, vec![1, 3, 5]);
-    st_assert!(queue.can_admit_dead_client());
+    st_assert!(queue.can_admit(true, false, no_tx));
 
     // Exactly 3 new dead-client slots are now available before hitting the cap again.
     for id in [201_u64, 202, 203] {
-        st_assert!(queue.can_admit_dead_client());
-        st_assert_eq!(queue.enter(id, 1, conn_b, true), None);
+        st_assert!(queue.can_admit(true, false, no_tx));
+        st_assert_eq!(queue.enter(id, 1, conn_b, true, false, no_tx), Ok(None));
     }
-    st_assert!(!queue.can_admit_dead_client());
+    st_assert!(!queue.can_admit(true, false, no_tx));
+    st_assert_eq!(queue.enter(299, 1, conn_b, true, false, no_tx), Err(()));
 
-    // Explicit remove and pop_oldest also decrement dead_client_count accurately.
+    // Explicit remove and pop_for_pressure also decrement dead_client_count accurately.
     st_assert!(queue.remove(7));
     st_assert!(!queue.remove(7));
-    st_assert!(queue.can_admit_dead_client());
-    st_assert_eq!(queue.enter(204, 1, conn_b, true), None);
-    st_assert!(!queue.can_admit_dead_client());
-    st_assert_eq!(queue.pop_oldest(), Some(2));
-    st_assert!(queue.can_admit_dead_client());
+    st_assert!(queue.can_admit(true, false, no_tx));
+    st_assert_eq!(queue.enter(204, 1, conn_b, true, false, no_tx), Ok(None));
+    st_assert!(!queue.can_admit(true, false, no_tx));
+    st_assert_eq!(queue.pop_for_pressure(no_tx), Some(2));
+    st_assert!(queue.can_admit(true, false, no_tx));
 
     // Re-entrant `remove` inside `evict` succeeds without RefCell conflict and
     // confirms already-collected entries are no longer queued before eviction.
@@ -281,15 +287,58 @@ fn orphan_single_pass_reap_and_dead_client_accounting() -> Result<(), String> {
     st_assert_eq!(rest_dev1, vec![201, 202, 203, 204]);
     st_assert!(queue.is_empty());
 
-    // Fill to the queue bound, overflow once, and reap the full bound in a
-    // single pass without growing the pre-allocated scratch buffer.
-    for id in 301_u64..=316 {
-        st_assert_eq!(queue.enter(id, 0, conn_a, false), None);
+    // Priority at global cap and pressure: empty closes displace empty closes,
+    // never unfinished writes; only pending-TX entries or pressure fall back to FIFO.
+    let has_tx = |id: u64, _| id >= 1000;
+    st_assert_eq!(queue.enter(1001, 0, conn_a, false, true, has_tx), Ok(None));
+    st_assert_eq!(queue.enter(301, 0, conn_a, false, false, has_tx), Ok(None));
+    for id in 1002_u64..=1015 {
+        st_assert_eq!(queue.enter(id, 0, conn_a, false, true, has_tx), Ok(None));
     }
-    st_assert_eq!(queue.enter(317, 0, conn_a, false), Some(301));
-    let mut full = Vec::new();
-    queue.reap_finished_for_device(0, |_| true, |id| full.push(id));
-    st_assert_eq!(full, (302_u64..=317).collect::<Vec<_>>());
+    st_assert!(queue.can_admit(false, false, has_tx));
+    st_assert_eq!(
+        queue.enter(1016, 0, conn_a, false, true, has_tx),
+        Ok(Some(301))
+    );
+    // All 16 entries now have pending TX: empty closes (live or dead) cannot enter.
+    st_assert!(!queue.can_admit(false, false, has_tx));
+    st_assert!(!queue.can_admit(true, false, has_tx));
+    st_assert_eq!(queue.enter(302, 0, conn_a, false, false, has_tx), Err(()));
+    st_assert_eq!(queue.enter(303, 0, conn_b, true, false, has_tx), Err(()));
+    st_assert!(queue.can_admit(false, true, has_tx));
+    st_assert_eq!(
+        queue.enter(1017, 0, conn_a, false, true, has_tx),
+        Ok(Some(1001))
+    );
+    st_assert_eq!(queue.pop_for_pressure(has_tx), Some(1002));
+    let mut drained = Vec::new();
+    queue.reap_finished_for_device(0, |_| true, |id| drained.push(id));
+    st_assert_eq!(drained, (1003_u64..=1017).collect::<Vec<_>>());
+    st_assert!(queue.is_empty());
+
+    // Live TX entry positioned *before* 8 empty dead-client entries (victim_pos > i)
+    // displaces the oldest empty dead-client entry on disconnect.
+    st_assert_eq!(queue.enter(2001, 0, conn_a, false, true, has_tx), Ok(None));
+    for id in 401_u64..=(400 + MAX_DEAD_CLIENT_ORPHANS as u64) {
+        st_assert_eq!(queue.enter(id, 0, conn_b, true, false, has_tx), Ok(None));
+    }
+    let mut displaced = Vec::new();
+    queue.evict_dead_client_excess(conn_a, has_tx, |id| displaced.push(id));
+    st_assert_eq!(displaced, vec![401]);
+
+    // Filling the remaining 7 dead-client slots with TX entries displaces 402..=408;
+    // a 9th TX dead-client entry is then rejected without mutating the queue.
+    for (idx, id) in (2002_u64..=2008).enumerate() {
+        st_assert_eq!(
+            queue.enter(id, 0, conn_b, true, true, has_tx),
+            Ok(Some(402 + idx as u64))
+        );
+    }
+    st_assert!(!queue.can_admit(true, true, has_tx));
+    st_assert_eq!(queue.enter(2009, 0, conn_b, true, true, has_tx), Err(()));
+    let mut tx_only = Vec::new();
+    queue.reap_finished_for_device(0, |_| true, |id| tx_only.push(id));
+    st_assert_eq!(tx_only, (2001_u64..=2008).collect::<Vec<_>>());
     st_assert!(queue.is_empty());
     Ok(())
 }
