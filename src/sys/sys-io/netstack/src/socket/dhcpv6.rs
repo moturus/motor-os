@@ -194,6 +194,56 @@ struct OfferedLease {
     server_id: Dhcpv6Duid,
     addr: Ipv6Address,
     preference: u8,
+    preferred_lifetime: u32,
+    valid_lifetime: u32,
+}
+
+impl OfferedLease {
+    fn rank(&self) -> (u8, u32, u32) {
+        (
+            self.preference,
+            self.preferred_lifetime,
+            self.valid_lifetime,
+        )
+    }
+}
+
+/// Top two eligible `Advertise` offers from distinct servers, ordered `best >= fallback`.
+#[derive(Debug, Clone, Copy, Default)]
+struct OfferSet {
+    best: Option<OfferedLease>,
+    fallback: Option<OfferedLease>,
+}
+
+impl OfferSet {
+    fn record(&mut self, offer: OfferedLease) {
+        match (self.best, self.fallback) {
+            (None, _) => self.best = Some(offer),
+            (Some(b), f) if b.server_id == offer.server_id => {
+                if let Some(fb) = f
+                    && fb.rank() > offer.rank()
+                {
+                    (self.best, self.fallback) = (Some(fb), Some(offer));
+                } else {
+                    self.best = Some(offer);
+                }
+            }
+            (Some(b), Some(fb)) if fb.server_id == offer.server_id => {
+                if offer.rank() > b.rank() {
+                    (self.best, self.fallback) = (Some(offer), Some(b));
+                } else {
+                    self.fallback = Some(offer);
+                }
+            }
+            (Some(b), f) => {
+                if offer.rank() > b.rank() {
+                    (self.best, self.fallback) = (Some(offer), Some(b));
+                } else if f.is_none_or(|fb| offer.rank() > fb.rank()) {
+                    self.fallback = Some(offer);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -205,12 +255,13 @@ enum State {
     },
     Soliciting {
         exchange: Exchange,
-        best_offer: Option<OfferedLease>,
+        offers: OfferSet,
     },
     Requesting {
         exchange: Exchange,
         server_id: Dhcpv6Duid,
         offered_addr: Ipv6Address,
+        fallback: Option<OfferedLease>,
     },
     VerifyingDad {
         candidate: ActiveLease,
@@ -232,7 +283,21 @@ impl State {
     fn soliciting(now: Instant) -> Self {
         Self::Soliciting {
             exchange: Exchange::new(now, SOL_TIMEOUT),
-            best_offer: None,
+            offers: OfferSet::default(),
+        }
+    }
+
+    fn requesting(
+        now: Instant,
+        server_id: Dhcpv6Duid,
+        offered_addr: Ipv6Address,
+        fallback: Option<OfferedLease>,
+    ) -> Self {
+        Self::Requesting {
+            exchange: Exchange::new(now, REQ_TIMEOUT),
+            server_id,
+            offered_addr,
+            fallback,
         }
     }
 }
@@ -717,6 +782,20 @@ impl Socket {
         };
     }
 
+    fn fallback_or_restart(&mut self, cx: &Context, now: Instant) {
+        if let State::Requesting {
+            fallback: Some(next),
+            ..
+        } = &self.state
+            && self.target_mode(cx) == Some(Mode::Stateful)
+        {
+            let next = *next;
+            self.state = State::requesting(now, next.server_id, next.addr, None);
+            return;
+        }
+        self.restart(cx, now);
+    }
+
     fn recover_or_restart(&mut self, cx: &mut Context, now: Instant) {
         if let State::VerifyingDad {
             fallback: Some(old),
@@ -849,9 +928,22 @@ impl Socket {
                 (State::InformationRequesting(ex), Some(Mode::Stateless)) => Some(ex.retry_at),
                 (State::StatelessBound { refresh_at }, Some(Mode::Stateless)) => *refresh_at,
                 (
-                    State::Soliciting { exchange: ex, .. }
-                    | State::Requesting { exchange: ex, .. }
-                    | State::Declining { exchange: ex, .. },
+                    State::Soliciting {
+                        exchange: ex,
+                        offers,
+                    },
+                    Some(Mode::Stateful),
+                ) => {
+                    if offers
+                        .best
+                        .is_some_and(|b| b.preference == 255 || ex.transmissions > 1)
+                    {
+                        return PollAt::Now;
+                    }
+                    Some(ex.retry_at)
+                }
+                (
+                    State::Requesting { exchange: ex, .. } | State::Declining { exchange: ex, .. },
                     Some(Mode::Stateful),
                 ) => Some(ex.retry_at),
                 (State::VerifyingDad { candidate, .. }, Some(Mode::Stateful))
@@ -1152,31 +1244,22 @@ impl Socket {
                     && ex.started_at.is_some()
                     && repr.transaction_id == self.xid =>
             {
-                let retransmitted = ex.transmissions > 1;
                 self.apply_max_rt_options(&repr);
-                // RFC 9915 §18.2.1: collect eligible offers through the first RT unless
-                // preference 255 arrives; once Solicit has retransmitted, take the first offer.
+                // RFC 9915 §18.2.1 & §18.2.9: collect eligible offers through the first RT,
+                // keeping one distinct fallback server alongside the winner.
                 if top_status == Dhcpv6StatusCode::Success
                     && let Ok(Some(ia)) = pkt.scan_ia_na(iaid, None, None)
                     && ia.status == Dhcpv6StatusCode::Success
                     && let Some(ia_addr) = ia.candidate
+                    && let State::Soliciting { offers, .. } = &mut self.state
                 {
-                    let pref = repr.preference.unwrap_or(0);
-                    if pref == 255 || retransmitted {
-                        self.state = State::Requesting {
-                            exchange: Exchange::new(now, REQ_TIMEOUT),
-                            server_id,
-                            offered_addr: ia_addr.addr,
-                        };
-                    } else if let State::Soliciting { best_offer, .. } = &mut self.state
-                        && best_offer.is_none_or(|b| pref > b.preference)
-                    {
-                        *best_offer = Some(OfferedLease {
-                            server_id,
-                            addr: ia_addr.addr,
-                            preference: pref,
-                        });
-                    }
+                    offers.record(OfferedLease {
+                        server_id,
+                        addr: ia_addr.addr,
+                        preference: repr.preference.unwrap_or(0),
+                        preferred_lifetime: ia_addr.preferred_lifetime,
+                        valid_lifetime: ia_addr.valid_lifetime,
+                    });
                 }
             }
             (
@@ -1272,11 +1355,7 @@ impl Socket {
                 cx.remove_autoconf_ipv6_addr(AutoconfSource::Dhcpv6, prev);
                 self.withdraw_all_retained(cx);
                 self.deconfigure();
-                self.state = State::Requesting {
-                    exchange: Exchange::new(now, REQ_TIMEOUT),
-                    server_id,
-                    offered_addr: prev,
-                };
+                self.state = State::requesting(now, server_id, prev, None);
                 return;
             }
             if not_on_link {
@@ -1296,7 +1375,7 @@ impl Socket {
                 self.withdraw_marked_retained(cx, &tracked[1..], &ia.tracked[1..]);
             }
             if top_status != Dhcpv6StatusCode::Success {
-                self.restart(cx, now);
+                self.fallback_or_restart(cx, now);
                 return;
             }
         }
@@ -1313,7 +1392,7 @@ impl Socket {
                     self.restart(cx, now);
                 }
             } else {
-                self.restart(cx, now);
+                self.fallback_or_restart(cx, now);
             }
             return;
         }
@@ -1415,7 +1494,7 @@ impl Socket {
                 if bound_addr.is_some() {
                     self.deconfigure();
                 }
-                self.restart(cx, now);
+                self.fallback_or_restart(cx, now);
             }
             return;
         };
@@ -1532,16 +1611,19 @@ impl Socket {
             (
                 State::Soliciting {
                     exchange,
-                    best_offer: Some(best),
+                    offers:
+                        OfferSet {
+                            best: Some(best),
+                            fallback,
+                        },
                 },
                 Some(Mode::Stateful),
-            ) if now >= exchange.retry_at => {
-                let best = *best;
-                self.state = State::Requesting {
-                    exchange: Exchange::new(now, REQ_TIMEOUT),
-                    server_id: best.server_id,
-                    offered_addr: best.addr,
-                };
+            ) if best.preference == 255
+                || exchange.transmissions > 1
+                || now >= exchange.retry_at =>
+            {
+                let (best, fallback) = (*best, *fallback);
+                self.state = State::requesting(now, best.server_id, best.addr, fallback);
             }
             _ => {}
         }
@@ -1587,7 +1669,7 @@ impl Socket {
             State::Requesting { exchange, .. }
                 if now >= exchange.retry_at && exchange.transmissions >= REQ_MAX_RC =>
             {
-                self.restart(cx, now);
+                self.fallback_or_restart(cx, now);
                 return Ok(true);
             }
             State::Declining { exchange, .. }
@@ -1645,6 +1727,7 @@ impl Socket {
                 exchange,
                 server_id,
                 offered_addr,
+                ..
             } => (
                 Dhcpv6MessageType::Request,
                 Some(*server_id),

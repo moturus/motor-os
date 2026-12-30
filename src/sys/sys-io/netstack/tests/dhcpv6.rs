@@ -3750,6 +3750,293 @@ fn solicit_server_selection_collects_across_first_rt_and_fast_paths_pref_255() {
     }
 }
 
+#[test]
+fn request_fallback_across_silence_errors_and_offer_updates() {
+    let (sid_1, sid_2, sid_3) = (server_duid(1), server_duid(2), server_duid(3));
+    let start_solicit = || {
+        let mut dev = TestDevice::new(Medium::Ethernet);
+        let mut iface = make_eth_iface(&mut dev, true, false);
+        let mut sockets = SocketSet::new();
+        let mut sock = dhcpv6::Socket::new();
+        sock.set_mode(Mode::Stateful);
+        let h = sockets.add(1, sock);
+        iface.poll(secs(0), &mut dev, &mut sockets);
+        let sol_xid = parse_dhcpv6_tx(&dev.drain_tx())[0].3.transaction_id;
+        let first_rt = iface.poll_at(secs(0), &sockets).unwrap();
+        (dev, iface, sockets, h, sol_xid, first_rt)
+    };
+    let offer = |xid, sid, addr, pref, pref_lt, valid_lt| {
+        let mut adv = server_msg(
+            Dhcpv6MessageType::Advertise,
+            xid,
+            sid,
+            Some(ia_na_lease(addr, 30, 50, pref_lt, valid_lt)),
+            &[DNS_1],
+        );
+        adv.preference = Some(pref);
+        adv
+    };
+    let expect_req = |dev: &mut TestDevice, sid: Dhcpv6Duid, addr: Ipv6Address| -> u32 {
+        let tx = parse_dhcpv6_tx(&dev.drain_tx());
+        assert_eq!(tx.len(), 1);
+        assert_eq!(
+            (tx[0].3.msg_type, tx[0].3.server_id, tx[0].3.elapsed_time),
+            (Dhcpv6MessageType::Request, Some(sid), Some(0))
+        );
+        assert_eq!(tx[0].3.ia_nas_slice()[0].addrs_slice()[0].addr, addr);
+        tx[0].3.transaction_id
+    };
+    let exhaust = |dev: &mut TestDevice,
+                   iface: &mut Interface,
+                   sockets: &mut SocketSet,
+                   mut t: Instant,
+                   sid: Dhcpv6Duid,
+                   addr: Ipv6Address,
+                   xid: u32|
+     -> Instant {
+        let rt1 = iface.poll_at(t, sockets).unwrap() - t;
+        assert!((Duration::from_millis(900)..=Duration::from_millis(1_100)).contains(&rt1));
+        let mut prev_elapsed = 0u16;
+        for attempt in 2..=10 {
+            t = iface.poll_at(t, sockets).unwrap();
+            iface.poll(t, dev, sockets);
+            let tx = parse_dhcpv6_tx(&dev.drain_tx());
+            assert_eq!(tx.len(), 1, "Request #{attempt}");
+            let r = tx[0].3;
+            assert_eq!(
+                (r.msg_type, r.transaction_id, r.server_id),
+                (Dhcpv6MessageType::Request, xid, Some(sid))
+            );
+            assert_eq!(r.ia_nas_slice()[0].addrs_slice()[0].addr, addr);
+            let elapsed = r.elapsed_time.unwrap();
+            assert!(elapsed > prev_elapsed);
+            prev_elapsed = elapsed;
+            assert!(iface.poll_at(t, sockets).unwrap() - t <= Duration::from_secs(33));
+        }
+        let fail_at = iface.poll_at(t, sockets).unwrap();
+        iface.poll(fail_at - Duration::from_micros(1), dev, sockets);
+        assert!(parse_dhcpv6_tx(&dev.drain_tx()).is_empty());
+        fail_at
+    };
+
+    // 1. Silent preferred server falls back after REQ_MAX_RC in either arrival order;
+    //    same-server duplicates do not clobber fallback, late primary Reply is ignored,
+    //    and exhausting both servers restarts Solicit.
+    for high_first_with_dups in [false, true] {
+        let (mut dev, mut iface, mut sockets, h, sol_xid, first_rt) = start_solicit();
+        let offers: &[(Instant, Dhcpv6Duid, Ipv6Address, u8)] = if high_first_with_dups {
+            &[
+                (millis(100), sid_2, LEASE_B, 200),
+                (millis(200), sid_2, LEASE_B, 200),
+                (millis(300), sid_1, LEASE_A, 100),
+                (millis(400), sid_2, LEASE_B, 200),
+            ]
+        } else {
+            &[
+                (millis(100), sid_1, LEASE_A, 100),
+                (millis(300), sid_2, LEASE_B, 200),
+            ]
+        };
+        for &(at, sid, addr, pref) in offers {
+            let adv = offer(sol_xid, sid, addr, pref, 120, 120);
+            dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &adv, false));
+            iface.poll(at, &mut dev, &mut sockets);
+            assert!(parse_dhcpv6_tx(&dev.drain_tx()).is_empty());
+        }
+
+        iface.poll(first_rt, &mut dev, &mut sockets);
+        let primary_xid = expect_req(&mut dev, sid_2, LEASE_B);
+        let switch_at = exhaust(
+            &mut dev,
+            &mut iface,
+            &mut sockets,
+            first_rt,
+            sid_2,
+            LEASE_B,
+            primary_xid,
+        );
+
+        iface.poll(switch_at, &mut dev, &mut sockets);
+        let fb_xid = expect_req(&mut dev, sid_1, LEASE_A);
+        assert_ne!(fb_xid, primary_xid);
+
+        if !high_first_with_dups {
+            let stale = server_msg(
+                Dhcpv6MessageType::Reply,
+                primary_xid,
+                sid_2,
+                Some(ia_na_lease(LEASE_B, 30, 50, 120, 120)),
+                &[DNS_1],
+            );
+            dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &stale, false));
+            iface.poll(
+                switch_at + Duration::from_millis(10),
+                &mut dev,
+                &mut sockets,
+            );
+            assert_eq!(iface.ipv6_dad_state(LEASE_B), Ipv6DadState::Unconfigured);
+            assert!(parse_dhcpv6_tx(&dev.drain_tx()).is_empty());
+
+            let rep = server_msg(
+                Dhcpv6MessageType::Reply,
+                fb_xid,
+                sid_1,
+                Some(ia_na_lease(LEASE_A, 30, 50, 120, 120)),
+                &[DNS_2],
+            );
+            dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+            iface.poll(
+                switch_at + Duration::from_millis(20),
+                &mut dev,
+                &mut sockets,
+            );
+            assert!(has_dad_ns_for(&dev.drain_tx(), LEASE_A));
+            iface.poll(
+                switch_at + Duration::from_millis(1_020),
+                &mut dev,
+                &mut sockets,
+            );
+            assert!(iface.has_ip_addr(LEASE_A));
+            assert_eq!(
+                sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+                Some(Dhcpv6Event::Configured(Dhcpv6Config {
+                    address: Some(Ipv6Cidr::new(LEASE_A, 128)),
+                    dns_servers: vec![DNS_2],
+                    server_id: sid_1,
+                }))
+            );
+        } else {
+            let restart_at = exhaust(
+                &mut dev,
+                &mut iface,
+                &mut sockets,
+                switch_at,
+                sid_1,
+                LEASE_A,
+                fb_xid,
+            );
+            iface.poll(restart_at, &mut dev, &mut sockets);
+            let sols = parse_dhcpv6_tx(&dev.drain_tx());
+            assert_eq!(sols.len(), 1);
+            assert_eq!(
+                (sols[0].3.msg_type, sols[0].3.elapsed_time),
+                (Dhcpv6MessageType::Solicit, Some(0))
+            );
+            assert_ne!(sols[0].3.transaction_id, fb_xid);
+        }
+    }
+
+    // 2. Earlier eligible offer survives a pref-255 fast-path as fallback;
+    //    IA_NA NoAddrsAvail immediately switches to the fallback and binds.
+    {
+        let (mut dev, mut iface, mut sockets, h, sol_xid, _) = start_solicit();
+        dev.push_rx(dhcpv6_rx(
+            SERVER_LL,
+            LOCAL_LL,
+            &offer(sol_xid, sid_1, LEASE_A, 100, 120, 120),
+            false,
+        ));
+        iface.poll(millis(100), &mut dev, &mut sockets);
+        assert!(parse_dhcpv6_tx(&dev.drain_tx()).is_empty());
+
+        dev.push_rx(dhcpv6_rx(
+            SERVER_LL,
+            LOCAL_LL,
+            &offer(sol_xid, sid_2, LEASE_B, 255, 120, 120),
+            false,
+        ));
+        iface.poll(millis(200), &mut dev, &mut sockets);
+        let req1_xid = expect_req(&mut dev, sid_2, LEASE_B);
+
+        let no_addrs = server_msg(
+            Dhcpv6MessageType::Reply,
+            req1_xid,
+            sid_2,
+            Some(Dhcpv6IaNa::with_addrs(
+                client_iaid(),
+                0,
+                0,
+                &[],
+                Dhcpv6StatusCode::NoAddrsAvail,
+            )),
+            &[],
+        );
+        dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &no_addrs, false));
+        iface.poll(millis(220), &mut dev, &mut sockets);
+        let req2_xid = expect_req(&mut dev, sid_1, LEASE_A);
+        assert_ne!(req2_xid, req1_xid);
+
+        let ok = server_msg(
+            Dhcpv6MessageType::Reply,
+            req2_xid,
+            sid_1,
+            Some(ia_na_lease(LEASE_A, 30, 50, 120, 120)),
+            &[DNS_2],
+        );
+        dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &ok, false));
+        iface.poll(millis(230), &mut dev, &mut sockets);
+        assert!(has_dad_ns_for(&dev.drain_tx(), LEASE_A));
+        iface.poll(millis(1_230), &mut dev, &mut sockets);
+        assert!(iface.has_ip_addr(LEASE_A));
+        assert_eq!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Configured(Dhcpv6Config {
+                address: Some(Ipv6Cidr::new(LEASE_A, 128)),
+                dns_servers: vec![DNS_2],
+                server_id: sid_1,
+            }))
+        );
+    }
+
+    // 3. Lifetime tie-breaking, same-server fallback update/upgrade & best downgrade,
+    //    empty-IA_NA fallback, and top-level error on fallback restarting Solicit.
+    {
+        let (mut dev, mut iface, mut sockets, _, sol_xid, first_rt) = start_solicit();
+        for (at, sid, addr, pref, pref_lt) in [
+            (millis(100), sid_1, LEASE_A, 100, 0),
+            (millis(200), sid_2, LEASE_B, 100, 60),
+            (millis(300), sid_1, LEASE_C, 100, 30),
+            (millis(400), sid_3, LEASE_D, 100, 20),
+            (millis(500), sid_1, LEASE_C, 150, 30),
+            (millis(600), sid_1, LEASE_C, 50, 30),
+        ] {
+            let adv = offer(sol_xid, sid, addr, pref, pref_lt, 120);
+            dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &adv, false));
+            iface.poll(at, &mut dev, &mut sockets);
+            assert!(parse_dhcpv6_tx(&dev.drain_tx()).is_empty());
+        }
+
+        iface.poll(first_rt, &mut dev, &mut sockets);
+        let req1_xid = expect_req(&mut dev, sid_2, LEASE_B);
+
+        let empty_ia = server_msg(
+            Dhcpv6MessageType::Reply,
+            req1_xid,
+            sid_2,
+            Some(Dhcpv6IaNa::with_addrs(
+                client_iaid(),
+                0,
+                0,
+                &[],
+                Dhcpv6StatusCode::Success,
+            )),
+            &[],
+        );
+        dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &empty_ia, false));
+        let t_fb = first_rt + Duration::from_millis(20);
+        iface.poll(t_fb, &mut dev, &mut sockets);
+        let req2_xid = expect_req(&mut dev, sid_1, LEASE_C);
+
+        let mut nol = server_msg(Dhcpv6MessageType::Reply, req2_xid, sid_1, None, &[]);
+        nol.status = Some(Dhcpv6StatusCode::NotOnLink);
+        dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &nol, false));
+        iface.poll(t_fb + Duration::from_millis(20), &mut dev, &mut sockets);
+        let sols = parse_dhcpv6_tx(&dev.drain_tx());
+        assert_eq!(sols.len(), 1);
+        assert_eq!(sols[0].3.msg_type, Dhcpv6MessageType::Solicit);
+    }
+}
+
 #[cfg(feature = "socket-tcp")]
 #[test]
 fn overlap_preserves_established_tcp_and_prefers_new_lease() {
