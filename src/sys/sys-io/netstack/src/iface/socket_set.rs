@@ -282,6 +282,10 @@ pub struct SocketSet {
     sockets: BTreeMap<u64, Item>,
     demux: DemuxIndex,
     poll_index: PollIndex,
+    /// Handles of live DHCPv6 sockets, so egress maintenance avoids scanning
+    /// the socket map on idle polls or interfaces without DHCPv6.
+    #[cfg(feature = "socket-dhcpv6")]
+    dhcpv6_sockets: Vec<u64>,
     id_counter: Arc<AtomicU64>,
 }
 
@@ -304,6 +308,8 @@ impl SocketSet {
             sockets: BTreeMap::new(),
             demux: DemuxIndex::default(),
             poll_index: PollIndex::default(),
+            #[cfg(feature = "socket-dhcpv6")]
+            dhcpv6_sockets: Vec::new(),
             id_counter,
         }
     }
@@ -328,16 +334,20 @@ impl SocketSet {
 
         let mut meta = Meta::default();
         meta.handle = handle;
-        let mut item = Item {
-            meta,
-            socket: socket.upcast(),
-        };
+        let socket = socket.upcast();
+        #[cfg(feature = "socket-dhcpv6")]
+        let is_dhcpv6 = matches!(&socket, Socket::Dhcpv6(_));
+        let mut item = Item { meta, socket };
         // A socket can arrive pre-configured (listening, mid-connect): its
         // identity is on record from the first packet on.
         self.demux.resync(&mut item);
         self.poll_index.mark_stale(&mut item.meta);
         let evicted = self.sockets.insert(id, item);
         assert!(evicted.is_none(), "socket id {id} is already in the set");
+        #[cfg(feature = "socket-dhcpv6")]
+        if is_dhcpv6 {
+            self.dhcpv6_sockets.push(id);
+        }
         handle
     }
 
@@ -356,6 +366,23 @@ impl SocketSet {
         &mut self,
     ) -> (&mut BTreeMap<u64, Item>, &mut DemuxIndex, &mut PollIndex) {
         (&mut self.sockets, &mut self.demux, &mut self.poll_index)
+    }
+
+    #[cfg(feature = "socket-dhcpv6")]
+    pub(crate) fn dhcpv6_parts_mut(
+        &mut self,
+    ) -> (
+        &[u64],
+        &mut BTreeMap<u64, Item>,
+        &mut DemuxIndex,
+        &mut PollIndex,
+    ) {
+        (
+            &self.dhcpv6_sockets,
+            &mut self.sockets,
+            &mut self.demux,
+            &mut self.poll_index,
+        )
     }
 
     /// Every socket's poll cache may be behind; the next poll edge
@@ -423,6 +450,10 @@ impl SocketSet {
             Some(item) => {
                 self.demux.retire(&item.meta);
                 self.poll_index.retire(&item.meta);
+                #[cfg(feature = "socket-dhcpv6")]
+                if matches!(&item.socket, Socket::Dhcpv6(_)) {
+                    self.dhcpv6_sockets.retain(|&id| id != handle.0);
+                }
                 #[cfg(feature = "async")]
                 {
                     let mut socket = item.socket;

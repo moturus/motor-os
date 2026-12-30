@@ -1377,10 +1377,16 @@ impl Interface {
         }
         self.refresh_stale_poll_at(sockets);
 
+        // Apply due DHCPv6 withdrawals once before any egress stage runs.
+        #[cfg(feature = "socket-dhcpv6")]
+        if self.maintain_due_dhcpv6(timestamp, sockets) {
+            res = PollResult::SocketStateChanged;
+        }
+
         // Process egress.
         self.egress_exhausted = false;
         loop {
-            match self.poll_egress(timestamp, device, sockets) {
+            match self.poll_egress_step(timestamp, device, sockets) {
                 PollResult::None => break,
                 PollResult::SocketStateChanged => res = PollResult::SocketStateChanged,
             }
@@ -1508,6 +1514,42 @@ impl Interface {
         false
     }
 
+    /// Advance due DHCPv6 non-TX state transitions (lease expiry, pending
+    /// withdrawals, mode changes) before any egress stage can transmit from a
+    /// withdrawn address.
+    #[cfg(feature = "socket-dhcpv6")]
+    fn maintain_due_dhcpv6(&mut self, timestamp: Instant, sockets: &mut SocketSet) -> bool {
+        let mut changed = false;
+        let (dhcpv6_ids, items, demux, poll_index) = sockets.dhcpv6_parts_mut();
+        if dhcpv6_ids.is_empty() || !poll_index.has_due(timestamp) {
+            return false;
+        }
+        for &id in dhcpv6_ids {
+            let Some(item) = items.get_mut(&id) else {
+                continue;
+            };
+            if item.meta.poll_at_cache > PollAt::Time(timestamp) {
+                continue;
+            }
+            if item.socket.maintain(&mut self.inner, timestamp) {
+                item.meta.reset_egress();
+                demux.resync(item);
+                refresh_poll_at(&mut self.inner, poll_index, item);
+                changed = true;
+            }
+        }
+        if changed {
+            if self.inner.take_addr_unassigned() {
+                self.reset_stale_fragmenter();
+            }
+            if self.inner.take_neighbor_learned() {
+                sockets.mark_all_poll_stale();
+                self.refresh_stale_poll_at(sockets);
+            }
+        }
+        changed
+    }
+
     /// Transmit packets queued in the sockets.
     ///
     /// This function returns a value indicating whether the state of any socket
@@ -1522,14 +1564,49 @@ impl Interface {
     ) -> PollResult {
         self.inner.now = timestamp;
 
+        #[cfg(feature = "proto-ipv6-slaac")]
+        if self.inner.slaac_enabled && self.inner.slaac.sync_required(timestamp) {
+            self.sync_slaac_state(timestamp);
+        }
+
         // A direct caller may arrive with mutations or neighbor/route updates
         // the poll edge has not seen; the due set is complete only after they
-        // are refreshed. Free inside `poll()`'s own loop, where the edge
-        // already drained.
+        // are refreshed.
         if self.inner.take_neighbor_learned() {
             sockets.mark_all_poll_stale();
         }
         self.refresh_stale_poll_at(sockets);
+
+        #[cfg(feature = "socket-dhcpv6")]
+        let maintained = self.maintain_due_dhcpv6(timestamp, sockets);
+        #[cfg(not(feature = "socket-dhcpv6"))]
+        let maintained = false;
+
+        let step_res = self.poll_egress_step(timestamp, device, sockets);
+        if maintained {
+            PollResult::SocketStateChanged
+        } else {
+            step_res
+        }
+    }
+
+    fn poll_egress_step(
+        &mut self,
+        timestamp: Instant,
+        device: &mut (impl Device + ?Sized),
+        sockets: &mut SocketSet,
+    ) -> PollResult {
+        self.inner.now = timestamp;
+
+        // Free inside `poll()`'s own loop unless an egress action (such as
+        // DHCPv6 Decline) updated local addresses or neighbors.
+        if self.inner.take_neighbor_learned() {
+            sockets.mark_all_poll_stale();
+        }
+        self.refresh_stale_poll_at(sockets);
+
+        #[allow(unused_mut)]
+        let mut changed = false;
 
         #[cfg(any(
             feature = "proto-ipv4-fragmentation",
@@ -1551,81 +1628,69 @@ impl Interface {
         }
 
         #[cfg(feature = "socket-tcp")]
-        let rst_emitted = self.rst_outbox_egress(device);
-        #[cfg(feature = "socket-tcp")]
-        if !self.inner.rst_outbox.is_empty() {
-            if !rst_emitted {
-                self.egress_exhausted = true;
+        {
+            let rst_emitted = self.rst_outbox_egress(device);
+            changed |= rst_emitted;
+            if !self.inner.rst_outbox.is_empty() {
+                if !rst_emitted {
+                    self.egress_exhausted = true;
+                }
+                return if changed {
+                    PollResult::SocketStateChanged
+                } else {
+                    PollResult::None
+                };
             }
-            return if rst_emitted {
-                PollResult::SocketStateChanged
-            } else {
-                PollResult::None
-            };
-        }
 
-        #[cfg(feature = "socket-tcp")]
-        self.inner.time_wait.remove_expired(timestamp);
-        #[cfg(feature = "socket-tcp")]
-        let tw_ack_emitted = self.time_wait_ack_egress(device);
-        #[cfg(feature = "socket-tcp")]
-        if self.inner.time_wait.has_ready_ack() {
-            if !tw_ack_emitted {
-                self.egress_exhausted = true;
+            self.inner.time_wait.remove_expired(timestamp);
+            let tw_ack_emitted = self.time_wait_ack_egress(device);
+            changed |= tw_ack_emitted;
+            if self.inner.time_wait.has_ready_ack() {
+                if !tw_ack_emitted {
+                    self.egress_exhausted = true;
+                }
+                return if changed {
+                    PollResult::SocketStateChanged
+                } else {
+                    PollResult::None
+                };
             }
-            return if rst_emitted || tw_ack_emitted {
-                PollResult::SocketStateChanged
-            } else {
-                PollResult::None
-            };
-        }
 
-        #[cfg(feature = "socket-tcp")]
-        let _ = self.inner.listen_table.remove_expired(timestamp);
-        #[cfg(feature = "socket-tcp")]
-        let synack_emitted = self.listen_synack_egress(device);
-        #[cfg(feature = "socket-tcp")]
-        if self.inner.listen_table.has_due_retransmit(timestamp) {
-            if !synack_emitted {
-                self.egress_exhausted = true;
+            let _ = self.inner.listen_table.remove_expired(timestamp);
+            let synack_emitted = self.listen_synack_egress(device);
+            changed |= synack_emitted;
+            if self.inner.listen_table.has_due_retransmit(timestamp) {
+                if !synack_emitted {
+                    self.egress_exhausted = true;
+                }
+                return if changed {
+                    PollResult::SocketStateChanged
+                } else {
+                    PollResult::None
+                };
             }
-            return if rst_emitted || tw_ack_emitted || synack_emitted {
-                PollResult::SocketStateChanged
-            } else {
-                PollResult::None
-            };
         }
 
         #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
-        let dad_emitted = self.ndisc_dad_egress(device);
-        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
-        if self.inner.ipv6_dad.has_unsent_probe() {
-            if !dad_emitted {
-                self.egress_exhausted = true;
+        {
+            let dad_emitted = self.ndisc_dad_egress(device);
+            changed |= dad_emitted;
+            if self.inner.ipv6_dad.has_unsent_probe() {
+                if !dad_emitted {
+                    self.egress_exhausted = true;
+                }
+                return if changed {
+                    PollResult::SocketStateChanged
+                } else {
+                    PollResult::None
+                };
             }
-            #[cfg(feature = "socket-tcp")]
-            let tcp_emitted = rst_emitted || tw_ack_emitted || synack_emitted;
-            #[cfg(not(feature = "socket-tcp"))]
-            let tcp_emitted = false;
-            return if tcp_emitted || dad_emitted {
-                PollResult::SocketStateChanged
-            } else {
-                PollResult::None
-            };
         }
 
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled && !self.ndisc_rs_egress(device) {
             self.egress_exhausted = true;
-            #[cfg(feature = "socket-tcp")]
-            let tcp_emitted = rst_emitted || tw_ack_emitted || synack_emitted;
-            #[cfg(not(feature = "socket-tcp"))]
-            let tcp_emitted = false;
-            #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
-            let prior_emitted = tcp_emitted || dad_emitted;
-            #[cfg(not(all(feature = "proto-ipv6", feature = "medium-ethernet")))]
-            let prior_emitted = tcp_emitted;
-            return if prior_emitted {
+            return if changed {
                 PollResult::SocketStateChanged
             } else {
                 PollResult::None
@@ -1633,15 +1698,11 @@ impl Interface {
         }
 
         let socket_res = self.socket_egress(device, sockets);
-        #[cfg(feature = "socket-tcp")]
-        if rst_emitted || tw_ack_emitted || synack_emitted {
-            return PollResult::SocketStateChanged;
+        if changed {
+            PollResult::SocketStateChanged
+        } else {
+            socket_res
         }
-        #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
-        if dad_emitted {
-            return PollResult::SocketStateChanged;
-        }
-        socket_res
     }
 
     /// Process one incoming packet queued in the device.

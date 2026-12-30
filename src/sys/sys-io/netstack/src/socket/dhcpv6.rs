@@ -1204,7 +1204,7 @@ impl Socket {
 
     pub(crate) fn maintenance_poll_at(&self, cx: &Context) -> Option<Instant> {
         if self.needs_immediate_maintenance(cx) {
-            return Some(Instant::from_millis(0));
+            return Some(Instant::ZERO.min(cx.now()));
         }
         Self::ethernet_mac(cx)?;
         self.next_maintenance_at()

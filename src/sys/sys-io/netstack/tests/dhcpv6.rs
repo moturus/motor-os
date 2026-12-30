@@ -6213,3 +6213,247 @@ fn ra_timer_republish_preserves_acquired_at_and_suppresses_noops() {
         }
     }
 }
+
+#[cfg(feature = "socket-udp")]
+#[test]
+fn udp_expiry_ordering_same_poll_rebind_and_direct_poll_egress() {
+    use moto_netstack::socket::udp::{self, PacketBuffer, PacketMetadata, UdpMetadata};
+
+    fn ipv6_hdr(f: &[u8]) -> Option<(Ipv6Repr, &[u8])> {
+        let e = EthernetFrame::new_checked(f).ok()?;
+        let p = (EthernetRepr::parse(&e).ok()?.ethertype == EthernetProtocol::Ipv6)
+            .then(|| Ipv6Packet::new_checked(e.payload()).ok())??;
+        Some((Ipv6Repr::parse(&p).ok()?, p.payload()))
+    }
+    let udp_tx = |frames: &[Vec<u8>]| -> Vec<(Ipv6Address, u16, Vec<u8>)> {
+        let csum = ChecksumCapabilities::default();
+        frames
+            .iter()
+            .filter_map(|f| {
+                let (ip, body) = ipv6_hdr(f)?;
+                let up = (ip.next_header == IpProtocol::Udp)
+                    .then(|| UdpPacket::new_checked(body).ok())??;
+                let u =
+                    UdpRepr::parse(&up, &ip.src_addr.into(), &ip.dst_addr.into(), &csum).ok()?;
+                (u.src_port != DHCPV6_CLIENT_PORT || u.dst_port != DHCPV6_SERVER_PORT)
+                    .then(|| (ip.src_addr, u.dst_port, up.payload().to_vec()))
+            })
+            .collect()
+    };
+    let add_udp = |s: &mut SocketSet, id: u64, bind: IpListenEndpoint| {
+        let rx = PacketBuffer::new(vec![], vec![]);
+        let tx = PacketBuffer::new(vec![PacketMetadata::EMPTY; 4], vec![0; 4096]);
+        let h = s.add(id, udp::Socket::new(rx, tx));
+        s.udp_bind(h, bind).unwrap();
+        h
+    };
+    let send = |s: &mut SocketSet, h, data: &[u8], port: u16, local: Option<IpAddress>| {
+        let meta = UdpMetadata {
+            endpoint: (GLOBAL_DST, port).into(),
+            local_address: local,
+            meta: Default::default(),
+        };
+        s.get_mut::<udp::Socket>(h).send_slice(data, meta).unwrap();
+    };
+    let push_na = |d: &mut TestDevice| {
+        let na = Icmpv6Repr::Ndisc(NdiscRepr::NeighborAdvert {
+            flags: NdiscNeighborFlags::ROUTER | NdiscNeighborFlags::OVERRIDE,
+            target_addr: SERVER_LL,
+            lladdr: Some(ROUTER_MAC.into()),
+        });
+        let ip = build_icmpv6(SERVER_LL, LOCAL_LL, 255, na);
+        d.push_rx(eth_wrap(ROUTER_MAC, LOCAL_MAC, EthernetProtocol::Ipv6, &ip));
+    };
+    let routed_lease = |dh_id: u64, rebind: bool| {
+        let mut d = TestDevice::new(Medium::Ethernet);
+        let mut i = make_eth_iface(&mut d, true, false);
+        let _ = i.routes_mut().add_default_ipv6_route(SERVER_LL);
+        let mut s = SocketSet::new();
+        let mut sock = dhcpv6::Socket::new();
+        sock.set_mode(Mode::Stateful);
+        let dh = s.add(dh_id, sock);
+        let (t1, t2) = if rebind {
+            (10, 20)
+        } else {
+            (u32::MAX, u32::MAX)
+        };
+        let ia = ia_na_lease(LEASE_A, t1, t2, 30, 30);
+        solicit_to_dad(&mut d, &mut i, &mut s, secs(0), server_duid(1), ia);
+        push_na(&mut d);
+        i.poll(millis(1_020), &mut d, &mut s);
+        assert!(i.has_ip_addr(LEASE_A));
+        let _ = s.get_mut::<dhcpv6::Socket>(dh).poll();
+        let xid = rebind.then(|| {
+            i.poll(millis(10_020), &mut d, &mut s);
+            assert_eq!(
+                parse_dhcpv6_tx(&d.drain_tx())[0].3.msg_type,
+                Dhcpv6MessageType::Renew
+            );
+            i.poll(millis(20_020), &mut d, &mut s);
+            let m = parse_dhcpv6_tx(&d.drain_tx())[0].3;
+            assert_eq!(m.msg_type, Dhcpv6MessageType::Rebind);
+            m.transaction_id
+        });
+        (d, i, s, dh, xid)
+    };
+    let exp = millis(30_020);
+    let bind_a = IpListenEndpoint::from(IpEndpoint::new(LEASE_A.into(), 5000));
+
+    // 1. Both handle orders (UDP before/after DHCPv6) and timer states (Rebinding/Idle):
+    //    resuming TX at T_exp withdraws LEASE_A before concrete or wildcard UDP egress.
+    for (udp_first, rebind) in [(true, true), (false, false)] {
+        let (uc_id, uw_id, dh_id) = if udp_first { (1, 2, 3) } else { (2, 3, 1) };
+        let (mut d, mut i, mut s, dh, _) = routed_lease(dh_id, rebind);
+        let uc = add_udp(&mut s, uc_id, bind_a);
+        let uw = add_udp(&mut s, uw_id, 5001.into());
+
+        send(&mut s, uc, b"live", 6000, None);
+        i.poll(millis(25_000), &mut d, &mut s);
+        assert_eq!(
+            udp_tx(&d.drain_tx()),
+            vec![(LEASE_A, 6000, b"live".to_vec())]
+        );
+
+        d.tx_capacity = Some(0);
+        send(&mut s, uc, b"concrete", 6000, None);
+        send(&mut s, uw, b"wild-auto", 6001, None);
+        send(&mut s, uw, b"wild-src", 6002, Some(LEASE_A.into()));
+        i.poll(millis(30_010), &mut d, &mut s);
+        assert!(d.drain_tx().is_empty());
+
+        d.tx_capacity = None;
+        assert_eq!(i.poll(exp, &mut d, &mut s), PollResult::SocketStateChanged);
+        let frames = d.drain_tx();
+        assert!(udp_tx(&frames).is_empty() && i.take_udp_tx_unreachable_drops() == 3);
+        assert!(!i.has_ip_addr(LEASE_A) && i.ipv6_dad_state(LEASE_A) == Ipv6DadState::Unconfigured);
+        assert_eq!(
+            s.get_mut::<dhcpv6::Socket>(dh).poll(),
+            Some(Dhcpv6Event::Deconfigured)
+        );
+        let msgs = parse_dhcpv6_tx(&frames);
+        assert!(msgs.len() == 1 && msgs[0].3.msg_type == Dhcpv6MessageType::Solicit);
+
+        s.remove(dh);
+        assert_eq!(
+            i.poll(exp + Duration::from_secs(1), &mut d, &mut s),
+            PollResult::None
+        );
+    }
+
+    // 2. Inbound Rebind Reply at exact T_exp runs in ingress before egress expiry.
+    {
+        let (mut d, mut i, mut s, dh, xid) = routed_lease(2, true);
+        let uh = add_udp(&mut s, 1, bind_a);
+        d.tx_capacity = Some(0);
+        send(&mut s, uh, b"renewed", 6000, None);
+        i.poll(millis(30_010), &mut d, &mut s);
+        assert!(d.drain_tx().is_empty());
+
+        let ia = Some(ia_na_lease(LEASE_A, 20, 40, 60, 60));
+        let rep = server_msg(
+            Dhcpv6MessageType::Reply,
+            xid.unwrap(),
+            server_duid(1),
+            ia,
+            &[DNS_1],
+        );
+        d.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+        d.tx_capacity = None;
+        assert_eq!(i.poll(exp, &mut d, &mut s), PollResult::SocketStateChanged);
+        assert!(i.has_ip_addr(LEASE_A) && i.take_udp_tx_unreachable_drops() == 0);
+        assert_eq!(
+            udp_tx(&d.drain_tx()),
+            vec![(LEASE_A, 6000, b"renewed".to_vec())]
+        );
+        let ev = s.get_mut::<dhcpv6::Socket>(dh).poll();
+        assert!(
+            matches!(ev, Some(Dhcpv6Event::Configured(c)) if c.address == Some(Ipv6Cidr::new(LEASE_A, 128)))
+        );
+    }
+
+    // 3. Direct poll_egress resets staged IPv6 fragments and drops queued UDP at DHCPv6 & SLAAC expiry.
+    #[cfg(feature = "proto-ipv6-fragmentation")]
+    {
+        let has_frag = |frames: &[Vec<u8>], src: Ipv6Address| {
+            frames.iter().any(|f| {
+                ipv6_hdr(f).is_some_and(|(ip, _)| {
+                    ip.src_addr == src && ip.next_header == IpProtocol::Ipv6Frag
+                })
+            })
+        };
+        let check_direct = |d: &mut TestDevice,
+                            i: &mut Interface,
+                            s: &mut SocketSet,
+                            src: Ipv6Address,
+                            pre: Instant,
+                            at: Instant| {
+            let uh = add_udp(s, 1, IpEndpoint::new(src.into(), 5000).into());
+            send(s, uh, &vec![0xab; 3200], 6000, None);
+            send(s, uh, b"queued", 6001, None);
+            d.tx_capacity = Some(1);
+            i.poll(pre, d, s);
+            let first = d.drain_tx();
+            assert!(first.len() == 1 && has_frag(&first, src));
+
+            d.tx_capacity = None;
+            assert_eq!(i.poll_egress(at, d, s), PollResult::SocketStateChanged);
+            let frames = d.drain_tx();
+            assert!(!has_frag(&frames, src) && udp_tx(&frames).is_empty() && !i.has_ip_addr(src));
+            assert_eq!(i.take_udp_tx_unreachable_drops(), 2);
+            frames
+        };
+
+        let (mut d, mut i, mut s, dh, _) = routed_lease(2, false);
+        let frames = check_direct(&mut d, &mut i, &mut s, LEASE_A, millis(30_010), exp);
+        assert_eq!(
+            s.get_mut::<dhcpv6::Socket>(dh).poll(),
+            Some(Dhcpv6Event::Deconfigured)
+        );
+        let msgs = parse_dhcpv6_tx(&frames);
+        assert!(msgs.len() == 1 && msgs[0].3.msg_type == Dhcpv6MessageType::Solicit);
+
+        #[cfg(feature = "proto-ipv6-slaac")]
+        {
+            const SLAAC_PFX: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 0);
+            const SLAAC_ADDR: Ipv6Address =
+                Ipv6Address::new(0x2001, 0xdb8, 2, 0, 0x0002, 0x02ff, 0xfe02, 0x0202);
+            let mut d = TestDevice::new(Medium::Ethernet);
+            let mut i = make_eth_iface(&mut d, true, true);
+            let mut s = SocketSet::new();
+            i.poll(secs(0), &mut d, &mut s);
+            let _ = d.drain_tx();
+
+            let mut prefix_info = [None; moto_netstack::config::IFACE_MAX_PREFIX_COUNT];
+            prefix_info[0] = Some(NdiscPrefixInformation {
+                prefix_len: 64,
+                flags: NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF,
+                valid_lifetime: Duration::from_secs(30),
+                preferred_lifetime: Duration::from_secs(30),
+                prefix: SLAAC_PFX,
+            });
+            let ra = Icmpv6Repr::Ndisc(NdiscRepr::RouterAdvert {
+                hop_limit: 64,
+                flags: NdiscRouterFlags::empty(),
+                router_lifetime: Duration::from_secs(600),
+                reachable_time: Duration::ZERO,
+                retrans_time: Duration::ZERO,
+                lladdr: None,
+                mtu: None,
+                prefix_info,
+            });
+            let ip = build_icmpv6(SERVER_LL, IPV6_LINK_LOCAL_ALL_NODES, 255, ra);
+            d.push_rx(eth_wrap(
+                ROUTER_MAC,
+                ALL_NODES_MAC,
+                EthernetProtocol::Ipv6,
+                &ip,
+            ));
+            push_na(&mut d);
+            i.poll(secs(0), &mut d, &mut s);
+            assert!(has_dad_ns_for(&d.drain_tx(), SLAAC_ADDR));
+            i.poll(secs(1), &mut d, &mut s);
+            assert!(i.has_ip_addr(SLAAC_ADDR));
+            check_direct(&mut d, &mut i, &mut s, SLAAC_ADDR, millis(29_990), secs(30));
+        }
+    }
+}
