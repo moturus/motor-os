@@ -5,22 +5,16 @@ use crate::header::{
     Header, MAX_HOST_OFFSET, MAX_REFCOUNT_TABLE_BYTES, invalid_data, is_cluster_aligned,
     read_be_u64, write_be_u64,
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, ErrorKind};
 
 const REFBLOCK_CACHE_CAPACITY: usize = 16;
 
-/// Returned by [`RefcountTable::alloc_clusters`] when the refcount table itself
-/// had to move; the caller writes the updated header first, then frees the old span.
-pub(crate) struct OldRefcountTable {
-    pub offset: u64,
-    pub clusters: u64,
-}
-
 pub(crate) struct RefcountTable {
     table: Vec<u64>,
-    refblock_clusters: HashSet<u64>,
+    /// Host cluster of every refcount block, mapped to its refcount-table index.
+    refblock_slots: HashMap<u64, usize>,
     table_offset: u64,
     table_clusters: u32,
     table_dirty: bool,
@@ -49,7 +43,7 @@ impl RefcountTable {
         }
 
         let mut table = Vec::with_capacity(rt_bytes / 8);
-        let mut seen_rbs = HashSet::new();
+        let mut refblock_slots = HashMap::new();
         for (rt_idx, &chunk) in raw.as_chunks::<8>().0.iter().enumerate() {
             let entry = u64::from_be_bytes(chunk);
             if entry != 0 {
@@ -67,7 +61,7 @@ impl RefcountTable {
                 let rb_cluster = entry >> header.cluster_bits;
                 if (rb_cluster >= rt_start && rb_cluster < rt_end)
                     || (header.l1_size > 0 && rb_cluster >= l1_start && rb_cluster < l1_end)
-                    || !seen_rbs.insert(rb_cluster)
+                    || refblock_slots.insert(rb_cluster, rt_idx).is_some()
                 {
                     return Err(invalid_data(
                         "QCOW2 refcount block overlaps metadata or another refblock",
@@ -83,7 +77,7 @@ impl RefcountTable {
 
         let mut rt = Self {
             table,
-            refblock_clusters: seen_rbs,
+            refblock_slots,
             table_offset: header.refcount_table_offset,
             table_clusters: header.refcount_table_clusters,
             table_dirty: false,
@@ -113,7 +107,7 @@ impl RefcountTable {
             }
         }
 
-        let highest = rt.scan_highest_used(file)?;
+        let highest = rt.scan_highest_used(file, rt.table.len())?;
         if highest >= max_cluster {
             return Err(invalid_data(
                 "QCOW2 refcount marks cluster beyond addressable host offset",
@@ -141,7 +135,7 @@ impl RefcountTable {
                 return true;
             }
         }
-        self.refblock_clusters.contains(&cluster)
+        self.refblock_slots.contains_key(&cluster)
     }
 
     fn require_referenced(
@@ -169,15 +163,15 @@ impl RefcountTable {
         refcount_order: u32,
         highest_used: u64,
     ) -> Self {
-        let refblock_clusters = table
+        let refblock_slots = table
             .iter()
-            .copied()
-            .filter(|&off| off != 0)
-            .map(|off| off >> cluster_bits)
+            .enumerate()
+            .filter(|&(_, &off)| off != 0)
+            .map(|(rt_idx, &off)| (off >> cluster_bits, rt_idx))
             .collect();
         Self {
             table,
-            refblock_clusters,
+            refblock_slots,
             table_offset,
             table_clusters,
             table_dirty: false,
@@ -232,16 +226,13 @@ impl RefcountTable {
         ))
     }
 
-    /// Allocates `count` contiguous host clusters with refcount 1.
+    /// Allocates `count` contiguous host clusters with refcount 1 and returns
+    /// their host offset.
     ///
     /// If the refcount table had to relocate to grow, the new table is already
-    /// written to disk and [`OldRefcountTable`] is returned so the caller can
-    /// persist the updated header before freeing the old table clusters.
-    pub fn alloc_clusters(
-        &mut self,
-        file: &mut File,
-        count: u64,
-    ) -> io::Result<(u64, Option<OldRefcountTable>)> {
+    /// on disk and [`Self::table_offset`] has changed: the caller must point
+    /// the header at it before freeing the old table clusters.
+    pub fn alloc_clusters(&mut self, file: &mut File, count: u64) -> io::Result<u64> {
         if count == 0 {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
@@ -262,7 +253,7 @@ impl RefcountTable {
             }
             self.highest_used = self.highest_used.max(end - 1);
             self.free_hint = next_hint;
-            return Ok((start << self.cluster_bits, None));
+            return Ok(start << self.cluster_bits);
         }
 
         // Place new refcount blocks (and, if needed, a grown refcount table)
@@ -342,7 +333,7 @@ impl RefcountTable {
             new_rb_offsets.push((rt_idx, rb_offset));
         }
 
-        let old_rt = if let Some((rt_start, rt_clusters)) = new_rt {
+        if let Some((rt_start, rt_clusters)) = new_rt {
             let new_len = rt_clusters as usize * entries_per_cluster;
             let mut next_table = self.table.clone();
             next_table.resize(new_len, 0);
@@ -377,13 +368,9 @@ impl RefcountTable {
                 return Err(err);
             }
 
-            let old = OldRefcountTable {
-                offset: self.table_offset,
-                clusters: u64::from(self.table_clusters),
-            };
-            for &(_, rb_offset) in &new_rb_offsets {
-                self.refblock_clusters
-                    .insert(rb_offset >> self.cluster_bits);
+            for &(rt_idx, rb_offset) in &new_rb_offsets {
+                self.refblock_slots
+                    .insert(rb_offset >> self.cluster_bits, rt_idx);
             }
             self.table = next_table;
             self.table_offset = new_rt_offset;
@@ -391,7 +378,6 @@ impl RefcountTable {
             self.table_dirty = false;
             self.highest_used = self.highest_used.max(rt_end - 1);
             self.free_hint = next_hint;
-            Some(old)
         } else {
             let mut next_table = self.table.clone();
             for &(rt_idx, rb_offset) in &new_rb_offsets {
@@ -414,18 +400,17 @@ impl RefcountTable {
                 );
                 return Err(err);
             }
-            for &(_, rb_offset) in &new_rb_offsets {
-                self.refblock_clusters
-                    .insert(rb_offset >> self.cluster_bits);
+            for &(rt_idx, rb_offset) in &new_rb_offsets {
+                self.refblock_slots
+                    .insert(rb_offset >> self.cluster_bits, rt_idx);
             }
             self.table = next_table;
             self.table_dirty = true;
             self.highest_used = self.highest_used.max(rbs_end - 1);
             self.free_hint = next_hint;
-            None
-        };
+        }
 
-        Ok((start << self.cluster_bits, old_rt))
+        Ok(start << self.cluster_bits)
     }
 
     pub fn free_clusters(
@@ -462,10 +447,24 @@ impl RefcountTable {
         Ok(())
     }
 
-    /// Recomputes the highest referenced cluster and shrinks the host file
-    /// length to drop trailing unreferenced clusters.
+    /// Releases refcount blocks at the end of the file that track nothing but
+    /// themselves, then shrinks the host file to drop its unreferenced tail.
     pub fn truncate_unused_tail(&mut self, file: &mut File) -> io::Result<()> {
-        self.highest_used = self.scan_highest_used(file)?;
+        // Releasing a block rewrites its table entry in place, so the table on
+        // disk has to match the one in memory first.
+        self.flush(file)?;
+        let rpb = self.refcounts_per_block();
+        // Blocks above the one tracking the highest used cluster are empty and
+        // stay empty, so each rescan resumes there instead of at the top.
+        let mut scan_end = self.table.len();
+        let highest = loop {
+            let highest = self.scan_highest_used(file, scan_end)?;
+            if !self.release_refblock_at(file, highest)? {
+                break highest;
+            }
+            scan_end = (highest / rpb) as usize + 1;
+        };
+        self.highest_used = highest;
         self.flush(file)?;
         let min_len = self
             .highest_used
@@ -476,6 +475,44 @@ impl RefcountTable {
             file.set_len(min_len)?;
         }
         Ok(())
+    }
+
+    /// Unlinks the refcount block stored at `cluster` if it tracks nothing but
+    /// itself, so that it stops pinning the host file length. A block that
+    /// still tracks another refcount block, even an empty one, is kept.
+    fn release_refblock_at(&mut self, file: &mut File, cluster: u64) -> io::Result<bool> {
+        let Some(&rt_idx) = self.refblock_slots.get(&cluster) else {
+            return Ok(false);
+        };
+        let rb_offset = cluster << self.cluster_bits;
+        // A block usually tracks its own cluster; otherwise another block does.
+        let rpb = self.refcounts_per_block();
+        let tracks_itself = cluster / rpb == rt_idx as u64;
+        let mut block = self.blocks.get_or_load(file, rb_offset)?.to_vec();
+        if tracks_itself {
+            write_refcount(&mut block, (cluster % rpb) as usize, self.refcount_order, 0);
+        }
+        if block.iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+
+        // Clear the table entry on disk first: a crash must never leave the
+        // table pointing at a block whose cluster is free or truncated away.
+        debug_assert!(!self.table_dirty);
+        if let Err(err) = write_full_at(file, self.table_offset + rt_idx as u64 * 8, &[0u8; 8]) {
+            // Whatever reached the disk, the next flush rewrites the table.
+            self.table_dirty = true;
+            return Err(err);
+        }
+        self.table[rt_idx] = 0;
+        self.blocks.remove(rb_offset);
+        self.refblock_slots.remove(&cluster);
+        if tracks_itself {
+            self.free_hint = self.free_hint.min(cluster);
+        } else {
+            self.free_clusters(file, rb_offset, 1)?;
+        }
+        Ok(true)
     }
 
     pub fn flush(&mut self, file: &mut File) -> io::Result<()> {
@@ -622,9 +659,11 @@ impl RefcountTable {
         }
     }
 
-    fn scan_highest_used(&mut self, file: &mut File) -> io::Result<u64> {
+    /// Highest cluster with a non-zero refcount among the refcount blocks at
+    /// table indexes below `scan_end`.
+    fn scan_highest_used(&mut self, file: &mut File, scan_end: usize) -> io::Result<u64> {
         let rpb = self.refcounts_per_block();
-        for rt_idx in (0..self.table.len()).rev() {
+        for rt_idx in (0..scan_end).rev() {
             let rb_offset = self.table[rt_idx];
             if rb_offset == 0 {
                 continue;

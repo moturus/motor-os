@@ -135,12 +135,13 @@ fn create_read_write_sparse_and_reopen() {
 fn read_write_seek_traits_work() {
     let dir = TempDir::new("io-traits");
     let path = dir.path("stream.qcow2");
-    let mut img = Qcow2File::create(&path, 131_072 + 100).unwrap();
+    let size = 131_072 + 512;
+    let mut img = Qcow2File::create(&path, size).unwrap();
 
     let payload = pattern(9, 70_000);
     assert_eq!(img.seek(SeekFrom::Start(1234)).unwrap(), 1234);
     img.write_all(&payload).unwrap();
-    assert_eq!(img.seek(SeekFrom::End(-50)).unwrap(), 131_072 + 50);
+    assert_eq!(img.seek(SeekFrom::End(-50)).unwrap(), size - 50);
     let written = img.write(&[0xab; 100]).unwrap();
     assert_eq!(written, 50); // Clamped to virtual EOF.
     assert_eq!(img.write(&[0xab; 10]).unwrap(), 0);
@@ -151,7 +152,7 @@ fn read_write_seek_traits_work() {
     img.read_exact(&mut got).unwrap();
     assert_eq!(got, payload);
 
-    assert_eq!(img.seek(SeekFrom::End(-60)).unwrap(), 131_072 + 40);
+    assert_eq!(img.seek(SeekFrom::End(-60)).unwrap(), size - 60);
     let mut tail = [0u8; 100];
     let n = img.read(&mut tail).unwrap();
     assert_eq!(n, 60);
@@ -202,55 +203,155 @@ fn write_zeroes_frees_whole_clusters_and_reuses_space() {
 fn resize_grow_shrink_zero_tail_and_zero_size() {
     let dir = TempDir::new("resize");
     let path = dir.path("resize.qcow2");
-    // 512 B clusters -> L2 has 64 entries -> 1 L1 entry covers 32 KiB.
+    // 1 KiB clusters -> L2 has 128 entries -> 1 L1 entry covers 128 KiB.
     let opts = CreateOptions {
-        cluster_bits: MIN_CLUSTER_BITS,
+        cluster_bits: 10,
         refcount_order: DEFAULT_REFCOUNT_ORDER,
     };
-    let mut img = Qcow2File::create_with_options(&path, 16 * 1024, opts).unwrap();
+    let mut img = Qcow2File::create_with_options(&path, 64 * 1024, opts).unwrap();
 
-    let first = pattern(11, 1000);
+    let first = pattern(11, 2000);
     img.write_at(0, &first).unwrap();
 
-    // Grow across several L1 entries (forces L1 relocation).
-    img.resize(200 * 1024 + 300).unwrap();
-    let far = pattern(12, 4096);
-    img.write_at(180 * 1024, &far).unwrap();
-    let partial_end = pattern(13, 300);
-    img.write_at(200 * 1024, &partial_end).unwrap();
-    img.flush().unwrap();
+    // QEMU cannot see a trailing partial sector, so such sizes are rejected
+    // without changing the image.
+    assert_eq!(img.resize(700).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(img.virtual_size(), 64 * 1024);
 
-    // Shrink into the middle of cluster 1 (byte 700), then regrow: bytes 700..1000 MUST be zero!
-    img.resize(700).unwrap();
+    // Grow across several L1 entries (forces L1 relocation).
+    img.resize(800 * 1024 + 512).unwrap();
+    let far = pattern(12, 4096);
+    img.write_at(700 * 1024, &far).unwrap();
+    let partial_end = pattern(13, 512);
+    img.write_at(800 * 1024, &partial_end).unwrap();
+    img.flush().unwrap();
+    let grown_host = fs::metadata(&path).unwrap().len();
+
+    // Shrink into the middle of cluster 1 (byte 1536), then regrow: bytes 1536..2000 MUST be zero!
+    img.resize(1536).unwrap();
     img.flush().unwrap();
     let shrunk_host = fs::metadata(&path).unwrap().len();
     assert!(
-        shrunk_host < 20 * 1024,
-        "host file did not shrink: {shrunk_host}"
+        shrunk_host < grown_host,
+        "host file did not shrink: {shrunk_host} vs {grown_host}"
     );
 
-    img.resize(2048).unwrap();
-    let mut got = vec![0u8; 2048];
+    img.resize(4096).unwrap();
+    let mut got = vec![0u8; 4096];
     img.read_at(0, &mut got).unwrap();
-    assert_eq!(&got[..700], &first[..700]);
-    assert!(got[700..].iter().all(|&b| b == 0));
+    assert_eq!(&got[..1536], &first[..1536]);
+    assert!(got[1536..].iter().all(|&b| b == 0));
 
     // Shrink all the way to 0 bytes, then grow again and write fresh data.
     img.resize(0).unwrap();
     assert_eq!(img.virtual_size(), 0);
     img.flush().unwrap();
 
-    img.resize(128 * 1024).unwrap();
+    img.resize(512 * 1024).unwrap();
     let fresh = pattern(14, 1500);
-    img.write_at(64 * 1024, &fresh).unwrap();
+    img.write_at(256 * 1024, &fresh).unwrap();
     img.flush().unwrap();
     drop(img);
 
     let mut reopened = Qcow2File::open(&path).unwrap();
-    assert_eq!(reopened.virtual_size(), 128 * 1024);
+    assert_eq!(reopened.virtual_size(), 512 * 1024);
     let mut got_fresh = vec![0u8; fresh.len()];
-    reopened.read_at(64 * 1024, &mut got_fresh).unwrap();
+    reopened.read_at(256 * 1024, &mut got_fresh).unwrap();
     assert_eq!(got_fresh, fresh);
+}
+
+#[test]
+fn create_rejects_bad_arguments_before_touching_the_file() {
+    let dir = TempDir::new("create-args");
+    let path = dir.path("keep.qcow2");
+    let precious = b"an existing file that must survive a rejected create";
+    fs::write(&path, precious).unwrap();
+
+    // A partial trailing sector, an oversized disk, and out-of-range options.
+    let bad = [
+        (1000, CreateOptions::default()),
+        (1u64 << 62, CreateOptions::default()),
+        (
+            1 << 20,
+            CreateOptions {
+                cluster_bits: MIN_CLUSTER_BITS - 1,
+                ..CreateOptions::default()
+            },
+        ),
+        (
+            1 << 20,
+            CreateOptions {
+                refcount_order: MAX_REFCOUNT_ORDER + 1,
+                ..CreateOptions::default()
+            },
+        ),
+    ];
+    for (size, opts) in bad {
+        let err = Qcow2File::create_with_options(&path, size, opts).err();
+        assert_eq!(err.unwrap().kind(), ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&path).unwrap(), precious);
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let err = Qcow2File::format_file(file, size, opts).err();
+        assert_eq!(err.unwrap().kind(), ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&path).unwrap(), precious);
+    }
+
+    // A rejected create must not leave a new empty file behind either.
+    let missing = dir.path("missing.qcow2");
+    assert!(Qcow2File::create(&missing, 1000).is_err());
+    assert!(!missing.exists());
+}
+
+#[test]
+fn discard_and_shrink_release_trailing_refcount_blocks() {
+    let dir = TempDir::new("rb-release");
+    let path = dir.path("release.qcow2");
+    // 512 B clusters + 64-bit refcounts: one refcount block covers just 64
+    // clusters, so 600 data clusters need about ten of them.
+    let opts = CreateOptions {
+        cluster_bits: MIN_CLUSTER_BITS,
+        refcount_order: MAX_REFCOUNT_ORDER,
+    };
+    let size = 1024 * 1024;
+    let mut img = Qcow2File::create_with_options(&path, size, opts).unwrap();
+    let fresh_host = fs::metadata(&path).unwrap().len();
+
+    let data = pattern(21, 600 * 512);
+    img.write_at(0, &data).unwrap();
+    img.flush().unwrap();
+    assert!(fs::metadata(&path).unwrap().len() > 600 * 512);
+
+    // Discard everything and shrink into the first L1 entry. Each emptied
+    // refcount block then tracks only itself; unless they are released, the
+    // last one pins the host file at its former length.
+    img.write_zeroes_at(0, size).unwrap();
+    img.resize(16 * 1024).unwrap();
+    img.flush().unwrap();
+    let shrunk_host = fs::metadata(&path).unwrap().len();
+    // Only one L2 table outlives the data, so the file is nearly fresh again.
+    assert!(
+        shrunk_host <= 2 * fresh_host,
+        "host file still pinned: {shrunk_host} vs fresh {fresh_host}"
+    );
+
+    // The released ranges are reusable: refill, reopen, and read back.
+    img.resize(size).unwrap();
+    img.write_at(4096, &data).unwrap();
+    img.flush().unwrap();
+    drop(img);
+
+    let mut reopened = Qcow2File::open_rw(&path).unwrap();
+    let mut got = vec![0u8; data.len()];
+    reopened.read_at(4096, &mut got).unwrap();
+    assert_eq!(got, data);
+    let mut head = vec![0xffu8; 4096];
+    reopened.read_at(0, &mut head).unwrap();
+    assert!(head.iter().all(|&b| b == 0));
 }
 
 #[test]
@@ -286,7 +387,9 @@ fn tiny_clusters_with_64bit_refcounts_grow_refcount_table_and_l1() {
     let mut ro = Qcow2File::open(&path).unwrap();
     assert_eq!(ro.virtual_size(), 160 * 1024 * 1024);
     let mut check = [0u8; 512];
-    for c in [0u64, 1, 63, 64, 2048, 4095, 4096, 4299] {
+    // Every cluster, so each of the 68 L2 tables (more than the L2 cache holds,
+    // hence evicted while dirty) is read back.
+    for c in 0u64..4300 {
         ro.read_at(c * 512, &mut check).unwrap();
         assert_eq!(&check[..8], &c.to_le_bytes());
         assert_eq!(&check[504..], &(!c).to_le_bytes());
@@ -444,7 +547,8 @@ fn rejects_malformed_and_unsupported_images_and_clears_autoclear() {
         ErrorKind::Unsupported
     );
 
-    // Autoclear features: untouched on read-only or read-only use of open_rw;
+    // Autoclear features: untouched by read-only opens and by open_rw calls that
+    // change nothing (reads, zeroes written or discarded over unallocated clusters);
     // cleared on first write while preserving v3 header extensions at header_length..
     let ac = dir.path("autoclear.qcow2");
     fs::copy(&base, &ac).unwrap();
@@ -457,6 +561,9 @@ fn rejects_malformed_and_unsupported_images_and_clears_autoclear() {
         let mut check = [0u8; 5];
         rw_no_write.read_at(0, &mut check).unwrap();
         assert_eq!(&check, b"hello");
+        rw_no_write.write_at(512 * 1024, &[0u8; 4096]).unwrap();
+        rw_no_write.write_zeroes_at(512 * 1024, 128 * 1024).unwrap();
+        rw_no_write.flush().unwrap();
     }
     let untouched = fs::read(&ac).unwrap();
     assert_eq!(&untouched[88..96], &1u64.to_be_bytes());
@@ -530,6 +637,7 @@ fn rejects_hostile_metadata_overlap_refcount_zero_shared_l2_and_v2_zero_flag() {
             .unwrap(),
     );
     patch_be_u64(&shared_l2, l1_off, l1_entry & !(1u64 << 63));
+    patch_be_u64(&shared_l2, 88, 1); // An autoclear feature bit.
     let mut img = Qcow2File::open_rw(&shared_l2).unwrap();
     assert_eq!(
         img.write_at(0, b"nope").unwrap_err().kind(),
@@ -540,6 +648,8 @@ fn rejects_hostile_metadata_overlap_refcount_zero_shared_l2_and_v2_zero_flag() {
         ErrorKind::Unsupported
     );
     drop(img);
+    // Rejected writes changed nothing, so the autoclear bit is still set.
+    assert_eq!(&fs::read(&shared_l2).unwrap()[88..96], &1u64.to_be_bytes());
 
     // 4. Failed shrink_to or write_zeroes_at (hitting a shared cluster) leaves earlier data intact.
     let failed_shrink = dir.path("failed-shrink.qcow2");
@@ -623,6 +733,15 @@ fn rejects_hostile_metadata_overlap_refcount_zero_shared_l2_and_v2_zero_flag() {
             img.write_zeroes_at(0, 2 * 65536).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
+        // Likewise when the first mapping is only partly zeroed and so survives:
+        // freeing its cluster through the second mapping would leave it dangling.
+        assert_eq!(img.resize(512).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(
+            img.write_zeroes_at(512, 2 * 65536 - 512)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
     }
 
     // 5. QCOW2 v2 rejects L2_ZERO_FLAG (reserved bit 0 in v2).
@@ -660,32 +779,40 @@ fn rejects_hostile_metadata_overlap_refcount_zero_shared_l2_and_v2_zero_flag() {
         Qcow2File::open(&huge_rt).err().unwrap().kind(),
         ErrorKind::InvalidData
     );
-}
 
-#[test]
-fn l2_cache_eviction_flushes_refcounts_cleanly_across_more_than_64_l2_tables() {
-    let dir = TempDir::new("l2-evict");
-    let path = dir.path("many-l2.qcow2");
-    // 512 B clusters -> 1 L1 entry covers 32 KiB -> 80 L1 entries = 2.5 MiB.
-    // Writing 1 block in each of 80 L1 entries exceeds the 64-entry L2 cache.
+    // 7. Every L1 entry needs its own L2 table inside the file: a shared or
+    // out-of-file table would let a tiny image demand unbounded scan work.
+    let two_l1 = dir.path("two-l1.qcow2");
     let opts = CreateOptions {
-        cluster_bits: MIN_CLUSTER_BITS,
+        cluster_bits: MIN_CLUSTER_BITS, // 512 B -> one L1 entry covers 32 KiB.
         refcount_order: DEFAULT_REFCOUNT_ORDER,
     };
-    let l1_cov = 32 * 1024u64;
     {
-        let mut img = Qcow2File::create_with_options(&path, 80 * l1_cov, opts).unwrap();
-        for i in 0u64..80 {
-            let marker = pattern(i + 100, 512);
-            img.write_at(i * l1_cov, &marker).unwrap();
-        }
+        let mut img = Qcow2File::create_with_options(&two_l1, 64 * 1024, opts).unwrap();
+        img.write_at(0, b"data").unwrap();
         img.flush().unwrap();
     }
-    let mut ro = Qcow2File::open(&path).unwrap();
-    let mut buf = [0u8; 512];
-    for i in 0u64..80 {
-        ro.read_at(i * l1_cov, &mut buf).unwrap();
-        assert_eq!(buf.as_slice(), pattern(i + 100, 512).as_slice());
+    let lbytes = fs::read(&two_l1).unwrap();
+    let l1_at = u64::from_be_bytes(lbytes[40..48].try_into().unwrap());
+    let l1_0 = u64::from_be_bytes(
+        lbytes[l1_at as usize..l1_at as usize + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let shared = l1_0 & !(1u64 << 63);
+    let past_eof = (1u64 << 63) | (lbytes.len() as u64).next_multiple_of(512);
+    for (name, l1_1) in [("shared-table", shared), ("table-past-eof", past_eof)] {
+        let bad = dir.path(&format!("{name}.qcow2"));
+        fs::copy(&two_l1, &bad).unwrap();
+        patch_be_u64(&bad, l1_at + 8, l1_1);
+        assert_eq!(
+            Qcow2File::open(&bad).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            Qcow2File::open_rw(&bad).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
     }
 }
 

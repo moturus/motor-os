@@ -15,7 +15,7 @@ use cache::{ClusterCache, read_padded_at, write_full_at};
 use header::{
     Header, L2_ZERO_FLAG, MAX_HOST_OFFSET, MAX_REFCOUNT_TABLE_BYTES, OFFSET_MASK, OFLAG_COMPRESSED,
     OFLAG_COPIED, V3_HEADER_LEN, invalid_data, is_cluster_aligned, l1_clusters_for, read_be_u64,
-    write_be_u64,
+    required_l1_entries, write_be_u64,
 };
 use refcount::{RefcountTable, write_refcount};
 use std::collections::HashSet;
@@ -75,6 +75,79 @@ enum L2Entry {
     Standard { host_offset: u64, copied: bool },
 }
 
+/// What zeroing guest ranges will do, validated but not yet applied (the first
+/// phase of two-phase zeroing).
+#[derive(Default)]
+struct ZeroPlan {
+    /// `(host offset, length)` byte ranges to overwrite with zeroes in place.
+    partial_zeros: Vec<(u64, usize)>,
+    /// Whole clusters to unlink and free: `(L2 table offset, L2 index, host offset)`.
+    unlinks: Vec<(u64, usize, u64)>,
+    /// Host clusters mapped in the planned ranges, to catch one mapped twice.
+    seen_hosts: HashSet<u64>,
+}
+
+/// Minimal self-covering layout of a fresh image:
+/// `[0: header] [1..: refcount table] [..: refcount blocks] [..: L1 table]`.
+struct InitialLayout {
+    l1_size: u32,
+    l1_clusters: u64,
+    rt_clusters: u32,
+    rb_clusters: u64,
+}
+
+impl InitialLayout {
+    /// Validates the request without touching any file, so that a rejected
+    /// call can never clobber an existing image.
+    fn new(virtual_size: u64, options: CreateOptions) -> io::Result<Self> {
+        if !(MIN_CLUSTER_BITS..=MAX_CLUSTER_BITS).contains(&options.cluster_bits) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "cluster_bits must be in 9..=21",
+            ));
+        }
+        if options.refcount_order > MAX_REFCOUNT_ORDER {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "refcount_order must be in 0..=6",
+            ));
+        }
+
+        let cluster_size = 1u64 << options.cluster_bits;
+        let entries_per_cluster = cluster_size / 8;
+        let rpb = (cluster_size * 8) >> options.refcount_order;
+        let l1_size = required_l1_entries(virtual_size, options.cluster_bits)?;
+        let l1_clusters = l1_clusters_for(l1_size, cluster_size);
+
+        let mut rt_clusters = 1u32;
+        let mut rb_clusters = 1u64;
+        loop {
+            let total_meta = 1u64 + u64::from(rt_clusters) + rb_clusters + l1_clusters;
+            let need_rbs = total_meta.div_ceil(rpb);
+            let need_rt = u32::try_from(need_rbs.div_ceil(entries_per_cluster))
+                .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "metadata too large"))?;
+            if u64::from(need_rt) * cluster_size > MAX_REFCOUNT_TABLE_BYTES {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "initial refcount table exceeds limit",
+                ));
+            }
+            if need_rbs == rb_clusters && need_rt == rt_clusters {
+                break;
+            }
+            rb_clusters = need_rbs;
+            rt_clusters = need_rt;
+        }
+
+        Ok(Self {
+            l1_size,
+            l1_clusters,
+            rt_clusters,
+            rb_clusters,
+        })
+    }
+}
+
 /// A QCOW2 disk image backed by a host [`File`].
 pub struct Qcow2File {
     file: File,
@@ -112,6 +185,7 @@ impl Qcow2File {
         }
         let header = Header::read_from(&mut file, writable)?;
         let cluster_size = header.cluster_size();
+        let host_len = file.seek(SeekFrom::End(0))?;
         let mut refcounts = RefcountTable::load(&mut file, &header, writable)?;
         let mut l2_clusters = HashSet::new();
 
@@ -130,11 +204,17 @@ impl Qcow2File {
                     if refcounts.is_metadata_cluster(l2_cluster, &header) {
                         return Err(invalid_data("QCOW2 L2 table overlaps header or tables"));
                     }
-                    let inserted = l2_clusters.insert(l2_cluster);
+                    // Every L2 table is its own cluster inside the file, so the
+                    // work of scanning them is bounded by the file's size.
+                    if l2_off >= host_len {
+                        return Err(invalid_data(
+                            "QCOW2 L2 table lies beyond the end of the file",
+                        ));
+                    }
+                    if !l2_clusters.insert(l2_cluster) {
+                        return Err(invalid_data("duplicate QCOW2 L2 table offset in L1"));
+                    }
                     if writable {
-                        if !inserted {
-                            return Err(invalid_data("duplicate QCOW2 L2 table offset in L1"));
-                        }
                         let rc = refcounts.get_refcount(&mut file, l2_cluster)?;
                         if rc == 0 {
                             return Err(invalid_data("QCOW2 L2 table cluster has refcount 0"));
@@ -167,85 +247,61 @@ impl Qcow2File {
 
     /// Creates a new sparse QCOW2 v3 image with default options (64 KiB clusters,
     /// 16-bit refcounts), truncating any existing file at `path`.
+    ///
+    /// `virtual_size` must be a multiple of 512 bytes. The arguments are
+    /// validated first, so a rejected call leaves `path` untouched.
     pub fn create(path: impl AsRef<Path>, virtual_size: u64) -> io::Result<Self> {
         Self::create_with_options(path, virtual_size, CreateOptions::default())
     }
 
-    /// Creates a new sparse QCOW2 v3 image with explicit [`CreateOptions`].
+    /// Creates a new sparse QCOW2 v3 image with explicit [`CreateOptions`],
+    /// under the same rules as [`Self::create`].
     pub fn create_with_options(
         path: impl AsRef<Path>,
         virtual_size: u64,
         options: CreateOptions,
     ) -> io::Result<Self> {
+        let layout = InitialLayout::new(virtual_size, options)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(path)?;
-        Self::format_file(file, virtual_size, options)
+        Self::format_with_layout(file, virtual_size, options, layout)
     }
 
     /// Formats an already-opened read-write [`File`] as a fresh sparse QCOW2 v3 image.
     ///
     /// `file` must be opened with both read and write permissions
     /// (`OpenOptions::new().read(true).write(true)`), not write-only (`File::create`).
+    /// As with [`Self::create`], a rejected call leaves `file` untouched.
     pub fn format_file(
         mut file: File,
         virtual_size: u64,
         options: CreateOptions,
     ) -> io::Result<Self> {
-        if !(MIN_CLUSTER_BITS..=MAX_CLUSTER_BITS).contains(&options.cluster_bits) {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "cluster_bits must be in 9..=21",
-            ));
-        }
-        if options.refcount_order > MAX_REFCOUNT_ORDER {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "refcount_order must be in 0..=6",
-            ));
-        }
+        let layout = InitialLayout::new(virtual_size, options)?;
         let _ = file.read(&mut [])?;
         let _ = file.write(&[])?;
+        Self::format_with_layout(file, virtual_size, options, layout)
+    }
 
+    fn format_with_layout(
+        mut file: File,
+        virtual_size: u64,
+        options: CreateOptions,
+        layout: InitialLayout,
+    ) -> io::Result<Self> {
+        let InitialLayout {
+            l1_size,
+            l1_clusters,
+            rt_clusters,
+            rb_clusters,
+        } = layout;
         let cluster_size = 1u64 << options.cluster_bits;
         let entries_per_cluster = (cluster_size / 8) as usize;
         let rpb = (cluster_size * 8) >> options.refcount_order;
-        let l1_coverage = (cluster_size / 8) * cluster_size;
-        let l1_size_u64 = virtual_size.div_ceil(l1_coverage);
-        let l1_size = u32::try_from(l1_size_u64)
-            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "virtual size too large"))?;
-        if l1_size > header::MAX_L1_ENTRIES {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "virtual size exceeds maximum L1 table size",
-            ));
-        }
-        let l1_clusters = l1_clusters_for(l1_size, cluster_size);
-
-        // Compute the minimal self-covering initial layout:
-        // [0: header] [1..: refcount table] [..: refcount blocks] [..: L1 table]
-        let mut rt_clusters = 1u32;
-        let mut rb_clusters = 1u64;
-        loop {
-            let total_meta = 1u64 + u64::from(rt_clusters) + rb_clusters + l1_clusters;
-            let need_rbs = total_meta.div_ceil(rpb);
-            let need_rt = u32::try_from(need_rbs.div_ceil(entries_per_cluster as u64))
-                .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "metadata too large"))?;
-            if u64::from(need_rt) * cluster_size > MAX_REFCOUNT_TABLE_BYTES {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "initial refcount table exceeds limit",
-                ));
-            }
-            if need_rbs == rb_clusters && need_rt == rt_clusters {
-                break;
-            }
-            rb_clusters = need_rbs;
-            rt_clusters = need_rt;
-        }
 
         let rt_start_cluster = 1u64;
         let rb_start_cluster = rt_start_cluster + u64::from(rt_clusters);
@@ -410,11 +466,6 @@ impl Qcow2File {
                 "write beyond virtual disk size",
             ));
         }
-        if buf.is_empty() {
-            return Ok(());
-        }
-        self.prepare_write()?;
-
         let cluster_size = self.header.cluster_size();
         let l2_entries = self.header.l2_entries();
         let mut pos = 0usize;
@@ -445,13 +496,15 @@ impl Qcow2File {
                     copied,
                 } => {
                     if !is_all_zero(chunk) {
-                        let l2_offset = self.ensure_l2_table(l1_idx)?;
-                        let (target, fresh) = if host_offset != 0 {
+                        if host_offset != 0 {
                             self.validate_copied_data_cluster(
                                 host_offset,
                                 copied,
                                 "writing to shared QCOW2 cluster is not supported",
                             )?;
+                        }
+                        let l2_offset = self.ensure_l2_table(l1_idx)?;
+                        let (target, fresh) = if host_offset != 0 {
                             (host_offset, false)
                         } else {
                             (self.alloc_clusters(1)?, true)
@@ -477,6 +530,7 @@ impl Qcow2File {
                         copied,
                         "writing to shared QCOW2 cluster is not supported",
                     )?;
+                    self.begin_modification()?;
                     write_full_at(&mut self.file, host_offset + in_cluster as u64, chunk)?;
                 }
             }
@@ -497,10 +551,6 @@ impl Qcow2File {
                 "zero range beyond virtual disk size",
             ));
         }
-        if len == 0 {
-            return Ok(());
-        }
-        self.prepare_write()?;
         self.zero_range_internal(
             offset,
             end,
@@ -510,6 +560,11 @@ impl Qcow2File {
     }
 
     /// Resizes the virtual disk to `new_size` bytes (supporting both growing and shrinking).
+    ///
+    /// `new_size` must be a multiple of 512 bytes. An error normally leaves the
+    /// virtual size unchanged, though a failed shrink may already have discarded
+    /// data past `new_size`. Only a failure to release clusters after the new
+    /// size was persisted is reported with the resize in effect.
     pub fn resize(&mut self, new_size: u64) -> io::Result<()> {
         self.require_writable()?;
         let old_size = self.header.size;
@@ -517,8 +572,7 @@ impl Qcow2File {
             return Ok(());
         }
 
-        let new_l1_size = self.header.required_l1_entries(new_size)?;
-        self.prepare_write()?;
+        let new_l1_size = required_l1_entries(new_size, self.header.cluster_bits)?;
 
         if new_size > old_size {
             // Clear any bytes past `old_size` inside a partially used final cluster
@@ -531,6 +585,7 @@ impl Qcow2File {
                 clear_end,
                 "resizing across shared QCOW2 cluster is not supported",
             )?;
+            self.begin_modification()?;
             if new_l1_size > self.header.l1_size {
                 self.grow_l1_table(new_l1_size, new_size)?;
             } else {
@@ -584,8 +639,7 @@ impl Qcow2File {
     }
 
     fn flush_metadata(&mut self) -> io::Result<()> {
-        // Flush refcounts before L2/L1 tables so references never outrun allocations.
-        self.refcounts.flush(&mut self.file)?;
+        self.flush_refcounts()?;
         self.l2_cache.flush_all(&mut self.file)?;
         if self.l1_dirty {
             self.write_l1_table()?;
@@ -609,12 +663,10 @@ impl Qcow2File {
         }
     }
 
-    fn prepare_write(&mut self) -> io::Result<()> {
-        self.require_writable()?;
-        if self.header.version == 3 && self.header.autoclear_features != 0 {
-            self.header.clear_autoclear_features(&mut self.file)?;
-        }
-        Ok(())
+    /// Clears the autoclear feature bits right before the image first changes,
+    /// so calls that modify nothing leave them (and what they protect) intact.
+    fn begin_modification(&mut self) -> io::Result<()> {
+        self.header.clear_autoclear_features(&mut self.file)
     }
 
     fn is_any_metadata_cluster(&self, cluster: u64) -> bool {
@@ -642,26 +694,45 @@ impl Qcow2File {
     }
 
     fn alloc_clusters(&mut self, count: u64) -> io::Result<u64> {
-        let (offset, old_rt) = self.refcounts.alloc_clusters(&mut self.file, count)?;
-        if let Some(old) = old_rt {
-            self.header.refcount_table_offset = self.refcounts.table_offset();
-            self.header.refcount_table_clusters = self.refcounts.table_clusters();
-            self.header_dirty = true;
-            if let Err(err) = self.header.write_to(&mut self.file) {
-                let _ = self.refcounts.free_clusters(&mut self.file, offset, count);
-                return Err(err);
-            }
-            self.header_dirty = false;
-            self.refcounts
-                .free_clusters(&mut self.file, old.offset, old.clusters)?;
+        let offset = self.refcounts.alloc_clusters(&mut self.file, count)?;
+        if let Err(err) = self.commit_refcount_table_move() {
+            let _ = self.refcounts.free_clusters(&mut self.file, offset, count);
+            return Err(err);
         }
         Ok(offset)
     }
 
+    /// Points the header at a refcount table that relocated while growing,
+    /// then frees the old table. `self.header` keeps describing the old table
+    /// until the header write succeeds, so a failed attempt is retried here.
+    fn commit_refcount_table_move(&mut self) -> io::Result<()> {
+        let old_offset = self.header.refcount_table_offset;
+        if old_offset == self.refcounts.table_offset() {
+            return Ok(());
+        }
+        let old_clusters = u64::from(self.header.refcount_table_clusters);
+        let mut moved = self.header.clone();
+        moved.refcount_table_offset = self.refcounts.table_offset();
+        moved.refcount_table_clusters = self.refcounts.table_clusters();
+        moved.write_to(&mut self.file)?;
+        self.header = moved;
+        self.header_dirty = false;
+        self.refcounts
+            .free_clusters(&mut self.file, old_offset, old_clusters)
+    }
+
+    /// Persists refcounts ahead of L2/L1 tables so references never outrun
+    /// allocations. A relocated refcount table is committed first: refcounts
+    /// reachable only through it must not be referenced under the old header.
+    fn flush_refcounts(&mut self) -> io::Result<()> {
+        self.commit_refcount_table_move()?;
+        self.refcounts.flush(&mut self.file)
+    }
+
     /// Ensures a dirty L2 table is never evicted to disk ahead of dirty refcounts.
     fn flush_refcounts_if_l2_evicts(&mut self, l2_offset: u64) -> io::Result<()> {
-        if self.l2_cache.will_evict_dirty(l2_offset) && self.refcounts.has_dirty() {
-            self.refcounts.flush(&mut self.file)?;
+        if self.l2_cache.will_evict_dirty(l2_offset) {
+            self.flush_refcounts()?;
         }
         Ok(())
     }
@@ -697,8 +768,11 @@ impl Qcow2File {
         Ok(l2_offset)
     }
 
+    /// Returns the L2 table that the caller is about to modify for `l1_idx`,
+    /// allocating it if needed.
     fn ensure_l2_table(&mut self, l1_idx: usize) -> io::Result<u64> {
         let existing = self.require_writable_l2(l1_idx)?;
+        self.begin_modification()?;
         if existing != 0 {
             return Ok(existing);
         }
@@ -751,21 +825,27 @@ impl Qcow2File {
         virtual_limit: u64,
         shared_msg: &'static str,
     ) -> io::Result<()> {
+        let mut plan = ZeroPlan::default();
+        self.plan_zero_range(&mut plan, offset, end, virtual_limit, shared_msg)?;
+        self.apply_zero_plan(plan)
+    }
+
+    /// Phase 1: validates every cluster touched in `[offset, end)` and records
+    /// in `plan` how to zero it, without mutating anything.
+    fn plan_zero_range(
+        &mut self,
+        plan: &mut ZeroPlan,
+        offset: u64,
+        end: u64,
+        virtual_limit: u64,
+        shared_msg: &'static str,
+    ) -> io::Result<()> {
         let covered_limit = (self.l1_table.len() as u64) * self.header.l1_entry_coverage();
         let scan_end = end.min(covered_limit);
-        if offset >= scan_end {
-            return Ok(());
-        }
-
         let cluster_size = self.header.cluster_size();
         let l2_entries = self.header.l2_entries();
-        let mut full_clears: Vec<(u64, usize)> = Vec::new();
-        let mut partial_zeros: Vec<(u64, usize)> = Vec::new();
-        let mut freed_clusters: Vec<u64> = Vec::new();
-        let mut seen_free: HashSet<u64> = HashSet::new();
         let mut cur = offset;
 
-        // Phase 1: validate every touched cluster before mutating anything.
         while cur < scan_end {
             let guest_cluster = cur >> self.header.cluster_bits;
             let in_cluster = (cur & (cluster_size - 1)) as usize;
@@ -781,8 +861,8 @@ impl Qcow2File {
             let take = ((cluster_size as usize - in_cluster) as u64).min(scan_end - cur) as usize;
             let full_cluster = in_cluster == 0
                 && (take == cluster_size as usize || cur + take as u64 == virtual_limit);
-            match self.lookup_l2(l1_idx, l2_idx)? {
-                L2Entry::Unallocated => {}
+            let host_offset = match self.lookup_l2(l1_idx, l2_idx)? {
+                L2Entry::Unallocated => 0,
                 L2Entry::Zero {
                     host_offset,
                     copied,
@@ -790,12 +870,9 @@ impl Qcow2File {
                     if full_cluster && host_offset != 0 {
                         let l2_offset = self.require_writable_l2(l1_idx)?;
                         self.validate_copied_data_cluster(host_offset, copied, shared_msg)?;
-                        if !seen_free.insert(host_offset) {
-                            return Err(invalid_data("duplicate QCOW2 host cluster in L2"));
-                        }
-                        full_clears.push((l2_offset, l2_idx));
-                        freed_clusters.push(host_offset);
+                        plan.unlinks.push((l2_offset, l2_idx, host_offset));
                     }
+                    host_offset
                 }
                 L2Entry::Standard {
                     host_offset,
@@ -804,64 +881,44 @@ impl Qcow2File {
                     let l2_offset = self.require_writable_l2(l1_idx)?;
                     self.validate_copied_data_cluster(host_offset, copied, shared_msg)?;
                     if full_cluster {
-                        if !seen_free.insert(host_offset) {
-                            return Err(invalid_data("duplicate QCOW2 host cluster in L2"));
-                        }
-                        full_clears.push((l2_offset, l2_idx));
-                        freed_clusters.push(host_offset);
+                        plan.unlinks.push((l2_offset, l2_idx, host_offset));
                     } else {
-                        partial_zeros.push((host_offset + in_cluster as u64, take));
+                        plan.partial_zeros
+                            .push((host_offset + in_cluster as u64, take));
                     }
+                    host_offset
                 }
+            };
+            // A host cluster backs one guest cluster: freeing or zeroing it
+            // through one mapping would corrupt any other one in the plan.
+            if host_offset != 0 && !plan.seen_hosts.insert(host_offset) {
+                return Err(invalid_data("duplicate QCOW2 host cluster in L2"));
             }
             cur += take as u64;
-        }
-
-        // Phase 2: apply partial zero writes and L2 unlinks, then flush before freeing.
-        for (disk_off, len) in partial_zeros {
-            let zeros = vec![0u8; len];
-            write_full_at(&mut self.file, disk_off, &zeros)?;
-        }
-        for (l2_offset, l2_idx) in full_clears {
-            self.set_l2_raw(l2_offset, l2_idx, 0)?;
-        }
-        if !freed_clusters.is_empty() {
-            self.refcounts.flush(&mut self.file)?;
-            self.l2_cache.flush_all(&mut self.file)?;
-            for host_offset in freed_clusters {
-                self.refcounts
-                    .free_clusters(&mut self.file, host_offset, 1)?;
-            }
         }
         Ok(())
     }
 
-    fn zero_cluster_tail(&mut self, byte_offset: u64) -> io::Result<()> {
-        let cluster_size = self.header.cluster_size();
-        let tail_start = (byte_offset & (cluster_size - 1)) as usize;
-        if tail_start == 0 {
+    /// Phase 2: applies partial zero writes and L2 unlinks, then flushes before freeing.
+    fn apply_zero_plan(&mut self, plan: ZeroPlan) -> io::Result<()> {
+        if plan.partial_zeros.is_empty() && plan.unlinks.is_empty() {
             return Ok(());
         }
-        let guest_cluster = byte_offset >> self.header.cluster_bits;
-        let l2_entries = self.header.l2_entries();
-        let l1_idx = (guest_cluster / l2_entries) as usize;
-        let l2_idx = (guest_cluster % l2_entries) as usize;
-        if self.l1_table[l1_idx] & OFFSET_MASK == 0 {
-            return Ok(());
+        self.begin_modification()?;
+        for (disk_off, len) in plan.partial_zeros {
+            let zeros = vec![0u8; len];
+            write_full_at(&mut self.file, disk_off, &zeros)?;
         }
-        if let L2Entry::Standard {
-            host_offset,
-            copied,
-        } = self.lookup_l2(l1_idx, l2_idx)?
-        {
-            self.require_writable_l2(l1_idx)?;
-            self.validate_copied_data_cluster(
-                host_offset,
-                copied,
-                "resizing across shared QCOW2 cluster is not supported",
-            )?;
-            let zeros = vec![0u8; cluster_size as usize - tail_start];
-            write_full_at(&mut self.file, host_offset + tail_start as u64, &zeros)?;
+        for &(l2_offset, l2_idx, _) in &plan.unlinks {
+            self.set_l2_raw(l2_offset, l2_idx, 0)?;
+        }
+        if !plan.unlinks.is_empty() {
+            self.flush_refcounts()?;
+            self.l2_cache.flush_all(&mut self.file)?;
+            for (_, _, host_offset) in plan.unlinks {
+                self.refcounts
+                    .free_clusters(&mut self.file, host_offset, 1)?;
+            }
         }
         Ok(())
     }
@@ -876,25 +933,28 @@ impl Qcow2File {
         let mut next_l1 = self.l1_table.clone();
         next_l1.resize(new_l1_size as usize, 0);
 
-        let mut next_header = self.header.clone();
-        next_header.l1_table_offset = new_l1_offset;
-        next_header.l1_size = new_l1_size;
-        next_header.size = new_size;
-
         // Flush refcounts and cached L2 tables before writing the new L1 table
         // and switching the header.
-        let commit: io::Result<()> = (|| {
-            self.refcounts.flush(&mut self.file)?;
+        let commit: io::Result<Header> = (|| {
+            self.flush_refcounts()?;
             self.l2_cache.flush_all(&mut self.file)?;
+            let mut next_header = self.header.clone();
+            next_header.l1_table_offset = new_l1_offset;
+            next_header.l1_size = new_l1_size;
+            next_header.size = new_size;
             write_l1_table_to(&mut self.file, &next_header, &next_l1)?;
-            next_header.write_to(&mut self.file)
+            next_header.write_to(&mut self.file)?;
+            Ok(next_header)
         })();
-        if let Err(err) = commit {
-            let _ = self
-                .refcounts
-                .free_clusters(&mut self.file, new_l1_offset, new_l1_clusters);
-            return Err(err);
-        }
+        let next_header = match commit {
+            Ok(next_header) => next_header,
+            Err(err) => {
+                let _ =
+                    self.refcounts
+                        .free_clusters(&mut self.file, new_l1_offset, new_l1_clusters);
+                return Err(err);
+            }
+        };
 
         self.l1_table = next_l1;
         self.header = next_header;
@@ -908,150 +968,82 @@ impl Qcow2File {
         Ok(())
     }
 
+    /// Shrinks in two steps that each leave a consistent image: discard the
+    /// kept L2 tables' mappings past `new_size`, then drop the L1 entries that
+    /// became unused together with everything they map.
     fn shrink_to(&mut self, new_size: u64, new_l1_size: u32) -> io::Result<()> {
-        let cluster_size = self.header.cluster_size();
-        let l2_entries = self.header.l2_entries();
-        let old_clusters = (self.l1_table.len() as u64) * l2_entries;
-        let new_clusters = new_size.div_ceil(cluster_size);
-        let mut seen_free: HashSet<u64> = HashSet::new();
-        let mut surviving_tail_host: Option<u64> = None;
+        const SHARED: &str = "shrinking across shared QCOW2 cluster is not supported";
+        let keep = new_l1_size as usize;
+        let coverage = self.header.l1_entry_coverage();
+        let kept_end = keep as u64 * coverage;
+        let covered = self.l1_table.len() as u64 * coverage;
 
-        // Phase 1: validate every surviving-tail and truncated entry without
-        // mutating state so an error leaves the image untouched.
-        if (new_size & (cluster_size - 1)) != 0 {
-            let tail_cluster = new_size >> self.header.cluster_bits;
-            let l1_idx = (tail_cluster / l2_entries) as usize;
-            let l2_idx = (tail_cluster % l2_entries) as usize;
-            if self.l1_table[l1_idx] & OFFSET_MASK != 0 {
-                match self.lookup_l2(l1_idx, l2_idx)? {
-                    L2Entry::Standard {
-                        host_offset,
-                        copied,
-                    } => {
-                        self.require_writable_l2(l1_idx)?;
-                        self.validate_copied_data_cluster(
-                            host_offset,
-                            copied,
-                            "shrinking across shared QCOW2 cluster is not supported",
-                        )?;
-                        surviving_tail_host = Some(host_offset);
-                    }
-                    L2Entry::Zero { host_offset, .. } if host_offset != 0 => {
-                        surviving_tail_host = Some(host_offset);
-                    }
-                    _ => {}
-                }
-            }
+        // Validate everything up front so that an unsupported image is left
+        // untouched. Clusters mapped by the L2 tables about to be dropped are
+        // only freed along with those tables, which thus need no rewriting.
+        for l1_idx in keep..self.l1_table.len() {
+            self.require_writable_l2(l1_idx)?;
         }
+        let mut plan = ZeroPlan::default();
+        self.plan_zero_range(&mut plan, new_size, kept_end, kept_end, SHARED)?;
+        let kept_unlinks = plan.unlinks.len();
+        self.plan_zero_range(&mut plan, kept_end, covered, covered, SHARED)?;
+        let dropped_data = plan.unlinks.split_off(kept_unlinks);
 
-        let mut tail_l2_clears: Vec<(u64, usize)> = Vec::new();
-        let mut data_to_free: Vec<u64> = Vec::new();
-        let mut guest_cluster = new_clusters;
-        while guest_cluster < old_clusters {
-            let l1_idx = (guest_cluster / l2_entries) as usize;
-            let l2_offset = self.require_writable_l2(l1_idx)?;
-            if l2_offset == 0 {
-                guest_cluster = (l1_idx as u64 + 1) * l2_entries;
-                continue;
-            }
-            let l2_idx = (guest_cluster % l2_entries) as usize;
-            let surviving_l2 = l1_idx < new_l1_size as usize;
-            match self.lookup_l2(l1_idx, l2_idx)? {
-                L2Entry::Unallocated => {}
-                L2Entry::Zero {
-                    host_offset,
-                    copied,
-                } => {
-                    if host_offset != 0 {
-                        self.validate_copied_data_cluster(
-                            host_offset,
-                            copied,
-                            "shrinking across shared QCOW2 cluster is not supported",
-                        )?;
-                        if surviving_tail_host == Some(host_offset)
-                            || !seen_free.insert(host_offset)
-                        {
-                            return Err(invalid_data("duplicate QCOW2 host cluster in L2"));
-                        }
-                        data_to_free.push(host_offset);
-                    }
-                    if surviving_l2 {
-                        tail_l2_clears.push((l2_offset, l2_idx));
-                    }
-                }
-                L2Entry::Standard {
-                    host_offset,
-                    copied,
-                } => {
-                    self.validate_copied_data_cluster(
-                        host_offset,
-                        copied,
-                        "shrinking across shared QCOW2 cluster is not supported",
-                    )?;
-                    if surviving_tail_host == Some(host_offset) || !seen_free.insert(host_offset) {
-                        return Err(invalid_data("duplicate QCOW2 host cluster in L2"));
-                    }
-                    data_to_free.push(host_offset);
-                    if surviving_l2 {
-                        tail_l2_clears.push((l2_offset, l2_idx));
-                    }
-                }
-            }
-            guest_cluster += 1;
-        }
+        self.apply_zero_plan(plan)?;
+        self.begin_modification()?;
+        // A pending refcount-table move would write the header as soon as the
+        // flush below starts; settle it while the header still has the old size.
+        self.commit_refcount_table_move()?;
 
-        let mut l2_to_free: Vec<u64> = Vec::new();
-        for l1_idx in new_l1_size as usize..self.l1_table.len() {
-            let l2_offset = self.require_writable_l2(l1_idx)?;
-            if l2_offset != 0 {
-                l2_to_free.push(l2_offset);
-            }
-        }
-
-        // Phase 2: unlink truncated entries and persist L2/L1/header BEFORE
-        // freeing any host clusters, so a crash can never leave dangling refs.
-        for (l2_offset, l2_idx) in tail_l2_clears {
-            self.set_l2_raw(l2_offset, l2_idx, 0)?;
-        }
-        for &l2_offset in &l2_to_free {
-            self.l2_cache.remove(l2_offset);
-            self.l2_clusters
-                .remove(&(l2_offset >> self.header.cluster_bits));
-        }
-        self.zero_cluster_tail(new_size)?;
-
+        // Persist the shorter L1 table and header BEFORE freeing what they
+        // stop referencing, so a crash can never leave dangling refs. If that
+        // fails, restore them: the image keeps its old size and every L2 table
+        // stays cached and reachable.
         let old_l1_clusters = self.header.l1_clusters();
-        let new_l1_clusters = l1_clusters_for(new_l1_size, cluster_size);
         let old_l1_offset = self.header.l1_table_offset;
-
-        self.l1_table.truncate(new_l1_size as usize);
+        let old_l1_size = self.header.l1_size;
+        let old_size = self.header.size;
+        let dropped = self.l1_table.split_off(keep);
         self.header.size = new_size;
         self.header.l1_size = new_l1_size;
         if new_l1_size == 0 {
             self.header.l1_table_offset = 0;
         }
         self.header_dirty = true;
-        self.l1_dirty = new_l1_size > 0;
-        self.flush_metadata()?;
+        self.l1_dirty = true;
+        if let Err(err) = self.flush_metadata() {
+            self.l1_table.extend(dropped);
+            self.header.size = old_size;
+            self.header.l1_size = old_l1_size;
+            self.header.l1_table_offset = old_l1_offset;
+            self.header_dirty = true;
+            self.l1_dirty = true;
+            return Err(err);
+        }
 
-        for host_offset in data_to_free {
+        for (_, _, host_offset) in dropped_data {
             self.refcounts
                 .free_clusters(&mut self.file, host_offset, 1)?;
         }
-        for l2_offset in l2_to_free {
-            self.refcounts.free_clusters(&mut self.file, l2_offset, 1)?;
+        for entry in dropped {
+            let l2_offset = entry & OFFSET_MASK;
+            if l2_offset != 0 {
+                self.l2_cache.remove(l2_offset);
+                self.l2_clusters
+                    .remove(&(l2_offset >> self.header.cluster_bits));
+                self.refcounts.free_clusters(&mut self.file, l2_offset, 1)?;
+            }
         }
+        let new_l1_clusters = self.header.l1_clusters();
         if old_l1_clusters > new_l1_clusters && old_l1_offset != 0 {
-            let freed_offset = old_l1_offset + new_l1_clusters * cluster_size;
             self.refcounts.free_clusters(
                 &mut self.file,
-                freed_offset,
+                old_l1_offset + new_l1_clusters * self.header.cluster_size(),
                 old_l1_clusters - new_l1_clusters,
             )?;
         }
-
-        self.refcounts.truncate_unused_tail(&mut self.file)?;
-        Ok(())
+        self.refcounts.truncate_unused_tail(&mut self.file)
     }
 
     fn write_l1_table(&mut self) -> io::Result<()> {

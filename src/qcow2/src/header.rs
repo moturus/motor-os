@@ -27,6 +27,8 @@ pub const MAX_L1_ENTRIES: u32 = 1 << 22; // 32 MiB L1 table
 pub const MAX_REFCOUNT_TABLE_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum host byte offset representable in L1/L2 offset fields (bits 9..=55).
 pub const MAX_HOST_OFFSET: u64 = 1 << 56;
+/// QEMU addresses the virtual disk in 512-byte sectors.
+pub const SECTOR_SIZE: u64 = 512;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Header {
@@ -57,19 +59,6 @@ impl Header {
 
     pub fn l1_entry_coverage(&self) -> u64 {
         self.l2_entries() * self.cluster_size()
-    }
-
-    pub fn required_l1_entries(&self, virtual_size: u64) -> io::Result<u32> {
-        let entries = virtual_size.div_ceil(self.l1_entry_coverage());
-        let entries = u32::try_from(entries)
-            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "virtual size too large"))?;
-        if entries > MAX_L1_ENTRIES {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "virtual size exceeds maximum L1 table size",
-            ));
-        }
-        Ok(entries)
     }
 
     pub fn l1_clusters(&self) -> u64 {
@@ -310,6 +299,30 @@ impl Header {
         self.autoclear_features = 0;
         Ok(())
     }
+}
+
+/// Number of L1 entries needed to map a new virtual disk of `virtual_size` bytes.
+///
+/// The size must be a whole number of sectors: QEMU rounds the header size
+/// down to one, so a trailing partial sector would be invisible to it.
+pub(crate) fn required_l1_entries(virtual_size: u64, cluster_bits: u32) -> io::Result<u32> {
+    if !virtual_size.is_multiple_of(SECTOR_SIZE) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "virtual size must be a multiple of 512 bytes",
+        ));
+    }
+    let cluster_size = 1u64 << cluster_bits;
+    let entries = virtual_size.div_ceil((cluster_size / 8) * cluster_size);
+    let entries = u32::try_from(entries)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "virtual size too large"))?;
+    if entries > MAX_L1_ENTRIES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "virtual size exceeds maximum L1 table size",
+        ));
+    }
+    Ok(entries)
 }
 
 pub(crate) fn l1_clusters_for(l1_size: u32, cluster_size: u64) -> u64 {

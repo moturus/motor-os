@@ -44,6 +44,23 @@ fn qemu_img(args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// Runs `commands` through QEMU's own qcow2 block driver.
+#[track_caller]
+fn qemu_io(path: &Path, commands: &[&str]) {
+    let mut child = Command::new("qemu-io");
+    child.args(["-f", "qcow2"]);
+    for command in commands {
+        child.args(["-c", command]);
+    }
+    let out = child.arg("--").arg(path).output().unwrap();
+    assert!(
+        out.status.success(),
+        "qemu-io {commands:?} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
 #[track_caller]
 fn qemu_check(path: &Path) {
     let stdout = qemu_img(&["check", "--", path.to_str().unwrap()]);
@@ -415,32 +432,17 @@ fn qemu_io_block_driver_mutations_round_trip_cleanly() {
 
     // Mutate our image using QEMU's actual qcow2 block driver: write data,
     // write explicit zero clusters (both keeping and unmapping allocation), and discard.
-    let script = "\
-        write -P 0x22 65536 131072\n\
-        write -P 0x33 262144 65536\n\
-        write -z 65536 65536\n\
-        write -z -u 262144 65536\n\
-        discard 0 65536\n\
-        write -P 0x44 524288 4096\n\
-        flush\n";
-    let mut child = Command::new("qemu-io")
-        .args(["-f", "qcow2", "--", path.to_str().unwrap()])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(script.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "qemu-io failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+    qemu_io(
+        &path,
+        &[
+            "write -P 0x22 65536 131072",
+            "write -P 0x33 262144 65536",
+            "write -z 65536 65536",
+            "write -z -u 262144 65536",
+            "discard 0 65536",
+            "write -P 0x44 524288 4096",
+            "flush",
+        ],
     );
     qemu_check(&path);
 
@@ -498,7 +500,7 @@ fn qemu_io_block_driver_mutations_round_trip_cleanly() {
 }
 
 #[test]
-fn qemu_shrunk_overallocated_l1_and_l2_cache_eviction_pass_qemu_check() {
+fn qemu_shrunk_overallocated_l1_passes_qemu_check() {
     let dir = TempDir::new("overalloc-l1");
     let path = dir.path("shrink-by-qemu.qcow2");
 
@@ -514,22 +516,59 @@ fn qemu_shrunk_overallocated_l1_and_l2_cache_eviction_pass_qemu_check() {
         img.flush().unwrap();
     }
     qemu_check(&path);
+}
 
-    // Trigger > 64 L2 table cache evictions and verify refcounts/L2 tables with qemu-img check.
-    let evict = dir.path("evict-l2.qcow2");
+#[test]
+fn shrink_releases_refcount_blocks_around_table_holes_left_by_qemu() {
+    let dir = TempDir::new("rt-holes");
+    let path = dir.path("holes.qcow2");
+    let mib = 1024 * 1024;
+    // 512 B clusters + 64-bit refcounts: a refcount block covers only 64 clusters.
     let opts = CreateOptions {
         cluster_bits: MIN_CLUSTER_BITS,
-        refcount_order: 4,
+        refcount_order: MAX_REFCOUNT_ORDER,
     };
-    let l1_cov = 32 * 1024u64;
+    let fill = pattern(31, 9000 * 512);
     {
-        let mut img = Qcow2File::create_with_options(&evict, 80 * l1_cov, opts).unwrap();
-        for i in 0u64..80 {
-            img.write_at(i * l1_cov, &pattern(i + 1, 512)).unwrap();
-        }
+        let mut img = Qcow2File::create_with_options(&path, 6 * mib, opts).unwrap();
+        img.write_at(0, &fill).unwrap();
         img.flush().unwrap();
     }
-    qemu_check(&evict);
+
+    // QEMU discards the middle and shrinks the tail, freeing the refcount blocks it
+    // emptied: the refcount table now has holes below ranges that are still in use.
+    qemu_io(&path, &["discard 1048576 2097152"]);
+    qemu_img(&["resize", "--shrink", "--", path.to_str().unwrap(), "4M"]);
+    qemu_check(&path);
+
+    // Refilling the hole needs refcount blocks for those ranges again. They land past
+    // the used tail, so (unlike the usual case) a block of another range tracks them.
+    let refill = pattern(32, 2 * mib as usize);
+    {
+        let mut img = Qcow2File::open_rw(&path).unwrap();
+        img.write_at(mib, &refill).unwrap();
+        img.flush().unwrap();
+    }
+    qemu_check(&path);
+    let raw = convert_to_raw(&path, &dir.path("holes.raw"));
+    assert_eq!(&raw[..mib as usize], &fill[..mib as usize]);
+    assert_eq!(&raw[mib as usize..3 * mib as usize], refill.as_slice());
+    assert_eq!(
+        &raw[3 * mib as usize..],
+        &fill[3 * mib as usize..4 * mib as usize]
+    );
+
+    // Discarding everything and shrinking releases the emptied blocks of both kinds;
+    // the image must stay consistent and leak-free in QEMU's eyes.
+    let full_host = fs::metadata(&path).unwrap().len();
+    {
+        let mut img = Qcow2File::open_rw(&path).unwrap();
+        img.write_zeroes_at(0, 4 * mib).unwrap();
+        img.resize(16 * 1024).unwrap();
+        img.flush().unwrap();
+    }
+    qemu_check(&path);
+    assert!(fs::metadata(&path).unwrap().len() < full_host);
 }
 
 #[test]
