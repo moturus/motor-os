@@ -391,11 +391,16 @@ impl Socket {
         self.pending_event.take()
     }
 
-    /// Current stateful lease timers, or `None` unless actively bound.
+    /// Current stateful lease timers for the lease owning the published
+    /// configuration, or `None` when unconfigured or owned by stateless DNS.
+    /// Retiring leases that still own configuration report `expires_at` with
+    /// `renew_at` and `rebind_at` cleared.
     pub fn lease_times(&self) -> Option<LeaseTimes> {
-        if self.mode == Mode::Stateless {
-            return None;
-        }
+        let retiring = |expires_at| LeaseTimes {
+            renew_at: None,
+            rebind_at: None,
+            expires_at,
+        };
         match &self.state {
             State::VerifyingDad {
                 fallback: Some(lease),
@@ -405,8 +410,14 @@ impl Socket {
                 fallback: Some(lease),
                 ..
             }
-            | State::Bound { lease, .. } => Some(lease.times),
-            _ => None,
+            | State::Bound { lease, .. } => Some(if self.mode == Mode::Stateless {
+                retiring(lease.times.expires_at)
+            } else {
+                lease.times
+            }),
+            _ => self
+                .retained_config_owner()
+                .map(|ret| retiring(ret.expires_at)),
         }
     }
 
@@ -505,8 +516,12 @@ impl Socket {
             .position(|slot| slot.is_some_and(|ret| ret.addr == addr))
     }
 
-    fn has_retained_config_owner(&self) -> bool {
-        self.retained.iter().flatten().any(|ret| ret.owns_config)
+    fn retained_config_owner(&self) -> Option<RetainedLease> {
+        self.retained
+            .iter()
+            .flatten()
+            .copied()
+            .find(|ret| ret.owns_config)
     }
 
     fn take_retained_slot(&mut self, idx: usize) -> Option<RetainedLease> {
@@ -905,7 +920,9 @@ impl Socket {
                 None,
             ) => {
                 self.state = State::Idle;
-                self.deconfigure();
+                if self.retained_config_owner().is_none() {
+                    self.deconfigure();
+                }
                 return true;
             }
             (State::StatelessBound { refresh_at }, Some(Mode::Stateful)) => {
@@ -920,14 +937,14 @@ impl Socket {
             }
             (State::InformationRequesting(_), Some(Mode::Stateful)) => {
                 self.state = State::soliciting(now);
-                if self.stale_dns_until.is_none() && !self.has_retained_config_owner() {
+                if self.stale_dns_until.is_none() && self.retained_config_owner().is_none() {
                     self.deconfigure();
                 }
                 return true;
             }
             (State::Soliciting { .. } | State::Requesting { .. }, Some(Mode::Stateless)) => {
                 self.state = State::InformationRequesting(Exchange::new(now, INF_TIMEOUT));
-                if !self.has_retained_config_owner() && self.stale_dns_until.is_none() {
+                if self.retained_config_owner().is_none() && self.stale_dns_until.is_none() {
                     self.deconfigure();
                 }
                 return true;
@@ -968,13 +985,14 @@ impl Socket {
                                 owns_config: self.configured,
                             },
                         );
-                        self.stale_dns_until = old.times.expires_at;
                     }
                     Some(old) => {
                         self.withdraw_if_unretained(cx, old.addr());
                         self.deconfigure();
                     }
-                    None if !self.has_retained_config_owner() && self.stale_dns_until.is_none() => {
+                    None if self.retained_config_owner().is_none()
+                        && self.stale_dns_until.is_none() =>
+                    {
                         self.deconfigure();
                     }
                     None => {}
@@ -989,7 +1007,7 @@ impl Socket {
                 };
                 self.withdraw_if_unretained(cx, drop_addr);
                 self.recover_or_restart(cx, now);
-                if matches!(self.state, State::Idle) {
+                if matches!(self.state, State::Idle) && self.retained_config_owner().is_none() {
                     self.deconfigure();
                 }
                 return true;
@@ -1348,6 +1366,7 @@ impl Socket {
             || (bound_addr.is_some()
                 && cand_addr == bound_addr
                 && ia_na.candidate.is_some_and(|c| c.preferred_lifetime > 0));
+        let mut retained_config_updated = None;
         for (addr, update) in tracked[1..].iter().zip(&ia_na.tracked[1..]) {
             let Some(addr) = *addr else {
                 continue;
@@ -1371,7 +1390,7 @@ impl Socket {
                         {
                             slot.expires_at = cur_times.expires_at;
                             if slot.owns_config {
-                                self.stale_dns_until = cur_times.expires_at;
+                                retained_config_updated = Some(addr);
                             }
                         }
                     } else {
@@ -1458,6 +1477,17 @@ impl Socket {
                     }
                 } else if bound_addr.is_some() {
                     self.deconfigure();
+                } else if let Some(addr) = retained_config_updated
+                    && self
+                        .retained_config_owner()
+                        .is_some_and(|ret| ret.addr == addr)
+                {
+                    debug_assert!(self.configured);
+                    self.emit_event(Event::Configured(Config {
+                        address: Some(Ipv6Cidr::new(addr, 128)),
+                        dns_servers: repr.dns_servers_slice().to_vec(),
+                        server_id,
+                    }));
                 }
                 self.state = State::VerifyingDad {
                     candidate,
