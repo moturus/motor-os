@@ -27,10 +27,6 @@ impl ClusterCache {
         }
     }
 
-    pub fn has_dirty(&self) -> bool {
-        self.entries.values().any(|entry| entry.dirty)
-    }
-
     /// True if accessing or inserting `offset` will evict a dirty cached cluster.
     pub fn will_evict_dirty(&self, offset: u64) -> bool {
         if self.entries.contains_key(&offset) || self.entries.len() < self.capacity {

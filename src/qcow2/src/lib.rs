@@ -25,7 +25,7 @@ use std::path::Path;
 
 pub use header::{
     DEFAULT_CLUSTER_BITS, DEFAULT_REFCOUNT_ORDER, MAGIC, MAX_CLUSTER_BITS, MAX_REFCOUNT_ORDER,
-    MIN_CLUSTER_BITS,
+    MIN_CLUSTER_BITS, SECTOR_SIZE,
 };
 
 const L2_CACHE_CAPACITY: usize = 64;
@@ -575,18 +575,17 @@ impl Qcow2File {
     /// size was persisted is reported with the resize in effect.
     pub fn resize(&mut self, new_size: u64) -> io::Result<()> {
         self.require_writable()?;
+        let new_l1_size = required_l1_entries(new_size, self.header.cluster_bits)?;
         let old_size = self.header.size;
         if new_size == old_size {
             return Ok(());
         }
 
-        let new_l1_size = required_l1_entries(new_size, self.header.cluster_bits)?;
-
         if new_size > old_size {
             // Clear any bytes past `old_size` inside a partially used final cluster
             // as well as any pre-existing L2 mappings in `(old_size..new_size)`.
             let cluster_size = self.header.cluster_size();
-            let clear_end = new_size.max(old_size.div_ceil(cluster_size) * cluster_size);
+            let clear_end = new_size.max(old_size.next_multiple_of(cluster_size));
             self.zero_range_internal(
                 old_size,
                 clear_end,
@@ -599,14 +598,12 @@ impl Qcow2File {
             } else {
                 self.header.size = new_size;
                 self.header_dirty = true;
+                self.cursor = self.cursor.min(new_size);
             }
         } else {
             self.shrink_to(new_size, new_l1_size)?;
         }
 
-        if self.cursor > new_size {
-            self.cursor = new_size;
-        }
         Ok(())
     }
 
@@ -968,6 +965,7 @@ impl Qcow2File {
         self.header = next_header;
         self.l1_dirty = false;
         self.header_dirty = false;
+        self.cursor = self.cursor.min(new_size);
 
         if old_l1_clusters > 0 && old_l1_offset != 0 {
             self.refcounts
@@ -1013,21 +1011,38 @@ impl Qcow2File {
         let old_l1_size = self.header.l1_size;
         let old_size = self.header.size;
         let dropped = self.l1_table.split_off(keep);
+        let l1_shrunk = !dropped.is_empty();
         self.header.size = new_size;
         self.header.l1_size = new_l1_size;
         if new_l1_size == 0 {
             self.header.l1_table_offset = 0;
         }
         self.header_dirty = true;
-        self.l1_dirty = true;
+        if l1_shrunk {
+            self.l1_dirty = true;
+        }
         if let Err(err) = self.flush_metadata() {
             self.l1_table.extend(dropped);
             self.header.size = old_size;
             self.header.l1_size = old_l1_size;
             self.header.l1_table_offset = old_l1_offset;
             self.header_dirty = true;
-            self.l1_dirty = true;
+            if l1_shrunk {
+                self.l1_dirty = true;
+            }
             return Err(err);
+        }
+
+        // The shorter size and L1 table are now on disk; update in-memory
+        // invariants before fallible cluster release can return an error.
+        self.cursor = self.cursor.min(new_size);
+        for &entry in &dropped {
+            let l2_offset = entry & OFFSET_MASK;
+            if l2_offset != 0 {
+                self.l2_cache.remove(l2_offset);
+                self.l2_clusters
+                    .remove(&(l2_offset >> self.header.cluster_bits));
+            }
         }
 
         for (_, _, host_offset) in dropped_data {
@@ -1037,9 +1052,6 @@ impl Qcow2File {
         for entry in dropped {
             let l2_offset = entry & OFFSET_MASK;
             if l2_offset != 0 {
-                self.l2_cache.remove(l2_offset);
-                self.l2_clusters
-                    .remove(&(l2_offset >> self.header.cluster_bits));
                 self.refcounts.free_clusters(&mut self.file, l2_offset, 1)?;
             }
         }
@@ -1074,12 +1086,7 @@ fn write_l1_table_to(file: &mut File, header: &Header, l1_table: &[u64]) -> io::
 
 impl Drop for Qcow2File {
     fn drop(&mut self) {
-        if self.writable
-            && (self.header_dirty
-                || self.l1_dirty
-                || self.l2_cache.has_dirty()
-                || self.refcounts.has_dirty())
-        {
+        if self.writable {
             let _ = self.flush_metadata();
         }
     }

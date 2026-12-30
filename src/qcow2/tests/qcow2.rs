@@ -1,6 +1,6 @@
 use qcow2::{
     CreateOptions, DEFAULT_CLUSTER_BITS, DEFAULT_REFCOUNT_ORDER, MAGIC, MAX_REFCOUNT_ORDER,
-    MIN_CLUSTER_BITS, Qcow2File, has_magic, is_qcow2,
+    MIN_CLUSTER_BITS, Qcow2File, SECTOR_SIZE, has_magic, is_qcow2,
 };
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -43,8 +43,9 @@ fn create_read_write_sparse_and_reopen() {
     let dir = TempDir::new("basic");
     let path = dir.path("disk.qcow2");
 
+    assert_eq!(SECTOR_SIZE, 512);
     // 32 GiB + 512 B (non-cluster-aligned, matching Motor OS image geometry).
-    let virtual_size = (32u64 << 30) + 512;
+    let virtual_size = (32u64 << 30) + SECTOR_SIZE;
     let mut img = Qcow2File::create(&path, virtual_size).unwrap();
     assert_eq!(img.virtual_size(), virtual_size);
     assert_eq!(img.cluster_size(), 65536);
@@ -215,8 +216,10 @@ fn resize_grow_shrink_zero_tail_and_zero_size() {
 
     // QEMU cannot see a trailing partial sector, so such sizes are rejected
     // without changing the image.
+    assert_eq!(img.seek(SeekFrom::Start(4096)).unwrap(), 4096);
     assert_eq!(img.resize(700).unwrap_err().kind(), ErrorKind::InvalidInput);
     assert_eq!(img.virtual_size(), 64 * 1024);
+    assert_eq!(img.stream_position().unwrap(), 4096);
 
     // Grow across several L1 entries (forces L1 relocation).
     img.resize(800 * 1024 + 512).unwrap();
@@ -229,6 +232,7 @@ fn resize_grow_shrink_zero_tail_and_zero_size() {
 
     // Shrink into the middle of cluster 1 (byte 1536), then regrow: bytes 1536..2000 MUST be zero!
     img.resize(1536).unwrap();
+    assert_eq!(img.stream_position().unwrap(), 1536);
     img.flush().unwrap();
     let shrunk_host = fs::metadata(&path).unwrap().len();
     assert!(
@@ -258,6 +262,72 @@ fn resize_grow_shrink_zero_tail_and_zero_size() {
     let mut got_fresh = vec![0u8; fresh.len()];
     reopened.read_at(256 * 1024, &mut got_fresh).unwrap();
     assert_eq!(got_fresh, fresh);
+    drop(reopened);
+
+    // Shrinking within the same L1 entry count persists pending dirty L1
+    // entries (freshly allocated L2 table without an intervening flush), while
+    // an already-clean L1 table is not rewritten on disk.
+    let same_l1 = dir.path("same-l1.qcow2");
+    let surviving = pattern(15, 1024);
+    {
+        let mut img = Qcow2File::create_with_options(&same_l1, 64 * 1024, opts).unwrap();
+        img.write_at(0, &surviving).unwrap();
+        img.write_at(32 * 1024, &pattern(16, 1024)).unwrap();
+        img.resize(16 * 1024).unwrap();
+    }
+    let mut ro = Qcow2File::open(&same_l1).unwrap();
+    assert_eq!(ro.virtual_size(), 16 * 1024);
+    let mut got = vec![0u8; surviving.len()];
+    ro.read_at(0, &mut got).unwrap();
+    assert_eq!(got, surviving);
+    assert_eq!(ro.next_allocated_offset(1024).unwrap(), None);
+    drop(ro);
+
+    let bytes = fs::read(&same_l1).unwrap();
+    let l1_size = u32::from_be_bytes(bytes[36..40].try_into().unwrap());
+    let l1_off = u64::from_be_bytes(bytes[40..48].try_into().unwrap());
+    assert_eq!(l1_size, 1);
+    let sentinel = 0x5a5a_5a5a_5a5a_5a5au64;
+    patch_be_u64(&same_l1, l1_off + 8, sentinel);
+    {
+        let mut img = Qcow2File::open_rw(&same_l1).unwrap();
+        img.resize(8 * 1024).unwrap();
+        img.flush().unwrap();
+    }
+    let after_clean_shrink = fs::read(&same_l1).unwrap();
+    assert_eq!(
+        &after_clean_shrink[l1_off as usize + 8..l1_off as usize + 16],
+        &sentinel.to_be_bytes()
+    );
+    let mut ro = Qcow2File::open(&same_l1).unwrap();
+    assert_eq!(ro.virtual_size(), 8 * 1024);
+    ro.read_at(0, &mut got).unwrap();
+    assert_eq!(got, surviving);
+    drop(ro);
+
+    // An opened external image with a non-512-byte header.size rejects
+    // `resize(old_size)` without modifying the file, while resizing to a valid
+    // 512-byte multiple succeeds and clears bytes past the old size.
+    patch_be_u64(&same_l1, 24, 100);
+    patch_be_u64(&same_l1, 88, 1);
+    let before = fs::read(&same_l1).unwrap();
+    {
+        let mut img = Qcow2File::open_rw(&same_l1).unwrap();
+        assert_eq!(img.virtual_size(), 100);
+        assert_eq!(img.resize(100).unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+    assert_eq!(fs::read(&same_l1).unwrap(), before);
+    {
+        let mut img = Qcow2File::open_rw(&same_l1).unwrap();
+        img.resize(SECTOR_SIZE).unwrap();
+        assert_eq!(img.virtual_size(), SECTOR_SIZE);
+        img.resize(2 * SECTOR_SIZE).unwrap();
+        let mut got = vec![0xffu8; (2 * SECTOR_SIZE) as usize];
+        img.read_at(0, &mut got).unwrap();
+        assert_eq!(&got[..100], &surviving[..100]);
+        assert!(got[100..].iter().all(|&b| b == 0));
+        img.flush().unwrap();
+    }
 }
 
 #[test]

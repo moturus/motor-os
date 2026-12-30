@@ -207,10 +207,6 @@ impl RefcountTable {
         self.table_clusters
     }
 
-    pub fn has_dirty(&self) -> bool {
-        self.table_dirty || self.blocks.has_dirty()
-    }
-
     pub fn cluster_size(&self) -> u64 {
         1u64 << self.cluster_bits
     }
