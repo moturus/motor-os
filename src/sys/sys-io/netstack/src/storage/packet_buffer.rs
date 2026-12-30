@@ -227,6 +227,22 @@ impl<H> PacketBuffer<H> {
         }
     }
 
+    /// Peek at the next packet's header without mutating the ring to drop padding.
+    #[allow(unused)]
+    pub(crate) fn peek_header(&self) -> Option<&H> {
+        for offset in 0..self.metadata_ring.len() {
+            if let Some(header) = self
+                .metadata_ring
+                .get_allocated(offset, 1)
+                .first()
+                .and_then(|metadata| metadata.header.as_ref())
+            {
+                return Some(header);
+            }
+        }
+        None
+    }
+
     /// Return the maximum number packets that can be stored.
     pub fn packet_capacity(&self) -> usize {
         self.metadata_ring.capacity()

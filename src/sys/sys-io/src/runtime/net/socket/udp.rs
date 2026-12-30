@@ -54,13 +54,21 @@ fn resolve_udp_peer_source(
 
     // Local delivery follows boundary policy. Physical transports must also
     // bypass local packet-device addresses, not just their routes.
-    let local_device = inner
-        .ip_addresses
-        .get(&dst_ip)
-        .copied()
-        .filter(|&index| !physical_transport || !inner.devices[index].is_packet());
+    let local_device = inner.ip_addresses.get(&dst_ip).copied().filter(|&index| {
+        inner.devices.get(index).is_some_and(|dev| {
+            (!physical_transport || !dev.is_packet()) && dev.iface.has_ip_addr(dst_ip)
+        })
+    });
     let src_ip = if !bind_addr.ip().is_unspecified() {
-        bind_addr.ip()
+        let bound_ip = bind_addr.ip();
+        if !inner
+            .devices
+            .get(device_idx)
+            .is_some_and(|dev| dev.iface.has_ip_addr(bound_ip))
+        {
+            return UdpPeerRoute::NoSource;
+        }
+        bound_ip
     } else {
         let Some(src_ip) = inner
             .devices
@@ -641,7 +649,16 @@ impl MotoSocket {
                         .set(runtime.stats.udp_tx_boundary_drops.get() + 1);
                     continue;
                 }
-                UdpPeerRoute::InvalidPeer | UdpPeerRoute::NoSource => {
+                UdpPeerRoute::NoSource => {
+                    need_udp_tx_ack |= !datagram.slice().is_empty();
+                    runtime
+                        .stats
+                        .udp_tx_unreachable_drops
+                        .set(runtime.stats.udp_tx_unreachable_drops.get() + 1);
+                    log::debug!("Cannot select owned UDP source for {:?}.", datagram.addr);
+                    continue;
+                }
+                UdpPeerRoute::InvalidPeer => {
                     need_udp_tx_ack |= !datagram.slice().is_empty();
                     log::debug!("Cannot send UDP packet to {:?}.", datagram.addr);
                     continue;

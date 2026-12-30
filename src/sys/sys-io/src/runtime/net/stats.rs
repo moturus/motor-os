@@ -217,8 +217,9 @@ pub(crate) struct NetStats {
     pub udp_tx_boundary_drops: Cell<u64>,
     /// Complete UDP datagrams discarded because the netstack TX ring was full.
     pub udp_tx_buffer_full_drops: Cell<u64>,
-    /// UDP datagrams discarded because their route or next-hop neighbor could
-    /// not be resolved. Dropping the head lets later datagrams proceed.
+    /// UDP datagrams discarded because no owned source address, route, or
+    /// next-hop neighbor was available. Dropping the head lets later datagrams
+    /// proceed.
     pub udp_tx_unreachable_drops: Cell<u64>,
     /// Receive completions the virtio driver rejected before the netstack saw
     /// them: a used length that cannot hold the virtio-net header or overruns

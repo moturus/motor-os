@@ -131,6 +131,8 @@ impl Socket {
     /// [`Socket::maintain`] without transmitting any packet.
     pub(crate) fn maintenance_poll_at(&self, _cx: &Context) -> Option<Instant> {
         match self {
+            #[cfg(feature = "socket-udp")]
+            Socket::Udp(s) => s.maintenance_poll_at(_cx),
             #[cfg(feature = "socket-tcp")]
             Socket::Tcp(s) => s.maintenance_poll_at(_cx),
             #[cfg(feature = "socket-dhcpv4")]
@@ -143,10 +145,13 @@ impl Socket {
     }
 
     /// Advance non-TX expiry transitions (`TIME-WAIT`, `SYN-SENT` timeout,
-    /// DHCPv4/DHCPv6 lease expiry and DAD promotion) when TX backpressure
-    /// prevented egress dispatch. Returns whether socket state changed.
+    /// DHCPv4/DHCPv6 lease expiry and DAD promotion, stale-source UDP drops)
+    /// when TX backpressure prevented egress dispatch. Returns whether socket
+    /// state changed.
     pub(crate) fn maintain(&mut self, _cx: &mut Context, _now: Instant) -> bool {
         match self {
+            #[cfg(feature = "socket-udp")]
+            Socket::Udp(s) => s.maintain(_cx),
             #[cfg(feature = "socket-tcp")]
             Socket::Tcp(s) => s.maintain(_cx, _now),
             #[cfg(feature = "socket-dhcpv4")]

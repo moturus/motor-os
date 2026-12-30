@@ -260,8 +260,8 @@ pub struct InterfaceInner {
     #[cfg(feature = "medium-ethernet")]
     neighbor_admission_refused: u64,
 
-    /// UDP datagrams discarded after neighbor resolution exhausted or because
-    /// no route existed, since the last stats drain.
+    /// UDP datagrams discarded because no owned source address, route, or
+    /// next-hop neighbor was available, since the last stats drain.
     #[cfg(feature = "socket-udp")]
     udp_tx_unreachable_drops: u64,
 
@@ -1239,12 +1239,24 @@ impl Interface {
         if self.fragmenter.ip_version == Some(IpVersion::Ipv4)
             && !self.inner.has_ip_addr(self.fragmenter.ipv4.repr.src_addr)
         {
+            #[cfg(feature = "socket-udp")]
+            if !self.fragmenter.finished()
+                && self.fragmenter.ipv4.repr.next_header == IpProtocol::Udp
+            {
+                self.inner.record_udp_tx_unreachable_drop();
+            }
             self.fragmenter.reset();
         }
         #[cfg(feature = "proto-ipv6-fragmentation")]
         if self.fragmenter.ip_version == Some(IpVersion::Ipv6)
             && !self.inner.has_ip_addr(self.fragmenter.ipv6.repr.src_addr)
         {
+            #[cfg(feature = "socket-udp")]
+            if !self.fragmenter.finished()
+                && self.fragmenter.ipv6.repr.next_header == IpProtocol::Udp
+            {
+                self.inner.record_udp_tx_unreachable_drop();
+            }
             self.fragmenter.reset();
         }
     }
@@ -2304,6 +2316,7 @@ impl Interface {
                         respond(inner, meta, Packet::new(ip, IpPayload::Udp(udp, payload)))
                     }) {
                         Ok(true) => {
+                            item.meta.reset_egress();
                             result = PollResult::SocketStateChanged;
                             Ok(())
                         }

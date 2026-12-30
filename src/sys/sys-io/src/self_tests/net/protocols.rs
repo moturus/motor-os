@@ -51,6 +51,10 @@ pub(super) const TESTS: &[SelfTest] = &[
         address_loss_discards_transport_output,
     ),
     (
+        "net::udp::retired_address_drops_concrete_local_and_queued_udp",
+        retired_address_drops_concrete_local_and_queued_udp,
+    ),
+    (
         "net::udp::wildcard_representative_addr_demux_and_per_destination_source",
         wildcard_representative_addr_demux_and_per_destination_source,
     ),
@@ -770,6 +774,180 @@ fn address_loss_discards_transport_output() -> Result<(), String> {
     })
 }
 
+fn push_unpolled_device(
+    runtime: &NetRuntime,
+    name: &str,
+    cidrs: &[&str],
+    routes: Vec<IpRoute>,
+    external: bool,
+) -> usize {
+    let net_cfg: NetConfig =
+        toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices]\n").unwrap();
+    let mut dev_cfg = DeviceCfg::new("02:00:00:00:00:01");
+    for cidr in cidrs {
+        dev_cfg.cidrs.push(cidr.parse().unwrap());
+    }
+    dev_cfg.routes = routes;
+    let id_counter = runtime.inner.borrow().id_counter.clone();
+    let mut dev = NetDev::new(
+        name,
+        &dev_cfg,
+        &net_cfg,
+        NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
+            moto_netstack::phy::Medium::Ip,
+        )),
+        id_counter,
+    );
+    dev.external = external;
+    let idx = runtime.inner.borrow_mut().devices.push(dev);
+    runtime
+        .stats
+        .num_devices
+        .set(runtime.stats.num_devices.get() + 1);
+    idx
+}
+
+fn retired_address_drops_concrete_local_and_queued_udp() -> Result<(), String> {
+    use futures::FutureExt;
+
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let rt = runtime()?;
+        let lo = push_unpolled_device(&rt, "lo", &["127.0.0.1/8", "::1/128"], vec![], false);
+        let nic = push_unpolled_device(&rt, "nic0", &["10.80.0.1/24", "fd80::1/64"], vec![], true);
+        rt.rebuild_ip_addresses();
+        let (tx, cli, mut rx, _srv_rx) = channel(&rt).await;
+
+        let mut h = [0u64; 8];
+        let binds = [
+            "127.0.0.1:6100",
+            "[::1]:6100",
+            "0.0.0.0:6101",
+            "[::]:6101",
+            "10.80.0.1:5200",
+            "[fd80::1]:5200",
+            "0.0.0.0:5201",
+            "[::]:5201",
+        ];
+        for (i, addr) in binds.into_iter().enumerate() {
+            h[i] = udp_bind_with_flags(&rt, &tx, &mut rx, addr, 0).await.handle;
+        }
+        let [lo4, lo6, n4, n6, c4, c6, w4, w6] = h;
+
+        // Pre-retirement: concrete binds deliver to loopback; wild+concrete queue wire TX.
+        for (src, dst, rx_h, expect) in [
+            (c4, "127.0.0.1:6100", lo4, "10.80.0.1:5200"),
+            (c6, "[::1]:6100", lo6, "[fd80::1]:5200"),
+        ] {
+            udp_send_and_ack(&rt, &tx, &cli, &mut rx, src, dst).await?;
+            let m = rx.recv().await.unwrap();
+            st_assert_eq!(m.command, api_net::NetCmd::UdpSocketTxRx as u16);
+            st_assert_eq!(m.handle, rx_h);
+            st_assert_eq!(
+                api_net::get_socket_addr(&m.payload),
+                expect.parse().unwrap()
+            );
+            let page = cli.get_remote_page(m.payload.shared_pages()[11]).unwrap();
+            st_assert_eq!(&page.bytes()[..m.payload.args_16()[10] as usize], b"queued");
+        }
+        for (src, dst) in [
+            (w4, "10.80.0.99:7000"),
+            (c4, "10.80.0.99:7000"),
+            (w6, "[fd80::99]:7000"),
+            (c6, "[fd80::99]:7000"),
+        ] {
+            udp_send_and_ack(&rt, &tx, &cli, &mut rx, src, dst).await?;
+            st_assert_eq!(udp_queued(&rt, nic, src), 6);
+        }
+
+        // Replace IPv4 + IPv6 before polling (TX stall), then queue fresh wildcard sends.
+        let new_nets: Vec<ipnetwork::IpNetwork> = ["10.80.0.2/24", "fd80::2/64"]
+            .into_iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        {
+            let mut inner = rt.inner.borrow_mut();
+            let dev = &mut inner.devices[nic];
+            dev.config.cidrs = new_nets.clone();
+            let cidrs = new_nets
+                .iter()
+                .map(|n| IpCidr::new(n.ip().into(), n.prefix()))
+                .collect();
+            dev.iface.update_ip_addrs(|a| *a = cidrs);
+        }
+        rt.rebuild_ip_addresses();
+        for (src, dst) in [(w4, "10.80.0.99:7000"), (w6, "[fd80::99]:7000")] {
+            udp_send_and_ack(&rt, &tx, &cli, &mut rx, src, dst).await?;
+        }
+        let mut wire = TestIpWire::default();
+        {
+            let mut inner = rt.inner.borrow_mut();
+            let dev = &mut inner.devices[nic];
+            dev.iface.poll(
+                moto_netstack::time::Instant::ZERO,
+                &mut wire,
+                &mut dev.sockets,
+            );
+            st_assert_eq!(dev.iface.take_udp_tx_unreachable_drops(), 4);
+        }
+        let emitted: Vec<IpAddr> = wire
+            .tx
+            .iter()
+            .map(|p| match p[0] >> 4 {
+                4 => IpAddr::V4(Ipv4Packet::new_checked(p).unwrap().src_addr()),
+                6 => IpAddr::V6(Ipv6Packet::new_checked(p).unwrap().src_addr()),
+                v => panic!("unexpected IP version {v}"),
+            })
+            .collect();
+        st_assert_eq!(emitted, new_nets.iter().map(|n| n.ip()).collect::<Vec<_>>());
+
+        // Post-retirement: concrete binds fail local delivery (loopback, new/old IP) & wire sends.
+        let drops0 = rt.stats.udp_tx_unreachable_drops.get();
+        let blocked = [
+            (
+                c4,
+                [
+                    "127.0.0.1:6100",
+                    "10.80.0.2:6101",
+                    "10.80.0.1:6101",
+                    "10.80.0.99:7000",
+                ],
+            ),
+            (
+                c6,
+                [
+                    "[::1]:6100",
+                    "[fd80::2]:6101",
+                    "[fd80::1]:6101",
+                    "[fd80::99]:7000",
+                ],
+            ),
+        ];
+        for (src, dsts) in blocked {
+            for dst in dsts {
+                udp_send_and_ack(&rt, &tx, &cli, &mut rx, src, dst).await?;
+            }
+            st_assert_eq!(udp_queued(&rt, nic, src), 0);
+        }
+        st_assert_eq!(rt.stats.udp_tx_unreachable_drops.get(), drops0 + 8);
+        moto_sdk::async_runtime::yield_now().await;
+        st_assert!(rx.recv().now_or_never().is_none());
+        {
+            let mut inner = rt.inner.borrow_mut();
+            for (d, sock) in [(lo, lo4), (lo, lo6), (nic, n4), (nic, n6)] {
+                let udp = inner.devices[d]
+                    .sockets
+                    .get_mut::<moto_netstack::socket::udp::Socket>(sock.into());
+                st_assert!(udp.recv().is_err());
+            }
+        }
+
+        rt.on_connection_done(tx.remote_handle()).await;
+        rt.remove_device(nic).await;
+        rt.remove_device(lo).await;
+        Ok(())
+    })
+}
+
 #[derive(Default)]
 struct TestIpWire {
     rx: std::collections::VecDeque<Vec<u8>>,
@@ -851,8 +1029,6 @@ fn udp_ipv6_packet(
 fn wildcard_representative_addr_demux_and_per_destination_source() -> Result<(), String> {
     moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
         let runtime = runtime()?;
-        let net_cfg: NetConfig =
-            toml::from_str("auto_icmp_echo_reply = false\nloopback = true\n[devices]\n").unwrap();
         let ll: Ipv6Addr = "fe80::2".parse().unwrap();
         let router_ll: Ipv6Addr = "fe80::1".parse().unwrap();
         let dep_global: Ipv6Addr = "2001:db8:1::a".parse().unwrap();
@@ -861,30 +1037,22 @@ fn wildcard_representative_addr_demux_and_per_destination_source() -> Result<(),
         let offlink_global: Ipv6Addr = "2001:db8:99::1".parse().unwrap();
 
         // Install IPv4 + fe80::2/64 first (matching autoconf link-local ordering).
-        let mut dev_cfg = DeviceCfg::new("02:00:00:00:00:01");
-        dev_cfg.cidrs.push("10.80.0.2/24".parse().unwrap());
-        dev_cfg.cidrs.push("fe80::2/64".parse().unwrap());
-        dev_cfg.routes.push(IpRoute {
-            ip_network: "0.0.0.0/0".parse().unwrap(),
-            gateway: Some("10.80.0.1".parse().unwrap()),
-        });
-        dev_cfg.routes.push(IpRoute {
-            ip_network: "::/0".parse().unwrap(),
-            gateway: Some(IpAddr::V6(router_ll)),
-        });
-        let id_counter = runtime.inner.borrow().id_counter.clone();
-        let mut dev = NetDev::new(
+        let index = push_unpolled_device(
+            &runtime,
             "nic0",
-            &dev_cfg,
-            &net_cfg,
-            NetstackDevice::Loopback(moto_netstack::phy::Loopback::new(
-                moto_netstack::phy::Medium::Ip,
-            )),
-            id_counter,
+            &["10.80.0.2/24", "fe80::2/64"],
+            vec![
+                IpRoute {
+                    ip_network: "0.0.0.0/0".parse().unwrap(),
+                    gateway: Some("10.80.0.1".parse().unwrap()),
+                },
+                IpRoute {
+                    ip_network: "::/0".parse().unwrap(),
+                    gateway: Some(IpAddr::V6(router_ll)),
+                },
+            ],
+            true,
         );
-        dev.external = true;
-        let index = runtime.inner.borrow_mut().devices.push(dev);
-        runtime.stats.num_devices.set(1);
         runtime.rebuild_ip_addresses();
 
         let poll_wire = |wire: &mut TestIpWire| {
@@ -936,6 +1104,7 @@ fn wildcard_representative_addr_demux_and_per_destination_source() -> Result<(),
         )
         .await?;
         st_assert_eq!(udp_queued(&runtime, index, early_v6.handle), 0);
+        st_assert_eq!(runtime.stats.udp_tx_unreachable_drops.get(), 1);
 
         udp_send_and_ack(
             &runtime,

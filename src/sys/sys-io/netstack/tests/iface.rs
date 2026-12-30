@@ -262,6 +262,26 @@ fn routing_and_source_address_selection() {
     }
 }
 
+#[cfg(all(feature = "medium-ethernet", feature = "proto-ipv4"))]
+fn arp_frame(
+    op: ArpOperation,
+    src_mac: EthernetAddress,
+    src_ip: Ipv4Address,
+    dst_mac: EthernetAddress,
+    dst_ip: Ipv4Address,
+) -> Vec<u8> {
+    let repr = ArpRepr::EthernetIpv4 {
+        operation: op,
+        source_hardware_addr: src_mac,
+        source_protocol_addr: src_ip,
+        target_hardware_addr: dst_mac,
+        target_protocol_addr: dst_ip,
+    };
+    let mut payload = vec![0u8; repr.buffer_len()];
+    repr.emit(&mut ArpPacket::new_unchecked(&mut payload));
+    eth_wrap(src_mac, dst_mac, EthernetProtocol::Arp, &payload)
+}
+
 #[cfg(all(
     feature = "medium-ethernet",
     feature = "proto-ipv4",
@@ -292,23 +312,6 @@ fn arp_resolution_cache_eviction_and_gateway_protection() {
     );
     let h = sockets.add(1, sock);
     sockets.udp_bind(h, 4000).unwrap();
-
-    let arp_frame = |op: ArpOperation,
-                     src_mac: EthernetAddress,
-                     src_ip: Ipv4Address,
-                     dst_mac: EthernetAddress,
-                     dst_ip: Ipv4Address| {
-        let repr = ArpRepr::EthernetIpv4 {
-            operation: op,
-            source_hardware_addr: src_mac,
-            source_protocol_addr: src_ip,
-            target_hardware_addr: dst_mac,
-            target_protocol_addr: dst_ip,
-        };
-        let mut payload = vec![0u8; repr.buffer_len()];
-        repr.emit(&mut ArpPacket::new_unchecked(&mut payload));
-        eth_wrap(src_mac, dst_mac, EthernetProtocol::Arp, &payload)
-    };
 
     // 1. Outbound traffic to off-link host triggers ARP for default gateway; reply delivers UDP.
     let offlink = Ipv4Address::new(198, 51, 100, 9);
@@ -639,6 +642,7 @@ fn ipv4_fragmentation_reassembly_poison_and_vouched_csum() {
     iface.poll(secs(1), &mut dev, &mut sockets);
     assert_eq!(dev.drain_tx().len(), 1);
     iface.update_ip_addrs(|a| a.clear());
+    assert_eq!(iface.take_udp_tx_unreachable_drops(), 1);
     dev.tx_capacity = None;
     iface.poll(secs(1), &mut dev, &mut sockets);
     assert!(dev.drain_tx().is_empty());
@@ -1613,20 +1617,12 @@ fn dhcpv4_discover_lease_renew_rebind_nak_and_expiry() {
     assert_eq!(iface.poll_at(secs(2), &sockets), Some(secs(62)));
 
     // 2. Teach server neighbor via ARP so unicast renewal goes out at T1, then NAK deconfigures.
-    let arp_reply = ArpRepr::EthernetIpv4 {
-        operation: ArpOperation::Reply,
-        source_hardware_addr: ROUTER_MAC,
-        source_protocol_addr: server_ip,
-        target_hardware_addr: LOCAL_MAC,
-        target_protocol_addr: client_ip,
-    };
-    let mut arp_buf = vec![0u8; arp_reply.buffer_len()];
-    arp_reply.emit(&mut ArpPacket::new_unchecked(&mut arp_buf));
-    dev.push_rx(eth_wrap(
+    dev.push_rx(arp_frame(
+        ArpOperation::Reply,
         ROUTER_MAC,
+        server_ip,
         LOCAL_MAC,
-        EthernetProtocol::Arp,
-        &arp_buf,
+        client_ip,
     ));
     iface.poll(secs(62), &mut dev, &mut sockets);
     let (ty, renew_xid) = extract_dhcp(&mut dev);
@@ -2001,18 +1997,7 @@ fn longest_prefix_gateway_within_connected_subnet_and_ties() {
         .udp_bind(v6_sock, SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 4000))
         .unwrap();
 
-    let arp_reply = |mac, src, dst| {
-        let repr = ArpRepr::EthernetIpv4 {
-            operation: ArpOperation::Reply,
-            source_hardware_addr: mac,
-            source_protocol_addr: src,
-            target_hardware_addr: LOCAL_MAC,
-            target_protocol_addr: dst,
-        };
-        let mut buf = vec![0u8; repr.buffer_len()];
-        repr.emit(&mut ArpPacket::new_unchecked(&mut buf));
-        eth_wrap(mac, LOCAL_MAC, EthernetProtocol::Arp, &buf)
-    };
+    let arp_reply = |mac, src, dst| arp_frame(ArpOperation::Reply, mac, src, LOCAL_MAC, dst);
     let peer_na = |mac: EthernetAddress, src, dst| {
         let na = NdiscRepr::NeighborAdvert {
             flags: NdiscNeighborFlags::SOLICITED | NdiscNeighborFlags::OVERRIDE,
@@ -2162,4 +2147,177 @@ fn longest_prefix_gateway_within_connected_subnet_and_ties() {
             vec![(PEER_MAC, local_v6.into(), dst.into())]
         );
     }
+}
+
+#[cfg(all(
+    feature = "medium-ethernet",
+    feature = "proto-ipv4",
+    feature = "proto-ipv6",
+    feature = "socket-udp"
+))]
+#[test]
+fn queued_udp_drops_retired_source_across_ipv4_and_ipv6_stalls() {
+    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use moto_netstack::socket::udp::{self, UdpMetadata};
+
+    let (a4, b4, c4) = (
+        Ipv4Address::new(192, 0, 2, 10),
+        Ipv4Address::new(192, 0, 2, 20),
+        Ipv4Address::new(192, 0, 2, 30),
+    );
+    let (p4, pm) = (
+        Ipv4Address::new(192, 0, 2, 99),
+        Ipv4Address::new(192, 0, 2, 98),
+    );
+    let (a6, b6, p6) = (
+        Ipv6Address::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1),
+        Ipv6Address::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 2),
+        Ipv6Address::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x99),
+    );
+
+    let add_udp = |s: &mut SocketSet, id, ep: IpListenEndpoint| {
+        let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 256]);
+        let h = s.add(
+            id,
+            udp::Socket::new(udp::PacketBuffer::new(vec![], vec![]), tx),
+        );
+        s.udp_bind(h, ep).unwrap();
+        h
+    };
+    let send = |s: &mut SocketSet, h, body: &[u8], dst: IpAddress, port, local_address| {
+        let meta = UdpMetadata {
+            endpoint: IpEndpoint::new(dst, port),
+            local_address,
+            meta: PacketMeta::default(),
+        };
+        s.get_mut::<udp::Socket>(h).send_slice(body, meta).unwrap();
+    };
+    let arp = |spa, tpa| arp_frame(ArpOperation::Reply, PEER_MAC, spa, LOCAL_MAC, tpa);
+    let udp_tx = |frames: &[Vec<u8>]| -> Vec<(IpAddress, IpAddress, Vec<u8>)> {
+        frames
+            .iter()
+            .filter_map(|frame| {
+                let eth = EthernetFrame::new_checked(frame).ok()?;
+                let ip_eth = matches!(
+                    eth.ethertype(),
+                    EthernetProtocol::Ipv4 | EthernetProtocol::Ipv6
+                );
+                let (ip, payload) = ip_eth.then(|| parse_ip_packet(eth.payload()))?;
+                (ip.next_header() == IpProtocol::Udp).then(|| {
+                    let udp = UdpPacket::new_checked(payload).unwrap();
+                    (ip.src_addr(), ip.dst_addr(), udp.payload().to_vec())
+                })
+            })
+            .collect()
+    };
+
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ethernet(LOCAL_MAC),
+        &[IpCidr::new(a4.into(), 24)],
+        secs(0),
+        |_| {},
+    );
+    let mut s = SocketSet::new();
+    let v4_w = add_udp(
+        &mut s,
+        2,
+        SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 5000).into(),
+    );
+    let v4_e = add_udp(&mut s, 3, IpEndpoint::new(a4.into(), 5001).into());
+
+    // 1. IPv4 TX-exhaustion stall: dispatch drops retired metadata and concrete binds.
+    dev.tx_capacity = Some(0);
+    send(&mut s, v4_w, b"stale-m", p4.into(), 6000, Some(a4.into()));
+    send(&mut s, v4_e, b"stale-b", p4.into(), 6001, None);
+    iface.poll(secs(0), &mut dev, &mut s);
+    assert!(dev.drain_tx().is_empty());
+
+    iface.update_ip_addrs(|a| *a = vec![IpCidr::new(b4.into(), 24)]);
+    dev.push_rx(arp(p4, b4));
+    send(&mut s, v4_w, b"fresh-v4", p4.into(), 6000, Some(b4.into()));
+    dev.tx_capacity = None;
+    iface.poll(secs(1), &mut dev, &mut s);
+    assert_eq!(
+        udp_tx(&dev.drain_tx()),
+        vec![(b4.into(), p4.into(), b"fresh-v4".to_vec())]
+    );
+    assert_eq!(iface.take_udp_tx_unreachable_drops(), 2);
+    assert_eq!(s.get::<udp::Socket>(v4_w).send_queue(), 0);
+    assert_eq!(s.get::<udp::Socket>(v4_e).send_queue(), 0);
+    assert_eq!(iface.poll_at(secs(1), &s), None);
+
+    // 2. IPv4 neighbor-pending stall: maintenance drops stalled head before ARP silence expires.
+    send(&mut s, v4_w, b"arp-stale", pm.into(), 6002, Some(b4.into()));
+    iface.poll(secs(2), &mut dev, &mut s);
+    assert_eq!(dev.drain_tx().len(), 1);
+    assert_eq!(iface.poll_at(secs(2), &s), Some(secs(3)));
+
+    iface.update_ip_addrs(|a| *a = vec![IpCidr::new(c4.into(), 24)]);
+    dev.push_rx(arp(p4, c4));
+    send(&mut s, v4_w, b"arp-fresh", p4.into(), 6003, Some(c4.into()));
+    iface.poll(millis(2_200), &mut dev, &mut s);
+    assert_eq!(
+        udp_tx(&dev.drain_tx()),
+        vec![(c4.into(), p4.into(), b"arp-fresh".to_vec())]
+    );
+    assert_eq!(iface.take_udp_tx_unreachable_drops(), 1);
+    assert_eq!(iface.poll_at(millis(2_200), &s), None);
+
+    // 3. IPv6 autoconf withdrawal under TX exhaustion behind a blocker: maintenance drains with 0 TX.
+    assert!(iface.add_autoconf_ipv6_cidr(Ipv6Cidr::new(a6, 64)));
+    assert!(iface.add_autoconf_ipv6_cidr(Ipv6Cidr::new(b6, 64)));
+    iface.poll(secs(4), &mut dev, &mut s);
+    dev.drain_tx();
+    iface.poll(secs(5), &mut dev, &mut s);
+    let na = NdiscRepr::NeighborAdvert {
+        flags: NdiscNeighborFlags::OVERRIDE,
+        target_addr: p6,
+        lladdr: Some(PEER_MAC.into()),
+    };
+    dev.push_rx(eth_wrap(
+        PEER_MAC,
+        LOCAL_MAC,
+        EthernetProtocol::Ipv6,
+        &build_icmpv6(p6, b6, 255, Icmpv6Repr::Ndisc(na)),
+    ));
+    iface.poll(secs(5), &mut dev, &mut s);
+    dev.drain_tx();
+
+    let blk = add_udp(&mut s, 1, IpEndpoint::new(c4.into(), 5099).into());
+    let v6_w = add_udp(
+        &mut s,
+        4,
+        SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 5100).into(),
+    );
+    let v6_e = add_udp(&mut s, 5, IpEndpoint::new(a6.into(), 5101).into());
+
+    dev.tx_capacity = Some(0);
+    send(&mut s, blk, b"block", p4.into(), 6099, None);
+    send(&mut s, v6_w, b"v6-stale", p6.into(), 6100, Some(a6.into()));
+    send(&mut s, v6_w, b"v6-fresh", p6.into(), 6100, Some(b6.into()));
+    send(&mut s, v6_e, b"v6-exact", p6.into(), 6101, None);
+    iface.poll(secs(5), &mut dev, &mut s);
+    assert!(dev.drain_tx().is_empty());
+
+    assert!(iface.remove_autoconf_ipv6_addr(a6));
+    assert_eq!(iface.poll_maintenance_at(secs(5), &s), Some(Instant::ZERO));
+    iface.poll(secs(5), &mut dev, &mut s);
+    assert!(dev.drain_tx().is_empty());
+    assert_eq!(iface.take_udp_tx_unreachable_drops(), 2);
+    assert_eq!(s.get::<udp::Socket>(v6_e).send_queue(), 0);
+    assert_eq!(s.get::<udp::Socket>(v6_w).send_queue(), b"v6-fresh".len());
+    assert_eq!(iface.poll_maintenance_at(secs(5), &s), None);
+
+    dev.tx_capacity = None;
+    iface.poll(secs(5), &mut dev, &mut s);
+    assert_eq!(
+        udp_tx(&dev.drain_tx()),
+        vec![
+            (c4.into(), p4.into(), b"block".to_vec()),
+            (b6.into(), p6.into(), b"v6-fresh".to_vec()),
+        ]
+    );
+    assert_eq!(iface.take_udp_tx_unreachable_drops(), 0);
 }

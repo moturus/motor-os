@@ -430,6 +430,7 @@ fn dad_tx_backpressure_capacity_reconcile_and_fragmenter_withdrawal() {
         iface.poll(secs(7), &mut dev, &mut sockets);
         assert_eq!(dev.drain_tx().len(), 1);
         assert!(iface.remove_autoconf_ipv6_addr(DHCP_ADDR));
+        assert_eq!(iface.take_udp_tx_unreachable_drops(), 1);
         assert_eq!(iface.ipv6_dad_state(DHCP_ADDR), Ipv6DadState::Unconfigured);
         dev.tx_capacity = None;
         iface.poll(secs(7), &mut dev, &mut sockets);

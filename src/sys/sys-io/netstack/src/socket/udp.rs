@@ -566,6 +566,20 @@ impl Socket {
         self.rx_waker.wake();
     }
 
+    fn resolve_source_addr(
+        endpoint: IpListenEndpoint,
+        cx: &Context,
+        meta: &UdpMetadata,
+    ) -> Option<IpAddress> {
+        match meta
+            .local_address
+            .or_else(|| endpoint.addr.filter(|addr| !addr.is_unspecified()))
+        {
+            Some(addr) => cx.has_ip_addr(addr).then_some(addr),
+            None => cx.get_source_address(&meta.endpoint.addr),
+        }
+    }
+
     pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<bool, E>
     where
         F: FnOnce(&mut Context, PacketMeta, (IpRepr, UdpRepr, &[u8])) -> Result<(), E>,
@@ -575,24 +589,14 @@ impl Socket {
         let mut emitted_flow = None;
 
         let res = self.tx_buffer.dequeue_with(|packet_meta, payload_buf| {
-            let src_addr = if let Some(s) = packet_meta.local_address {
-                s
-            } else {
-                match endpoint.addr {
-                    Some(addr) if !addr.is_unspecified() => addr,
-                    _ => match cx.get_source_address(&packet_meta.endpoint.addr) {
-                        Some(addr) => addr,
-                        None => {
-                            net_trace!(
-                                "udp:{}:{}: cannot find suitable source address, dropping.",
-                                endpoint,
-                                packet_meta.endpoint
-                            );
-                            cx.record_udp_tx_unreachable_drop();
-                            return Ok(());
-                        }
-                    },
-                }
+            let Some(src_addr) = Self::resolve_source_addr(endpoint, cx, packet_meta) else {
+                net_trace!(
+                    "udp:{}:{}: no owned source address, dropping.",
+                    endpoint,
+                    packet_meta.endpoint
+                );
+                cx.record_udp_tx_unreachable_drop();
+                return Ok(());
             };
 
             net_trace!(
@@ -635,6 +639,32 @@ impl Socket {
                 Ok(true)
             }
         }
+    }
+
+    pub(crate) fn maintenance_poll_at(&self, cx: &Context) -> Option<Instant> {
+        self.tx_buffer
+            .peek_header()
+            .is_some_and(|meta| Self::resolve_source_addr(self.endpoint, cx, meta).is_none())
+            .then(|| Instant::ZERO.min(cx.now()))
+    }
+
+    pub(crate) fn maintain(&mut self, cx: &mut Context) -> bool {
+        let endpoint = self.endpoint;
+        let mut dropped = false;
+        while self
+            .tx_buffer
+            .peek_header()
+            .is_some_and(|meta| Self::resolve_source_addr(endpoint, cx, meta).is_none())
+        {
+            let _ = self.tx_buffer.dequeue();
+            cx.record_udp_tx_unreachable_drop();
+            dropped = true;
+        }
+        #[cfg(feature = "async")]
+        if dropped {
+            self.tx_waker.wake();
+        }
+        dropped
     }
 
     /// Discard the datagram blocking the transmit queue after a terminal
