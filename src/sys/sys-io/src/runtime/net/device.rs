@@ -1018,6 +1018,7 @@ pub(crate) struct NetDev {
     pub(crate) dhcp_details: Option<super::dhcp::Lease>,
     pub(crate) dhcpv6_socket: Option<moto_netstack::iface::SocketHandle>,
     pub(crate) dhcpv6_details: Option<super::dhcp::Ipv6Lease>,
+    dhcpv6_acquired_at: Option<(moto_netstack::time::Instant, i64)>,
 
     /// [`NetstackDevice::is_external`], taken once at construction because both
     /// the netstack configuration and every ephemeral allocation need it.
@@ -1243,6 +1244,82 @@ fn unix_now_ms() -> i64 {
         .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64)
 }
 
+/// Drain any pending DHCPv6 configuration event into `details`, preserving the
+/// cached wall-clock acquisition time across timer-only republishes.
+pub(crate) fn sync_dhcpv6_details(
+    name: &str,
+    sockets: &mut moto_netstack::iface::SocketSet,
+    handle: moto_netstack::iface::SocketHandle,
+    now: moto_netstack::time::Instant,
+    details: &mut Option<super::dhcp::Ipv6Lease>,
+    acquired_at_cache: &mut Option<(moto_netstack::time::Instant, i64)>,
+) -> bool {
+    // Read-only check keeps SocketSet's poll_index clean on steady-state polls.
+    if !sockets
+        .get::<moto_netstack::socket::dhcpv6::Socket>(handle)
+        .has_event()
+    {
+        return false;
+    }
+    let socket = sockets.get_mut::<moto_netstack::socket::dhcpv6::Socket>(handle);
+    let times = socket.lease_times();
+    let acquired_at = socket.acquired_at();
+    let Some(event) = socket.poll() else {
+        return false;
+    };
+    match event {
+        moto_netstack::socket::dhcpv6::Event::Deconfigured => {
+            *details = None;
+            *acquired_at_cache = None;
+            log::warn!("{name}: DHCPv6 configuration lost.");
+        }
+        moto_netstack::socket::dhcpv6::Event::Configured(lease) => {
+            let now_unix_ms = unix_now_ms();
+            let to_unix_ms = |instant: moto_netstack::time::Instant| {
+                let delta_ms = instant.total_micros().saturating_sub(now.total_micros()) / 1000;
+                now_unix_ms.saturating_add(delta_ms)
+            };
+            let acquired_at_unix_ms = match acquired_at {
+                Some(mono) => match *acquired_at_cache {
+                    Some((prev_mono, prev_unix)) if prev_mono == mono => prev_unix,
+                    _ => {
+                        let unix = to_unix_ms(mono);
+                        *acquired_at_cache = Some((mono, unix));
+                        unix
+                    }
+                },
+                None => {
+                    *acquired_at_cache = None;
+                    now_unix_ms
+                }
+            };
+            let (renew_at_unix_ms, rebind_at_unix_ms, expires_at_unix_ms) = match times {
+                Some(t) => (
+                    t.renew_at.map(to_unix_ms),
+                    t.rebind_at.map(to_unix_ms),
+                    t.expires_at.map(to_unix_ms),
+                ),
+                None => (None, None, None),
+            };
+            *details = Some(super::dhcp::Ipv6Lease {
+                address: lease.address.map(|c| c.to_string()),
+                dns_servers: lease.dns_servers.clone(),
+                server_id: hex_encode(lease.server_id.as_bytes()),
+                acquired_at_unix_ms,
+                renew_at_unix_ms,
+                rebind_at_unix_ms,
+                expires_at_unix_ms,
+            });
+            log::info!(
+                "{name}: DHCPv6 configured address={:?} dns={:?}.",
+                lease.address,
+                lease.dns_servers
+            );
+        }
+    }
+    true
+}
+
 impl NetDev {
     pub(crate) fn new(
         name: &str,
@@ -1388,6 +1465,7 @@ impl NetDev {
             dhcp_details: None,
             dhcpv6_socket,
             dhcpv6_details: None,
+            dhcpv6_acquired_at: None,
             external,
             udp_addresses_in_use: std::collections::HashMap::new(),
             tcp_ports_in_use: std::collections::HashSet::new(),
@@ -1498,6 +1576,7 @@ impl NetDev {
             dhcp_details,
             dhcpv6_socket,
             dhcpv6_details,
+            dhcpv6_acquired_at,
             udp_addresses_in_use,
             tcp_ports_in_use,
             icmp_identifiers_in_use,
@@ -1576,54 +1655,14 @@ impl NetDev {
             })
         });
         let dhcpv6_changed = dhcpv6_socket.is_some_and(|handle| {
-            if !sockets
-                .get::<moto_netstack::socket::dhcpv6::Socket>(handle)
-                .has_event()
-            {
-                return false;
-            }
-            let socket = sockets.get_mut::<moto_netstack::socket::dhcpv6::Socket>(handle);
-            let times = socket.lease_times();
-            let Some(event) = socket.poll() else {
-                return false;
-            };
-            match event {
-                moto_netstack::socket::dhcpv6::Event::Deconfigured => {
-                    *dhcpv6_details = None;
-                    log::warn!("{name}: DHCPv6 configuration lost.");
-                }
-                moto_netstack::socket::dhcpv6::Event::Configured(lease) => {
-                    let acquired_at_unix_ms = unix_now_ms();
-                    let to_unix_ms = |deadline: moto_netstack::time::Instant| {
-                        let delta_ms =
-                            deadline.total_micros().saturating_sub(now.total_micros()) / 1000;
-                        acquired_at_unix_ms.saturating_add(delta_ms)
-                    };
-                    let (renew_at_unix_ms, rebind_at_unix_ms, expires_at_unix_ms) = match times {
-                        Some(t) => (
-                            t.renew_at.map(to_unix_ms),
-                            t.rebind_at.map(to_unix_ms),
-                            t.expires_at.map(to_unix_ms),
-                        ),
-                        None => (None, None, None),
-                    };
-                    *dhcpv6_details = Some(super::dhcp::Ipv6Lease {
-                        address: lease.address.map(|c| c.to_string()),
-                        dns_servers: lease.dns_servers.clone(),
-                        server_id: hex_encode(lease.server_id.as_bytes()),
-                        acquired_at_unix_ms,
-                        renew_at_unix_ms,
-                        rebind_at_unix_ms,
-                        expires_at_unix_ms,
-                    });
-                    log::info!(
-                        "{name}: DHCPv6 configured address={:?} dns={:?}.",
-                        lease.address,
-                        lease.dns_servers
-                    );
-                }
-            }
-            true
+            sync_dhcpv6_details(
+                name,
+                sockets,
+                handle,
+                now,
+                dhcpv6_details,
+                dhcpv6_acquired_at,
+            )
         });
         let dhcp_changed = dhcp_update.is_some() || dhcpv6_changed;
         let v4_addresses_changed = dhcp_update

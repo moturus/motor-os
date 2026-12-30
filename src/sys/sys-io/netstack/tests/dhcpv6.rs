@@ -2311,6 +2311,10 @@ fn stateful_to_stateless_stops_renewal_publishes_dns_and_retains_valid_addr() {
         );
         iface.poll(millis(1_120), &mut dev, &mut sockets);
         assert!(iface.has_ip_addr(LEASE_A));
+        assert_eq!(
+            sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+            Some(millis(120))
+        );
         assert!(matches!(
             sockets.get_mut::<dhcpv6::Socket>(h).poll(),
             Some(Dhcpv6Event::Configured(_))
@@ -2348,7 +2352,18 @@ fn stateful_to_stateless_stops_renewal_publishes_dns_and_retains_valid_addr() {
             sockets.get::<dhcpv6::Socket>(h).lease_times(),
             Some(retiring_a)
         );
-        assert_eq!(sockets.get_mut::<dhcpv6::Socket>(h).poll(), None);
+        assert_eq!(
+            sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+            Some(millis(120))
+        );
+        assert_eq!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Configured(Dhcpv6Config {
+                address: Some(Ipv6Cidr::new(LEASE_A, 128)),
+                dns_servers: vec![DNS_2],
+                server_id: sid,
+            }))
+        );
 
         let mut inf_rep = server_msg(
             Dhcpv6MessageType::Reply,
@@ -2361,6 +2376,10 @@ fn stateful_to_stateless_stops_renewal_publishes_dns_and_retains_valid_addr() {
         dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &inf_rep, false));
         iface.poll(millis(12_010), &mut dev, &mut sockets);
         assert_eq!(sockets.get::<dhcpv6::Socket>(h).lease_times(), None);
+        assert_eq!(
+            sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+            Some(millis(12_010))
+        );
         assert_eq!(
             sockets.get_mut::<dhcpv6::Socket>(h).poll(),
             Some(Dhcpv6Event::Configured(Dhcpv6Config {
@@ -2484,6 +2503,10 @@ fn stateful_to_off_cancels_renewals_keeps_lease_and_resumes_on_m1() {
         ia_na_lease(LEASE_A, 10, 20, 30, 40),
     );
     iface.poll(millis(1_120), &mut dev, &mut sockets);
+    assert_eq!(
+        sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+        Some(millis(120))
+    );
     assert!(matches!(
         sockets.get_mut::<dhcpv6::Socket>(h).poll(),
         Some(Dhcpv6Event::Configured(_))
@@ -2498,7 +2521,26 @@ fn stateful_to_off_cancels_renewals_keeps_lease_and_resumes_on_m1() {
     iface.poll(millis(12_000), &mut dev, &mut sockets);
     assert!(parse_dhcpv6_tx(&dev.drain_tx()).is_empty());
     assert!(iface.has_ip_addr(LEASE_A));
-    assert_eq!(sockets.get_mut::<dhcpv6::Socket>(h).poll(), None);
+    assert_eq!(
+        sockets.get::<dhcpv6::Socket>(h).lease_times(),
+        Some(dhcpv6::LeaseTimes {
+            renew_at: None,
+            rebind_at: None,
+            expires_at: Some(millis(40_120)),
+        })
+    );
+    assert_eq!(
+        sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+        Some(millis(120))
+    );
+    assert_eq!(
+        sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+        Some(Dhcpv6Event::Configured(Dhcpv6Config {
+            address: Some(Ipv6Cidr::new(LEASE_A, 128)),
+            dns_servers: vec![DNS_2],
+            server_id: sid,
+        }))
+    );
     assert_eq!(
         iface.poll_at(millis(12_000), &sockets),
         Some(millis(30_120))
@@ -2516,24 +2558,45 @@ fn stateful_to_off_cancels_renewals_keeps_lease_and_resumes_on_m1() {
     iface.poll(millis(12_500), &mut dev, &mut sockets);
     assert_eq!(sockets.get_mut::<dhcpv6::Socket>(h).poll(), None);
     assert_eq!(
-        sockets
-            .get::<dhcpv6::Socket>(h)
-            .lease_times()
-            .unwrap()
-            .expires_at,
-        Some(millis(40_120))
+        sockets.get::<dhcpv6::Socket>(h).lease_times(),
+        Some(dhcpv6::LeaseTimes {
+            renew_at: None,
+            rebind_at: None,
+            expires_at: Some(millis(40_120)),
+        })
     );
 
     iface.poll(millis(20_120), &mut dev, &mut sockets);
     assert!(parse_dhcpv6_tx(&dev.drain_tx()).is_empty());
     assert!(iface.has_ip_addr(LEASE_A));
 
-    // M=1 returning before expiry (at 25_000ms >= T2) immediately resumes renewal via Rebind.
+    // M=1 returning before expiry (at 25_000ms >= T2) republishes restored timers and
+    // immediately resumes renewal via Rebind while preserving acquired_at().
     push_ra(&mut dev, NdiscRouterFlags::MANAGED, 600);
     iface.poll(millis(25_000), &mut dev, &mut sockets);
     let reb = parse_dhcpv6_tx(&dev.drain_tx());
     assert_eq!(reb.len(), 1);
     assert_eq!(reb[0].3.msg_type, Dhcpv6MessageType::Rebind);
+    assert_eq!(
+        sockets.get::<dhcpv6::Socket>(h).lease_times(),
+        Some(dhcpv6::LeaseTimes {
+            renew_at: Some(millis(10_120)),
+            rebind_at: Some(millis(20_120)),
+            expires_at: Some(millis(40_120)),
+        })
+    );
+    assert_eq!(
+        sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+        Some(millis(120))
+    );
+    assert_eq!(
+        sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+        Some(Dhcpv6Event::Configured(Dhcpv6Config {
+            address: Some(Ipv6Cidr::new(LEASE_A, 128)),
+            dns_servers: vec![DNS_2],
+            server_id: sid,
+        }))
+    );
 
     let ext_rep = server_msg(
         Dhcpv6MessageType::Reply,
@@ -2544,14 +2607,39 @@ fn stateful_to_off_cancels_renewals_keeps_lease_and_resumes_on_m1() {
     );
     dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &ext_rep, false));
     iface.poll(millis(25_010), &mut dev, &mut sockets);
+    assert_eq!(
+        sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+        Some(millis(25_010))
+    );
     assert!(matches!(
         sockets.get_mut::<dhcpv6::Socket>(h).poll(),
         Some(Dhcpv6Event::Configured(_))
     ));
 
-    // Clearing M=0, O=0 before new T1 (35_010ms) suppresses T1/T2 and expires cleanly at 55_010ms.
+    // Clearing M=0, O=0 before new T1 (35_010ms) republishes cleared timers, suppresses
+    // T1/T2, and expires cleanly at 55_010ms.
     push_ra(&mut dev, NdiscRouterFlags::empty(), 0);
     iface.poll(millis(26_000), &mut dev, &mut sockets);
+    assert_eq!(
+        sockets.get::<dhcpv6::Socket>(h).lease_times(),
+        Some(dhcpv6::LeaseTimes {
+            renew_at: None,
+            rebind_at: None,
+            expires_at: Some(millis(55_010)),
+        })
+    );
+    assert_eq!(
+        sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+        Some(millis(25_010))
+    );
+    assert_eq!(
+        sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+        Some(Dhcpv6Event::Configured(Dhcpv6Config {
+            address: Some(Ipv6Cidr::new(LEASE_A, 128)),
+            dns_servers: vec![DNS_1],
+            server_id: sid,
+        }))
+    );
     assert_eq!(
         iface.poll_at(millis(26_000), &sockets),
         Some(millis(55_010))
@@ -2567,6 +2655,7 @@ fn stateful_to_off_cancels_renewals_keeps_lease_and_resumes_on_m1() {
     assert!(parse_dhcpv6_tx(&dev.drain_tx()).is_empty());
     assert!(!iface.has_ip_addr(LEASE_A));
     assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
+    assert_eq!(sockets.get::<dhcpv6::Socket>(h).acquired_at(), None);
     assert_eq!(
         sockets.get_mut::<dhcpv6::Socket>(h).poll(),
         Some(Dhcpv6Event::Deconfigured)
@@ -3291,6 +3380,17 @@ fn stateful_stateless_stateful_request_reply_withdraws_or_retains_prior_lease() 
         let inf = parse_dhcpv6_tx(&dev.drain_tx());
         assert_eq!(inf.len(), 1);
         assert_eq!(inf[0].3.msg_type, Dhcpv6MessageType::InformationRequest);
+        assert_eq!(
+            sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+            Some(millis(20))
+        );
+        assert!(matches!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Configured(Dhcpv6Config {
+                address: Some(c),
+                ..
+            })) if c.address() == LEASE_A
+        ));
         if with_stateless_dns {
             let mut rep = server_msg(
                 Dhcpv6MessageType::Reply,
@@ -4769,7 +4869,18 @@ fn retained_config_owner_update_republishes_and_preserves_stateless_dns() {
                 sockets.get::<dhcpv6::Socket>(h).lease_times(),
                 retiring(millis(120_120))
             );
-            assert_eq!(sockets.get_mut::<dhcpv6::Socket>(h).poll(), None);
+            assert_eq!(
+                sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+                Some(millis(120))
+            );
+            assert_eq!(
+                sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+                Some(Dhcpv6Event::Configured(Dhcpv6Config {
+                    address: Some(Ipv6Cidr::new(LEASE_A, 128)),
+                    dns_servers: vec![DNS_2],
+                    server_id: sid_1,
+                }))
+            );
         }
 
         push_ra(&mut dev, NdiscRouterFlags::MANAGED, 1_800);
@@ -5932,5 +6043,173 @@ fn mixed_assigned_tentative_derived_timers_and_partial_withdrawal_renew() {
                 .collect::<Vec<_>>(),
             vec![LEASE_A]
         );
+    }
+}
+
+#[cfg(feature = "proto-ipv6-slaac")]
+#[test]
+fn ra_timer_republish_preserves_acquired_at_and_suppresses_noops() {
+    let sid = server_duid(1);
+
+    // 1. Clearing M=0, O=0 before T1 (while Idle, even under TX exhaustion) immediately
+    //    republishes cleared renew/rebind timers without disturbing acquired_at(); restoring
+    //    M=1 before T1 republishes restored timers with the same acquired_at(), and an actual
+    //    T1 renewal Reply advances acquired_at().
+    {
+        let mut dev = TestDevice::new(Medium::Ethernet);
+        let mut iface = make_eth_iface(&mut dev, true, true);
+        let mut sockets = SocketSet::new();
+        let h = sockets.add(1, dhcpv6::Socket::new());
+
+        iface.poll(secs(0), &mut dev, &mut sockets);
+        let _ = dev.drain_tx();
+        push_ra(&mut dev, NdiscRouterFlags::MANAGED, 600);
+        solicit_to_dad(
+            &mut dev,
+            &mut iface,
+            &mut sockets,
+            millis(100),
+            sid,
+            ia_na_lease(LEASE_A, 10, 20, 30, 40),
+        );
+        iface.poll(millis(1_120), &mut dev, &mut sockets);
+        assert_eq!(
+            sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+            Some(millis(120))
+        );
+        assert!(matches!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Configured(_))
+        ));
+
+        dev.tx_capacity = Some(0);
+        push_ra(&mut dev, NdiscRouterFlags::empty(), 0);
+        assert_eq!(
+            iface.poll(secs(5), &mut dev, &mut sockets),
+            PollResult::SocketStateChanged
+        );
+        assert!(iface.has_ip_addr(LEASE_A));
+        assert_eq!(
+            sockets.get::<dhcpv6::Socket>(h).lease_times(),
+            Some(dhcpv6::LeaseTimes {
+                renew_at: None,
+                rebind_at: None,
+                expires_at: Some(millis(40_120)),
+            })
+        );
+        assert_eq!(
+            sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+            Some(millis(120))
+        );
+        assert_eq!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Configured(Dhcpv6Config {
+                address: Some(Ipv6Cidr::new(LEASE_A, 128)),
+                dns_servers: vec![DNS_2],
+                server_id: sid,
+            }))
+        );
+
+        // Restoring M=1 before T1 (still under TX exhaustion) republishes original timers
+        // without transmitting early, keeping acquired_at() untouched.
+        push_ra(&mut dev, NdiscRouterFlags::MANAGED, 600);
+        assert_eq!(
+            iface.poll(secs(6), &mut dev, &mut sockets),
+            PollResult::SocketStateChanged
+        );
+        assert_eq!(
+            sockets.get::<dhcpv6::Socket>(h).lease_times(),
+            Some(dhcpv6::LeaseTimes {
+                renew_at: Some(millis(10_120)),
+                rebind_at: Some(millis(20_120)),
+                expires_at: Some(millis(40_120)),
+            })
+        );
+        assert_eq!(
+            sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+            Some(millis(120))
+        );
+        assert_eq!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Configured(Dhcpv6Config {
+                address: Some(Ipv6Cidr::new(LEASE_A, 128)),
+                dns_servers: vec![DNS_2],
+                server_id: sid,
+            }))
+        );
+        assert_eq!(iface.poll_at(secs(6), &sockets), Some(millis(10_120)));
+
+        // At T1 (10_120ms), Renew fires and its Reply advances acquired_at().
+        dev.tx_capacity = None;
+        iface.poll(millis(10_120), &mut dev, &mut sockets);
+        let ren = parse_dhcpv6_tx(&dev.drain_tx());
+        assert_eq!(ren.len(), 1);
+        assert_eq!(ren[0].3.msg_type, Dhcpv6MessageType::Renew);
+        let rep = server_msg(
+            Dhcpv6MessageType::Reply,
+            ren[0].3.transaction_id,
+            sid,
+            Some(ia_na_lease(LEASE_A, 20, 40, 60, 60)),
+            &[DNS_1],
+        );
+        dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+        iface.poll(millis(10_130), &mut dev, &mut sockets);
+        assert_eq!(
+            sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+            Some(millis(10_130))
+        );
+        assert_eq!(
+            sockets.get_mut::<dhcpv6::Socket>(h).poll(),
+            Some(Dhcpv6Event::Configured(Dhcpv6Config {
+                address: Some(Ipv6Cidr::new(LEASE_A, 128)),
+                dns_servers: vec![DNS_1],
+                server_id: sid,
+            }))
+        );
+    }
+
+    // 2. When T1/T2 are already disabled (u32::MAX), toggling RA M/O emits no spurious event.
+    {
+        let mut dev = TestDevice::new(Medium::Ethernet);
+        let mut iface = make_eth_iface(&mut dev, true, true);
+        let mut sockets = SocketSet::new();
+        let h = sockets.add(1, dhcpv6::Socket::new());
+
+        iface.poll(secs(0), &mut dev, &mut sockets);
+        let _ = dev.drain_tx();
+        push_ra(&mut dev, NdiscRouterFlags::MANAGED, 600);
+        solicit_to_dad(
+            &mut dev,
+            &mut iface,
+            &mut sockets,
+            millis(100),
+            sid,
+            ia_na_lease(LEASE_A, u32::MAX, u32::MAX, 30, 40),
+        );
+        iface.poll(millis(1_120), &mut dev, &mut sockets);
+        let _ = sockets.get_mut::<dhcpv6::Socket>(h).poll();
+
+        for (at, flags) in [
+            (secs(2), NdiscRouterFlags::empty()),
+            (secs(3), NdiscRouterFlags::MANAGED),
+            (secs(4), NdiscRouterFlags::OTHER),
+        ] {
+            push_ra(&mut dev, flags, 600);
+            iface.poll(at, &mut dev, &mut sockets);
+            let _ = dev.drain_tx();
+            assert_eq!(
+                sockets.get::<dhcpv6::Socket>(h).lease_times(),
+                Some(dhcpv6::LeaseTimes {
+                    renew_at: None,
+                    rebind_at: None,
+                    expires_at: Some(millis(40_120)),
+                })
+            );
+            assert_eq!(
+                sockets.get::<dhcpv6::Socket>(h).acquired_at(),
+                Some(millis(120))
+            );
+            assert_eq!(sockets.get_mut::<dhcpv6::Socket>(h).poll(), None);
+        }
     }
 }

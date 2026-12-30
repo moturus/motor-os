@@ -83,11 +83,13 @@ pub struct Config {
 pub enum Event {
     /// Previously published DHCPv6 configuration was lost or revoked.
     Deconfigured,
-    /// Configuration was acquired or renewed (after DAD completes for stateful addresses).
+    /// Configuration was acquired, renewed, or had its effective lease timers updated
+    /// (after DAD completes for stateful addresses).
     Configured(Config),
 }
 
-/// Active stateful lease timers; `None` denotes an infinite (`u32::MAX`) lifetime.
+/// Effective stateful lease timers; `None` denotes an infinite (`u32::MAX`)
+/// lifetime or inactive renewal (`renew_at`/`rebind_at`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseTimes {
     pub renew_at: Option<Instant>,
@@ -293,6 +295,7 @@ enum LeaseRole {
 #[derive(Debug, Clone, Copy)]
 struct IaLease {
     addr: Ipv6Address,
+    acquired_at: Instant,
     preferred_until: Option<Instant>,
     expires_at: Option<Instant>,
     reply_gen: u32,
@@ -350,11 +353,14 @@ enum ConfigOwner {
     /// Stateless DNS owns config (outranks retiring leases until an active lease assigns).
     Stateless {
         stale_until: Option<Instant>,
+        acquired_at: Instant,
     },
-    /// A lease in `Socket::leases` owns config; `preferred` records preference at last sync.
+    /// A lease in `Socket::leases` owns config; `preferred` records preference and
+    /// `times` records the effective timers last published to the caller.
     Lease {
         addr: Ipv6Address,
         preferred: bool,
+        times: LeaseTimes,
     },
 }
 
@@ -517,26 +523,64 @@ impl Socket {
         self.pending_event.take()
     }
 
-    /// Current stateful lease timers for the lease owning the published
+    /// Monotonic timestamp when the currently published configuration was
+    /// granted or last updated by a server `Reply`, or `None` when unconfigured.
+    pub fn acquired_at(&self) -> Option<Instant> {
+        match self.owner {
+            ConfigOwner::None => None,
+            ConfigOwner::Stateless { acquired_at, .. } => Some(acquired_at),
+            ConfigOwner::Lease { addr, .. } => self
+                .leases
+                .iter()
+                .flatten()
+                .find(|l| l.addr == addr)
+                .map(|l| l.acquired_at),
+        }
+    }
+
+    /// Current effective stateful lease timers for the lease owning the published
     /// configuration, or `None` when unconfigured or owned by stateless DNS.
-    /// Retiring leases that still own configuration report `expires_at` with
-    /// `renew_at` and `rebind_at` cleared.
+    /// Leases whose renewal is inactive (retiring, stateless mode, or RA `M=0`)
+    /// report `expires_at` with `renew_at` and `rebind_at` cleared.
     pub fn lease_times(&self) -> Option<LeaseTimes> {
-        let ConfigOwner::Lease { addr, .. } = self.owner else {
+        let ConfigOwner::Lease { times, .. } = self.owner else {
             return None;
         };
-        let lease = self.leases.iter().flatten().find(|l| l.addr == addr)?;
-        let (renew_at, rebind_at) = if lease.is_active() && self.mode != Mode::Stateless {
-            let ia = self.ia.as_ref()?;
-            (ia.renew_at, ia.rebind_at)
+        if self.mode == Mode::Stateless {
+            Some(LeaseTimes {
+                renew_at: None,
+                rebind_at: None,
+                expires_at: times.expires_at,
+            })
+        } else {
+            Some(times)
+        }
+    }
+
+    fn effective_lease_times(&self, lease: &IaLease, target: Option<Mode>) -> LeaseTimes {
+        let (renew_at, rebind_at) = if lease.is_active() && target == Some(Mode::Stateful) {
+            self.ia
+                .as_ref()
+                .map_or((None, None), |ia| (ia.renew_at, ia.rebind_at))
         } else {
             (None, None)
         };
-        Some(LeaseTimes {
+        LeaseTimes {
             renew_at,
             rebind_at,
             expires_at: lease.expires_at,
-        })
+        }
+    }
+
+    fn owner_times_stale(&self, target: Option<Mode>) -> bool {
+        let ConfigOwner::Lease { addr, times, .. } = self.owner else {
+            return false;
+        };
+        self.leases
+            .iter()
+            .flatten()
+            .find(|l| l.addr == addr)
+            .is_some_and(|l| self.effective_lease_times(l, target) != times)
     }
 
     #[cfg(feature = "async")]
@@ -868,12 +912,17 @@ impl Socket {
         let winner_preferred = winner.is_preferred(now);
         self.sync_dad_claims(cx, now, Some((winner.addr, winner_preferred)));
 
-        let owner_changed = self.owner_addr() != Some(winner.addr);
+        let winner_times = self.effective_lease_times(&winner, self.target_mode(cx));
+        let prev_lease_owner = match self.owner {
+            ConfigOwner::Lease { addr, times, .. } => Some((addr, times)),
+            _ => None,
+        };
         self.owner = ConfigOwner::Lease {
             addr: winner.addr,
             preferred: winner_preferred,
+            times: winner_times,
         };
-        if owner_changed || force_emit {
+        if prev_lease_owner != Some((winner.addr, winner_times)) || force_emit {
             let ia = self
                 .ia
                 .as_ref()
@@ -1003,12 +1052,14 @@ impl Socket {
                 !matches!(self.exchange, ExchangeState::Idle)
                     || self.leases.iter().flatten().any(|l| !l.assigned)
                     || matches!(self.owner, ConfigOwner::Stateless { .. })
+                    || self.owner_times_stale(None)
             }
             Some(Mode::Stateless) => {
                 !matches!(
                     self.exchange,
                     ExchangeState::InformationRequesting(_) | ExchangeState::StatelessBound { .. }
                 ) || self.active_leases().next().is_some()
+                    || self.owner_times_stale(Some(Mode::Stateless))
             }
             Some(Mode::Stateful) => {
                 matches!(
@@ -1016,6 +1067,7 @@ impl Socket {
                     ExchangeState::InformationRequesting(_) | ExchangeState::StatelessBound { .. }
                 ) || (matches!(self.exchange, ExchangeState::Renewing { .. })
                     && !self.active_leases().any(|l| l.assigned))
+                    || self.owner_times_stale(Some(Mode::Stateful))
             }
             Some(Mode::Disabled | Mode::Auto) => unreachable!(),
         }
@@ -1043,7 +1095,7 @@ impl Socket {
     /// lease expiry, or owner deprecation that would promote another assigned lease.
     fn next_maintenance_at(&self) -> Option<Instant> {
         let mut due = match self.owner {
-            ConfigOwner::Stateless { stale_until } => stale_until,
+            ConfigOwner::Stateless { stale_until, .. } => stale_until,
             _ => None,
         };
         for l in self.leases.iter().flatten() {
@@ -1052,6 +1104,7 @@ impl Socket {
         if let ConfigOwner::Lease {
             addr,
             preferred: true,
+            ..
         } = self.owner
             && let Some(owner) = self.leases.iter().flatten().find(|l| l.addr == addr)
             && let Some(p) = owner.preferred_until
@@ -1171,7 +1224,13 @@ impl Socket {
         if Self::ethernet_mac(cx).is_none() {
             return changed;
         }
-        if matches!(self.owner, ConfigOwner::Stateless { stale_until: Some(u) } if u <= now) {
+        if matches!(
+            self.owner,
+            ConfigOwner::Stateless {
+                stale_until: Some(u),
+                ..
+            } if u <= now
+        ) {
             self.deconfigure();
             changed = true;
         }
@@ -1210,6 +1269,7 @@ impl Socket {
         if let ConfigOwner::Lease {
             addr,
             preferred: true,
+            ..
         } = self.owner
             && self
                 .leases
@@ -1234,7 +1294,8 @@ impl Socket {
                     self.exchange = ExchangeState::Idle;
                     mode_changed = true;
                 }
-                if self.withdraw_unassigned_leases(cx) {
+                let withdrew_unassigned = self.withdraw_unassigned_leases(cx);
+                if withdrew_unassigned || self.owner_times_stale(None) {
                     self.reconcile_config(cx, now, false, None);
                     mode_changed = true;
                 }
@@ -1260,39 +1321,54 @@ impl Socket {
                 self.reconcile_config(cx, now, false, None);
                 return true;
             }
-            Some(Mode::Stateful) => match self.exchange {
-                ExchangeState::StatelessBound { refresh_at } => {
-                    self.exchange = ExchangeState::soliciting(now);
-                    if matches!(self.owner, ConfigOwner::Stateless { .. }) {
-                        match refresh_at {
-                            Some(at) if at <= now => self.deconfigure(),
-                            Some(at) => {
-                                self.owner = ConfigOwner::Stateless {
-                                    stale_until: Some(at),
+            Some(Mode::Stateful) => {
+                let mut mode_changed = false;
+                match self.exchange {
+                    ExchangeState::StatelessBound { refresh_at } => {
+                        self.exchange = ExchangeState::soliciting(now);
+                        if let ConfigOwner::Stateless { acquired_at, .. } = self.owner {
+                            match refresh_at {
+                                Some(at) if at <= now => self.deconfigure(),
+                                Some(at) => {
+                                    self.owner = ConfigOwner::Stateless {
+                                        stale_until: Some(at),
+                                        acquired_at,
+                                    }
                                 }
+                                None => {}
                             }
-                            None => {}
                         }
+                        mode_changed = true;
                     }
-                    return true;
-                }
-                ExchangeState::InformationRequesting(_) => {
-                    self.exchange = ExchangeState::soliciting(now);
-                    if matches!(self.owner, ConfigOwner::Stateless { stale_until: None }) {
-                        self.deconfigure();
+                    ExchangeState::InformationRequesting(_) => {
+                        self.exchange = ExchangeState::soliciting(now);
+                        if matches!(
+                            self.owner,
+                            ConfigOwner::Stateless {
+                                stale_until: None,
+                                ..
+                            }
+                        ) {
+                            self.deconfigure();
+                        }
+                        mode_changed = true;
                     }
-                    return true;
+                    ExchangeState::Renewing { .. } if !self.active_leases().any(|l| l.assigned) => {
+                        self.exchange = if self.active_leases().next().is_some() {
+                            ExchangeState::Idle
+                        } else {
+                            ExchangeState::soliciting(now)
+                        };
+                        mode_changed = true;
+                    }
+                    _ => {}
                 }
-                ExchangeState::Renewing { .. } if !self.active_leases().any(|l| l.assigned) => {
-                    self.exchange = if self.active_leases().next().is_some() {
-                        ExchangeState::Idle
-                    } else {
-                        ExchangeState::soliciting(now)
-                    };
-                    return true;
+                if self.owner_times_stale(Some(Mode::Stateful)) {
+                    self.reconcile_config(cx, now, false, None);
+                    mode_changed = true;
                 }
-                _ => {}
-            },
+                changed |= mode_changed;
+            }
             _ => {}
         }
         changed
@@ -1358,7 +1434,10 @@ impl Socket {
                     };
                     self.demote_retiring();
                     (self.ia, self.pending_ia) = (None, None);
-                    self.owner = ConfigOwner::Stateless { stale_until: None };
+                    self.owner = ConfigOwner::Stateless {
+                        stale_until: None,
+                        acquired_at: now,
+                    };
                     self.emit_event(Event::Configured(Config {
                         address: None,
                         dns_servers: repr.dns_servers_slice().to_vec(),
@@ -1551,6 +1630,7 @@ impl Socket {
                     if exp.is_none_or(|e| e > now) && dad != Ipv6DadState::Unconfigured {
                         (lease.preferred_until, lease.expires_at) = (pref, exp);
                         (lease.reply_gen, lease.wire_order) = (reply_gen, wire_order);
+                        lease.acquired_at = now;
                         lease.assigned = dad == Ipv6DadState::Assigned;
                         if !lease.is_active()
                             && (ia_addr.preferred_lifetime > 0 || ia_na.new_addrs_len == 0)
@@ -1589,6 +1669,7 @@ impl Socket {
             let pref = deadline_from_secs(now, ia_addr.preferred_lifetime);
             let mut new_lease = IaLease {
                 addr: ia_addr.addr,
+                acquired_at: now,
                 preferred_until: pref,
                 expires_at: deadline_from_secs(now, ia_addr.valid_lifetime),
                 reply_gen,

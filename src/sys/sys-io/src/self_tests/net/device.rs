@@ -8,10 +8,11 @@ use crate::runtime::net::{
         DEFAULT_NEIGHBOR_SOLICIT_RESERVE, DhcpUpdate, EPHEMERAL_PORT_MAX, EPHEMERAL_PORT_MIN,
         MAX_IP_MTU, NetDev, NetstackDevice, REPLY_BYTE_LIMIT, RxMeta, RxQueue, SMALL_BUF_SIZE,
         TxKind, TxQueueState, VirtioTxToken, allocate_rx_refill, apply_dhcp_update,
-        ephemeral_scan_start, find_ephemeral_port, frame_mtu, iface_config, sync_ipv6_autoconf,
-        tsval,
+        ephemeral_scan_start, find_ephemeral_port, frame_mtu, iface_config, sync_dhcpv6_details,
+        sync_ipv6_autoconf, tsval,
     },
     devices::Devices,
+    dhcp,
     packet_device::{PacketDevice, QUEUE_SIZE},
     stats::NetStats,
 };
@@ -647,16 +648,18 @@ fn dhcp_lease_updates_are_reversible() -> Result<(), String> {
 
 fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> {
     use moto_netstack::iface::{Interface, Ipv6DadState, SocketSet};
-    use moto_netstack::phy::{Loopback, Medium};
+    use moto_netstack::phy::{ChecksumCapabilities, Loopback, Medium};
     use moto_netstack::time::{Duration, Instant};
     use moto_netstack::wire::{
-        EthernetAddress, EthernetFrame, EthernetProtocol, HardwareAddress,
-        IPV6_LINK_LOCAL_ALL_NODES, Icmpv6Packet, Icmpv6Repr, IpProtocol, Ipv6Address, Ipv6Cidr,
-        Ipv6Packet, Ipv6Repr, NdiscPrefixInfoFlags, NdiscPrefixInformation, NdiscRepr,
-        NdiscRouterFlags,
+        DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT, Dhcpv6Duid, Dhcpv6IaAddr, Dhcpv6IaNa,
+        Dhcpv6MessageType, Dhcpv6Packet, Dhcpv6Repr, Dhcpv6StatusCode, EthernetAddress,
+        EthernetFrame, EthernetProtocol, HardwareAddress, IPV6_LINK_LOCAL_ALL_NODES, Icmpv6Packet,
+        Icmpv6Repr, IpProtocol, Ipv6Address, Ipv6Cidr, Ipv6Packet, Ipv6Repr, NdiscPrefixInfoFlags,
+        NdiscPrefixInformation, NdiscRepr, NdiscRouterFlags, UdpPacket, UdpRepr,
     };
 
-    let hw = HardwareAddress::Ethernet(EthernetAddress([0x02, 0x02, 0x02, 0x02, 0x02, 0x02]));
+    let mac = EthernetAddress([0x02, 0x02, 0x02, 0x02, 0x02, 0x02]);
+    let hw = HardwareAddress::Ethernet(mac);
     let router_mac = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0xfe]);
     let router_ll = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
     let prefix_a = Ipv6Address::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0);
@@ -664,6 +667,7 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
     let inject_ra = |dev: &mut Loopback,
                      now: Instant,
                      router_lt_s: u64,
+                     ra_flags: NdiscRouterFlags,
                      flags: NdiscPrefixInfoFlags,
                      pref_s: u64,
                      valid_s: u64| {
@@ -677,7 +681,7 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
         });
         let icmp = Icmpv6Repr::Ndisc(NdiscRepr::RouterAdvert {
             hop_limit: 64,
-            flags: NdiscRouterFlags::empty(),
+            flags: ra_flags,
             router_lifetime: Duration::from_secs(router_lt_s),
             reachable_time: Duration::ZERO,
             retrans_time: Duration::ZERO,
@@ -706,7 +710,7 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
                 &ip.src_addr,
                 &ip.dst_addr,
                 &mut icmp_pkt,
-                &moto_netstack::phy::ChecksumCapabilities::default(),
+                &ChecksumCapabilities::default(),
             );
         })
         .unwrap();
@@ -816,7 +820,15 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
     // routes mirror into DeviceCfg without returning `addresses_changed = true`.
     let both = NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF;
     let peer_a = IpAddr::V6("2001:db8:3::99".parse().unwrap());
-    inject_ra(&mut loopback, Instant::from_secs(3), 10, both, 10, 7_200);
+    inject_ra(
+        &mut loopback,
+        Instant::from_secs(3),
+        10,
+        NdiscRouterFlags::empty(),
+        both,
+        10,
+        7_200,
+    );
     iface.poll(Instant::from_secs(3), &mut loopback, &mut sockets);
     st_assert_eq!(iface.ipv6_dad_state(slaac_ip), Ipv6DadState::Tentative);
     st_assert_eq!(
@@ -861,6 +873,7 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
         &mut loopback,
         Instant::from_secs(14),
         600,
+        NdiscRouterFlags::empty(),
         NdiscPrefixInfoFlags::ON_LINK,
         0,
         0,
@@ -869,6 +882,7 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
         &mut loopback,
         Instant::from_secs(14),
         600,
+        NdiscRouterFlags::empty(),
         NdiscPrefixInfoFlags::ADDRCONF,
         100,
         7_200,
@@ -894,6 +908,7 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
         &mut loopback,
         Instant::from_secs(15),
         600,
+        NdiscRouterFlags::empty(),
         NdiscPrefixInfoFlags::ADDRCONF,
         100,
         7_200,
@@ -911,6 +926,230 @@ fn ipv6_autoconf_sync_and_dual_stack_dhcpv4_coexistence() -> Result<(), String> 
         (true, true)
     );
     st_assert!(!cfg.cidrs.contains(&"2001:db8:2::42/128".parse().unwrap()));
+
+    // DHCPv6 RA M-flag timer republishing in `dhcp.toml`: clearing M removes
+    // renew/rebind deadlines while preserving address, DNS, expires, and exact
+    // acquired_at_unix_ms; restoring M republishes them, renewal advances
+    // acquired_at_unix_ms, and expiry clears the lease.
+    while loopback.receive(Instant::from_secs(15)).is_some() {}
+    let dhcpv6_id = sockets.alloc_id();
+    let dhcpv6_h = sockets.add(dhcpv6_id, moto_netstack::socket::dhcpv6::Socket::new());
+    let sid = Dhcpv6Duid::from_slice(&[0, 3, 0, 1, 0x52, 0x54, 0, 0, 0, 1]).unwrap();
+    let cid = Dhcpv6Duid::ll_ethernet(mac);
+    let iaid = u32::from_be_bytes(mac.as_bytes()[2..6].try_into().unwrap());
+    let dns = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x53);
+    let make_reply = |msg_type, xid, t1, t2, valid| {
+        let mut r = Dhcpv6Repr::new(msg_type, xid);
+        (r.client_id, r.server_id, r.preference) = (Some(cid), Some(sid), Some(255));
+        r.set_ia_nas(&[Dhcpv6IaNa::with_addrs(
+            iaid,
+            t1,
+            t2,
+            &[Dhcpv6IaAddr {
+                addr: dhcp_v6.address(),
+                preferred_lifetime: valid,
+                valid_lifetime: valid,
+                status: Dhcpv6StatusCode::Success,
+            }],
+            Dhcpv6StatusCode::Success,
+        )]);
+        r.set_dns_servers(&[dns]);
+        r
+    };
+    let drain_dhcpv6 = |dev: &mut Loopback, now: Instant| -> Vec<Dhcpv6Repr> {
+        let mut out = Vec::new();
+        while let Some((rx, _)) = dev.receive(now) {
+            RxToken::consume(rx, |buf| {
+                if let Ok(eth) = EthernetFrame::new_checked(buf)
+                    && eth.ethertype() == EthernetProtocol::Ipv6
+                    && let Ok(ip_pkt) = Ipv6Packet::new_checked(eth.payload())
+                    && ip_pkt.next_header() == IpProtocol::Udp
+                    && let Ok(udp_pkt) = UdpPacket::new_checked(ip_pkt.payload())
+                    && let Ok(pkt) = Dhcpv6Packet::new_checked(udp_pkt.payload())
+                    && let Ok(repr) = Dhcpv6Repr::parse(&pkt)
+                {
+                    out.push(repr);
+                }
+            });
+        }
+        out
+    };
+    let inject_dhcpv6 = |dev: &mut Loopback, now: Instant, repr: &Dhcpv6Repr| {
+        let udp = UdpRepr {
+            src_port: DHCPV6_SERVER_PORT,
+            dst_port: DHCPV6_CLIENT_PORT,
+        };
+        let ip = Ipv6Repr {
+            src_addr: router_ll,
+            dst_addr: ll.address(),
+            next_header: IpProtocol::Udp,
+            payload_len: udp.header_len() + repr.buffer_len(),
+            hop_limit: 64,
+        };
+        let len = EthernetFrame::<&[u8]>::buffer_len(ip.buffer_len() + ip.payload_len);
+        TxToken::consume(dev.transmit(now).unwrap(), len, |buf| {
+            let mut eth = EthernetFrame::new_unchecked(buf);
+            eth.set_src_addr(router_mac);
+            eth.set_dst_addr(mac);
+            eth.set_ethertype(EthernetProtocol::Ipv6);
+            let mut ip_pkt = Ipv6Packet::new_unchecked(eth.payload_mut());
+            ip.emit(&mut ip_pkt);
+            udp.emit(
+                &mut UdpPacket::new_unchecked(ip_pkt.payload_mut()),
+                &ip.src_addr.into(),
+                &ip.dst_addr.into(),
+                repr.buffer_len(),
+                |payload| repr.emit(&mut Dhcpv6Packet::new_unchecked(payload)),
+                &ChecksumCapabilities::default(),
+            );
+        })
+        .unwrap();
+    };
+    let mut devices = Devices::default();
+    let dev_idx = devices.push(NetDev::new(
+        "net0",
+        &cfg,
+        &net_cfg(),
+        NetstackDevice::Loopback(Loopback::new(Medium::Ip)),
+        Arc::new(AtomicU64::new(1)),
+    ));
+    let mut dhcpv6_acquired_at = None;
+    let sync_and_snapshot = |sockets: &mut SocketSet,
+                             devices: &mut Devices,
+                             cache: &mut Option<(Instant, i64)>,
+                             now: Instant|
+     -> Result<Option<toml::Value>, String> {
+        st_assert!(sync_dhcpv6_details(
+            "net0",
+            sockets,
+            dhcpv6_h,
+            now,
+            &mut devices[dev_idx].dhcpv6_details,
+            cache,
+        ));
+        let text = dhcp::snapshot(devices).map_err(|e| e.to_string())?;
+        let val: toml::Value = toml::from_str(&text).map_err(|e| e.to_string())?;
+        Ok(val["devices"]["net0"].get("ipv6_lease").cloned())
+    };
+
+    let (t16, t17, t20, t21, t26, t86) = (
+        Instant::from_secs(16),
+        Instant::from_secs(17),
+        Instant::from_secs(20),
+        Instant::from_secs(21),
+        Instant::from_secs(26),
+        Instant::from_secs(86),
+    );
+    inject_ra(
+        &mut loopback,
+        t16,
+        600,
+        NdiscRouterFlags::MANAGED,
+        NdiscPrefixInfoFlags::ADDRCONF,
+        100,
+        7_200,
+    );
+    iface.poll(t16, &mut loopback, &mut sockets);
+    let sol = drain_dhcpv6(&mut loopback, t16);
+    st_assert_eq!(sol[0].msg_type, Dhcpv6MessageType::Solicit);
+    inject_dhcpv6(
+        &mut loopback,
+        t16,
+        &make_reply(
+            Dhcpv6MessageType::Advertise,
+            sol[0].transaction_id,
+            10,
+            20,
+            40,
+        ),
+    );
+    iface.poll(t16, &mut loopback, &mut sockets);
+    let req = drain_dhcpv6(&mut loopback, t16);
+    st_assert_eq!(req[0].msg_type, Dhcpv6MessageType::Request);
+    inject_dhcpv6(
+        &mut loopback,
+        t16,
+        &make_reply(Dhcpv6MessageType::Reply, req[0].transaction_id, 10, 20, 40),
+    );
+    iface.poll(t16, &mut loopback, &mut sockets);
+    let _ = drain_dhcpv6(&mut loopback, t16);
+
+    iface.poll(t17, &mut loopback, &mut sockets);
+    let _ = drain_dhcpv6(&mut loopback, t17);
+    let v6 = sync_and_snapshot(&mut sockets, &mut devices, &mut dhcpv6_acquired_at, t17)?.unwrap();
+    st_assert_eq!(v6["address"].as_str(), Some("2001:db8:2::42/128"));
+    st_assert_eq!(v6["dns_servers"][0].as_str(), Some("2001:db8::53"));
+    let acquired0 = v6["acquired_at_unix_ms"].as_integer().unwrap();
+    st_assert_eq!(
+        v6["expires_at_unix_ms"].as_integer().unwrap() - acquired0,
+        40_000
+    );
+    st_assert!(v6.get("renew_at_unix_ms").is_some() && v6.get("rebind_at_unix_ms").is_some());
+
+    // RA clears M before T1: drop renew/rebind, keep address, DNS, expires, and exact acquired_at.
+    inject_ra(
+        &mut loopback,
+        t20,
+        600,
+        NdiscRouterFlags::empty(),
+        NdiscPrefixInfoFlags::ADDRCONF,
+        100,
+        7_200,
+    );
+    iface.poll(t20, &mut loopback, &mut sockets);
+    st_assert!(drain_dhcpv6(&mut loopback, t20).is_empty());
+    let v6 = sync_and_snapshot(&mut sockets, &mut devices, &mut dhcpv6_acquired_at, t20)?.unwrap();
+    st_assert_eq!(v6["address"].as_str(), Some("2001:db8:2::42/128"));
+    st_assert_eq!(v6["dns_servers"][0].as_str(), Some("2001:db8::53"));
+    st_assert_eq!(v6["acquired_at_unix_ms"].as_integer(), Some(acquired0));
+    st_assert!(v6.get("renew_at_unix_ms").is_none() && v6.get("rebind_at_unix_ms").is_none());
+    st_assert!(v6["expires_at_unix_ms"].as_integer().unwrap() > acquired0);
+
+    // Restoring M before T1 republishes renew/rebind while preserving exact acquired_at.
+    inject_ra(
+        &mut loopback,
+        t21,
+        600,
+        NdiscRouterFlags::MANAGED,
+        NdiscPrefixInfoFlags::ADDRCONF,
+        100,
+        7_200,
+    );
+    iface.poll(t21, &mut loopback, &mut sockets);
+    st_assert!(drain_dhcpv6(&mut loopback, t21).is_empty());
+    let v6 = sync_and_snapshot(&mut sockets, &mut devices, &mut dhcpv6_acquired_at, t21)?.unwrap();
+    st_assert_eq!(v6["acquired_at_unix_ms"].as_integer(), Some(acquired0));
+    let ren1 = v6["renew_at_unix_ms"].as_integer().unwrap();
+    let reb1 = v6["rebind_at_unix_ms"].as_integer().unwrap();
+    st_assert_eq!(reb1 - ren1, 10_000);
+    st_assert_eq!(
+        v6["expires_at_unix_ms"].as_integer().unwrap() - reb1,
+        20_000
+    );
+
+    // T1 renewal Reply advances acquired_at_unix_ms; expiry clears dhcpv6_details and cache.
+    iface.poll(t26, &mut loopback, &mut sockets);
+    let ren = drain_dhcpv6(&mut loopback, t26);
+    st_assert_eq!(ren[0].msg_type, Dhcpv6MessageType::Renew);
+    inject_dhcpv6(
+        &mut loopback,
+        t26,
+        &make_reply(Dhcpv6MessageType::Reply, ren[0].transaction_id, 20, 40, 60),
+    );
+    iface.poll(t26, &mut loopback, &mut sockets);
+    let v6 = sync_and_snapshot(&mut sockets, &mut devices, &mut dhcpv6_acquired_at, t26)?.unwrap();
+    let acquired1 = v6["acquired_at_unix_ms"].as_integer().unwrap();
+    st_assert!(acquired1 > acquired0);
+    st_assert_eq!(
+        v6["expires_at_unix_ms"].as_integer().unwrap() - acquired1,
+        60_000
+    );
+
+    iface.poll(t86, &mut loopback, &mut sockets);
+    st_assert!(
+        sync_and_snapshot(&mut sockets, &mut devices, &mut dhcpv6_acquired_at, t86)?.is_none()
+    );
+    st_assert!(dhcpv6_acquired_at.is_none());
     Ok(())
 }
 
