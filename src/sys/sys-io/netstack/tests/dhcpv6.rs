@@ -16,6 +16,9 @@ const LOCAL_LL: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0x0002, 0x02ff, 
 const SERVER_LL: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 const LEASE_A: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x10);
 const LEASE_B: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x20);
+const LEASE_C: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x30);
+const LEASE_D: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x40);
+const LEASE_E: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0x50);
 const DNS_1: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x53);
 const DNS_2: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x54);
 const GLOBAL_DST: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 9, 0, 0, 0, 0, 1);
@@ -1258,7 +1261,8 @@ fn renew_replacement_address_dad_fallback_cutover_and_dual_withdraw() {
     assert_eq!(ren2[0].3.msg_type, Dhcpv6MessageType::Renew);
     assert_eq!(ren2[0].3.ia_nas_slice()[0].addrs_slice()[0].addr, LEASE_A);
 
-    // Conflict-free replacement LEASE_B (11s valid) passes 1s DAD -> withdraws LEASE_A with zero gap.
+    // Conflict-free replacement LEASE_B (11s valid) passes 1s DAD -> binds LEASE_B while keeping
+    // omitted unexpired LEASE_A (valid until 40_020ms) assigned and deprecated for existing flows.
     let rep_b2 = server_msg(
         Dhcpv6MessageType::Reply,
         ren2[0].3.transaction_id,
@@ -1271,11 +1275,13 @@ fn renew_replacement_address_dad_fallback_cutover_and_dual_withdraw() {
     assert!(has_dad_ns_for(&dev.drain_tx(), LEASE_B));
     iface.poll(millis(10_700), &mut dev, &mut sockets);
     assert!(iface.has_ip_addr(LEASE_A) && !iface.has_ip_addr(LEASE_B));
+    assert!(!iface.is_ipv6_addr_deprecated(LEASE_A));
     assert_eq!(sockets.get_mut::<dhcpv6::Socket>(h).poll(), None);
 
     iface.poll(millis(11_210), &mut dev, &mut sockets);
-    assert!(iface.has_ip_addr(LEASE_B) && !iface.has_ip_addr(LEASE_A));
-    assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
+    assert!(iface.has_ip_addr(LEASE_B) && !iface.is_ipv6_addr_deprecated(LEASE_B));
+    assert!(iface.has_ip_addr(LEASE_A) && iface.is_ipv6_addr_deprecated(LEASE_A));
+    assert_eq!(iface.get_source_address_ipv6(&GLOBAL_DST), LEASE_B);
     assert_eq!(
         sockets.get_mut::<dhcpv6::Socket>(h).poll(),
         Some(Dhcpv6Event::Configured(Dhcpv6Config {
@@ -1285,18 +1291,27 @@ fn renew_replacement_address_dad_fallback_cutover_and_dual_withdraw() {
         }))
     );
 
-    // Fallback LEASE_B expires at 21_210ms while replacement LEASE_A (offered at 20_700ms) is
-    // mid-DAD: LEASE_B is withdrawn + Deconfigured, while LEASE_A finishes DAD at 21_700ms.
+    // Fallback LEASE_B expires at 21_210ms while replacement LEASE_C (offered at 20_700ms) is
+    // mid-DAD: LEASE_B is withdrawn + Deconfigured, retained LEASE_A stays alive, and LEASE_C
+    // finishes DAD at 21_700ms.
     iface.poll(millis(20_210), &mut dev, &mut sockets);
     let ren3 = parse_dhcpv6_tx(&dev.drain_tx())[0].3;
-    let rep_a = server_msg(
+    assert_eq!(
+        ren3.ia_nas_slice()[0]
+            .addrs_slice()
+            .iter()
+            .map(|a| a.addr)
+            .collect::<Vec<_>>(),
+        vec![LEASE_B, LEASE_A]
+    );
+    let rep_c = server_msg(
         Dhcpv6MessageType::Reply,
         ren3.transaction_id,
         sid,
-        Some(ia_na_lease(LEASE_A, 10, 25, 40, 40)),
+        Some(ia_na_lease(LEASE_C, 10, 25, 40, 40)),
         &[DNS_2],
     );
-    dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep_a, false));
+    dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep_c, false));
     iface.poll(millis(20_700), &mut dev, &mut sockets);
     let _ = dev.drain_tx();
     assert_eq!(
@@ -1305,22 +1320,23 @@ fn renew_replacement_address_dad_fallback_cutover_and_dual_withdraw() {
     );
 
     iface.poll(millis(21_210), &mut dev, &mut sockets);
-    assert!(!iface.has_ip_addr(LEASE_B) && !iface.has_ip_addr(LEASE_A));
+    assert!(!iface.has_ip_addr(LEASE_B) && !iface.has_ip_addr(LEASE_C));
+    assert!(iface.has_ip_addr(LEASE_A));
     assert_eq!(iface.ipv6_dad_state(LEASE_B), Ipv6DadState::Unconfigured);
-    assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Tentative);
+    assert_eq!(iface.ipv6_dad_state(LEASE_C), Ipv6DadState::Tentative);
     assert_eq!(
         sockets.get_mut::<dhcpv6::Socket>(h).poll(),
         Some(Dhcpv6Event::Deconfigured)
     );
 
     iface.poll(millis(21_700), &mut dev, &mut sockets);
-    assert!(iface.has_ip_addr(LEASE_A));
+    assert!(iface.has_ip_addr(LEASE_C) && iface.has_ip_addr(LEASE_A));
     assert!(matches!(
         sockets.get_mut::<dhcpv6::Socket>(h).poll(),
         Some(Dhcpv6Event::Configured(_))
     ));
 
-    // Disabling while a replacement candidate is tentative withdraws both candidate and fallback.
+    // Disabling while a replacement candidate is tentative withdraws candidate, fallback, and retained.
     iface.poll(millis(30_700), &mut dev, &mut sockets);
     let ren4 = parse_dhcpv6_tx(&dev.drain_tx())[0].3;
     let rep_b3 = server_msg(
@@ -1334,7 +1350,7 @@ fn renew_replacement_address_dad_fallback_cutover_and_dual_withdraw() {
     iface.poll(millis(30_710), &mut dev, &mut sockets);
     let _ = dev.drain_tx();
     assert_eq!(iface.ipv6_dad_state(LEASE_B), Ipv6DadState::Tentative);
-    assert!(iface.has_ip_addr(LEASE_A));
+    assert!(iface.has_ip_addr(LEASE_C) && iface.has_ip_addr(LEASE_A));
 
     sockets
         .get_mut::<dhcpv6::Socket>(h)
@@ -1344,9 +1360,12 @@ fn renew_replacement_address_dad_fallback_cutover_and_dual_withdraw() {
         Some(Dhcpv6Event::Deconfigured)
     );
     iface.poll(millis(30_720), &mut dev, &mut sockets);
-    assert!(!iface.has_ip_addr(LEASE_A) && !iface.has_ip_addr(LEASE_B));
+    assert!(
+        !iface.has_ip_addr(LEASE_A) && !iface.has_ip_addr(LEASE_B) && !iface.has_ip_addr(LEASE_C)
+    );
     assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
     assert_eq!(iface.ipv6_dad_state(LEASE_B), Ipv6DadState::Unconfigured);
+    assert_eq!(iface.ipv6_dad_state(LEASE_C), Ipv6DadState::Unconfigured);
 }
 
 #[test]
@@ -1653,8 +1672,8 @@ fn renew_graceful_renumbering_deprecates_fallback_and_cuts_over() {
         );
     }
 
-    // 2. Order (A, B) where replacement B passes DAD: A is deprecated immediately during DAD
-    //    and cleanly withdrawn once B becomes Assigned.
+    // 2. Order (A, B) where replacement B passes DAD: A is deprecated immediately during DAD,
+    //    remains assigned (deprecated) across cutover while new flows prefer B, and expires at +60s.
     {
         let mut dev = TestDevice::new(Medium::Ethernet);
         let mut iface = make_eth_iface(&mut dev, true, false);
@@ -1699,8 +1718,8 @@ fn renew_graceful_renumbering_deprecates_fallback_and_cuts_over() {
 
         iface.poll(millis(11_030), &mut dev, &mut sockets);
         assert!(iface.has_ip_addr(LEASE_B) && !iface.is_ipv6_addr_deprecated(LEASE_B));
-        assert!(!iface.has_ip_addr(LEASE_A));
-        assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
+        assert!(iface.has_ip_addr(LEASE_A) && iface.is_ipv6_addr_deprecated(LEASE_A));
+        assert_eq!(iface.get_source_address_ipv6(&GLOBAL_DST), LEASE_B);
         assert_eq!(
             sockets.get_mut::<dhcpv6::Socket>(h).poll(),
             Some(Dhcpv6Event::Configured(Dhcpv6Config {
@@ -1709,6 +1728,18 @@ fn renew_graceful_renumbering_deprecates_fallback_and_cuts_over() {
                 server_id: sid,
             }))
         );
+        assert_eq!(
+            iface.poll_maintenance_at(millis(11_030), &sockets),
+            Some(millis(70_030))
+        );
+
+        iface.poll(millis(70_029), &mut dev, &mut sockets);
+        assert!(iface.has_ip_addr(LEASE_A) && iface.has_ip_addr(LEASE_B));
+
+        iface.poll(millis(70_030), &mut dev, &mut sockets);
+        assert!(!iface.has_ip_addr(LEASE_A) && iface.has_ip_addr(LEASE_B));
+        assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
+        assert_eq!(sockets.get_mut::<dhcpv6::Socket>(h).poll(), None);
     }
 }
 
@@ -3433,8 +3464,9 @@ fn stateful_stateless_stateful_request_reply_withdraws_or_retains_prior_lease() 
         );
     }
 
-    // 3. Omitting LEASE_A while offering LEASE_B preserves LEASE_A during LEASE_B's DAD
-    //    and cuts over cleanly once LEASE_B binds; re-granting retained LEASE_A binds without DAD.
+    // 3. Omitting LEASE_A while offering LEASE_B preserves LEASE_A during LEASE_B's DAD,
+    //    deprecates LEASE_A when LEASE_B binds while keeping it until expiry (120_020ms);
+    //    re-granting retained LEASE_A binds without DAD.
     for offered in [LEASE_B, LEASE_A] {
         let mut dev = TestDevice::new(Medium::Ethernet);
         let mut iface = make_eth_iface(&mut dev, true, false);
@@ -3458,13 +3490,15 @@ fn stateful_stateless_stateful_request_reply_withdraws_or_retains_prior_lease() 
         if offered == LEASE_B {
             assert!(has_dad_ns_for(&tx, LEASE_B));
             assert!(iface.has_ip_addr(LEASE_A) && !iface.has_ip_addr(LEASE_B));
+            assert!(!iface.is_ipv6_addr_deprecated(LEASE_A));
             assert_eq!(sockets.get_mut::<dhcpv6::Socket>(h).poll(), None);
             iface.poll(millis(4_020), &mut dev, &mut sockets);
-            assert!(iface.has_ip_addr(LEASE_B) && !iface.has_ip_addr(LEASE_A));
-            assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
+            assert!(iface.has_ip_addr(LEASE_B) && !iface.is_ipv6_addr_deprecated(LEASE_B));
+            assert!(iface.has_ip_addr(LEASE_A) && iface.is_ipv6_addr_deprecated(LEASE_A));
+            assert_eq!(iface.get_source_address_ipv6(&GLOBAL_DST), LEASE_B);
         } else {
             assert!(!has_dad_ns_for(&tx, LEASE_A));
-            assert!(iface.has_ip_addr(LEASE_A));
+            assert!(iface.has_ip_addr(LEASE_A) && !iface.is_ipv6_addr_deprecated(LEASE_A));
         }
         assert!(matches!(
             sockets.get_mut::<dhcpv6::Socket>(h).poll(),
@@ -3473,6 +3507,12 @@ fn stateful_stateless_stateful_request_reply_withdraws_or_retains_prior_lease() 
                 ..
             })) if c.address() == offered
         ));
+        if offered == LEASE_B {
+            iface.poll(millis(120_020), &mut dev, &mut sockets);
+            assert!(!iface.has_ip_addr(LEASE_A) && iface.has_ip_addr(LEASE_B));
+            assert_eq!(iface.ipv6_dad_state(LEASE_A), Ipv6DadState::Unconfigured);
+            assert_eq!(sockets.get_mut::<dhcpv6::Socket>(h).poll(), None);
+        }
     }
 }
 
@@ -3695,5 +3735,409 @@ fn solicit_server_selection_collects_across_first_rt_and_fast_paths_pref_255() {
         assert_eq!(tx[0].3.msg_type, Dhcpv6MessageType::Request);
         assert_eq!(tx[0].3.server_id, Some(sid_1));
         assert_eq!(tx[0].3.ia_nas_slice()[0].addrs_slice()[0].addr, LEASE_A);
+    }
+}
+
+#[cfg(feature = "socket-tcp")]
+#[test]
+fn overlap_preserves_established_tcp_and_prefers_new_lease() {
+    use common::{build_tcp_ip, parse_tcp_ip};
+    use moto_netstack::socket::tcp;
+
+    let sid = server_duid(1);
+    let parse_eth_tcp = |frames: &[Vec<u8>]| {
+        frames
+            .iter()
+            .filter_map(|f| {
+                let eth = EthernetFrame::new_checked(f.as_slice()).ok()?;
+                (eth.ethertype() == EthernetProtocol::Ipv6).then_some(())?;
+                let ip = Ipv6Packet::new_checked(eth.payload()).ok()?;
+                (ip.next_header() == IpProtocol::Tcp).then_some(())?;
+                let (IpRepr::Ipv6(v6), tcp) = parse_tcp_ip(eth.payload()) else {
+                    return None;
+                };
+                Some((
+                    v6.src_addr,
+                    v6.dst_addr,
+                    tcp.seq_number,
+                    tcp.payload.to_vec(),
+                ))
+            })
+            .collect::<Vec<_>>()
+    };
+    let peer_tcp = |control, seq_number, ack, payload: &[u8]| {
+        let seg = TcpRepr {
+            src_port: 80,
+            dst_port: 40_000,
+            control,
+            seq_number,
+            ack_number: Some(ack),
+            window_len: 4096,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload,
+        };
+        eth_wrap(
+            ROUTER_MAC,
+            LOCAL_MAC,
+            EthernetProtocol::Ipv6,
+            &build_tcp_ip(GLOBAL_DST.into(), LEASE_A.into(), seg),
+        )
+    };
+
+    // Cover (1) explicit pref=0, valid=60, (2) nonzero grace pref=30, valid=60 with T1=150>60,
+    // and (3) omitted unexpired LEASE_A alongside preferred LEASE_B(pref=300, valid=600).
+    for (old_lifetimes, dep_during_dad, exp_a) in [
+        (Some((0u32, 60u32)), true, millis(70_030)),
+        (Some((30, 60)), false, millis(70_030)),
+        (None, false, millis(40_020)),
+    ] {
+        let mut dev = TestDevice::new(Medium::Ethernet);
+        let mut iface = make_eth_iface(&mut dev, true, false);
+        let _ = iface.routes_mut().add_default_ipv6_route(SERVER_LL);
+        let mut sockets = SocketSet::new();
+        let mut dhcp_sock = dhcpv6::Socket::new();
+        dhcp_sock.set_mode(Mode::Stateful);
+        let dh = sockets.add(1, dhcp_sock);
+
+        solicit_to_dad(
+            &mut dev,
+            &mut iface,
+            &mut sockets,
+            secs(0),
+            sid,
+            ia_na_lease(LEASE_A, 10, 25, 40, 40),
+        );
+        iface.poll(millis(1_020), &mut dev, &mut sockets);
+        let _ = sockets.get_mut::<dhcpv6::Socket>(dh).poll();
+
+        // Populate router neighbor entry and establish TCP on LEASE_A -> GLOBAL_DST:80.
+        let na = Icmpv6Repr::Ndisc(NdiscRepr::NeighborAdvert {
+            flags: NdiscNeighborFlags::ROUTER | NdiscNeighborFlags::OVERRIDE,
+            target_addr: SERVER_LL,
+            lladdr: Some(ROUTER_MAC.into()),
+        });
+        dev.push_rx(eth_wrap(
+            ROUTER_MAC,
+            LOCAL_MAC,
+            EthernetProtocol::Ipv6,
+            &build_icmpv6(SERVER_LL, LOCAL_LL, 255, na),
+        ));
+        let th = sockets.add(
+            2,
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; 512]),
+                tcp::SocketBuffer::new(vec![0; 512]),
+            ),
+        );
+        sockets
+            .tcp_connect(
+                th,
+                iface.context(),
+                (GLOBAL_DST, 80),
+                IpEndpoint::new(LEASE_A.into(), 40_000),
+            )
+            .unwrap();
+        iface.poll(millis(1_100), &mut dev, &mut sockets);
+        let syns = parse_eth_tcp(&dev.drain_tx());
+        let (client_seq, peer_seq) = (syns[0].2, TcpSeqNumber(5_000));
+        dev.push_rx(peer_tcp(TcpControl::Syn, peer_seq, client_seq + 1, &[]));
+        iface.poll(millis(1_120), &mut dev, &mut sockets);
+        let _ = dev.drain_tx();
+        assert_eq!(
+            sockets.get::<tcp::Socket>(th).state(),
+            tcp::State::Established
+        );
+
+        iface.poll(millis(10_020), &mut dev, &mut sockets);
+        let ren = parse_dhcpv6_tx(&dev.drain_tx())[0].3;
+        let ia = match old_lifetimes {
+            Some((p, v)) => Dhcpv6IaNa::with_addrs(
+                client_iaid(),
+                150,
+                240,
+                &[ia_addr(LEASE_A, p, v), ia_addr(LEASE_B, 300, 600)],
+                Dhcpv6StatusCode::Success,
+            ),
+            None => ia_na_lease(LEASE_B, 150, 240, 300, 600),
+        };
+        let rep = server_msg(
+            Dhcpv6MessageType::Reply,
+            ren.transaction_id,
+            sid,
+            Some(ia),
+            &[DNS_2],
+        );
+        dev.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+        iface.poll(millis(10_030), &mut dev, &mut sockets);
+        assert!(has_dad_ns_for(&dev.drain_tx(), LEASE_B));
+        assert_eq!(iface.is_ipv6_addr_deprecated(LEASE_A), dep_during_dad);
+        let _ = sockets.get_mut::<dhcpv6::Socket>(dh).poll();
+        let _ = iface.take_ipv6_autoconf_changes();
+
+        // Cutover at 11_030ms: LEASE_B wins new-flow selection while LEASE_A stays alive & deprecated.
+        iface.poll(millis(11_030), &mut dev, &mut sockets);
+        let changes = iface.take_ipv6_autoconf_changes();
+        assert!(changes.addrs && changes.deprecated);
+        assert!(iface.has_ip_addr(LEASE_B) && !iface.is_ipv6_addr_deprecated(LEASE_B));
+        assert!(iface.has_ip_addr(LEASE_A) && iface.is_ipv6_addr_deprecated(LEASE_A));
+        assert_eq!(iface.get_source_address_ipv6(&GLOBAL_DST), LEASE_B);
+        assert_eq!(
+            sockets
+                .get::<dhcpv6::Socket>(dh)
+                .lease_times()
+                .unwrap()
+                .renew_at,
+            Some(millis(160_030))
+        );
+        assert!(matches!(
+            sockets.get_mut::<dhcpv6::Socket>(dh).poll(),
+            Some(Dhcpv6Event::Configured(c)) if c.address == Some(Ipv6Cidr::new(LEASE_B, 128))
+        ));
+
+        // Existing TCP stream on LEASE_A sends 3 bytes after cutover and receives peer reply.
+        assert_eq!(sockets.get_mut::<tcp::Socket>(th).send_slice(b"abc"), Ok(3));
+        iface.poll(millis(11_100), &mut dev, &mut sockets);
+        let data_tx = parse_eth_tcp(&dev.drain_tx());
+        assert_eq!(data_tx.len(), 1);
+        assert_eq!(
+            (data_tx[0].0, data_tx[0].1, data_tx[0].3.as_slice()),
+            (LEASE_A, GLOBAL_DST, b"abc".as_slice())
+        );
+
+        dev.push_rx(peer_tcp(
+            TcpControl::None,
+            peer_seq + 1,
+            client_seq + 4,
+            b"ok",
+        ));
+        iface.poll(millis(11_120), &mut dev, &mut sockets);
+        let _ = dev.drain_tx();
+        let mut recv = [0u8; 8];
+        assert_eq!(
+            sockets.get_mut::<tcp::Socket>(th).recv_slice(&mut recv),
+            Ok(2)
+        );
+        assert_eq!(&recv[..2], b"ok");
+        assert_eq!(
+            sockets.get::<tcp::Socket>(th).state(),
+            tcp::State::Established
+        );
+
+        // At LEASE_A's valid expiry (even under TX exhaustion), LEASE_A is removed while LEASE_B
+        // stays bound; subsequent writes on LEASE_A abort cleanly without emitting a stale source.
+        assert_eq!(
+            iface.poll_maintenance_at(millis(11_120), &sockets),
+            Some(exp_a)
+        );
+        dev.tx_capacity = Some(0);
+        assert_eq!(
+            iface.poll(exp_a, &mut dev, &mut sockets),
+            PollResult::SocketStateChanged
+        );
+        assert!(!iface.has_ip_addr(LEASE_A) && iface.has_ip_addr(LEASE_B));
+        assert_eq!(sockets.get_mut::<dhcpv6::Socket>(dh).poll(), None);
+
+        dev.tx_capacity = None;
+        assert_eq!(sockets.get_mut::<tcp::Socket>(th).send_slice(b"z"), Ok(1));
+        iface.poll(exp_a + Duration::from_millis(10), &mut dev, &mut sockets);
+        assert!(parse_eth_tcp(&dev.drain_tx()).is_empty());
+        assert_eq!(sockets.get::<tcp::Socket>(th).state(), tcp::State::Closed);
+    }
+}
+
+#[test]
+fn overlapping_leases_renew_update_withdraw_repromote_and_bounds() {
+    let sid = server_duid(1);
+    let mut dev = TestDevice::new(Medium::Ethernet);
+    let iface = make_eth_iface(&mut dev, true, false);
+    let mut sockets = SocketSet::new();
+    let mut sock = dhcpv6::Socket::new();
+    sock.set_mode(Mode::Stateful);
+    let h = sockets.add(1, sock);
+    let ia_with = |t1, t2, addrs: &[Dhcpv6IaAddr]| {
+        Some(Dhcpv6IaNa::with_addrs(
+            client_iaid(),
+            t1,
+            t2,
+            addrs,
+            Dhcpv6StatusCode::Success,
+        ))
+    };
+    let mut env = (dev, iface, sockets);
+    let renew = |e: &mut (TestDevice, Interface, SocketSet),
+                 t: i64,
+                 expected: &[Ipv6Address],
+                 rep_ia: Option<Dhcpv6IaNa>,
+                 status: Option<Dhcpv6StatusCode>| {
+        e.1.poll(millis(t), &mut e.0, &mut e.2);
+        let ren = parse_dhcpv6_tx(&e.0.drain_tx())[0].3;
+        let sent: Vec<_> = ren.ia_nas_slice()[0]
+            .addrs_slice()
+            .iter()
+            .map(|a| a.addr)
+            .collect();
+        assert_eq!(sent, expected);
+        let mut rep = server_msg(
+            Dhcpv6MessageType::Reply,
+            ren.transaction_id,
+            sid,
+            rep_ia,
+            &[DNS_1],
+        );
+        rep.status = status;
+        e.0.push_rx(dhcpv6_rx(SERVER_LL, LOCAL_LL, &rep, false));
+        e.1.poll(millis(t + 10), &mut e.0, &mut e.2);
+        e.0.drain_tx()
+    };
+
+    // 1. Bind LEASE_A, overlap cutover to LEASE_B with LEASE_A deprecated (valid=60 -> 70_030ms).
+    solicit_to_dad(
+        &mut env.0,
+        &mut env.1,
+        &mut env.2,
+        secs(0),
+        sid,
+        ia_na_lease(LEASE_A, 10, 25, 40, 40),
+    );
+    env.1.poll(millis(1_020), &mut env.0, &mut env.2);
+    let _ = env.2.get_mut::<dhcpv6::Socket>(h).poll();
+
+    let tx = renew(
+        &mut env,
+        10_020,
+        &[LEASE_A],
+        ia_with(
+            10,
+            25,
+            &[ia_addr(LEASE_A, 0, 60), ia_addr(LEASE_B, 300, 600)],
+        ),
+        None,
+    );
+    assert!(has_dad_ns_for(&tx, LEASE_B));
+    env.1.poll(millis(11_030), &mut env.0, &mut env.2);
+    let _ = env.2.get_mut::<dhcpv6::Socket>(h).poll();
+
+    // 2. Renew carries [LEASE_B, LEASE_A]; refreshing retained LEASE_A with equal nonzero pref=120
+    //    (wire-first) keeps LEASE_B primary via keep_addr tie-break, extends LEASE_A to 140_040ms,
+    //    and keeps LEASE_A deprecated ahead of preferred LEASE_B; valid=0 then withdraws LEASE_A.
+    renew(
+        &mut env,
+        20_030,
+        &[LEASE_B, LEASE_A],
+        ia_with(
+            60,
+            90,
+            &[ia_addr(LEASE_A, 120, 120), ia_addr(LEASE_B, 120, 600)],
+        ),
+        None,
+    );
+    assert!(env.1.has_ip_addr(LEASE_A) && env.1.is_ipv6_addr_deprecated(LEASE_A));
+    assert!(env.1.has_ip_addr(LEASE_B) && !env.1.is_ipv6_addr_deprecated(LEASE_B));
+    assert_eq!(env.1.get_source_address_ipv6(&GLOBAL_DST), LEASE_B);
+    assert_eq!(
+        env.1.poll_maintenance_at(millis(20_040), &env.2),
+        Some(millis(140_040))
+    );
+
+    renew(
+        &mut env,
+        80_040,
+        &[LEASE_B, LEASE_A],
+        ia_with(
+            10,
+            25,
+            &[ia_addr(LEASE_B, 300, 600), ia_addr(LEASE_A, 0, 0)],
+        ),
+        None,
+    );
+    assert!(!env.1.has_ip_addr(LEASE_A) && env.1.has_ip_addr(LEASE_B));
+
+    // 3. Cut over LEASE_B -> LEASE_C (LEASE_B retained), then re-promote LEASE_B without re-DAD.
+    renew(
+        &mut env,
+        90_050,
+        &[LEASE_B],
+        Some(ia_na_lease(LEASE_C, 10, 25, 300, 600)),
+        None,
+    );
+    env.1.poll(millis(91_060), &mut env.0, &mut env.2);
+    let _ = env.2.get_mut::<dhcpv6::Socket>(h).poll();
+
+    let tx = renew(
+        &mut env,
+        100_060,
+        &[LEASE_C, LEASE_B],
+        ia_with(
+            10,
+            25,
+            &[ia_addr(LEASE_C, 0, 50), ia_addr(LEASE_B, 300, 600)],
+        ),
+        None,
+    );
+    assert!(!has_dad_ns_for(&tx, LEASE_B));
+    assert!(env.1.has_ip_addr(LEASE_B) && !env.1.is_ipv6_addr_deprecated(LEASE_B));
+    assert!(env.1.has_ip_addr(LEASE_C) && env.1.is_ipv6_addr_deprecated(LEASE_C));
+    assert_eq!(env.1.get_source_address_ipv6(&GLOBAL_DST), LEASE_B);
+
+    // 4. Cut over LEASE_B -> LEASE_D, fill remaining 5 Ipv6Dad slots to the 8-slot cap, then renew
+    //    to LEASE_E: evicts soonest-expiring LEASE_C to admit LEASE_E without starving others.
+    renew(
+        &mut env,
+        110_070,
+        &[LEASE_B, LEASE_C],
+        Some(ia_na_lease(LEASE_D, 10, 25, 300, 600)),
+        None,
+    );
+    env.1.poll(millis(111_080), &mut env.0, &mut env.2);
+    let _ = env.2.get_mut::<dhcpv6::Socket>(h).poll();
+
+    let others: [Ipv6Address; 5] =
+        core::array::from_fn(|i| Ipv6Address::new(0x2001, 0xdb8, 0xaa, 0, 0, 0, 0, (i + 1) as u16));
+    for addr in others {
+        assert!(env.1.add_autoconf_ipv6_cidr(Ipv6Cidr::new(addr, 64)));
+    }
+    env.1.poll(millis(111_100), &mut env.0, &mut env.2);
+    let _ = env.0.drain_tx();
+    env.1.poll(millis(112_100), &mut env.0, &mut env.2);
+
+    let tx = renew(
+        &mut env,
+        120_080,
+        &[LEASE_D, LEASE_C, LEASE_B],
+        Some(ia_na_lease(LEASE_E, 10, 25, 300, 600)),
+        None,
+    );
+    assert!(has_dad_ns_for(&tx, LEASE_E));
+    assert!(
+        !env.1.has_ip_addr(LEASE_C) && env.1.has_ip_addr(LEASE_B) && env.1.has_ip_addr(LEASE_D)
+    );
+    env.1.poll(millis(121_090), &mut env.0, &mut env.2);
+    let _ = env.2.get_mut::<dhcpv6::Socket>(h).poll();
+    assert!(env.1.has_ip_addr(LEASE_E) && !env.1.is_ipv6_addr_deprecated(LEASE_E));
+    assert!(env.1.has_ip_addr(LEASE_D) && env.1.is_ipv6_addr_deprecated(LEASE_D));
+    assert!(env.1.has_ip_addr(LEASE_B) && env.1.is_ipv6_addr_deprecated(LEASE_B));
+    assert_eq!(env.1.get_source_address_ipv6(&GLOBAL_DST), LEASE_E);
+
+    // 5. NotOnLink withdraws primary LEASE_E and all retained DHCPv6 leases, preserving others.
+    renew(
+        &mut env,
+        130_090,
+        &[LEASE_E, LEASE_B, LEASE_D],
+        None,
+        Some(Dhcpv6StatusCode::NotOnLink),
+    );
+    assert!(
+        !env.1.has_ip_addr(LEASE_E) && !env.1.has_ip_addr(LEASE_D) && !env.1.has_ip_addr(LEASE_B)
+    );
+    assert_eq!(
+        env.2.get_mut::<dhcpv6::Socket>(h).poll(),
+        Some(Dhcpv6Event::Deconfigured)
+    );
+    for addr in others {
+        assert!(env.1.has_ip_addr(addr));
     }
 }

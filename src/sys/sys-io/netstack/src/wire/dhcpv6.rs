@@ -247,6 +247,17 @@ impl IaNaMatch {
     }
 }
 
+/// Zero-copy summary of a target `IAID` tracking `N` known addresses alongside candidate choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IaNaTrackedMatch<const N: usize> {
+    pub iaid: u32,
+    pub t1: u32,
+    pub t2: u32,
+    pub status: StatusCode,
+    pub tracked: [CurrentAddrUpdate; N],
+    pub candidate: Option<IaAddr>,
+}
+
 /// A read/write wrapper around a DHCPv6 client/server packet buffer.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct Packet<T: AsRef<[u8]>> {
@@ -289,17 +300,23 @@ impl<T: AsRef<[u8]>> Packet<T> {
     }
 
     /// Match `target_iaid` across all `OPT_IA_NA` options (ignoring invalid `T1 > T2` timers per
-    /// RFC 9915 §21.4), evaluating `current_addr` updates/withdrawals independently of selecting
-    /// the best usable `candidate` (preferred over deprecated, ties broken by `keep_addr` then
-    /// wire order).
-    pub fn scan_ia_na(
+    /// RFC 9915 §21.4), evaluating each `tracked_addrs` slot independently of selecting the best
+    /// usable `candidate` (highest `preferred_lifetime`, ties broken by `keep_addr`,
+    /// `valid_lifetime`, then wire order).
+    pub(crate) fn scan_ia_na_tracked<const N: usize>(
         &self,
         target_iaid: u32,
-        current_addr: Option<Ipv6Address>,
+        tracked_addrs: &[Option<Ipv6Address>; N],
         keep_addr: Option<Ipv6Address>,
-    ) -> Result<Option<IaNaMatch>> {
+    ) -> Result<Option<IaNaTrackedMatch<N>>> {
         self.check_len()?;
-        let rank = |a: &IaAddr| (a.preferred_lifetime > 0, Some(a.addr) == keep_addr);
+        let rank = |a: &IaAddr| {
+            (
+                a.preferred_lifetime,
+                Some(a.addr) == keep_addr,
+                a.valid_lifetime,
+            )
+        };
         let wins = |new: &IaAddr, new_i: usize, old: &IaAddr, old_i: usize| {
             let (rn, ro) = (rank(new), rank(old));
             rn > ro || (rn == ro && new_i < old_i)
@@ -311,26 +328,26 @@ impl<T: AsRef<[u8]>> Packet<T> {
             if code != OPT_IA_NA {
                 continue;
             }
-            let mut current = CurrentAddrUpdate::Omitted;
-            let mut current_idx = 0usize;
+            let mut tracked = [CurrentAddrUpdate::Omitted; N];
+            let mut tracked_idx = [0usize; N];
             let mut best_other: Option<(IaAddr, usize)> = None;
             let mut idx = 0usize;
             let (iaid, t1, t2, status) = walk_ia_na(val, |a| {
                 let i = idx;
                 idx += 1;
-                if Some(a.addr) == current_addr {
+                if let Some(slot) = tracked_addrs.iter().position(|&t| t == Some(a.addr)) {
                     let withdrawn = a.status == StatusCode::NotOnLink
                         || (a.valid_lifetime == 0 && a.preferred_lifetime == 0);
                     if withdrawn {
-                        current = CurrentAddrUpdate::Withdrawn;
+                        tracked[slot] = CurrentAddrUpdate::Withdrawn;
                     } else if a.is_usable() {
-                        match current {
+                        match tracked[slot] {
                             CurrentAddrUpdate::Withdrawn => {}
                             CurrentAddrUpdate::Updated(prev)
-                                if !wins(&a, i, &prev, current_idx) => {}
+                                if !wins(&a, i, &prev, tracked_idx[slot]) => {}
                             CurrentAddrUpdate::Omitted | CurrentAddrUpdate::Updated(_) => {
-                                current = CurrentAddrUpdate::Updated(a);
-                                current_idx = i;
+                                tracked[slot] = CurrentAddrUpdate::Updated(a);
+                                tracked_idx[slot] = i;
                             }
                         }
                     }
@@ -341,26 +358,47 @@ impl<T: AsRef<[u8]>> Packet<T> {
                 }
             })?;
             if matched.is_none() && iaid == target_iaid && has_valid_ia_timers(t1, t2) {
-                let candidate = match (current, best_other) {
-                    (CurrentAddrUpdate::Updated(cur), Some((other, oi)))
-                        if wins(&other, oi, &cur, current_idx) =>
+                let mut best = best_other;
+                for (u, &ui) in tracked.iter().zip(&tracked_idx) {
+                    if let CurrentAddrUpdate::Updated(cur) = *u
+                        && best.is_none_or(|(prev, pi)| wins(&cur, ui, &prev, pi))
                     {
-                        Some(other)
+                        best = Some((cur, ui));
                     }
-                    (CurrentAddrUpdate::Updated(cur), _) => Some(cur),
-                    (_, other) => other.map(|(a, _)| a),
-                };
-                matched = Some(IaNaMatch {
+                }
+                matched = Some(IaNaTrackedMatch {
                     iaid,
                     t1,
                     t2,
                     status,
-                    current,
-                    candidate,
+                    tracked,
+                    candidate: best.map(|(a, _)| a),
                 });
             }
         }
         Ok(matched)
+    }
+
+    /// Match `target_iaid` across all `OPT_IA_NA` options (ignoring invalid `T1 > T2` timers per
+    /// RFC 9915 §21.4), evaluating `current_addr` updates/withdrawals independently of selecting
+    /// the best usable `candidate` (highest `preferred_lifetime`, ties broken by `keep_addr`,
+    /// `valid_lifetime`, then wire order).
+    pub fn scan_ia_na(
+        &self,
+        target_iaid: u32,
+        current_addr: Option<Ipv6Address>,
+        keep_addr: Option<Ipv6Address>,
+    ) -> Result<Option<IaNaMatch>> {
+        Ok(self
+            .scan_ia_na_tracked(target_iaid, &[current_addr], keep_addr)?
+            .map(|m| IaNaMatch {
+                iaid: m.iaid,
+                t1: m.t1,
+                t2: m.t2,
+                status: m.status,
+                current: m.tracked[0],
+                candidate: m.candidate,
+            }))
     }
 }
 
