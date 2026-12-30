@@ -5,6 +5,7 @@ use crate::header::{
     Header, MAX_HOST_OFFSET, MAX_REFCOUNT_TABLE_BYTES, invalid_data, is_cluster_aligned,
     read_be_u64, write_be_u64,
 };
+use crate::is_all_zero;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, ErrorKind};
@@ -255,13 +256,18 @@ impl RefcountTable {
         let (start, first_free) = self.find_free_run(file, count, max_cluster)?;
         let end = start + count;
         let next_hint = first_free.unwrap_or(end);
+        let rpb = self.refcounts_per_block();
 
         let mut missing_rbs = Vec::new();
         self.collect_missing_rbs(start, end, &mut missing_rbs)?;
 
         if missing_rbs.is_empty() {
             for c in start..end {
-                self.set_refcount_existing(file, c, 1)?;
+                let rb_offset = self.table[(c / rpb) as usize];
+                if let Err(err) = self.set_refcount(file, rb_offset, c, 1) {
+                    self.rollback_failed_alloc(file, &[], start..c);
+                    return Err(err);
+                }
             }
             self.highest_used = self.highest_used.max(end - 1);
             self.free_hint = next_hint;
@@ -273,7 +279,7 @@ impl RefcountTable {
         let meta_base = (self.highest_used + 1).max(end);
         let entries_per_cluster = self.entries_per_table_cluster();
         let max_rt_clusters = (MAX_REFCOUNT_TABLE_BYTES / self.cluster_size()) as usize;
-        let mut new_rt: Option<(u64, u32)> = None;
+        let mut new_rt_clusters: Option<u32> = None;
 
         // Converges in <= 3 iterations because each refblock covers >= 64 clusters
         // and each refcount-table cluster indexes >= 64 refblocks.
@@ -288,7 +294,7 @@ impl RefcountTable {
             }
 
             let max_rt_idx = *missing_rbs.iter().max().unwrap();
-            let need_growth = max_rt_idx >= self.table.len() || new_rt.is_some();
+            let need_growth = max_rt_idx >= self.table.len() || new_rt_clusters.is_some();
             if !need_growth {
                 break;
             }
@@ -304,27 +310,24 @@ impl RefcountTable {
             let rt_clusters = u32::try_from(grown)
                 .map_err(|_| io::Error::other("QCOW2 refcount table too large"))?;
 
-            let rt_start = rbs_end;
-            let rt_end = rt_start
+            let rt_end = rbs_end
                 .checked_add(u64::from(rt_clusters))
                 .ok_or_else(|| io::Error::other("QCOW2 cluster index overflow"))?;
             if rt_end > max_cluster {
                 return Err(io::Error::other("QCOW2 exceeds addressable host size"));
             }
 
+            new_rt_clusters = Some(rt_clusters);
             let before_rt = missing_rbs.len();
-            self.collect_missing_rbs(rt_start, rt_end, &mut missing_rbs)?;
-            if missing_rbs.len() != before_rt {
-                new_rt = Some((rt_start, rt_clusters));
-                continue;
+            self.collect_missing_rbs(rbs_end, rt_end, &mut missing_rbs)?;
+            if missing_rbs.len() == before_rt {
+                break;
             }
-
-            new_rt = Some((rt_start, rt_clusters));
-            break;
         }
 
         let rbs_end = meta_base + missing_rbs.len() as u64;
-        if rbs_end > max_cluster {
+        let meta_end = rbs_end + u64::from(new_rt_clusters.unwrap_or(0));
+        if meta_end > max_cluster {
             return Err(io::Error::other("QCOW2 exceeds addressable host size"));
         }
 
@@ -345,82 +348,50 @@ impl RefcountTable {
             new_rb_offsets.push((rt_idx, rb_offset));
         }
 
-        if let Some((rt_start, rt_clusters)) = new_rt {
-            let new_len = rt_clusters as usize * entries_per_cluster;
-            let mut next_table = self.table.clone();
-            next_table.resize(new_len, 0);
-            for &(rt_idx, rb_offset) in &new_rb_offsets {
-                next_table[rt_idx] = rb_offset;
-            }
-            let rt_end = rt_start + u64::from(rt_clusters);
-            let new_rt_offset = rt_start << self.cluster_bits;
+        let new_rt = new_rt_clusters.map(|rt_clusters| (rbs_end << self.cluster_bits, rt_clusters));
+        let mut next_table = self.table.clone();
+        if let Some((_, rt_clusters)) = new_rt {
+            next_table.resize(rt_clusters as usize * entries_per_cluster, 0);
+        }
+        for &(rt_idx, rb_offset) in &new_rb_offsets {
+            next_table[rt_idx] = rb_offset;
+        }
 
-            let stage: io::Result<()> = (|| {
-                for c in start..end {
-                    self.set_refcount_in_table(&next_table, file, c, 1)?;
-                }
-                for c in meta_base..rbs_end {
-                    self.set_refcount_in_table(&next_table, file, c, 1)?;
-                }
-                for c in rt_start..rt_end {
-                    self.set_refcount_in_table(&next_table, file, c, 1)?;
-                }
+        let stage: io::Result<()> = (|| {
+            for c in (start..end).chain(meta_base..meta_end) {
+                let rb_offset = next_table[(c / rpb) as usize];
+                self.set_refcount(file, rb_offset, c, 1)?;
+            }
+            if let Some((new_rt_offset, _)) = new_rt {
                 // Persist refblocks before writing the new refcount table.
                 self.blocks.flush_all(file)?;
-                write_table_slice_at(file, new_rt_offset, &next_table)
-            })();
-            if let Err(err) = stage {
-                self.rollback_failed_alloc(
-                    file,
-                    &new_rb_offsets,
-                    (start..end)
-                        .chain(meta_base..rbs_end)
-                        .chain(rt_start..rt_end),
-                );
-                return Err(err);
+                write_table_slice_at(file, new_rt_offset, &next_table)?;
             }
+            Ok(())
+        })();
+        if let Err(err) = stage {
+            self.rollback_failed_alloc(
+                file,
+                &new_rb_offsets,
+                (start..end).chain(meta_base..meta_end),
+            );
+            return Err(err);
+        }
 
-            for &(rt_idx, rb_offset) in &new_rb_offsets {
-                self.refblock_slots
-                    .insert(rb_offset >> self.cluster_bits, rt_idx);
-            }
-            self.table = next_table;
+        for &(rt_idx, rb_offset) in &new_rb_offsets {
+            self.refblock_slots
+                .insert(rb_offset >> self.cluster_bits, rt_idx);
+        }
+        self.table = next_table;
+        if let Some((new_rt_offset, rt_clusters)) = new_rt {
             self.table_offset = new_rt_offset;
             self.table_clusters = rt_clusters;
             self.table_dirty = false;
-            self.highest_used = self.highest_used.max(rt_end - 1);
-            self.free_hint = next_hint;
         } else {
-            let mut next_table = self.table.clone();
-            for &(rt_idx, rb_offset) in &new_rb_offsets {
-                next_table[rt_idx] = rb_offset;
-            }
-            let stage: io::Result<()> = (|| {
-                for c in start..end {
-                    self.set_refcount_in_table(&next_table, file, c, 1)?;
-                }
-                for c in meta_base..rbs_end {
-                    self.set_refcount_in_table(&next_table, file, c, 1)?;
-                }
-                Ok(())
-            })();
-            if let Err(err) = stage {
-                self.rollback_failed_alloc(
-                    file,
-                    &new_rb_offsets,
-                    (start..end).chain(meta_base..rbs_end),
-                );
-                return Err(err);
-            }
-            for &(rt_idx, rb_offset) in &new_rb_offsets {
-                self.refblock_slots
-                    .insert(rb_offset >> self.cluster_bits, rt_idx);
-            }
-            self.table = next_table;
             self.table_dirty = true;
-            self.highest_used = self.highest_used.max(rbs_end - 1);
-            self.free_hint = next_hint;
         }
+        self.highest_used = self.highest_used.max(meta_end - 1);
+        self.free_hint = next_hint;
 
         Ok(start << self.cluster_bits)
     }
@@ -502,12 +473,7 @@ impl RefcountTable {
             if self.get_refcount(file, cluster)? != 1 {
                 return Ok(false);
             }
-            if self
-                .blocks
-                .get_or_load(file, rb_offset)?
-                .iter()
-                .any(|&b| b != 0)
-            {
+            if !is_all_zero(self.blocks.get_or_load(file, rb_offset)?) {
                 return Ok(false);
             }
             self.release_non_self_refblock(file, cluster, rt_idx)?;
@@ -543,12 +509,7 @@ impl RefcountTable {
 
         for &(other_cluster, _) in &other_rbs {
             let other_off = other_cluster << self.cluster_bits;
-            if self
-                .blocks
-                .get_or_load(file, other_off)?
-                .iter()
-                .any(|&b| b != 0)
-            {
+            if !is_all_zero(self.blocks.get_or_load(file, other_off)?) {
                 return Ok(false);
             }
         }
@@ -601,14 +562,10 @@ impl RefcountTable {
     pub fn flush(&mut self, file: &mut File) -> io::Result<()> {
         self.blocks.flush_all(file)?;
         if self.table_dirty {
-            self.write_table_at(file, self.table_offset)?;
+            write_table_slice_at(file, self.table_offset, &self.table)?;
             self.table_dirty = false;
         }
         Ok(())
-    }
-
-    fn write_table_at(&self, file: &mut File, offset: u64) -> io::Result<()> {
-        write_table_slice_at(file, offset, &self.table)
     }
 
     /// Returns `(run_start, first_skipped_free)` where `first_skipped_free` is
@@ -691,36 +648,18 @@ impl RefcountTable {
         Ok(())
     }
 
-    fn set_refcount_existing(&mut self, file: &mut File, cluster: u64, val: u64) -> io::Result<()> {
-        let rpb = self.refcounts_per_block();
-        let rb_offset = self.table[(cluster / rpb) as usize];
-        set_refcount_at(
-            &mut self.blocks,
-            file,
-            rb_offset,
-            (cluster % rpb) as usize,
-            self.refcount_order,
-            val,
-        )
-    }
-
-    fn set_refcount_in_table(
+    fn set_refcount(
         &mut self,
-        table: &[u64],
         file: &mut File,
+        rb_offset: u64,
         cluster: u64,
         val: u64,
     ) -> io::Result<()> {
-        let rpb = self.refcounts_per_block();
-        let rb_offset = table[(cluster / rpb) as usize];
-        set_refcount_at(
-            &mut self.blocks,
-            file,
-            rb_offset,
-            (cluster % rpb) as usize,
-            self.refcount_order,
-            val,
-        )
+        debug_assert!(rb_offset != 0);
+        let idx = (cluster % self.refcounts_per_block()) as usize;
+        let block = self.blocks.get_or_load_mut(file, rb_offset)?;
+        write_refcount(block, idx, self.refcount_order, val);
+        Ok(())
     }
 
     fn rollback_failed_alloc(
@@ -735,9 +674,9 @@ impl RefcountTable {
         let rpb = self.refcounts_per_block();
         for c in clusters {
             if let Ok(rt_idx) = usize::try_from(c / rpb)
-                && self.table.get(rt_idx).copied().unwrap_or(0) != 0
+                && let Some(rb_offset) = self.table.get(rt_idx).copied().filter(|&off| off != 0)
             {
-                let _ = self.set_refcount_existing(file, c, 0);
+                let _ = self.set_refcount(file, rb_offset, c, 0);
             }
         }
     }
@@ -760,20 +699,6 @@ impl RefcountTable {
         }
         Ok(0)
     }
-}
-
-fn set_refcount_at(
-    blocks: &mut ClusterCache,
-    file: &mut File,
-    rb_offset: u64,
-    idx_in_block: usize,
-    order: u32,
-    val: u64,
-) -> io::Result<()> {
-    debug_assert!(rb_offset != 0);
-    let block = blocks.get_or_load_mut(file, rb_offset)?;
-    write_refcount(block, idx_in_block, order, val);
-    Ok(())
 }
 
 fn write_table_slice_at(file: &mut File, offset: u64, table: &[u64]) -> io::Result<()> {

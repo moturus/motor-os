@@ -344,11 +344,13 @@ impl Qcow2File {
         file.set_len(total_meta << options.cluster_bits)?;
         header.write_to(&mut file)?;
 
-        // Write refcount table pointing to the initial refcount blocks.
+        // Write the populated prefix of the refcount table; the trailing zero
+        // entries are already zero-filled by `set_len` above.
         let rt_len = rt_clusters as usize * entries_per_cluster;
+        let rb_count = rb_clusters as usize;
         let mut rt_vec = vec![0u64; rt_len];
-        let mut rt_raw = vec![0u8; rt_len * 8];
-        for (i, slot) in rt_vec.iter_mut().enumerate().take(rb_clusters as usize) {
+        let mut rt_raw = vec![0u8; rb_count * 8];
+        for (i, slot) in rt_vec[..rb_count].iter_mut().enumerate() {
             let off = (rb_start_cluster + i as u64) << options.cluster_bits;
             *slot = off;
             write_be_u64(&mut rt_raw, i * 8, off);
@@ -1213,6 +1215,7 @@ fn decode_l2_entry(raw: u64, cluster_size: u64, version: u32) -> io::Result<L2En
     })
 }
 
-fn is_all_zero(bytes: &[u8]) -> bool {
-    bytes.iter().all(|&b| b == 0)
+pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
+    let (chunks, rem) = bytes.as_chunks::<64>();
+    chunks.iter().all(|c| *c == [0u8; 64]) && rem.iter().all(|&b| b == 0)
 }

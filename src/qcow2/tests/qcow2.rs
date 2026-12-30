@@ -59,11 +59,21 @@ fn create_read_write_sparse_and_reopen() {
     );
     assert_eq!(img.next_allocated_offset(0).unwrap(), None);
 
-    // Writing zeroes to unallocated regions does not allocate clusters.
+    // Writing zeroes to unallocated regions does not allocate clusters
+    // (exact 64-byte multiples as well as unaligned `< 64`-byte remainders).
     img.write_at(1 << 20, &vec![0u8; 131072]).unwrap();
+    img.write_at((1 << 20) + 17, &[0u8; 3 * 64 + 13]).unwrap();
+    img.write_at((1 << 20) + 500, &[0u8; 37]).unwrap();
     img.flush().unwrap();
     assert_eq!(fs::metadata(&path).unwrap().len(), initial_host_len);
     assert_eq!(img.next_allocated_offset(0).unwrap(), None);
+
+    // A write whose only non-zero byte sits in the trailing `< 64`-byte
+    // remainder after 64-byte zero chunks must still allocate and persist.
+    let mut tail_nz = [0u8; 3 * 64 + 17];
+    *tail_nz.last_mut().unwrap() = 0x5a;
+    img.write_at(1024, &tail_nz).unwrap();
+    assert_eq!(img.next_allocated_offset(0).unwrap(), Some(0));
 
     // Unaligned writes spanning cluster and L1 boundaries, plus final 512 B tail.
     let a = pattern(1, 512);
@@ -90,6 +100,10 @@ fn create_read_write_sparse_and_reopen() {
     let mut buf = vec![0u8; 512];
     ro.read_at(0, &mut buf).unwrap();
     assert_eq!(buf, a);
+
+    let mut got_tail_nz = [0u8; 3 * 64 + 17];
+    ro.read_at(1024, &mut got_tail_nz).unwrap();
+    assert_eq!(got_tail_nz, tail_nz);
 
     let mut hole = vec![0xffu8; 65536];
     ro.read_at(65536, &mut hole).unwrap();
@@ -578,6 +592,44 @@ fn tiny_clusters_with_64bit_refcounts_grow_refcount_table_and_l1() {
     }
     ro.read_at(160 * 1024 * 1024 - 512, &mut check).unwrap();
     assert_eq!(check.as_slice(), tail_marker.as_slice());
+
+    // Fresh image whose InitialLayout requires multiple initial refblocks and
+    // refcount-table clusters (512 B clusters, 64-bit refcounts, 8 GiB ->
+    // 4096 L1 clusters, 66 refblocks, 2 RT clusters): prefill with 0xff to
+    // verify prefix-only RT writes + `set_len` zero-padding reopen cleanly.
+    let multi_rb = dir.path("multi-initial-rb.qcow2");
+    fs::write(&multi_rb, [0xffu8; 4096]).unwrap();
+    let multi_size = 8u64 << 30;
+    let marker = pattern(101, 512);
+    {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&multi_rb)
+            .unwrap();
+        drop(Qcow2File::format_file(file, multi_size, opts).unwrap());
+
+        let bytes = fs::read(&multi_rb).unwrap();
+        let rt_off = u64::from_be_bytes(bytes[48..56].try_into().unwrap()) as usize;
+        let rt_clusters = u32::from_be_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        assert_eq!(rt_clusters, 2);
+        let rt_entries: Vec<u64> = bytes[rt_off..rt_off + rt_clusters * 512]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| u64::from_be_bytes(c))
+            .collect();
+        assert_eq!(rt_entries.iter().take_while(|&&e| e != 0).count(), 66);
+        assert!(rt_entries[66..].iter().all(|&e| e == 0));
+
+        let _ro = Qcow2File::open(&multi_rb).unwrap();
+        let mut rw = Qcow2File::open_rw(&multi_rb).unwrap();
+        rw.write_at(multi_size - 512, &marker).unwrap();
+        rw.flush().unwrap();
+    }
+    let mut multi_ro = Qcow2File::open(&multi_rb).unwrap();
+    multi_ro.read_at(multi_size - 512, &mut check).unwrap();
+    assert_eq!(check.as_slice(), marker.as_slice());
 }
 
 #[test]
