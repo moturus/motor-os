@@ -358,6 +358,9 @@ pub struct InterfaceInner {
     /// a TCP socket completes its close handshake.
     #[cfg(feature = "socket-tcp")]
     time_wait: time_wait::TimeWaitTable,
+    /// Pending `TIME-WAIT` ACKs need reconciliation after neighbor or address updates.
+    #[cfg(feature = "socket-tcp")]
+    time_wait_reconcile_needed: bool,
 
     /// From [`Config::loopback`].
     #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
@@ -700,6 +703,8 @@ impl Interface {
                 listen_table,
                 #[cfg(feature = "socket-tcp")]
                 time_wait,
+                #[cfg(feature = "socket-tcp")]
+                time_wait_reconcile_needed: false,
                 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
                 loopback: config.loopback,
                 #[cfg(any(feature = "proto-ipv4", feature = "proto-ipv6"))]
@@ -1784,7 +1789,6 @@ impl Interface {
 
         #[cfg(feature = "socket-tcp")]
         if !self.inner.rst_outbox.is_empty()
-            || self.inner.time_wait.has_due_ack(timestamp)
             || self.inner.listen_table.has_due_retransmit(timestamp)
         {
             return Some(Instant::from_millis(0));
@@ -1793,6 +1797,14 @@ impl Interface {
         #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
         if self.inner.ipv6_dad.has_unsent_probe() {
             return Some(Instant::from_millis(0));
+        }
+
+        #[cfg(feature = "socket-tcp")]
+        {
+            self.inner.flush_pending_time_wait_acks();
+            if self.inner.time_wait.has_due_ack(timestamp) {
+                return Some(Instant::from_millis(0));
+            }
         }
 
         #[allow(unused_mut)]
@@ -2024,6 +2036,7 @@ impl Interface {
 
     #[cfg(feature = "socket-tcp")]
     fn time_wait_ack_egress(&mut self, device: &mut (impl Device + ?Sized)) -> bool {
+        self.inner.flush_pending_time_wait_acks();
         self.inner.time_wait.wake_due_parked_acks(self.inner.now);
         let mut sent_any = false;
         while let Some((slot_idx, local_addr, ip_repr, tcp_repr)) =
@@ -2118,7 +2131,6 @@ impl Interface {
         }
         #[cfg(feature = "socket-tcp")]
         if !self.inner.rst_outbox.is_empty()
-            || self.inner.time_wait.has_due_ack(self.inner.now)
             || self.inner.listen_table.has_due_retransmit(self.inner.now)
         {
             return true;
@@ -2134,7 +2146,7 @@ impl Interface {
 
         // Only the refused socket can claim this slot. An ACK or RST may have
         // cancelled its send. Unrelated timers may only need maintenance.
-        self.socket_refused
+        if self.socket_refused
             && sockets
                 .parts_mut()
                 .0
@@ -2142,6 +2154,18 @@ impl Interface {
                 .is_some_and(|item| {
                     item.socket.poll_at(&mut self.inner) <= PollAt::Time(self.inner.now)
                 })
+        {
+            return true;
+        }
+
+        #[cfg(feature = "socket-tcp")]
+        {
+            self.inner.flush_pending_time_wait_acks();
+            if self.inner.time_wait.has_due_ack(self.inner.now) {
+                return true;
+            }
+        }
+        false
     }
 
     fn socket_ingress(
@@ -2650,29 +2674,25 @@ impl InterfaceInner {
     pub(super) fn mark_neighbor_learned(&mut self) {
         self.neighbor_learned = true;
         #[cfg(feature = "socket-tcp")]
-        self.reconcile_pending_time_wait_acks();
+        {
+            self.time_wait_reconcile_needed = self.time_wait.has_pending_ack();
+        }
     }
 
     #[cfg(feature = "socket-tcp")]
-    fn reconcile_pending_time_wait_acks(&mut self) {
-        if !self.time_wait.has_pending_ack() {
+    fn flush_pending_time_wait_acks(&mut self) {
+        if !self.time_wait_reconcile_needed {
             return;
         }
-        let mut cur = self.time_wait.first_slot();
-        while let Some((slot_idx, next, state, local_addr, remote_addr)) =
-            self.time_wait.next_pending_ack(cur)
-        {
-            if !self.has_ip_addr(local_addr) {
-                self.time_wait
-                    .set_pending_ack(slot_idx, time_wait::PendingAck::None);
-            } else if let time_wait::PendingAck::Parked { attempts, .. } = state
-                && self.has_neighbor(&remote_addr)
-            {
-                self.time_wait
-                    .set_pending_ack(slot_idx, time_wait::PendingAck::Ready { attempts });
-            }
-            cur = next;
-        }
+        self.time_wait_reconcile_needed = false;
+        let Some(mut batch) = self.time_wait.take_pending_reconcile() else {
+            return;
+        };
+        batch.reconcile(
+            |addr| self.has_ip_addr(addr),
+            |addr| self.has_neighbor(&addr),
+        );
+        self.time_wait.restore_pending_reconcile(batch);
     }
 
     #[cfg(feature = "socket-tcp")]

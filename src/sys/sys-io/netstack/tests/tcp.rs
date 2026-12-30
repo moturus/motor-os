@@ -6308,6 +6308,105 @@ fn time_wait_final_ack_parks_during_neighbor_resolution_without_blocking_egress(
             _ => unreachable!(),
         }
     }
+
+    // 5. Batched neighbor reconcile: shared-deadline parked ACKs across two peers,
+    //    a later unresolved peer, mid-batch OOM duplicate FIN, and local-IP removal
+    //    clearing Parked + Ready (advancing ready_cursor to a surviving Ready ACK).
+    {
+        use moto_netstack::iface::PollIngressSingleResult;
+
+        const PEER3_V4: Ipv4Address = Ipv4Address::new(192, 0, 2, 4);
+        const PEER3_MAC: EthernetAddress = EthernetAddress([0x52, 0x54, 0, 0, 0, 4]);
+        const ALT_LOCAL_V4: Ipv4Address = Ipv4Address::new(198, 51, 100, 1);
+        const ALT_PEER_V4: Ipv4Address = Ipv4Address::new(198, 51, 100, 2);
+        const ALT_MAC: EthernetAddress = EthernetAddress([0x52, 0x54, 0, 0, 0, 5]);
+
+        let (mut ba, mut p1, mut p2, mut p3, mut pe) = (
+            mk(LOCAL_MAC, v4(LOCAL_V4), false, 0),
+            mk(PEER_MAC, v4(PEER_V4), true, 0),
+            mk(WARM_MAC, v4(WARM_V4), true, 0),
+            mk(PEER3_MAC, v4(PEER3_V4), true, 0),
+            mk(ALT_MAC, v4(ALT_PEER_V4), true, 0),
+        );
+        ba.0.update_ip_addrs(|addrs| addrs.push(v4(ALT_LOCAL_V4)));
+
+        let (_, sb1, fin_b1) = half_close_fin(secs(0), 1, 48_000, PEER_V4.into(), &mut ba, &mut p1);
+        let (_, sb2, fin_b2) = half_close_fin(secs(0), 2, 48_001, PEER_V4.into(), &mut ba, &mut p1);
+        let (_, sc1, fin_c1) = half_close_fin(secs(0), 3, 48_002, WARM_V4.into(), &mut ba, &mut p2);
+        let (_, _sd, fin_d) = half_close_fin(secs(0), 4, 48_003, PEER3_V4.into(), &mut ba, &mut p3);
+        let (_, _se1, fin_e_parked) =
+            half_close_fin(secs(0), 5, 48_004, ALT_PEER_V4.into(), &mut ba, &mut pe);
+        let (_, _se2, fin_e_ready) =
+            half_close_fin(secs(0), 6, 48_005, ALT_PEER_V4.into(), &mut ba, &mut pe);
+        let (_, sb3, fin_b_ready) =
+            half_close_fin(secs(0), 7, 48_006, PEER_V4.into(), &mut ba, &mut p1);
+
+        // Park 3 ACKs at 1_100ms across p1 & p2, plus 2 later ACKs at 1_300ms (p3 & ALT_LOCAL_V4).
+        ba.0.update_ip_addrs(|_| {});
+        for fin in [&fin_b1, &fin_b2, &fin_c1] {
+            ba.2.push_rx(fin.clone());
+        }
+        ba.0.poll(millis(100), &mut ba.2, &mut ba.1);
+        assert_eq!(ba.2.drain_tx().len(), 2);
+        ba.2.push_rx(fin_d);
+        ba.2.push_rx(fin_e_parked);
+        ba.0.poll(millis(300), &mut ba.2, &mut ba.1);
+        assert_eq!(ba.2.drain_tx().len(), 2);
+        assert_eq!(ba.0.poll_at(millis(300), &ba.1), Some(millis(1_100)));
+
+        // Defer Ready ACKs on ALT_LOCAL_V4 (at ready_cursor) then LOCAL_V4; removing ALT_LOCAL_V4
+        // clears both Parked and Ready on ALT_LOCAL_V4 while advancing ready_cursor to fin_b_ready.
+        ba.2.tx_capacity = Some(0);
+        ba.2.push_rx(fin_e_ready);
+        ba.2.push_rx(fin_b_ready);
+        ba.0.poll(millis(350), &mut ba.2, &mut ba.1);
+        ba.2.tx_capacity = None;
+        ba.0.update_ip_addrs(|addrs| addrs.retain(|x| x.address() == LOCAL_V4.into()));
+        assert_eq!(ba.0.poll_at(millis(350), &ba.1), Some(Instant::ZERO));
+
+        // Egress attempts only surviving fin_b_ready (parks at 1_350ms; earliest stays 1_100ms).
+        assert_eq!(
+            ba.0.poll_egress(millis(350), &mut ba.2, &mut ba.1),
+            PollResult::None
+        );
+        assert_eq!(ba.2.drain_tx().len(), 1);
+        assert_eq!(ba.0.poll_at(millis(350), &ba.1), Some(millis(1_100)));
+
+        // Multi-frame ARP batch for p1 & p2 + mid-batch OOM duplicate FIN wakes all 4 ACKs at once.
+        ba.2.tx_buffer_oom = true;
+        ba.2.push_rx(arp_reply(PEER_MAC, PEER_V4));
+        ba.2.push_rx(arp_reply(WARM_MAC, WARM_V4));
+        ba.2.push_rx(fin_b1);
+        while ba.0.poll_ingress_single(millis(400), &mut ba.2, &mut ba.1)
+            != PollIngressSingleResult::None
+        {}
+        ba.2.tx_buffer_oom = false;
+        assert!(ba.2.drain_tx().is_empty());
+
+        assert_eq!(ba.0.poll_at(millis(400), &ba.1), Some(Instant::ZERO));
+        assert_eq!(
+            ba.0.poll_egress(millis(400), &mut ba.2, &mut ba.1),
+            PollResult::SocketStateChanged
+        );
+        let emitted = ba.2.drain_tx();
+        assert_eq!(emitted.len(), 4);
+        for frame in emitted {
+            let dst = EthernetFrame::new_checked(&frame).unwrap().dst_addr();
+            if dst == PEER_MAC {
+                p1.2.push_rx(frame);
+            } else {
+                assert_eq!(dst, WARM_MAC);
+                p2.2.push_rx(frame);
+            }
+        }
+        p1.0.poll(millis(405), &mut p1.2, &mut p1.1);
+        p2.0.poll(millis(405), &mut p2.2, &mut p2.1);
+        for s in [sb1, sb2, sb3] {
+            assert_eq!(p1.1.get::<tcp::Socket>(s).state(), tcp::State::Closed);
+        }
+        assert_eq!(p2.1.get::<tcp::Socket>(sc1).state(), tcp::State::Closed);
+        assert_eq!(ba.0.poll_at(millis(400), &ba.1), Some(millis(1_300)));
+    }
 }
 
 #[test]
