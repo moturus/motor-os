@@ -67,6 +67,10 @@ impl CompletedBacklog {
         self.stats.tcp_accept_backlog.set(global as u64);
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.global.get() == 0
+    }
+
     pub(crate) fn remaining_global(&self) -> usize {
         self.max_global.saturating_sub(self.global.get())
     }

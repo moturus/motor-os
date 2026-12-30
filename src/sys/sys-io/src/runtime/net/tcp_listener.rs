@@ -563,6 +563,55 @@ impl TcpListener {
         Some((moto_socket, accept_req))
     }
 
+    /// Reap queued completed-backlog sockets on `device_idx` that failed with
+    /// zero unread RX bytes so idle listeners do not pin backlog slots or
+    /// floor rings after peer resets or timeouts.
+    pub(super) fn reap_failed_pending_sockets(runtime: &super::NetRuntime, device_idx: usize) {
+        if runtime.completed.is_empty() {
+            return;
+        }
+        loop {
+            let next = {
+                let inner = runtime.inner.borrow();
+                let Some(device) = inner.devices.get(device_idx) else {
+                    return;
+                };
+                let mut found = None;
+                for listener in inner.tcp_listeners.values() {
+                    let mut listener_ref = listener.borrow_mut();
+                    let Some(pos) =
+                        listener_ref
+                            .pending_sockets
+                            .iter()
+                            .position(|&(socket_id, _)| match inner.sockets.get(&socket_id) {
+                                None => true,
+                                Some(moto_socket) => moto_socket
+                                    .borrow()
+                                    .is_empty_failed_tcp_on_device(device_idx, &device.sockets),
+                            })
+                    else {
+                        continue;
+                    };
+                    let (socket_id, _) = listener_ref.pending_sockets.remove(pos).unwrap();
+                    runtime.completed.release(1);
+                    found = Some((listener.clone(), inner.sockets.get(&socket_id).cloned()));
+                    break;
+                }
+                found
+            };
+            let Some((listener, moto_socket)) = next else {
+                return;
+            };
+            if let Some(moto_socket) = moto_socket {
+                MotoSocket::drop_tcp_socket(moto_socket);
+            }
+            listener.borrow().sync_accept_budgets();
+            if runtime.completed.is_empty() {
+                return;
+            }
+        }
+    }
+
     /// Synchronously handle a passive connection promoted by `ListenTable`
     /// right after `device.poll()`. Never blocks device polling on a full
     /// client reply ring: falls back to a device task only when `try_send`
@@ -823,6 +872,10 @@ impl TcpListener {
             let Some(moto_socket) = runtime.inner.borrow().sockets.get(&socket_id).cloned() else {
                 continue;
             };
+            if MotoSocket::is_empty_failed_tcp(&moto_socket) {
+                MotoSocket::drop_tcp_socket(moto_socket);
+                continue;
+            }
             if let Some((moto_socket, resp)) =
                 Self::prepare_matched_accept(&tcp_listener, moto_socket, remote_addr, msg, sender)
             {

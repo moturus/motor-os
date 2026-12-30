@@ -607,6 +607,31 @@ impl ListenTable {
         Some(accepted)
     }
 
+    /// Remove an unpopped accepted connection before handoff (peer reset,
+    /// timeout, or explicit abort), releasing its queued/shared backlog charge
+    /// without consuming a waiting accept.
+    pub(crate) fn remove_accepted(&mut self, handle: SocketHandle) -> bool {
+        if self.accepted.is_empty() {
+            return false;
+        }
+        let Some(pos) = self.accepted.iter().position(|a| a.handle == handle) else {
+            return false;
+        };
+        let accepted = self.accepted.remove(pos).unwrap();
+        if let Some(state) = self.listener_state.get_mut(&accepted.listener_id) {
+            let old_shared = state.queued_accepted.saturating_sub(state.waiting_accepts);
+            state.queued_accepted = state.queued_accepted.saturating_sub(1);
+            let new_shared = state.queued_accepted.saturating_sub(state.waiting_accepts);
+            self.shared_accepted = (self.shared_accepted - old_shared) + new_shared;
+            if state.endpoints == 0 && state.queued_accepted == 0 {
+                self.listener_state.remove(&accepted.listener_id);
+            }
+        }
+        #[cfg(debug_assertions)]
+        self.assert_accepted_coherent();
+        true
+    }
+
     #[cfg(debug_assertions)]
     fn assert_accepted_coherent(&self) {
         let mut total_queued = 0usize;

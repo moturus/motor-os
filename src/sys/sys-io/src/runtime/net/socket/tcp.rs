@@ -476,9 +476,32 @@ impl MotoSocket {
         Ok(socket)
     }
 
+    pub(in crate::runtime::net) fn is_empty_failed_tcp(socket: &Rc<RefCell<Self>>) -> bool {
+        Self::with_tcp_netstack_socket(socket, |_socket_id, netstack_socket, state| {
+            state.stat_rx_bytes == 0 && netstack_socket.is_empty_failed()
+        })
+    }
+
+    pub(in crate::runtime::net) fn is_empty_failed_tcp_on_device(
+        &self,
+        device_idx: usize,
+        sockets: &moto_netstack::iface::SocketSet,
+    ) -> bool {
+        let SocketState::Tcp(tcp_state) = &self.state else {
+            return false;
+        };
+        let ip = self.base.ip_backend();
+        ip.device_idx == device_idx
+            && tcp_state.stat_rx_bytes == 0
+            && sockets
+                .get::<moto_netstack::socket::tcp::Socket>(ip.handle(self.base.socket_id))
+                .is_empty_failed()
+    }
+
     /// Wrap a passive connection already promoted into `device.sockets` by
     /// `ListenTable` and hand it to its `TcpListener` synchronously. Aborts
-    /// via `RstOutbox` if the listener, endpoint, or owner client is gone.
+    /// via `RstOutbox` if the listener, endpoint, owner client, or connection
+    /// is already gone (with zero unread RX bytes).
     pub(in crate::runtime::net) fn adopt_accepted_tcp(
         runtime: &NetRuntime,
         device_idx: usize,
@@ -509,7 +532,12 @@ impl MotoSocket {
                 active,
             )
         };
-        if !active {
+        let empty_failed = active
+            && runtime.inner.borrow().devices[device_idx]
+                .sockets
+                .get::<moto_netstack::socket::tcp::Socket>(accepted.handle)
+                .is_empty_failed();
+        if !active || empty_failed {
             runtime.inner.borrow_mut().devices[device_idx]
                 .tcp_abort_and_remove(accepted.handle, false);
             tcp_listener.borrow().sync_accept_budgets();

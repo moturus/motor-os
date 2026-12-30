@@ -314,6 +314,16 @@ impl InterfaceInner {
         let prev_demux_key = socket.demux_key();
         let reply = socket.process(self, ip_repr, tcp_repr);
         let new_state = socket.state();
+        if socket.is_empty_failed() && self.listen_table.remove_accepted(handle) {
+            let crate::socket::Socket::Tcp(mut removed) = sockets.remove(handle) else {
+                unreachable!();
+            };
+            if reply.is_none() {
+                let rst = removed.take_abort_rst();
+                self.queue_abort_rst(rst);
+            }
+            return reply.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+        }
         if prev_state != State::TimeWait && new_state == State::TimeWait {
             let tw_reply = if let Some((entry, need_ack)) =
                 socket.detach_to_time_wait(u64::from(handle), self.now)

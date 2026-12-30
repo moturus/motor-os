@@ -6309,3 +6309,283 @@ fn time_wait_final_ack_parks_during_neighbor_resolution_without_blocking_egress(
         }
     }
 }
+
+#[test]
+fn listen_table_skips_empty_failed_connections_and_preserves_half_close_and_data() {
+    let mut dev = TestDevice::new(Medium::Ip);
+    let mut iface = make_iface(
+        &mut dev,
+        HardwareAddress::Ip,
+        &[IpCidr::new(LOCAL_V4.into(), 24)],
+        secs(0),
+        |cfg| {
+            cfg.tcp_isn_key = [41; 16];
+            cfg.tcp_cookie_key = [42; 16];
+            cfg.tcp_max_half_open_global = 16;
+            cfg.tcp_max_half_open_per_listener = 16;
+            cfg.tcp_max_backlog_global = 1;
+            cfg.tcp_max_backlog_per_listener = 1;
+        },
+    );
+    let mut sockets = SocketSet::new();
+    let mut listen_cfg = TcpListenConfig::new(64 * 1024, 64 * 1024);
+    listen_cfg.timeout = Some(Duration::from_secs(5));
+    iface.tcp_listen(1, (LOCAL_V4, 8080), listen_cfg).unwrap();
+
+    let seg = |src_port, control, seq, ack, payload: &'static [u8]| {
+        build_tcp_ip(
+            PEER_V4.into(),
+            LOCAL_V4.into(),
+            TcpRepr {
+                src_port,
+                dst_port: 8080,
+                control,
+                seq_number: seq,
+                ack_number: ack,
+                window_len: 16_384,
+                window_scale: None,
+                max_seg_size: (control == TcpControl::Syn).then_some(1460),
+                sack_permitted: false,
+                sack_ranges: [None, None, None],
+                timestamp: None,
+                payload,
+            },
+        )
+    };
+    let syn_and_get_synack = |iface: &mut Interface,
+                              dev: &mut TestDevice,
+                              sockets: &mut SocketSet,
+                              t: Instant,
+                              src_port: u16,
+                              isn: i32| {
+        dev.push_rx(seg(src_port, TcpControl::Syn, TcpSeqNumber(isn), None, &[]));
+        iface.poll(t, dev, sockets);
+        let frames = dev.drain_tx();
+        assert_eq!(frames.len(), 1);
+        let (_, sa) = parse_tcp_ip(&frames[0]);
+        assert_eq!((sa.dst_port, sa.control), (src_port, TcpControl::Syn));
+        (sa.ack_number.unwrap(), sa.seq_number + 1)
+    };
+
+    // 1. Same-poll 3WHS ACK + empty RST releases both the 16 KiB socket and
+    //    the single shared backlog slot so a second client in the same batch promotes.
+    let (p1, s1) = syn_and_get_synack(&mut iface, &mut dev, &mut sockets, millis(0), 51_001, 1000);
+    let (p2, s2) = syn_and_get_synack(&mut iface, &mut dev, &mut sockets, millis(1), 51_002, 2000);
+    dev.push_rx(seg(51_001, TcpControl::None, p1, Some(s1), &[]));
+    dev.push_rx(seg(51_001, TcpControl::Rst, p1, None, &[]));
+    dev.push_rx(seg(51_002, TcpControl::None, p2, Some(s2), &[]));
+    iface.poll(millis(10), &mut dev, &mut sockets);
+    assert_eq!(iface.take_tcp_accept_overflow(), 0);
+    assert_eq!(sockets.iter().count(), 1);
+    let acc2 = iface
+        .pop_tcp_accepted()
+        .expect("second client must promote");
+    assert_eq!(acc2.remote.port, 51_002);
+    assert_eq!(iface.pop_tcp_accepted(), None);
+    let _ = sockets.remove(acc2.handle);
+
+    // 2. Empty RST on an unpopped connection does not consume waiting_accepts.
+    iface.set_tcp_accept_budget_global(0);
+    iface.set_tcp_listener_accept_budgets(1, 1, 0);
+    let (p3, s3) = syn_and_get_synack(&mut iface, &mut dev, &mut sockets, millis(20), 51_003, 3000);
+    let (p4, s4) = syn_and_get_synack(&mut iface, &mut dev, &mut sockets, millis(21), 51_004, 4000);
+    dev.push_rx(seg(51_003, TcpControl::None, p3, Some(s3), &[]));
+    dev.push_rx(seg(51_003, TcpControl::Rst, p3, None, &[]));
+    dev.push_rx(seg(51_004, TcpControl::None, p4, Some(s4), &[]));
+    iface.poll(millis(30), &mut dev, &mut sockets);
+    assert_eq!(iface.take_tcp_accept_overflow(), 0);
+    assert_eq!(sockets.iter().count(), 1);
+    let acc4 = iface
+        .pop_tcp_accepted()
+        .expect("waiting accept preserved for next client");
+    assert_eq!(acc4.remote.port, 51_004);
+    assert_eq!(iface.pop_tcp_accepted(), None);
+    let _ = sockets.remove(acc4.handle);
+
+    // 3a. Unpopped timeout behind a ready blocker under TX exhaustion is skipped by
+    //     socket_egress and retired via poll_socket_maintenance, freeing its backlog
+    //     slot and queueing its RST into RstOutbox.
+    let add_udp = |sockets: &mut SocketSet, local_port: u16| {
+        let id = sockets.alloc_id();
+        let h = sockets.add(
+            id,
+            moto_netstack::socket::udp::Socket::new(
+                moto_netstack::socket::udp::PacketBuffer::new(
+                    vec![moto_netstack::socket::udp::PacketMetadata::EMPTY; 4],
+                    vec![0; 64],
+                ),
+                moto_netstack::socket::udp::PacketBuffer::new(
+                    vec![moto_netstack::socket::udp::PacketMetadata::EMPTY; 4],
+                    vec![0; 64],
+                ),
+            ),
+        );
+        sockets.udp_bind(h, (LOCAL_V4, local_port)).unwrap();
+        h
+    };
+    let queue_udp = |sockets: &mut SocketSet, h, count: usize| {
+        let s = sockets.get_mut::<moto_netstack::socket::udp::Socket>(h);
+        for _ in 0..count {
+            s.send_slice(&[0xab], (PEER_V4, 9999)).unwrap();
+        }
+    };
+    let udp_src_port = |frame: &[u8]| {
+        let ip = Ipv4Packet::new_checked(frame).unwrap();
+        moto_netstack::wire::UdpPacket::new_checked(ip.payload())
+            .unwrap()
+            .src_port()
+    };
+
+    iface.set_tcp_accept_budget_global(1);
+    iface.set_tcp_listener_accept_budgets(1, 0, 1);
+    let (p5, s5) = syn_and_get_synack(&mut iface, &mut dev, &mut sockets, millis(40), 51_005, 5000);
+    dev.push_rx(seg(51_005, TcpControl::None, p5, Some(s5), &[]));
+    iface.poll(millis(50), &mut dev, &mut sockets);
+    assert!(iface.has_tcp_accepted());
+    let blocker = add_udp(&mut sockets, 60_000);
+    queue_udp(&mut sockets, blocker, 1);
+    assert_eq!(sockets.iter().count(), 2);
+    dev.tx_capacity = Some(0);
+    iface.poll(millis(5_050), &mut dev, &mut sockets);
+    assert!(!iface.has_tcp_accepted());
+    assert_eq!(iface.pop_tcp_accepted(), None);
+    assert_eq!(sockets.iter().count(), 1);
+    assert_eq!(
+        sockets
+            .get::<moto_netstack::socket::udp::Socket>(blocker)
+            .send_queue(),
+        1
+    );
+    let _ = sockets.remove(blocker);
+    assert_eq!(iface.poll_at(millis(5_050), &sockets), Some(Instant::ZERO));
+    dev.tx_capacity = None;
+    iface.poll(millis(5_055), &mut dev, &mut sockets);
+    let rst_frames = dev.drain_tx();
+    assert_eq!(rst_frames.len(), 1);
+    let (_, rst) = parse_tcp_ip(&rst_frames[0]);
+    assert_eq!((rst.dst_port, rst.control), (51_005, TcpControl::Rst));
+
+    // 3b. Retiring an empty failed accepted socket mid-pass on socket_egress TX
+    //     exhaustion advances egress_cursor past it instead of rewinding to first_served.
+    let u1 = add_udp(&mut sockets, 60_001);
+    let u2 = add_udp(&mut sockets, 60_002);
+    let (p9, s9) = syn_and_get_synack(
+        &mut iface,
+        &mut dev,
+        &mut sockets,
+        millis(5_056),
+        51_009,
+        9000,
+    );
+    dev.push_rx(seg(51_009, TcpControl::None, p9, Some(s9), &[]));
+    iface.poll(millis(5_057), &mut dev, &mut sockets);
+    let acc9 = sockets
+        .iter()
+        .find_map(|(h, s)| matches!(s, moto_netstack::socket::Socket::Tcp(_)).then_some(h))
+        .unwrap();
+    let u3 = add_udp(&mut sockets, 60_003);
+    assert!(
+        u64::from(u1) < u64::from(u2)
+            && u64::from(u2) < u64::from(acc9)
+            && u64::from(acc9) < u64::from(u3)
+    );
+    queue_udp(&mut sockets, u1, 2);
+    queue_udp(&mut sockets, u2, 2);
+    queue_udp(&mut sockets, u3, 2);
+    sockets.tcp_abort(acc9);
+
+    dev.tx_capacity = Some(2);
+    iface.poll(millis(5_058), &mut dev, &mut sockets);
+    let batch1 = dev.drain_tx();
+    assert_eq!(batch1.len(), 2);
+    assert_eq!(udp_src_port(&batch1[0]), 60_001);
+    assert_eq!(udp_src_port(&batch1[1]), 60_002);
+    assert!(!iface.has_tcp_accepted());
+    assert_eq!(sockets.iter().count(), 3);
+
+    dev.tx_capacity = Some(2);
+    iface.poll(millis(5_059), &mut dev, &mut sockets);
+    let batch2 = dev.drain_tx();
+    assert_eq!(batch2.len(), 2);
+    let (_, rst9) = parse_tcp_ip(&batch2[0]);
+    assert_eq!((rst9.dst_port, rst9.control), (51_009, TcpControl::Rst));
+    assert_eq!(udp_src_port(&batch2[1]), 60_003);
+    for h in [u1, u2, u3] {
+        let _ = sockets.remove(h);
+    }
+    dev.tx_capacity = None;
+
+    // Explicit tcp_abort_and_remove on an unpopped socket clears ListenTable::accepted too.
+    let (p6, s6) = syn_and_get_synack(
+        &mut iface,
+        &mut dev,
+        &mut sockets,
+        millis(5_060),
+        51_006,
+        6000,
+    );
+    dev.push_rx(seg(51_006, TcpControl::None, p6, Some(s6), &[]));
+    iface.poll(millis(5_070), &mut dev, &mut sockets);
+    let unpopped = sockets.iter().next().unwrap().0;
+    assert!(iface.tcp_abort_and_remove(&mut sockets, unpopped));
+    assert!(!iface.has_tcp_accepted());
+    assert_eq!(iface.pop_tcp_accepted(), None);
+    iface.poll(millis(5_075), &mut dev, &mut sockets);
+    let _ = dev.drain_tx();
+
+    // 4. Half-closed connection (3WHS ACK + empty FIN -> CloseWait) is preserved.
+    let (p7, s7) = syn_and_get_synack(
+        &mut iface,
+        &mut dev,
+        &mut sockets,
+        millis(5_080),
+        51_007,
+        7000,
+    );
+    dev.push_rx(seg(51_007, TcpControl::Fin, p7, Some(s7), &[]));
+    iface.poll(millis(5_090), &mut dev, &mut sockets);
+    let _ = dev.drain_tx();
+    let acc7 = iface
+        .pop_tcp_accepted()
+        .expect("half-closed CloseWait connection must be preserved");
+    assert_eq!(acc7.remote.port, 51_007);
+    {
+        let sock = sockets.get_mut::<tcp::Socket>(acc7.handle);
+        assert_eq!(sock.state(), tcp::State::CloseWait);
+        assert!(sock.is_open());
+        assert!(!sock.closed_with_error());
+        assert!(sock.may_send());
+        let mut buf = [0u8; 8];
+        assert_eq!(sock.recv_slice(&mut buf), Err(tcp::RecvError::Finished));
+    }
+    let _ = sockets.remove(acc7.handle);
+
+    // 5. Failed connection with buffered RX data (ACK + payload + RST) is preserved.
+    let (p8, s8) = syn_and_get_synack(
+        &mut iface,
+        &mut dev,
+        &mut sockets,
+        millis(5_100),
+        51_008,
+        8000,
+    );
+    dev.push_rx(seg(51_008, TcpControl::None, p8, Some(s8), b"hello"));
+    dev.push_rx(seg(51_008, TcpControl::Rst, p8 + 5, None, &[]));
+    iface.poll(millis(5_110), &mut dev, &mut sockets);
+    let _ = dev.drain_tx();
+    let acc8 = iface
+        .pop_tcp_accepted()
+        .expect("data-bearing reset connection must be preserved");
+    assert_eq!(acc8.remote.port, 51_008);
+    {
+        let sock = sockets.get_mut::<tcp::Socket>(acc8.handle);
+        assert_eq!(sock.state(), tcp::State::Closed);
+        assert!(sock.closed_with_error());
+        assert!(sock.can_recv());
+        let mut buf = [0u8; 16];
+        assert_eq!(sock.recv_slice(&mut buf), Ok(5));
+        assert_eq!(&buf[..5], b"hello");
+        assert!(!sock.can_recv());
+    }
+    let _ = sockets.remove(acc8.handle);
+}

@@ -822,6 +822,7 @@ impl Interface {
         let Socket::Tcp(mut socket) = sockets.remove(handle) else {
             panic!("handle does not refer to a TCP socket");
         };
+        let _ = self.inner.listen_table.remove_accepted(handle);
         let rst = socket.take_abort_rst();
         self.inner.queue_abort_rst(rst)
     }
@@ -1398,7 +1399,7 @@ impl Interface {
     fn poll_socket_maintenance(&mut self, timestamp: Instant, sockets: &mut SocketSet) -> bool {
         let mut changed = false;
         let (items, demux, poll_index) = sockets.parts_mut();
-        for item in items.values_mut() {
+        items.retain(|_, item| {
             #[cfg(feature = "socket-tcp")]
             if let Socket::Tcp(socket) = &mut item.socket
                 && let Some(rst) = socket.abort_expired_orphan(timestamp)
@@ -1408,15 +1409,25 @@ impl Interface {
                 demux.resync(item);
                 refresh_poll_at(&mut self.inner, poll_index, item);
                 changed = true;
-                continue;
+                return true;
             }
-            if item.socket.maintain(&mut self.inner, timestamp) {
+            let maintained = item.socket.maintain(&mut self.inner, timestamp);
+            #[cfg(feature = "socket-tcp")]
+            if self
+                .inner
+                .retire_empty_failed_accepted_item(item, demux, poll_index)
+            {
+                changed = true;
+                return false;
+            }
+            if maintained {
                 item.meta.reset_egress();
                 demux.resync(item);
                 refresh_poll_at(&mut self.inner, poll_index, item);
                 changed = true;
             }
-        }
+            true
+        });
         #[cfg(all(feature = "proto-ipv6", feature = "medium-ethernet"))]
         if self.inner.take_addr_unassigned() {
             self.reset_stale_fragmenter();
@@ -2234,7 +2245,17 @@ impl Interface {
                 }
 
                 let now = self.inner.now;
-                if item.socket.maintain(&mut self.inner, now) {
+                let maintained = item.socket.maintain(&mut self.inner, now);
+                #[cfg(feature = "socket-tcp")]
+                if self
+                    .inner
+                    .retire_empty_failed_accepted_item(item, demux, poll_index)
+                {
+                    items.remove(&id);
+                    result = PollResult::SocketStateChanged;
+                    continue;
+                }
+                if maintained {
                     item.meta.reset_egress();
                     demux.resync(item);
                     refresh_poll_at(&mut self.inner, poll_index, item);
@@ -2252,7 +2273,17 @@ impl Interface {
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
             {
                 let now = self.inner.now;
-                if item.socket.maintain(&mut self.inner, now) {
+                let maintained = item.socket.maintain(&mut self.inner, now);
+                #[cfg(feature = "socket-tcp")]
+                if self
+                    .inner
+                    .retire_empty_failed_accepted_item(item, demux, poll_index)
+                {
+                    items.remove(&id);
+                    result = PollResult::SocketStateChanged;
+                    continue;
+                }
+                if maintained {
                     item.meta.reset_egress();
                     demux.resync(item);
                     result = PollResult::SocketStateChanged;
@@ -2358,6 +2389,29 @@ impl Interface {
                     }
                 }
             };
+
+            #[cfg(feature = "socket-tcp")]
+            if self
+                .inner
+                .retire_empty_failed_accepted_item(item, demux, poll_index)
+            {
+                items.remove(&id);
+                result = PollResult::SocketStateChanged;
+                if served && first_served.is_none() {
+                    first_served = Some(id);
+                }
+                if matches!(
+                    dispatch_result,
+                    Err(EgressError::Exhausted
+                        | EgressError::Dispatch(DispatchError::TxBufferExhausted))
+                ) {
+                    self.egress_cursor = id.wrapping_add(1);
+                    first_served = None;
+                    self.egress_exhausted = true;
+                    break;
+                }
+                continue;
+            }
 
             // `dispatch` runs the timers: TimeWait expiry, the timeout abort,
             // the post-abort RST emission, the lost-source-address reset all
@@ -2492,6 +2546,31 @@ fn refresh_poll_at(
 }
 
 impl InterfaceInner {
+    /// If `item` is an unpopped passive TCP socket that failed with no unread
+    /// RX bytes, detach it from `ListenTable::accepted`, queue any owed RST
+    /// into `RstOutbox`, retire its set indices, and return `true` for removal.
+    #[cfg(feature = "socket-tcp")]
+    fn retire_empty_failed_accepted_item(
+        &mut self,
+        item: &mut crate::iface::socket_set::Item,
+        demux: &mut crate::iface::socket_set::DemuxIndex,
+        poll_index: &mut crate::iface::socket_set::PollIndex,
+    ) -> bool {
+        let Socket::Tcp(socket) = &mut item.socket else {
+            return false;
+        };
+        if !socket.is_empty_failed() || !self.listen_table.remove_accepted(item.meta.handle) {
+            return false;
+        }
+        let rst = socket.take_abort_rst();
+        self.queue_abort_rst(rst);
+        demux.retire(&item.meta);
+        poll_index.retire(&item.meta);
+        #[cfg(feature = "async")]
+        item.socket.wake();
+        true
+    }
+
     /// Whether `(local, remote)` is held in this interface's `TIME-WAIT` table.
     #[cfg(feature = "socket-tcp")]
     pub(crate) fn has_time_wait_tuple(&self, local: IpEndpoint, remote: IpEndpoint) -> bool {

@@ -457,6 +457,7 @@ impl NetRuntime {
                 };
                 this.refresh_tcp_half_open();
                 this.reap_orphans(device_idx);
+                tcp_listener::TcpListener::reap_failed_pending_sockets(&this, device_idx);
                 this.drain_tcp_accepted(device_idx);
                 if outcome.passive_oom || outcome.tx_alloc_oom {
                     this.free_caches.reclaim();

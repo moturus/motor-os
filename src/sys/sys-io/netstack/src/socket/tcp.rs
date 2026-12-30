@@ -1148,6 +1148,13 @@ impl Socket {
         self.rst_received || self.aborted
     }
 
+    /// Whether this connection failed abnormally with zero unread bytes in its
+    /// receive buffer (e.g. cancelled before application `accept()`).
+    #[inline]
+    pub fn is_empty_failed(&self) -> bool {
+        !self.is_open() && self.closed_with_error() && !self.can_recv()
+    }
+
     /// Whether the current active open ended by exhausting a local bound.
     #[inline]
     pub fn connect_timed_out(&self) -> bool {

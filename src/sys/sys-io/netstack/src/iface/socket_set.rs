@@ -210,7 +210,7 @@ impl PollIndex {
         }
     }
 
-    fn retire(&mut self, meta: &Meta) {
+    pub(crate) fn retire(&mut self, meta: &Meta) {
         self.unlink(meta);
         if self.stale.last() == Some(&meta.handle.0) {
             self.stale.pop();
