@@ -344,6 +344,171 @@ fn tcp_stream_ignores_id_zero_rx_ack_error_echo() {
     });
 }
 
+#[test]
+fn tcp_stream_established_reset_records_and_signals_error_once() {
+    use moto_sdk::io::net::readiness::{NetEventListener, Readiness};
+    use moto_sdk::ipc::io_channel::Msg;
+    use moto_sdk::sys_io::api_net::{NetCmd, TCP_STATE_CHANGE_CAUSE_RESET, TcpState};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct EdgeRecorder(Mutex<Vec<Readiness>>);
+
+    impl EdgeRecorder {
+        fn take(&self) -> Vec<Readiness> {
+            core::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl NetEventListener for EdgeRecorder {
+        fn on_readiness(&self, edges: Readiness) {
+            self.0.lock().unwrap().push(edges);
+        }
+    }
+
+    fn state_msg(handle: u64, state: TcpState, reset: bool) -> Msg {
+        let mut msg = Msg::new();
+        msg.command = NetCmd::EvtTcpStreamStateChanged as u16;
+        msg.handle = handle;
+        msg.status = moto_rt::E_OK;
+        msg.payload.args_32_mut()[0] = state.into();
+        if reset {
+            msg.payload.args_32_mut()[1] = TCP_STATE_CHANGE_CAUSE_RESET;
+        }
+        msg
+    }
+
+    LocalRuntime::new().block_on(async {
+        let (client, driver) = connect().await.unwrap();
+        let driver_task = LocalRuntime::spawn(driver.run());
+
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listener = TcpListener::bind_reserved(client.try_reserve().unwrap(), &addr, None, None)
+            .await
+            .unwrap();
+        let bound_addr = *listener.socket_addr();
+
+        let connect_pair = || async {
+            listener.post_accept(reserve_with_retry(&client).await);
+            let res = reserve_with_retry(&client).await;
+            let (writer, accepted) = futures_join(
+                TcpStream::connect_reserved(res, &bound_addr, None, None, None),
+                listener.accept_observed(&|| Arc::new(EdgeRecorder::default())),
+            )
+            .await;
+            let (reader, edges, _) = accepted.unwrap();
+            (writer.unwrap(), reader, edges)
+        };
+
+        // 1. Empty RX: first reset records SO_ERROR and signals ERROR once;
+        // twin state notification must not restore consumed SO_ERROR or re-fire ERROR.
+        let (writer, reader, edges) = connect_pair().await;
+        edges.take();
+        reader.process_incoming_msg(state_msg(reader.handle(), TcpState::ReadOnly, true));
+        assert_eq!(
+            edges.take(),
+            vec![Readiness::WRITABLE | Readiness::WRITE_CLOSED | Readiness::ERROR]
+        );
+        assert!(reader.peer_reset());
+        assert_eq!(reader.pending_error(), moto_rt::E_CONNECTION_RESET);
+        assert_eq!(reader.try_write(&[b"x"]), Err(moto_rt::E_CONNECTION_RESET));
+        assert_eq!(reader.take_error(), moto_rt::E_CONNECTION_RESET);
+        assert_eq!(reader.pending_error(), moto_rt::E_OK);
+        assert_eq!(reader.take_error(), moto_rt::E_OK);
+
+        reader.process_incoming_msg(state_msg(reader.handle(), TcpState::WriteOnly, true));
+        assert_eq!(
+            edges.take(),
+            vec![Readiness::READABLE | Readiness::READ_CLOSED]
+        );
+        assert_eq!(reader.pending_error(), moto_rt::E_OK);
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            reader.try_read(&mut [&mut buf], false),
+            Err(moto_rt::E_CONNECTION_RESET)
+        );
+        drop((writer, reader));
+
+        // 2. Behind buffered RX: WriteOnly+RESET immediately closes writes,
+        // records SO_ERROR, and fires WRITABLE|WRITE_CLOSED|ERROR while
+        // preserving buffered reads; twin ReadOnly+RESET and draining the
+        // queued WriteOnly+RESET must not restore consumed SO_ERROR.
+        let (writer, reader, edges) = connect_pair().await;
+        write_all(&writer, b"hello").await;
+        reader.readable().await;
+        assert!(reader.has_rx_bytes());
+        edges.take();
+
+        reader.process_incoming_msg(state_msg(reader.handle(), TcpState::WriteOnly, true));
+        assert_eq!(
+            edges.take(),
+            vec![Readiness::WRITABLE | Readiness::WRITE_CLOSED | Readiness::ERROR]
+        );
+        assert_eq!(reader.tcp_state(), TcpState::ReadOnly);
+        assert_eq!(reader.try_write(&[b"x"]), Err(moto_rt::E_CONNECTION_RESET));
+        assert_eq!(reader.pending_error(), moto_rt::E_CONNECTION_RESET);
+        assert_eq!(reader.take_error(), moto_rt::E_CONNECTION_RESET);
+        assert_eq!(reader.take_error(), moto_rt::E_OK);
+
+        reader.process_incoming_msg(state_msg(reader.handle(), TcpState::ReadOnly, true));
+        assert!(edges.take().is_empty());
+        assert_eq!(reader.pending_error(), moto_rt::E_OK);
+
+        assert_eq!(reader.try_read(&mut [&mut buf], false), Ok(5));
+        assert_eq!(&buf[..5], b"hello");
+        assert_eq!(
+            reader.try_read(&mut [&mut buf], false),
+            Err(moto_rt::E_CONNECTION_RESET)
+        );
+        assert_eq!(
+            edges.take(),
+            vec![Readiness::READABLE | Readiness::READ_CLOSED]
+        );
+        assert_eq!(reader.pending_error(), moto_rt::E_OK);
+        assert_eq!(reader.take_error(), moto_rt::E_OK);
+        drop((writer, reader));
+
+        // 3. Closed+RESET behind buffered RX and SHUT_RD (both after and before
+        // reset) preserve clean EOF on read() while reporting SO_ERROR once.
+        let (writer, reader, edges) = connect_pair().await;
+        write_all(&writer, b"data").await;
+        reader.readable().await;
+        edges.take();
+
+        reader.process_incoming_msg(state_msg(reader.handle(), TcpState::Closed, true));
+        assert_eq!(
+            edges.take(),
+            vec![Readiness::WRITABLE | Readiness::WRITE_CLOSED | Readiness::ERROR]
+        );
+        assert_eq!(reader.tcp_state(), TcpState::ReadOnly);
+        assert_eq!(reader.take_error(), moto_rt::E_CONNECTION_RESET);
+        reader.shutdown_async(Shutdown::Read).await.unwrap();
+        assert_eq!(reader.try_read(&mut [&mut buf], false), Ok(0));
+        assert_eq!(reader.try_write(&[b"x"]), Err(moto_rt::E_CONNECTION_RESET));
+        assert_eq!(reader.pending_error(), moto_rt::E_OK);
+        drop((writer, reader));
+
+        let (writer, reader, edges) = connect_pair().await;
+        reader.shutdown_async(Shutdown::Read).await.unwrap();
+        edges.take();
+        reader.process_incoming_msg(state_msg(reader.handle(), TcpState::ReadOnly, true));
+        assert_eq!(
+            edges.take(),
+            vec![Readiness::WRITABLE | Readiness::WRITE_CLOSED | Readiness::ERROR]
+        );
+        reader.process_incoming_msg(state_msg(reader.handle(), TcpState::WriteOnly, true));
+        assert!(edges.take().is_empty());
+        assert_eq!(reader.take_error(), moto_rt::E_CONNECTION_RESET);
+        assert_eq!(reader.take_error(), moto_rt::E_OK);
+        assert_eq!(reader.try_read(&mut [&mut buf], false), Ok(0));
+        assert_eq!(reader.try_write(&[b"x"]), Err(moto_rt::E_CONNECTION_RESET));
+        drop((writer, reader));
+
+        drop(listener);
+        driver_task.await;
+    });
+}
+
 async fn futures_join<F1: Future, F2: Future>(f1: F1, f2: F2) -> (F1::Output, F2::Output) {
     let mut f1 = core::pin::pin!(f1);
     let mut f2 = core::pin::pin!(f2);

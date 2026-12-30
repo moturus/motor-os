@@ -651,6 +651,187 @@ fn test_connect_error_late_register() {
     println!("tcp::test_connect_error_late_register PASS");
 }
 
+fn test_established_reset_error_and_late_register() {
+    use std::os::fd::AsRawFd;
+
+    struct Poller(Poll, Events);
+    impl Poller {
+        fn reg(&self) -> &mio::Registry {
+            self.0.registry()
+        }
+        fn next(&mut self, token: Token) -> (bool, bool, bool, bool, bool) {
+            self.0
+                .poll(&mut self.1, Some(Duration::from_secs(1)))
+                .unwrap();
+            let ev = self
+                .1
+                .iter()
+                .find(|e| e.token() == token)
+                .unwrap_or_else(|| panic!("expected event for {token:?}"));
+            (
+                ev.is_readable(),
+                ev.is_writable(),
+                ev.is_read_closed(),
+                ev.is_write_closed(),
+                ev.is_error(),
+            )
+        }
+    }
+
+    let (poll, events) = init_with_poll();
+    let mut poller = Poller(poll, events);
+    let listener = net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let connected_pair = || -> (TcpStream, net::TcpStream) {
+        let std_client = net::TcpStream::connect(addr).unwrap();
+        std_client.set_nonblocking(true).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        (TcpStream::from_std(std_client), peer)
+    };
+
+    let abort_peer = |peer: net::TcpStream| {
+        #[cfg(target_os = "motor")]
+        moto_rt::net::set_linger(peer.as_raw_fd(), Some(Duration::ZERO)).unwrap();
+        drop(peer);
+    };
+
+    let wait_write_reset = |stream: &mut TcpStream| {
+        let err = crate::util::eventually(io::ErrorKind::WouldBlock, || match stream.write(b"x") {
+            Ok(_) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Err(err) => Ok(err),
+        })
+        .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    };
+
+    let wait_peek_all = |stream: &TcpStream, expected: &[u8]| {
+        let mut buf = [0u8; 16];
+        crate::util::eventually(io::ErrorKind::WouldBlock, || match stream.peek(&mut buf) {
+            Ok(n) if n == expected.len() => {
+                assert_eq!(&buf[..n], expected);
+                Ok(())
+            }
+            Ok(_) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            Err(err) => Err(err),
+        })
+        .unwrap();
+    };
+
+    // 1. Live registration: reset behind buffered RX immediately closes writes
+    // and signals WRITABLE|WRITE_CLOSED|ERROR once; consuming SO_ERROR and
+    // draining buffered RX + queued reset preserves data without restoring it.
+    let (mut s1, mut peer1) = connected_pair();
+    peer1.write_all(b"hello").unwrap();
+    wait_peek_all(&s1, b"hello");
+
+    poller
+        .reg()
+        .register(&mut s1, Token(0), Interest::READABLE | Interest::WRITABLE)
+        .unwrap();
+    let (r, _, rc, _, err) = poller.next(Token(0));
+    assert!(r && !rc && !err);
+
+    abort_peer(peer1);
+    let (_, w, rc, wc, err) = poller.next(Token(0));
+    assert!(w && !rc && wc && err);
+    assert_eq!(
+        s1.write(b"x").unwrap_err().kind(),
+        io::ErrorKind::ConnectionReset
+    );
+
+    let so_err = s1
+        .take_error()
+        .unwrap()
+        .expect("SO_ERROR must be set on receipt");
+    assert_eq!(so_err.kind(), io::ErrorKind::ConnectionReset);
+    assert!(s1.take_error().unwrap().is_none());
+
+    let mut buf = [0u8; 16];
+    crate::util::expect_read!(s1.read(&mut buf), b"hello");
+    let read_err = crate::util::eventually(io::ErrorKind::WouldBlock, || s1.read(&mut buf))
+        .expect_err("expected ConnectionReset after buffered RX drained");
+    assert_eq!(read_err.kind(), io::ErrorKind::ConnectionReset);
+    assert!(s1.take_error().unwrap().is_none());
+    let (_, _, rc, _, err) = poller.next(Token(0));
+    assert!(rc && !err);
+
+    poller
+        .reg()
+        .reregister(&mut s1, Token(1), Interest::READABLE | Interest::WRITABLE)
+        .unwrap();
+    let (_, _, rc, wc, err) = poller.next(Token(1));
+    assert!(rc && wc && !err);
+    poller.reg().deregister(&mut s1).unwrap();
+
+    // 2. Late poll registration after reset behind buffered RX reports POLL_ERROR
+    // until SO_ERROR is consumed, without closing reads ahead of buffered bytes.
+    let (mut s2, mut peer2) = connected_pair();
+    peer2.write_all(b"abc").unwrap();
+    wait_peek_all(&s2, b"abc");
+    abort_peer(peer2);
+    wait_write_reset(&mut s2);
+
+    poller
+        .reg()
+        .register(&mut s2, Token(2), Interest::READABLE)
+        .unwrap();
+    let (r, _, rc, wc, err) = poller.next(Token(2));
+    assert!(r && !rc && wc && err);
+
+    poller
+        .reg()
+        .reregister(&mut s2, Token(3), Interest::WRITABLE)
+        .unwrap();
+    let (_, w, _, wc, err) = poller.next(Token(3));
+    assert!(w && wc && err);
+
+    let so_err = s2
+        .take_error()
+        .unwrap()
+        .expect("registration must not clear SO_ERROR");
+    assert_eq!(so_err.kind(), io::ErrorKind::ConnectionReset);
+    assert!(s2.take_error().unwrap().is_none());
+
+    poller
+        .reg()
+        .reregister(&mut s2, Token(4), Interest::READABLE)
+        .unwrap();
+    let (r, _, _, wc, err) = poller.next(Token(4));
+    assert!(r && wc && !err);
+
+    crate::util::expect_read!(s2.read(&mut buf), b"abc");
+    let read_err = crate::util::eventually(io::ErrorKind::WouldBlock, || s2.read(&mut buf))
+        .expect_err("expected ConnectionReset after buffered RX drained");
+    assert_eq!(read_err.kind(), io::ErrorKind::ConnectionReset);
+    assert!(s2.take_error().unwrap().is_none());
+    poller.reg().deregister(&mut s2).unwrap();
+
+    // 3. Peer reset after local SHUT_RD reports SO_ERROR and POLL_ERROR while
+    // preserving clean EOF on read().
+    let (mut s3, peer3) = connected_pair();
+    s3.shutdown(Shutdown::Read).unwrap();
+    abort_peer(peer3);
+    wait_write_reset(&mut s3);
+
+    poller
+        .reg()
+        .register(&mut s3, Token(5), Interest::READABLE)
+        .unwrap();
+    let (_, _, rc, wc, err) = poller.next(Token(5));
+    assert!(rc && wc && err);
+    assert_eq!(s3.read(&mut buf).unwrap(), 0);
+    let so_err = s3
+        .take_error()
+        .unwrap()
+        .expect("SO_ERROR must report reset after SHUT_RD");
+    assert_eq!(so_err.kind(), io::ErrorKind::ConnectionReset);
+    assert!(s3.take_error().unwrap().is_none());
+    poller.reg().deregister(&mut s3).unwrap();
+
+    println!("tcp::test_established_reset_error_and_late_register PASS");
+}
+
 fn test_write_error() {
     init();
 
@@ -1057,6 +1238,7 @@ pub fn run_all_tests() {
     test_connection_reset_by_peer();
     test_connect_error();
     test_connect_error_late_register();
+    test_established_reset_error_and_late_register();
     test_write_error();
     test_write_shutdown();
     test_local_addr_ready();

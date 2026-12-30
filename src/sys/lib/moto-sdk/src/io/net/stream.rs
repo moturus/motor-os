@@ -65,8 +65,8 @@ impl InnerRxStream {
         self.recv_queue.push_back(msg);
     }
 
-    pub(super) fn push_front(&mut self, msg: io_channel::Msg) {
-        self.recv_queue.push_front(msg);
+    pub(super) fn retain(&mut self, f: impl FnMut(&io_channel::Msg) -> bool) {
+        self.recv_queue.retain(f);
     }
 
     pub(super) fn pop_front(&mut self) -> Option<io_channel::Msg> {
@@ -222,7 +222,8 @@ impl StreamKind {
 }
 
 // Low 32 bits of `StreamCore::state`: cumulative status flags.
-// Bits 32..48: terminal cause (`ErrorCode`).
+// Bits 32..48: terminal cause (`ErrorCode`, monotonic).
+// Bits 48..64: pending `SO_ERROR` (`ErrorCode`, cleared by `take_error`).
 const FLAG_CONNECTING: u32 = 1 << 0;
 const FLAG_READ_CLOSED: u32 = 1 << 1;
 const FLAG_WRITE_CLOSED: u32 = 1 << 2;
@@ -231,6 +232,10 @@ const FLAG_LOCAL_RX_SHUTDOWN: u32 = 1 << 4;
 const FLAG_LOCAL_TX_SHUTDOWN: u32 = 1 << 5;
 const FLAG_PEER_RESET: u32 = 1 << 6;
 const FLAG_DEVICE_FAILED: u32 = 1 << 7;
+
+const SO_ERROR_SHIFT: u32 = 48;
+const SO_ERROR_MASK: u64 = (u16::MAX as u64) << SO_ERROR_SHIFT;
+const _: () = assert!(moto_rt::E_OK == 0);
 
 /// Shared stream state embedded in [`super::tcp::TcpStream`] and
 /// [`super::vsock::VsockStream`].
@@ -343,14 +348,17 @@ impl StreamCore {
         self.flags() & FLAG_PEER_RESET != 0
     }
 
+    pub(super) fn pending_error(&self) -> ErrorCode {
+        (self.state.load(Ordering::Acquire) >> SO_ERROR_SHIFT) as ErrorCode
+    }
+
+    pub(super) fn take_error(&self) -> ErrorCode {
+        (self.state.fetch_and(!SO_ERROR_MASK, Ordering::AcqRel) >> SO_ERROR_SHIFT) as ErrorCode
+    }
+
     pub(super) fn device_failed(&self) -> bool {
         self.flags() & FLAG_DEVICE_FAILED != 0
             || (self.is_terminal() && self.terminal_cause() == moto_rt::E_INTERNAL_ERROR)
-    }
-
-    pub(super) fn mark_peer_reset(&self) {
-        self.state
-            .fetch_or(FLAG_PEER_RESET as u64, Ordering::Release);
     }
 
     /// Block new writes atomically while `write_admission` is held, before
@@ -397,11 +405,10 @@ impl StreamCore {
         assert_ne!(prev & FLAG_CONNECTING, 0);
     }
 
-    pub(super) fn finish_tcp_connect_err(&self) {
-        let prev = self.state.swap(
-            (FLAG_READ_CLOSED | FLAG_WRITE_CLOSED | FLAG_TERMINAL) as u64,
-            Ordering::AcqRel,
-        ) as u32;
+    pub(super) fn finish_tcp_connect_err(&self, err: ErrorCode) {
+        let next = (FLAG_READ_CLOSED | FLAG_WRITE_CLOSED | FLAG_TERMINAL) as u64
+            | (u64::from(err) << SO_ERROR_SHIFT);
+        let prev = self.state.swap(next, Ordering::AcqRel) as u32;
         assert_ne!(prev & FLAG_CONNECTING, 0);
         // READABLE|WRITABLE ride along like epoll's EPOLLOUT on a failed
         // connect (mio's is_writable requires the OUT bit).
@@ -416,7 +423,11 @@ impl StreamCore {
         self.channel().wake_tx_wakers();
     }
 
-    pub(super) fn apply_tcp_state(&self, new_state: api_net::TcpState) {
+    /// Apply TCP half-close and peer-reset bits atomically. `SO_ERROR` and
+    /// `Readiness::ERROR` are recorded once on the first reset observation so
+    /// duplicate state notifications or later queue drains cannot restore a
+    /// consumed error.
+    pub(super) fn apply_tcp_state(&self, new_state: api_net::TcpState, peer_reset: bool) {
         let mut add = 0_u32;
         if !new_state.can_read() {
             add |= FLAG_READ_CLOSED;
@@ -424,16 +435,43 @@ impl StreamCore {
         if !new_state.can_write() {
             add |= FLAG_WRITE_CLOSED;
         }
+        if peer_reset {
+            // A reset socket's TX is already dead in sys-io even when
+            // WriteOnly+RESET races ahead of ReadOnly+RESET.
+            add |= FLAG_PEER_RESET | FLAG_WRITE_CLOSED;
+        }
         if add == 0 {
             return;
         }
-        let prev = self.state.fetch_or(add as u64, Ordering::AcqRel) as u32;
-        let next = prev | add;
-        let prev_connected = prev & FLAG_CONNECTING == 0;
-        let notify_rx_done =
-            prev_connected && (prev & FLAG_READ_CLOSED == 0) && (next & FLAG_READ_CLOSED != 0);
-        let notify_tx_done =
-            prev_connected && (prev & FLAG_WRITE_CLOSED == 0) && (next & FLAG_WRITE_CLOSED != 0);
+
+        let Ok(prev) = self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
+                let prev_flags = prev as u32;
+                let mut next = prev | add as u64;
+                if peer_reset
+                    && prev_flags & (FLAG_PEER_RESET | FLAG_TERMINAL) == 0
+                    && (prev >> SO_ERROR_SHIFT) as ErrorCode == moto_rt::E_OK
+                {
+                    next |= u64::from(moto_rt::E_CONNECTION_RESET) << SO_ERROR_SHIFT;
+                }
+                (next != prev).then_some(next)
+            })
+        else {
+            return;
+        };
+
+        let prev_flags = prev as u32;
+        let next_flags = prev_flags | add;
+        let prev_connected = prev_flags & FLAG_CONNECTING == 0;
+        let notify_rx_done = prev_connected
+            && (prev_flags & FLAG_READ_CLOSED == 0)
+            && (next_flags & FLAG_READ_CLOSED != 0);
+        let notify_tx_done = prev_connected
+            && (prev_flags & FLAG_WRITE_CLOSED == 0)
+            && (next_flags & FLAG_WRITE_CLOSED != 0);
+        let notify_error =
+            prev_connected && peer_reset && (prev_flags & (FLAG_PEER_RESET | FLAG_TERMINAL) == 0);
 
         let mut edges = Readiness::EMPTY;
         if notify_rx_done {
@@ -444,17 +482,18 @@ impl StreamCore {
             edges |= Readiness::WRITABLE | Readiness::WRITE_CLOSED;
             self.channel().wake_tx_wakers();
         }
+        if notify_error {
+            edges |= Readiness::ERROR;
+        }
         if !edges.is_empty() {
             self.raise_readiness(edges);
         }
     }
 
     pub(super) fn apply_tcp_state_msg(&self, msg: &io_channel::Msg) {
-        if msg.payload.args_32()[1] == api_net::TCP_STATE_CHANGE_CAUSE_RESET {
-            self.mark_peer_reset();
-        }
         let new_state = api_net::TcpState::try_from(msg.payload.args_32()[0]).unwrap();
-        self.apply_tcp_state(new_state);
+        let peer_reset = msg.payload.args_32()[1] == api_net::TCP_STATE_CHANGE_CAUSE_RESET;
+        self.apply_tcp_state(new_state, peer_reset);
     }
 
     pub(super) fn apply_vsock_state(&self, vsock_flags: u32, cause: Option<moto_rt::Error>) {
@@ -514,6 +553,9 @@ impl StreamCore {
                     let mut next = (prev & !0xffff_ffff_u64) | next_flags as u64;
                     if prev_flags & FLAG_TERMINAL == 0 {
                         next |= (moto_rt::E_NOT_CONNECTED as u64) << 32;
+                    }
+                    if (prev >> SO_ERROR_SHIFT) as ErrorCode == moto_rt::E_OK {
+                        next |= u64::from(moto_rt::E_NOT_CONNECTED) << SO_ERROR_SHIFT;
                     }
                     Some(next)
                 });

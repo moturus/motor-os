@@ -521,15 +521,14 @@ impl TcpListener {
             local_addr: Mutex::new(Some(local_addr)),
             remote_addr,
             me: me.clone(),
-            error: AtomicU16::new(moto_rt::E_OK),
         });
 
         new_stream
             .channel()
             .register_tcp_stream(slot_idx, &new_stream);
 
-        new_stream.ack_rx();
         new_stream.on_accepted();
+        new_stream.ack_rx();
 
         #[cfg(debug_assertions)]
         log::debug!(
@@ -720,7 +719,6 @@ pub struct TcpStream {
     local_addr: Mutex<Option<SocketAddr>>,
     remote_addr: SocketAddr,
     me: Weak<TcpStream>,
-    error: AtomicU16, // Error during async ops (SO_ERROR).
 }
 
 impl TcpStream {
@@ -788,13 +786,47 @@ impl TcpStream {
             return;
         }
 
+        if msg.command == (api_net::NetCmd::EvtTcpStreamStateChanged as u16) {
+            let new_state = TcpState::try_from(msg.payload.args_32()[0]).unwrap();
+            let peer_reset = msg.payload.args_32()[1] == api_net::TCP_STATE_CHANGE_CAUSE_RESET;
+            let immediate = if !new_state.can_read() {
+                let mut recv_q = self.core.recv_queue().lock();
+                if !self.core.is_read_closed_or_local_shutdown() && !recv_q.is_empty() {
+                    // Delay READ_CLOSED until queued RX bytes drain, while
+                    // recording write closure and reset error immediately.
+                    recv_q.push_back(msg);
+                    if !new_state.can_write() {
+                        TcpState::ReadOnly
+                    } else {
+                        TcpState::ReadWrite
+                    }
+                } else {
+                    new_state
+                }
+            } else {
+                new_state
+            };
+            self.core.apply_tcp_state(immediate, peer_reset);
+            self.core.wake_rx_waiters();
+            return;
+        }
+
+        if msg.command != (api_net::NetCmd::TcpStreamRx as u16) {
+            panic!(
+                "{}:{}: Unrecognized msg {} for stream 0x{:x}",
+                file!(),
+                line!(),
+                msg.command,
+                msg.handle
+            );
+        }
+
         let mut recv_q = self.core.recv_queue().lock();
 
         // After local SHUT_RD (or read close), drop in-flight RX pages so we
         // do not spuriously queue bytes or raise READABLE after READ_CLOSED.
-        if msg.command == (api_net::NetCmd::TcpStreamRx as u16)
-            && self.core.is_read_closed_or_local_shutdown()
-        {
+        if self.core.is_read_closed_or_local_shutdown() {
+            drop(recv_q);
             claim_rx_page(
                 self.channel(),
                 &msg,
@@ -805,73 +837,59 @@ impl TcpStream {
             return;
         }
 
-        let have_rx_bytes = !recv_q.is_empty();
-        if have_rx_bytes {
-            recv_q.push_back(msg);
-            drop(recv_q);
-
-            if msg.command == (api_net::NetCmd::EvtTcpStreamStateChanged as u16) {
-                if msg.payload.args_32()[1] == api_net::TCP_STATE_CHANGE_CAUSE_RESET {
-                    self.core.mark_peer_reset();
-                }
-                let new_state = TcpState::try_from(msg.payload.args_32()[0]).unwrap();
-                if !new_state.can_write() {
-                    // Delay READ_CLOSED until queued RX bytes drain.
-                    self.core.apply_tcp_state(TcpState::ReadOnly);
-                }
-            }
-            self.core.wake_rx_waiters();
-            return;
-        }
-
-        // RXQ is empty.
-        if msg.command == (api_net::NetCmd::TcpStreamRx as u16) {
-            recv_q.push_back(msg);
-            drop(recv_q);
+        let was_empty = recv_q.is_empty();
+        recv_q.push_back(msg);
+        drop(recv_q);
+        if was_empty {
             self.core.raise_readiness(Readiness::READABLE);
-        } else if msg.command == (api_net::NetCmd::EvtTcpStreamStateChanged as u16) {
-            drop(recv_q);
-            self.core.apply_tcp_state_msg(&msg);
-        } else {
-            panic!(
-                "{}:{}: Unrecognized msg {} for stream 0x{:x}",
-                file!(),
-                line!(),
-                msg.command,
-                msg.handle
-            );
         }
-
         self.core.wake_rx_waiters();
     }
 
     // Messages may have arrived while accept was in flight; trigger initial
-    // readiness / state transitions for the front message.
+    // readiness / state transitions for everything queued.
     fn on_accepted(&self) {
-        let mut recv_q = self.core.recv_queue().lock();
-        if recv_q.have_loose_bytes() {
-            return;
-        }
-
-        while let Some(msg) = recv_q.pop_front() {
-            if matches!(
-                api_net::NetCmd::try_from(msg.command),
-                Ok(api_net::NetCmd::TcpStreamTx | api_net::NetCmd::TcpStreamRxAck)
-            ) {
-                debug_assert_ne!(msg.status, moto_rt::E_OK);
-                continue;
+        let mut close_read = false;
+        let mut close_write = false;
+        let mut saw_reset = false;
+        let mut has_rx = false;
+        {
+            let mut recv_q = self.core.recv_queue().lock();
+            debug_assert!(!recv_q.have_loose_bytes());
+            if recv_q.is_empty() {
+                return;
             }
-            if msg.command == (api_net::NetCmd::TcpStreamRx as u16) {
-                let sz_read = msg.payload.args_64()[1] as usize;
-                if sz_read > 0 {
-                    recv_q.push_front(msg);
-                    drop(recv_q);
-                    self.core.raise_readiness(Readiness::READABLE);
+            recv_q.retain(|msg| {
+                if matches!(
+                    api_net::NetCmd::try_from(msg.command),
+                    Ok(api_net::NetCmd::TcpStreamTx | api_net::NetCmd::TcpStreamRxAck)
+                ) {
+                    debug_assert_ne!(msg.status, moto_rt::E_OK);
+                    return false;
                 }
-            } else if msg.command == (api_net::NetCmd::EvtTcpStreamStateChanged as u16) {
-                drop(recv_q);
-                self.core.apply_tcp_state_msg(&msg);
-            } else {
+                if msg.command == (api_net::NetCmd::TcpStreamRx as u16) {
+                    if msg.payload.args_64()[1] > 0 {
+                        has_rx = true;
+                        return true;
+                    }
+                    return false;
+                }
+                if msg.command == (api_net::NetCmd::EvtTcpStreamStateChanged as u16) {
+                    let new_state = TcpState::try_from(msg.payload.args_32()[0]).unwrap();
+                    if msg.payload.args_32()[1] == api_net::TCP_STATE_CHANGE_CAUSE_RESET {
+                        saw_reset = true;
+                    }
+                    if !new_state.can_write() {
+                        close_write = true;
+                    }
+                    if !new_state.can_read() {
+                        if has_rx {
+                            return true;
+                        }
+                        close_read = true;
+                    }
+                    return false;
+                }
                 panic!(
                     "{}:{}: Unrecognized msg {} for stream 0x{:x}",
                     file!(),
@@ -879,8 +897,20 @@ impl TcpStream {
                     msg.command,
                     msg.handle
                 );
-            }
-            return;
+            });
+        }
+
+        let immediate = match (!close_read, !close_write) {
+            (true, true) => TcpState::ReadWrite,
+            (true, false) => TcpState::ReadOnly,
+            (false, true) => TcpState::WriteOnly,
+            (false, false) => TcpState::Closed,
+        };
+        if immediate != TcpState::ReadWrite || saw_reset {
+            self.core.apply_tcp_state(immediate, saw_reset);
+        }
+        if has_rx {
+            self.core.raise_readiness(Readiness::READABLE);
         }
     }
 
@@ -916,7 +946,6 @@ impl TcpStream {
             local_addr: Mutex::new(None),
             remote_addr: *socket_addr,
             me: me.clone(),
-            error: AtomicU16::new(moto_rt::E_OK),
         });
 
         (new_stream, req)
@@ -1013,8 +1042,7 @@ impl TcpStream {
     pub(super) fn on_connect_response(&self, resp: io_channel::Msg) -> Result<(), ErrorCode> {
         if resp.status().is_err() {
             log::debug!("TcpStream::connect {:?} failed", self.remote_addr);
-            self.error.store(resp.status, Ordering::Release);
-            self.core.finish_tcp_connect_err();
+            self.core.finish_tcp_connect_err(resp.status);
             return Err(resp.status);
         }
 
@@ -1040,12 +1068,6 @@ impl TcpStream {
 
     pub(super) fn on_channel_failed(&self) {
         debug_assert!(!self.can_write_now());
-        let _ = self.error.compare_exchange(
-            moto_rt::E_OK,
-            moto_rt::E_NOT_CONNECTED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
         self.core.on_channel_failed();
     }
 
@@ -1204,7 +1226,7 @@ impl TcpStream {
                     if !target.can_read() {
                         self.core.shutdown_rx_local(false);
                     }
-                    self.core.apply_tcp_state(target);
+                    self.core.apply_tcp_state(target, false);
                 },
             )
             .await;
@@ -1341,12 +1363,12 @@ impl TcpStream {
 
     /// Peek any pending `SO_ERROR` without consuming it (`E_OK` when none).
     pub fn pending_error(&self) -> ErrorCode {
-        self.error.load(Ordering::Acquire)
+        self.core.pending_error()
     }
 
-    /// Take and clear the error an async operation left behind; this is what
-    /// `SO_ERROR` reports, and reading it is what clears it.
+    /// Take and clear the pending socket error (`SO_ERROR`); reading it is
+    /// what clears it.
     pub fn take_error(&self) -> ErrorCode {
-        self.error.swap(moto_rt::E_OK, Ordering::AcqRel)
+        self.core.take_error()
     }
 }
