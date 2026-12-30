@@ -311,44 +311,156 @@ fn create_rejects_bad_arguments_before_touching_the_file() {
 fn discard_and_shrink_release_trailing_refcount_blocks() {
     let dir = TempDir::new("rb-release");
     let path = dir.path("release.qcow2");
-    // 512 B clusters + 64-bit refcounts: one refcount block covers just 64
-    // clusters, so 600 data clusters need about ten of them.
+    let kib = 1024u64;
+    // 512 B clusters + 64-bit refcounts: one refblock covers 64 clusters.
     let opts = CreateOptions {
         cluster_bits: MIN_CLUSTER_BITS,
         refcount_order: MAX_REFCOUNT_ORDER,
     };
-    let size = 1024 * 1024;
-    let mut img = Qcow2File::create_with_options(&path, size, opts).unwrap();
-    let fresh_host = fs::metadata(&path).unwrap().len();
+    let size = 256 * kib; // 8 L1 entries -> 1 L1 cluster, 1 RT cluster.
+    let fill = pattern(21, (182 * kib) as usize);
+    let fresh_host = {
+        let mut img = Qcow2File::create_with_options(&path, size, opts).unwrap();
+        let fresh = fs::metadata(&path).unwrap().len();
+        // Pack all 8 L2 tables into rb0 so middle refblocks hold only data.
+        for l1_idx in 0..8u64 {
+            img.write_at(l1_idx * 32 * kib, &[1u8; 512]).unwrap();
+        }
+        img.write_at(0, &fill).unwrap();
+        img.write_zeroes_at(32 * kib, 128 * kib).unwrap();
+        img.flush().unwrap();
+        fresh
+    };
 
-    let data = pattern(21, 600 * 512);
-    img.write_at(0, &data).unwrap();
-    img.flush().unwrap();
-    assert!(fs::metadata(&path).unwrap().len() > 600 * 512);
+    let read_rt = |p: &Path| -> (Vec<u8>, usize, Vec<u64>) {
+        let bytes = fs::read(p).unwrap();
+        let rt_off = u64::from_be_bytes(bytes[48..56].try_into().unwrap()) as usize;
+        let rt_clusters = u32::from_be_bytes(bytes[56..60].try_into().unwrap()) as usize;
+        let table = bytes[rt_off..rt_off + rt_clusters * 512]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| u64::from_be_bytes(c) >> MIN_CLUSTER_BITS)
+            .collect();
+        (bytes, rt_off, table)
+    };
 
-    // Discard everything and shrink into the first L1 entry. Each emptied
-    // refcount block then tracks only itself; unless they are released, the
-    // last one pins the host file at its former length.
-    img.write_zeroes_at(0, size).unwrap();
-    img.resize(16 * 1024).unwrap();
-    img.flush().unwrap();
-    let shrunk_host = fs::metadata(&path).unwrap().len();
-    // Only one L2 table outlives the data, so the file is nearly fresh again.
+    // Clear self-only interior refblocks to create valid refcount-table holes.
+    let (bytes, rt_off, init_rt) = read_rt(&path);
+    let mut cleared = 0usize;
+    for (rt_idx, &rb_cluster) in init_rt.iter().enumerate().skip(1) {
+        if rb_cluster == 0 || rb_cluster / 64 != rt_idx as u64 {
+            continue;
+        }
+        let rb_off = (rb_cluster << MIN_CLUSTER_BITS) as usize;
+        let self_idx = (rb_cluster % 64) as usize;
+        let self_only = bytes[rb_off..rb_off + 512]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| u64::from_be_bytes(c) == u64::from(i == self_idx));
+        if self_only {
+            patch_be_u64(&path, (rt_off + rt_idx * 8) as u64, 0);
+            cleared += 1;
+        }
+    }
+    assert!(cleared >= 3, "expected interior holes, got {cleared}");
+
+    // Refill the discarded band so new hole refblocks cross cluster 384 (6 * 64):
+    // one below rb(6), one above rb(6), and one in rb(5) (for mixed table_dirty).
+    let refill = pattern(22, (128 * kib) as usize);
+    {
+        let mut img = Qcow2File::open_rw(&path).unwrap();
+        img.write_at(32 * kib, &refill).unwrap();
+        img.flush().unwrap();
+    }
+    let (_, _, table) = read_rt(&path);
+    let (c_hole, c_tracker) = table
+        .iter()
+        .enumerate()
+        .find_map(|(rt_idx, &c_hole)| {
+            let tracker = (c_hole / 64) as usize;
+            let c_tracker = table.get(tracker).copied().unwrap_or(0);
+            (c_hole != 0
+                && tracker != rt_idx
+                && c_tracker / 64 == tracker as u64
+                && c_tracker > c_hole)
+                .then_some((c_hole, c_tracker))
+        })
+        .expect("refill must place a non-self hole block below its self-tracking tracker");
     assert!(
-        shrunk_host <= 2 * fresh_host,
-        "host file still pinned: {shrunk_host} vs fresh {fresh_host}"
+        table
+            .iter()
+            .enumerate()
+            .any(|(rt_idx, &c)| c > c_tracker && c / 64 != rt_idx as u64),
+        "expected standalone non-self block above tracker"
     );
 
-    // The released ranges are reusable: refill, reopen, and read back.
-    img.resize(size).unwrap();
-    img.write_at(4096, &data).unwrap();
-    img.flush().unwrap();
-    drop(img);
+    // 1. Non-empty hole block below `c_tracker` keeps `c_tracker` pinned once
+    //    standalone blocks above `c_tracker` are released.
+    let keep_path = dir.path("keep-nonempty-hole.qcow2");
+    fs::copy(&path, &keep_path).unwrap();
+    let keep_size = 96 * kib;
+    {
+        let mut img = Qcow2File::open_rw(&keep_path).unwrap();
+        img.resize(keep_size).unwrap();
+        img.flush().unwrap();
+    }
+    assert_eq!(
+        fs::metadata(&keep_path).unwrap().len(),
+        (c_tracker + 1) << MIN_CLUSTER_BITS
+    );
+    let mut ro = Qcow2File::open(&keep_path).unwrap();
+    let mut kept = vec![0u8; (keep_size - 32 * kib) as usize];
+    ro.read_at(32 * kib, &mut kept).unwrap();
+    assert_eq!(kept, refill[..kept.len()]);
+    drop(ro);
 
+    // 2. Crafted rc == 2 on the tracked hole block stops cleanly at `c_tracker`.
+    let rc2_path = dir.path("crafted-rc2.qcow2");
+    fs::copy(&path, &rc2_path).unwrap();
+    {
+        let mut img = Qcow2File::open_rw(&rc2_path).unwrap();
+        img.write_zeroes_at(0, size).unwrap();
+        img.flush().unwrap();
+    }
+    patch_be_u64(
+        &rc2_path,
+        (c_tracker << MIN_CLUSTER_BITS) + (c_hole % 64) * 8,
+        2,
+    );
+    {
+        let mut img = Qcow2File::open_rw(&rc2_path).unwrap();
+        img.resize(16 * kib).unwrap();
+        img.flush().unwrap();
+    }
+    assert_eq!(
+        fs::metadata(&rc2_path).unwrap().len(),
+        (c_tracker + 1) << MIN_CLUSTER_BITS
+    );
+    assert!(Qcow2File::open(&rc2_path).is_ok());
+
+    // 3. Full discard + shrink releases both kinds of refblocks; regrow, refill
+    //    past a zero head, reopen, and read back.
+    {
+        let mut img = Qcow2File::open_rw(&path).unwrap();
+        img.write_zeroes_at(0, size).unwrap();
+        img.resize(16 * kib).unwrap();
+        img.flush().unwrap();
+        let shrunk_host = fs::metadata(&path).unwrap().len();
+        assert!(
+            shrunk_host <= 2 * fresh_host,
+            "host file still pinned: {shrunk_host} vs fresh {fresh_host}"
+        );
+        img.resize(size).unwrap();
+        img.write_at(4096, &refill).unwrap();
+        img.flush().unwrap();
+    }
     let mut reopened = Qcow2File::open_rw(&path).unwrap();
-    let mut got = vec![0u8; data.len()];
+    let mut got = vec![0u8; refill.len()];
     reopened.read_at(4096, &mut got).unwrap();
-    assert_eq!(got, data);
+    assert_eq!(got, refill);
     let mut head = vec![0xffu8; 4096];
     reopened.read_at(0, &mut head).unwrap();
     assert!(head.iter().all(|&b| b == 0));
@@ -404,10 +516,11 @@ fn all_refcount_orders_work() {
     for order in 0..=MAX_REFCOUNT_ORDER {
         let path = dir.path(&format!("order-{order}.qcow2"));
         let opts = CreateOptions {
-            cluster_bits: 12, // 4 KiB
+            cluster_bits: MIN_CLUSTER_BITS,
             refcount_order: order,
         };
         let mut img = Qcow2File::create_with_options(&path, 512 * 1024, opts).unwrap();
+        let fresh = fs::metadata(&path).unwrap().len();
         let data = pattern(u64::from(order) + 1, 12_000);
         img.write_at(8192, &data).unwrap();
         img.resize(2 * 1024 * 1024).unwrap();
@@ -420,6 +533,23 @@ fn all_refcount_orders_work() {
         let mut got = vec![0u8; data.len()];
         ro.read_at(8192, &mut got).unwrap();
         assert_eq!(got, data);
+        drop(ro);
+
+        // Grow L1 across one refblock boundary (`rpb + 1` clusters in one write) so
+        // rb(1) sits at an odd non-zero index (`self_idx`), then shrink to 0 to
+        // exercise zero-clone refblock release across every bit width.
+        let rpb = (512u64 * 8) >> order;
+        let mut rw = Qcow2File::open_rw(&path).unwrap();
+        rw.resize((rpb * 64 + 1) * 32 * 1024).unwrap();
+        rw.flush().unwrap();
+        let grown = fs::metadata(&path).unwrap().len();
+        assert!(grown > rpb * 512 && ((grown / 512) - 1) % 2 == 1);
+        rw.resize(0).unwrap();
+        rw.flush().unwrap();
+        assert!(
+            fs::metadata(&path).unwrap().len() <= fresh,
+            "order {order} failed to release trailing refblock"
+        );
     }
 }
 

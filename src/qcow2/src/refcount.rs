@@ -463,12 +463,9 @@ impl RefcountTable {
         Ok(())
     }
 
-    /// Releases refcount blocks at the end of the file that track nothing but
-    /// themselves, then shrinks the host file to drop its unreferenced tail.
+    /// Releases unused trailing refcount blocks, then shrinks the host file to
+    /// drop its unreferenced tail.
     pub fn truncate_unused_tail(&mut self, file: &mut File) -> io::Result<()> {
-        // Releasing a block rewrites its table entry in place, so the table on
-        // disk has to match the one in memory first.
-        self.flush(file)?;
         let rpb = self.refcounts_per_block();
         // Blocks above the one tracking the highest used cluster are empty and
         // stay empty, so each rescan resumes there instead of at the top.
@@ -480,8 +477,8 @@ impl RefcountTable {
             }
             scan_end = (highest / rpb) as usize + 1;
         };
-        self.highest_used = highest;
         self.flush(file)?;
+        self.highest_used = highest;
         let min_len = self
             .highest_used
             .checked_add(1)
@@ -493,42 +490,116 @@ impl RefcountTable {
         Ok(())
     }
 
-    /// Unlinks the refcount block stored at `cluster` if it tracks nothing but
-    /// itself, so that it stops pinning the host file length. A block that
-    /// still tracks another refcount block, even an empty one, is kept.
+    /// Unlinks the refcount block stored at `cluster` if nothing outside it
+    /// needs it, so that it stops pinning the host file length. A self-tracking
+    /// block that also tracks empty non-self refcount blocks (e.g. refilled
+    /// table holes) unlinks those blocks first and then unlinks itself.
     fn release_refblock_at(&mut self, file: &mut File, cluster: u64) -> io::Result<bool> {
         let Some(&rt_idx) = self.refblock_slots.get(&cluster) else {
             return Ok(false);
         };
         let rb_offset = cluster << self.cluster_bits;
-        // A block usually tracks its own cluster; otherwise another block does.
         let rpb = self.refcounts_per_block();
         let tracks_itself = cluster / rpb == rt_idx as u64;
-        let mut block = self.blocks.get_or_load(file, rb_offset)?.to_vec();
-        if tracks_itself {
-            write_refcount(&mut block, (cluster % rpb) as usize, self.refcount_order, 0);
-        }
-        if block.iter().any(|&b| b != 0) {
-            return Ok(false);
+
+        if !tracks_itself {
+            if self.get_refcount(file, cluster)? != 1 {
+                return Ok(false);
+            }
+            if self
+                .blocks
+                .get_or_load(file, rb_offset)?
+                .iter()
+                .any(|&b| b != 0)
+            {
+                return Ok(false);
+            }
+            self.release_non_self_refblock(file, cluster, rt_idx)?;
+            return Ok(true);
         }
 
-        // Clear the table entry on disk first: a crash must never leave the
-        // table pointing at a block whose cluster is free or truncated away.
-        debug_assert!(!self.table_dirty);
+        let self_idx = (cluster % rpb) as usize;
+        let block_start = rt_idx as u64 * rpb;
+        let mut self_rc = 0u64;
+        let mut other_rbs = Vec::new();
+        {
+            let block = self.blocks.get_or_load(file, rb_offset)?;
+            let can_release = all_nonzero_refcounts(block, self.refcount_order, |idx, rc| {
+                if rc != 1 {
+                    return false;
+                }
+                if idx == self_idx {
+                    self_rc = rc;
+                    return true;
+                }
+                let other_cluster = block_start + idx as u64;
+                let Some(&other_rt_idx) = self.refblock_slots.get(&other_cluster) else {
+                    return false;
+                };
+                debug_assert_ne!(other_rt_idx, rt_idx);
+                other_rbs.push((other_cluster, other_rt_idx));
+                true
+            });
+            if !can_release || self_rc != 1 {
+                return Ok(false);
+            }
+        }
+
+        for &(other_cluster, _) in &other_rbs {
+            let other_off = other_cluster << self.cluster_bits;
+            if self
+                .blocks
+                .get_or_load(file, other_off)?
+                .iter()
+                .any(|&b| b != 0)
+            {
+                return Ok(false);
+            }
+        }
+
+        // Persist each tracked non-self block's table clear and decrement its
+        // refcount in `rb_offset` before unlinking this block, so a crash or
+        // partial error cannot leave stale table slots or leaked refcounts.
+        if !other_rbs.is_empty() {
+            // Keep `rb_offset` resident so `free_clusters` updates it in memory
+            // (and `unlink_refblock_in_memory` drops it without writing).
+            self.blocks.get_or_load(file, rb_offset)?;
+            for (other_cluster, other_rt_idx) in other_rbs {
+                self.release_non_self_refblock(file, other_cluster, other_rt_idx)?;
+            }
+        }
+
+        // This block tracked only itself (and blocks already cleared on disk),
+        // so deferring its table clear to the final `flush()` avoids per-block
+        // table writes while staying crash-safe before `set_len`.
+        self.unlink_refblock_in_memory(cluster, rt_idx);
+        self.table_dirty = true;
+        Ok(true)
+    }
+
+    fn unlink_refblock_in_memory(&mut self, cluster: u64, rt_idx: usize) {
+        self.table[rt_idx] = 0;
+        self.blocks.remove(cluster << self.cluster_bits);
+        self.refblock_slots.remove(&cluster);
+        self.free_hint = self.free_hint.min(cluster);
+    }
+
+    /// Clears a non-self-tracking refblock's table entry directly on disk
+    /// before decrementing its cluster's refcount, without clearing
+    /// `self.table_dirty` for any other deferred table changes.
+    fn release_non_self_refblock(
+        &mut self,
+        file: &mut File,
+        cluster: u64,
+        rt_idx: usize,
+    ) -> io::Result<()> {
         if let Err(err) = write_full_at(file, self.table_offset + rt_idx as u64 * 8, &[0u8; 8]) {
-            // Whatever reached the disk, the next flush rewrites the table.
+            // Whatever reached the disk, the next flush rewrites the full table.
             self.table_dirty = true;
             return Err(err);
         }
-        self.table[rt_idx] = 0;
-        self.blocks.remove(rb_offset);
-        self.refblock_slots.remove(&cluster);
-        if tracks_itself {
-            self.free_hint = self.free_hint.min(cluster);
-        } else {
-            self.free_clusters(file, rb_offset, 1)?;
-        }
-        Ok(true)
+        self.unlink_refblock_in_memory(cluster, rt_idx);
+        self.free_clusters(file, cluster << self.cluster_bits, 1)
     }
 
     pub fn flush(&mut self, file: &mut File) -> io::Result<()> {
@@ -715,6 +786,44 @@ fn write_table_slice_at(file: &mut File, offset: u64, table: &[u64]) -> io::Resu
         write_be_u64(&mut raw, i * 8, entry);
     }
     write_full_at(file, offset, &raw)
+}
+
+fn all_nonzero_refcounts(block: &[u8], order: u32, mut f: impl FnMut(usize, u64) -> bool) -> bool {
+    match order {
+        0..=2 => {
+            let per_byte = 8usize >> order;
+            let mask = (1u8 << (1u32 << order)) - 1;
+            for (byte_idx, &byte) in block.iter().enumerate() {
+                if byte == 0 {
+                    continue;
+                }
+                for sub in 0..per_byte {
+                    let rc = (byte >> (sub << order)) & mask;
+                    if rc != 0 && !f(byte_idx * per_byte + sub, u64::from(rc)) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        3 => block
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == 0 || f(i, u64::from(b))),
+        4 => block.as_chunks::<2>().0.iter().enumerate().all(|(i, &c)| {
+            let rc = u16::from_be_bytes(c);
+            rc == 0 || f(i, u64::from(rc))
+        }),
+        5 => block.as_chunks::<4>().0.iter().enumerate().all(|(i, &c)| {
+            let rc = u32::from_be_bytes(c);
+            rc == 0 || f(i, u64::from(rc))
+        }),
+        6 => block.as_chunks::<8>().0.iter().enumerate().all(|(i, &c)| {
+            let rc = u64::from_be_bytes(c);
+            rc == 0 || f(i, rc)
+        }),
+        _ => unreachable!("refcount_order validated to 0..=6"),
+    }
 }
 
 fn last_nonzero_entry_in_byte(byte_idx: usize, byte: u8, order: u32) -> usize {

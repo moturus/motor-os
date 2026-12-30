@@ -522,53 +522,96 @@ fn qemu_shrunk_overallocated_l1_passes_qemu_check() {
 fn shrink_releases_refcount_blocks_around_table_holes_left_by_qemu() {
     let dir = TempDir::new("rt-holes");
     let path = dir.path("holes.qcow2");
-    let mib = 1024 * 1024;
-    // 512 B clusters + 64-bit refcounts: a refcount block covers only 64 clusters.
+    let kib = 1024u64;
+    let mib = 1024 * kib;
+    // 512 B clusters + 64-bit refcounts: one refblock covers 64 clusters, and a
+    // single refcount-table cluster covers 4,096 clusters (2 MiB) without moving.
     let opts = CreateOptions {
         cluster_bits: MIN_CLUSTER_BITS,
         refcount_order: MAX_REFCOUNT_ORDER,
     };
-    let fill = pattern(31, 9000 * 512);
-    {
-        let mut img = Qcow2File::create_with_options(&path, 6 * mib, opts).unwrap();
+    let fill = pattern(31, (1520 * kib) as usize);
+    let fresh_host = {
+        let mut img = Qcow2File::create_with_options(&path, 2 * mib, opts).unwrap();
+        let fresh = fs::metadata(&path).unwrap().len();
+        // Touch every L1 entry (32 KiB stride) first so all L2 tables pack near
+        // the front and data refblocks in the middle can empty completely on discard.
+        for l1_idx in 0..64u64 {
+            img.write_at(l1_idx * 32 * kib, &[1u8; 512]).unwrap();
+        }
         img.write_at(0, &fill).unwrap();
         img.flush().unwrap();
-    }
+        fresh
+    };
 
     // QEMU discards the middle and shrinks the tail, freeing the refcount blocks it
     // emptied: the refcount table now has holes below ranges that are still in use.
-    qemu_io(&path, &["discard 1048576 2097152"]);
-    qemu_img(&["resize", "--shrink", "--", path.to_str().unwrap(), "4M"]);
+    qemu_io(&path, &["discard 262144 1048576"]);
+    qemu_img(&["resize", "--shrink", "--", path.to_str().unwrap(), "1520K"]);
     qemu_check(&path);
 
     // Refilling the hole needs refcount blocks for those ranges again. They land past
-    // the used tail, so (unlike the usual case) a block of another range tracks them.
-    let refill = pattern(32, 2 * mib as usize);
+    // the used tail across a 64-cluster refblock boundary, so a self-tracking block
+    // ends up tracking a non-self hole block at a lower cluster offset.
+    let refill = pattern(32, mib as usize);
     {
         let mut img = Qcow2File::open_rw(&path).unwrap();
-        img.write_at(mib, &refill).unwrap();
+        img.write_at(256 * kib, &refill).unwrap();
         img.flush().unwrap();
     }
     qemu_check(&path);
+
+    // Confirm from the on-disk refcount table that the refill actually placed a
+    // non-self hole refblock below a self-tracking refblock in the same range.
+    {
+        let raw_img = fs::read(&path).unwrap();
+        let rt_off = u64::from_be_bytes(raw_img[48..56].try_into().unwrap()) as usize;
+        let rt_clusters = u32::from_be_bytes(raw_img[56..60].try_into().unwrap()) as usize;
+        let table: Vec<u64> = raw_img[rt_off..rt_off + rt_clusters * 512]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| u64::from_be_bytes(c) >> MIN_CLUSTER_BITS)
+            .collect();
+        let has_pinned_pair = table.iter().enumerate().any(|(rt_idx, &c_hole)| {
+            if c_hole == 0 {
+                return false;
+            }
+            let tracker = (c_hole / 64) as usize;
+            let c_tracker = table.get(tracker).copied().unwrap_or(0);
+            tracker != rt_idx && c_tracker / 64 == tracker as u64 && c_tracker > c_hole
+        });
+        assert!(
+            has_pinned_pair,
+            "expected a non-self refblock below its self-tracking tracker"
+        );
+    }
+
     let raw = convert_to_raw(&path, &dir.path("holes.raw"));
-    assert_eq!(&raw[..mib as usize], &fill[..mib as usize]);
-    assert_eq!(&raw[mib as usize..3 * mib as usize], refill.as_slice());
+    assert_eq!(&raw[..(256 * kib) as usize], &fill[..(256 * kib) as usize]);
     assert_eq!(
-        &raw[3 * mib as usize..],
-        &fill[3 * mib as usize..4 * mib as usize]
+        &raw[(256 * kib) as usize..(1280 * kib) as usize],
+        refill.as_slice()
+    );
+    assert_eq!(
+        &raw[(1280 * kib) as usize..],
+        &fill[(1280 * kib) as usize..]
     );
 
-    // Discarding everything and shrinking releases the emptied blocks of both kinds;
-    // the image must stay consistent and leak-free in QEMU's eyes.
-    let full_host = fs::metadata(&path).unwrap().len();
+    // Discarding everything and shrinking must release all emptied refblocks of
+    // both kinds, bringing the host file back down near fresh size.
     {
         let mut img = Qcow2File::open_rw(&path).unwrap();
-        img.write_zeroes_at(0, 4 * mib).unwrap();
-        img.resize(16 * 1024).unwrap();
+        img.write_zeroes_at(0, 1520 * kib).unwrap();
+        img.resize(16 * kib).unwrap();
         img.flush().unwrap();
     }
     qemu_check(&path);
-    assert!(fs::metadata(&path).unwrap().len() < full_host);
+    let shrunk_host = fs::metadata(&path).unwrap().len();
+    assert!(
+        shrunk_host <= 2 * fresh_host && shrunk_host < 32 * kib,
+        "shrunk host still pinned: shrunk={shrunk_host}, fresh={fresh_host}"
+    );
 }
 
 #[test]
