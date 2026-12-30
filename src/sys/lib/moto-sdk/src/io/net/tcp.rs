@@ -1101,19 +1101,17 @@ impl TcpStream {
     /// closed write half.
     pub fn try_write(&self, bufs: &[&[u8]]) -> Result<usize, ErrorCode> {
         let total = bufs.iter().map(|b| b.len()).sum();
-        let mut written = 0;
-        let result = self.core.stage_write(bufs, total, &mut written);
+        let result = self.core.stage_write(bufs, total);
         // A partial write is also a backpressure edge. Tokio can clear
         // WRITABLE on a short write without ever seeing WouldBlock.
-        if result == Err(moto_rt::E_NOT_READY) || (written > 0 && written < total) {
+        if result == Err(moto_rt::E_NOT_READY) || matches!(result, Ok(n) if n < total) {
             self.maybe_can_write();
         }
-        if written > 0 { Ok(written) } else { result }
+        result
     }
 
-    /// The write future the veneer parks on and a native reactor awaits. Its
-    /// `written` field carries committed bytes, so a cancelled instance can
-    /// surrender partial progress (design rule 7).
+    /// The write future the veneer parks on and a native reactor awaits.
+    /// Cancel-safe: `Poll::Pending` implies zero committed bytes.
     pub fn write_future<'a, 'b, 'c>(&'a self, bufs: &'b [&'c [u8]]) -> TcpWriteFuture<'a, 'b, 'c> {
         self.core.write_future(bufs)
     }

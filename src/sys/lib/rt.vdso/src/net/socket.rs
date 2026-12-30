@@ -121,10 +121,7 @@ impl SocketDesc {
         } else {
             self.write_timeout()
         };
-        match block_on_deadline(make_future(), deadline_from(timeout)) {
-            Ok(res) => res,
-            Err(_fut) => Err(moto_rt::E_TIMED_OUT),
-        }
+        block_on_deadline(make_future(), deadline_from(timeout))
     }
 
     pub(super) fn on_event(&self, events: EventBits) {
@@ -182,13 +179,16 @@ pub(super) fn deadline_from(timeout_ns: u64) -> Option<Instant> {
     }
 }
 
-pub(super) fn block_on_deadline<F: Future + Unpin>(
-    fut: F,
-    deadline: Option<Instant>,
-) -> Result<F::Output, F> {
+pub(super) fn block_on_deadline<T, F>(fut: F, deadline: Option<Instant>) -> Result<T, ErrorCode>
+where
+    F: Future<Output = Result<T, ErrorCode>> + Unpin,
+{
     match deadline {
-        None => Ok(moto_sdk::async_runtime::block_on_sync(fut)),
-        Some(d) => moto_sdk::async_runtime::block_on_sync_deadline(fut, d),
+        None => moto_sdk::async_runtime::block_on_sync(fut),
+        Some(d) => match moto_sdk::async_runtime::block_on_sync_deadline(fut, d) {
+            Ok(res) => res,
+            Err(_) => Err(moto_rt::E_TIMED_OUT),
+        },
     }
 }
 

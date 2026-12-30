@@ -718,49 +718,46 @@ impl StreamCore {
     }
 
     /// Stage as many bytes from `bufs` as fit without blocking. Once any byte
-    /// has been committed (`*written > 0`), backpressure returns `Ok(*written)`
-    /// immediately so pending futures never park with uncommitted partial state.
-    pub(super) fn stage_write(
-        &self,
-        bufs: &[&[u8]],
-        total: usize,
-        written: &mut usize,
-    ) -> Result<usize, ErrorCode> {
+    /// has been committed (`written > 0`), backpressure or closure returns
+    /// `Ok(written)` immediately, so `Err(E_NOT_READY)` implies zero committed
+    /// bytes.
+    pub(super) fn stage_write(&self, bufs: &[&[u8]], total: usize) -> Result<usize, ErrorCode> {
         if total == 0 {
             return self.zero_io_result();
         }
-        while *written < total {
+        let mut written = 0;
+        while written < total {
             let _admission = self.write_admission.lock();
             if !self.can_write_now() {
-                return if *written == 0 {
+                return if written == 0 {
                     Err(self.dead_write_error())
                 } else {
-                    Ok(*written)
+                    Ok(written)
                 };
             }
             let handle = self.handle_value();
             if handle == 0 {
-                return if *written == 0 {
+                return if written == 0 {
                     Err(moto_rt::E_NOT_CONNECTED)
                 } else {
-                    Ok(*written)
+                    Ok(written)
                 };
             }
             let reservation = self.reservation();
-            *written += reservation.append_tx(bufs, *written);
-            if *written == total {
+            written += reservation.append_tx(bufs, written);
+            if written == total {
                 break;
             }
             let Ok(page) = self.channel().alloc_page(self.subchannel_mask) else {
-                return if *written == 0 {
+                return if written == 0 {
                     Err(moto_rt::E_NOT_READY)
                 } else {
-                    Ok(*written)
+                    Ok(written)
                 };
             };
-            *written += reservation.push_tx(page, bufs, *written);
+            written += reservation.push_tx(page, bufs, written);
         }
-        Ok(*written)
+        Ok(written)
     }
 
     pub(super) fn read_future<'a, 'b, 'c>(
@@ -869,8 +866,10 @@ impl core::future::Future for StreamReadFuture<'_, '_, '_> {
 }
 
 /// Cancel-safe async write future shared by [`super::tcp::TcpStream`] and
-/// [`super::vsock::VsockStream`]. `written` records committed bytes across
-/// polls (used by `rt.vdso`'s `SO_SNDTIMEO` wrapper).
+/// [`super::vsock::VsockStream`]. Backpressure after partial progress returns
+/// a short count immediately, so `Poll::Pending` implies zero committed bytes
+/// (`written == 0`). `written` records the ready byte count and is preserved
+/// for SDK API compatibility.
 pub struct StreamWriteFuture<'a, 'b, 'c> {
     core: &'a StreamCore,
     bufs: &'b [&'c [u8]],
@@ -891,15 +890,18 @@ impl core::future::Future for StreamWriteFuture<'_, '_, '_> {
     fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let core = this.core;
-        let mut result = core.stage_write(this.bufs, this.total, &mut this.written);
+        let mut result = core.stage_write(this.bufs, this.total);
         if result == Err(moto_rt::E_NOT_READY) {
             core.channel().add_tx_waker(&mut this.waiter_id, cx.waker());
-            result = core.stage_write(this.bufs, this.total, &mut this.written);
+            result = core.stage_write(this.bufs, this.total);
             if result == Err(moto_rt::E_NOT_READY) {
                 return Poll::Pending;
             }
         }
         core.channel().remove_tx_waker(&mut this.waiter_id);
+        if let Ok(n) = result {
+            this.written = n;
+        }
         Poll::Ready(result)
     }
 }

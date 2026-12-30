@@ -52,8 +52,7 @@ impl RtTcpStream {
         self.read_bufs(&mut [buf], true)
     }
 
-    /// Blocking TCP write with spin/yield hysteresis before parking; committed
-    /// bytes survive an `SO_SNDTIMEO` timeout.
+    /// Blocking TCP write with spin/yield hysteresis before parking.
     pub fn write_bufs(&self, bufs: &[&[u8]]) -> Result<usize, ErrorCode> {
         if self.desc.is_nonblocking() {
             return self.inner.try_write(bufs);
@@ -89,12 +88,7 @@ impl RtTcpStream {
             }
         }
 
-        let fut = self.inner.write_future(bufs);
-        match socket::block_on_deadline(fut, deadline) {
-            Ok(res) => res,
-            Err(fut) if fut.written > 0 => Ok(fut.written),
-            Err(_) => Err(moto_rt::E_TIMED_OUT),
-        }
+        socket::block_on_deadline(self.inner.write_future(bufs), deadline)
     }
 
     /// # Safety

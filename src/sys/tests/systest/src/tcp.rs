@@ -2349,14 +2349,13 @@ fn test_concurrent_readers() {
     std::thread::sleep(Duration::from_millis(10));
 }
 
-// A timeout storm during a live transfer, aimed at TcpWriteFuture's subtlest
-// rule-7 case: a write that commits partial progress to pending_tx and is then
-// dropped when SO_SNDTIMEO fires. The peer drains stop-and-go, so the client's
-// pipeline repeatedly fills during the stalls and its short-timeout writes are
-// created and dropped mid-flight -- some surrendering partial progress (Ok(n)),
-// some zero-progress (Err(TimedOut), retried). Every byte must still arrive
-// exactly once and in order: a drop that lost or double-counted bytes trips the
-// order check, and a lost backpressure wake would hang (the watchdog flags it).
+// A timeout storm during a live transfer: the peer drains stop-and-go, so the
+// client's pipeline repeatedly fills during stalls and its short-timeout writes
+// alternate between short writes on backpressure (Ok(n)) and zero-progress
+// timeouts (Err(TimedOut), retried) that drop pending write futures. Every byte
+// must still arrive exactly once and in order: a drop that lost or double-counted
+// bytes trips the order check, and a lost backpressure wake would hang (the
+// watchdog flags it).
 fn test_timeout_storm_during_transfer() {
     const N: usize = 1024 * 1024;
     let listener = std::net::TcpListener::bind("127.0.0.1:3339").unwrap();

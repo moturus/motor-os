@@ -215,10 +215,8 @@ impl VsockStream {
     }
 
     pub fn try_write(&self, bufs: &[&[u8]]) -> Result<usize, ErrorCode> {
-        let total = bufs.iter().map(|buf| buf.len()).sum::<usize>();
-        let mut written = 0;
-        let result = self.core.stage_write(bufs, total, &mut written);
-        if written > 0 { Ok(written) } else { result }
+        let total = bufs.iter().map(|buf| buf.len()).sum();
+        self.core.stage_write(bufs, total)
     }
 
     pub fn write_future<'a, 'b, 'c>(
