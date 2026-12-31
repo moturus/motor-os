@@ -312,4 +312,4 @@ counters, and reassembly outcomes).
   Static neighbor entries for gateways are a possible future option.
 - Deployments with mutually untrusted local processes, or on an untested
   hypervisor, need a separate review of the per-process quota and platform items
-  tracked in [plans/networking-remaining-steps.md](plans/networking-remaining-steps.md).
+  tracked in [plans/active-backlog.md](plans/active-backlog.md).

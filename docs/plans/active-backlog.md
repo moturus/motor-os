@@ -1,155 +1,56 @@
-# Motor OS Core Crates Review (2026-12-09)
+# Motor OS Core Crates Review & Active Backlog (2026-12-30)
 
 ## Remote networking
 
 External/remote audit of `moto-netstack`, `sys-io`, `virtio-async`, and `rt.vdso` for Motor OS VMs
-serving public TCP traffic (such as `httpd-axum`), excluding `vsock` and `WireGuard` (2026-12-25):
+serving public TCP traffic (such as `httpd-axum`), excluding `vsock` and `WireGuard` (refreshed
+2026-12-30):
 - **Memory safety / RCE baseline**: `moto-netstack` enforces `#![deny(unsafe_code)]` crate-wide
   with bounds-checked wire parsers; no remote RCE or memory-corruption vectors were found. However,
   because `sys-io` compiles with `panic = "abort"` and Motor OS fail-stops when `sys-io` exits, any
   remotely reachable panic or infallible-allocation OOM in `sys-io` halts the entire VM.
-- **Triage**: **RN-1**–**RN-5** (immediate-attention remote VM-halt, `httpd-axum` deadlock, and
-  permanent NIC-death vectors) and **RN-6** (SYN-cookie client-ISN binding and monotonic `TSval`)
-  are now `[FIXED]`. **RN-7**–**RN-10** remain open secondary protocol-integrity and
-  degradation-hardening items (cannot crash the VM or freeze `httpd-axum`).
+- **Triage**: **RN-7**–**RN-23** track open protocol-integrity, source-selection, and external
+  hardening items in `moto-netstack` and `sys-io` (none currently allow unauthenticated remote VM
+  crashes or `httpd-axum` deadlocks). See Section 1.2 (**IO-***) and Section 1.3 (**RT-***) for
+  `sys-io` runtime and client-side networking bugs.
 - **HTTP server baseline**: `src/bin/httpd-axum` caps active connections (`--max-active-connections
   128`, ~52 MiB active socket RAM) and enforces a 10 s first-header / HTTP/2 keepalive deadline. By
   contrast, legacy `src/bin/httpd` (`src/bin/httpd/src/main.rs:541-568`) spawns an unbounded OS
   thread per `accept()` with no connection cap or socket read/write timeouts (allowing ~3,500 idle
   slowloris connections to exhaust `ChannelBudget` `896 * 4` and ~1.4 GiB RAM) and should not be
   exposed directly to untrusted traffic without admission limits and deadlines.
-- **Audited non-issues & minor protocol notes**:
-  - The unhandled-error `todo!()` formerly listed in `docs/plans/networking-remaining-steps.md` is
-    already fixed in `src/sys/sys-io/src/util.rs:42-44` (`_ => moto_rt::Error::Unknown`).
-  - **IO-33** cannot trigger on VirtIO-net because `tx_task` (`device.rs:512-517`) pre-drains
-    completions until `>= MAX_TX_DESCS` (`18`) descriptors are free before calling `post_write`,
-    and `rx_task` never cancels `post_read`.
-  - **IO-11** (`TcpState::tx_queue`) is per-subchannel-bounded to 16 `IoPage`s (`64 KiB`) per
-    stream for `rt.vdso` servers like `httpd-axum`.
-  - `challenge_ack_timer` (`1/s`, `netstack/src/socket/tcp.rs:753, 2356`) is **per-socket** rather
-    than global, so blind floods cannot starve unrelated connections; note, however, that
-    `tcp.rs:2762` routes only out-of-window segments with `segment_len() > 0` to
-    `immediate_ack_reply`, leaving 0-byte TCP keep-alive probes (`SEQ = RCV.NXT - 1, LEN = 0`)
-    sharing the 1/s per-socket budget with blind spoofed `SYN`s on a known 4-tuple (tracked in
-    `docs/plans/networking-remaining-steps.md`).
-  - On-link IPv6 NDP `process_ndisc` (`netstack/src/iface/interface/ipv6.rs:814`) calls
-    `fill_unsolicited(ip_repr.src_addr, slla)` on incoming `NeighborSolicit` frames *before*
-    checking whether `target_addr` belongs to the VM (filling free slots of the 64-entry
-    `NeighborCache` from unrelated multicast NS frames and immediately overwriting cached MACs on
-    NS, contrary to RFC 4861 §7.2.3; tracked in `docs/plans/networking-remaining-steps.md`).
+- **Audited non-issues**:
+  - **IO-33** cannot trigger on VirtIO-net because `tx_task` (`device.rs:518-570`, pre-draining at
+    `:542-547`) drains completions until `>= MAX_TX_DESCS` (`18`) descriptors are free before
+    calling `post_write`, and `rx_task` (`device.rs:404-516`) never cancels `post_read`.
+  - **IO-11** (`TcpState::tx_queue`) is bounded to 16 `IoPage`s (`64 KiB`) per subchannel
+    (`moto-sdk/src/io/net/channel.rs:27-28, 193-250`) for `rt.vdso` servers like `httpd-axum`,
+    while raw IPC clients remain unbounded in `sys-io` (**IO-11**).
 
-### Immediate Attention (Remote VM Halt, Service Freeze, or NIC Death)
+### Protocol Integrity, Source Selection & External Hardening
 
-#### RN-1. [FIXED] [CRITICAL] Uncleared `SYN-RECEIVED` State on `RST` -> `LISTEN` Panics `sys-io` & Poisons Listener Options
-
-Extracted `Socket::clear_connection_state` (with exhaustive `Self` destructuring) and called it on
-both `SynReceived -> Listen` resets and `Socket::reset`, clearing `tx_scoreboard`, `rtte`, `timer`,
-`rack`, `congestion_controller`, `ack_delay_timer`, `last_remote_tsval`, and all peer-negotiated
-options while preserving listener-configured properties (`listen_endpoint`, `win_shift_override`,
-latched ring-growth targets, `tsval_generator`, `challenge_ack_timer`, and socket timers/options).
-Cleared `Meta::neighbor_state` in `DemuxIndex::resync` on demux-identity transitions (except pending
-`tcp_abort` RSTs) so an unresolved peer cannot leave a pooled listener silenced across `SynReceived
--> Listen`. Split per-connection `timestamps_enabled` from the configured `tsval_generator`,
-changed `last_remote_tsval` (`TS.Recent`) from a `0`-sentinel `u32` to `Option<u32>` so `TSval == 0`
-retains full PAWS and RFC 7323 §4.3 `TSecr` protection, and explicitly seeded `TS.Recent` from
-`repr.timestamp` on passive `SYN` and active `SYN`/`SYN|ACK`. Unit tests in `moto-netstack` cover
-128 wrapped `[RST, SYN]` cycles spanning `> 2^31` sequence space, option/timestamp/growth
-preservation after stripped `[SYN, RST]` cycles, `TS.Recent`/PAWS handshake behavior across all
-`2^32` ISN and `TSval` quadrants (including `0x0000_0000`), and Ethernet neighbor-silence clearing
-on `SynReceived -> Listen`.
-
-#### RN-2. [FIXED] [CRITICAL] Synchronous `shutdown(Write)` Hang Against Zero-Window Peers Freezes `httpd-axum` (**IO-25**)
-
-`moto-sdk` keeps pending TCP and vsock pages on the reserved subchannel. TX markers,
-shutdown requests and close share a FIFO. Close holds the reservation until the driver
-posts it, so cancelling shutdown and dropping the last stream cannot strand accepted
-bytes. Enqueuing write shutdown closes write admission before another writer can
-stage bytes. Waiter registration, readiness callbacks and response polling run outside
-that lock.
-
-`sys-io` applies `SHUT_WR` in receive order and acknowledges it without waiting for
-peer window space. The TX task queues FIN as soon as the final byte enters the send
-ring, even if it fills the ring. Close uses available ring space first, then copies
-only the blocked tail to release the client's shared pages before linger. Allocation
-failure aborts the connection. All TCP requests for an existing stream check ownership
-and publication through the same lookup.
-
-Coverage includes `net::tcp_shutdown_write_zero_window_drains_and_sends_fin`,
-`test_native_shutdown_write_wakes_blocked_write`,
-`test_native_cancelled_shutdown_write_before_drop_preserves_tx` and the re-enabled
-`rnetbench::timed_write_interrupts_blocking_io` on Motor OS.
-
-#### RN-3. [FIXED] [CRITICAL] Unbounded Live-Server `FIN-WAIT` / `TIME-WAIT` Linger Accumulation Exhausts Guest RAM
-
-Split receive-half closure in `moto-netstack` into `RxClosure::{Open, Shutdown, Orphaned}` so
-live `SHUT_RD` preserves `SO_RCVBUF` and Linux pre-FIN absorption while `Established`, whereas
-detached `close()` (`set_orphaned()`) immediately reneges un-ACKed out-of-order `assembler`
-segments (RFC 2018 §8), shrinks an empty `rx_buffer` to `ORPHAN_RING_FLOOR` (16 KiB, or 1 byte once
-the peer's FIN is consumed or the socket is `Closed`) even while `tx_buffer` or `DrainThenFinish`
-drains, shrinks an empty send-closed `tx_buffer` to 1 byte, and aborts (`RST`) on incoming peer
-payload during `DrainThenFinish` so unread bytes are never silently ACKed and lost. Changed
-`RingBuffer::release_to` to drop the old buffer first and fallibly reserve the floor (preventing
-OOM aborts on shrink), and removed the `State::TimeWait` timer reset on out-of-window segments so
-`TIME-WAIT` expires at a fixed `CLOSE_DELAY` (10 s) from entry.
-
-Added per-interface `TimeWaitTable` (`512` entries, `128` below `256 MiB`, fixed 10 s monotonic
-expiry) in `moto-netstack` and synchronous `OrphanQueue`
-(`src/sys/sys-io/src/runtime/net/orphan.rs`, `256` total / `64` below `256 MiB`,
-`MAX_DEAD_CLIENT_ORPHANS = 8`) in `sys-io`, replacing the earlier `LingerBudget` and
-`tcp_linger_task`. Closing sockets move to `TimeWaitTable` (freeing the full `tcp::Socket` and
-`MotoSocket` immediately) or into netstack-owned orphan `FIN-WAIT` via `Socket::close_orphaned`;
-low-memory pressure and OOM evict oldest detached orphans synchronously via `RstOutbox`. Coverage
-includes `moto-netstack` ring/TCP tests and `sys-io` `self_tests/net/`.
-
-#### RN-4. [FIXED] [HIGH] Infallible Heap Allocation in `VirtioTxToken::consume` OOM Fallback Aborts `sys-io` (**IO-15**)
-
-Pre-allocated one 64 KiB (`TX_DROP_SCRATCH_LEN`) scratch buffer per `VirtioDevice` at
-initialization (`src/sys/sys-io/src/runtime/net/device.rs`) and removed allocating log formatting
-on the `BufCache::pop_buf` failure path so dropping an egress frame under DMA buffer exhaustion
-performs zero heap allocations (resolving **IO-15**). Covered by
-`tx_token_drop_uses_preallocated_scratch_and_cancels_reservation` in `sys-io` self-tests.
-
-#### RN-5. [FIXED] [HIGH] VirtIO-Net `rx_task` Exits Permanently on Empty Ring Before Running Deficit Refill
-
-Added `BufCache::small_notified()` signaled when `SMALL_BUF_SIZE` buffers recycle back into
-`BufCache`, ran `allocate_rx_refill` at the top of `VirtioDevice::rx_task`
-(`src/sys/sys-io/src/runtime/net/device.rs`), and waited on `buf_cache.small_notified()` with a
-bounded retry timer whenever the posted RX ring is empty instead of exiting `rx_task`. Covered by
-`rx_ring_refills_after_transient_allocation_failure` and
-`buf_cache_recycles_small_buffers_and_wakes_rx_refill` in `sys-io` self-tests.
-
-### Secondary Protocol Integrity & External Degradation Hardening
-
-#### RN-6. [FIXED] [HIGH] TCP SYN Cookies Omit Client `sseq` and Regress Post-Restore `TSval` (**IO-18**)
-
-Bound the client's SYN sequence number into 32-bit SYN cookies in
-`src/sys/sys-io/netstack/src/iface/interface/syn_cookies.rs`, rounded cookie `SYN|ACK` `TSval`
-downward to preserve post-restore monotonicity, and promoted verified cookie ACKs inline inside
-`ListenTable` (`iface/interface/{listen.rs, tcp.rs}`) with immediate completing-ACK payload
-delivery so pipelined same-batch segments never drop (resolving **IO-18**). Covered by
-`listen_table_syn_cookie_overflow_client_isn_binding_and_monotonic_tsval` and
-`syn_cookies_mint_restore_rate_limit_and_reject_forged` in `moto-netstack/tests/tcp.rs`.
-
-#### RN-7. [MEDIUM] 68-Byte IPv4 PMTU Floor, Unchecked Option-Unaware MSS Subtractions, & UDP->TCP PMTU Bleed
-- **Locations**: `src/sys/sys-io/netstack/src/iface/route.rs:34-55, 93`;
-  `src/sys/sys-io/netstack/src/iface/interface/pmtu.rs:8-15, 53-59, 144-193`;
-  `src/sys/sys-io/netstack/src/socket/tcp.rs:1252-1260, 3489, 4043-4050`; tracked in
-  `docs/plans/networking-remaining-steps.md:11-12, 28-30`.
-- **Mechanism**: `Socket::dispatch` already uses `saturating_sub`, preventing underflow panics, but
+#### RN-7. [MEDIUM] 68-Byte IPv4 PMTU Floor, Unchecked MSS Subtractions, & UDP->TCP PMTU Bleed
+- **Locations**: `src/sys/sys-io/netstack/src/iface/route.rs:31-118`;
+  `src/sys/sys-io/netstack/src/iface/interface/pmtu.rs:8-20, 51-85, 132-205`;
+  `src/sys/sys-io/netstack/src/iface/interface/syn_cookies.rs:134`;
+  `src/sys/sys-io/netstack/src/socket/tcp.rs:1110-1121, 3914, 4386-4393, 4477`.
+- **Mechanism**: `Socket::dispatch` uses `saturating_sub`, preventing underflow panics there, but
   `IPV4_MIN_PMTU = 68` allows a connected TCP peer (or a shared-IP UDP peer within 60 s of an
   outbound UDP packet) to send a validated ICMPv4 `FragRequired (mtu = 68)` clamping TCP flows to
-  that IP to **16-byte payloads** (52 B IPv4+TCP+TS headers + 16 B payload) for 10 minutes, while
-  `seq_to_transmit` (`tcp.rs:3489`, omitting option length) and `effective_mss_for_pmtu` (`:1252`)
-  still use unchecked subtractions.
+  that IP to **16-byte payloads** (52 B IPv4+TCP+TS headers + 16 B payload) for 10 minutes. Four
+  unchecked `-` sites also remain: `effective_mss_for_pmtu` (`tcp.rs:1120`), option-unaware
+  `seq_to_transmit` (`tcp.rs:3914`), `SynSent` (`tcp.rs:4477`), and `cookie_syn_ack`
+  (`syn_cookies.rs:134`).
 - **Fix**: Raise the usable IPv4 PMTU floor (e.g., to `552` bytes matching Linux `ip_rt_min_pmtu`),
   use saturating option-aware payload helpers across all MTU->MSS sites, and prevent UDP-validated
   PMTU reductions below `576`/`1280` from clamping established TCP flows.
 
 #### RN-8. [MEDIUM] 4-Slot Fragment Reassembly Starvation and Unseeded IPv4/IPv6 Fragment ID Keys
-- **Locations**: `src/sys/sys-io/netstack/src/iface/fragmentation.rs:144-161, 368, 384-403`;
-  `src/sys/sys-io/netstack/src/iface/interface/mod.rs:423-424, 467, 2572-2573`;
-  `src/sys/sys-io/src/runtime/net/device.rs:883-921`; tracked in
-  `docs/plans/networking-remaining-steps.md:25-27`.
+- **Locations**: `src/sys/sys-io/netstack/src/config.rs:22`;
+  `src/sys/sys-io/netstack/src/iface/fragmentation.rs:140-166, 363-404`;
+  `src/sys/sys-io/netstack/src/iface/interface/mod.rs:410, 525, 639, 2794-2796, 3438`;
+  `src/sys/sys-io/netstack/src/iface/interface/ipv6.rs:408`;
+  `src/sys/sys-io/src/runtime/net/device.rs:314-317, 911-958`.
 - **Mechanism**: All IPv4 and IPv6 peers share `REASSEMBLY_BUFFER_COUNT = 4` slots (`60 s` timeout)
   with no eviction when full — including 0-RAM poisoned tombstones retained for 60 s after
   discarding an invalid fragment — allowing 4 tiny fragments every 60 s (`0.067 pkt/s`) to block
@@ -161,28 +62,183 @@ delivery so pipelined same-batch segments never drop (resolving **IO-18**). Cove
   `sys-io`, and generate IPv6 fragment IDs via a keyed per-destination hash.
 
 #### RN-9. [MEDIUM] Off-Loopback IPv4-Mapped IPv6 Source Spoofing (`::ffff:127.0.0.1`)
-- **Locations**: `src/sys/sys-io/netstack/src/iface/interface/ipv6.rs:412-445`;
-  `src/sys/sys-io/netstack/src/wire/ipv6.rs:155-157`; tracked in
-  `docs/plans/networking-remaining-steps.md:32-33`.
+- **Locations**: `src/sys/sys-io/netstack/src/iface/interface/ipv6.rs:544-595, 771-785`;
+  `src/sys/sys-io/netstack/src/wire/ipv6.rs:125-127`.
 - **Mechanism**: External IPv6 ingress checks `ipv6_repr.src_addr.is_loopback()` (`::1` only) and
   `x_is_unicast()`, accepting external VirtIO-net packets with `src_addr = ::ffff:127.0.0.1` (as
   well as mapped unspecified, broadcast, and multicast IPv4 ranges). While external packets cannot
   reach `127.0.0.1`/`[::1]`-only sockets, UDP datagrams or on-link TCP connections to `[::]:port`
   can spoof `[::ffff:127.0.0.1]` as the peer address.
 - **Fix**: Reject IPv4-mapped IPv6 loopback, unspecified, broadcast, and multicast addresses on
-  off-loopback IPv6 ingress and egress.
+  off-loopback IPv6 ingress and egress, and add mapped-loopback ingress/egress test coverage.
 
 #### RN-10. [MEDIUM] IPv6 Hop-by-Hop Option Parsing Truncates Validation After 4 Options
-- **Locations**: `src/sys/sys-io/netstack/src/wire/ipv6hbh.rs:64-92`;
-  `src/sys/sys-io/netstack/src/iface/interface/ipv6.rs:570-605`; related to
-  `docs/plans/networking-remaining-steps.md:79-80`.
-- **Mechanism**: `Ipv6HopByHopRepr::parse` breaks out of its loop and returns `Ok(...)` as soon as
-  `heapless::Vec<_, 4>` (`IPV6_HBH_MAX_OPTIONS = 4`) fills (`ipv6hbh.rs:85`), silently skipping
-  validation of all trailing options in the header and delivering packets carrying unknown options
-  whose high action bits (`10` or `11`) require mandatory packet discard under RFC 8200 §4.2 (e.g.,
-  placed after four 1-byte `Pad1` options).
-- **Fix**: Scan and validate all options across the full Hop-by-Hop header byte slice for RFC 8200
-  §4.2 action-bit compliance without truncating at 4 options.
+- **Locations**: `src/sys/sys-io/netstack/src/config.rs:19`;
+  `src/sys/sys-io/netstack/src/wire/ipv6hbh.rs:68-90`;
+  `src/sys/sys-io/netstack/src/iface/interface/ipv6.rs:963-1017`.
+- **Mechanism**: `Ipv6HopByHopRepr::parse` allocates an `alloc::vec::Vec`, infallibly pushing up to
+  `config::IPV6_HBH_MAX_OPTIONS = 4` options and breaking out of its loop at `ipv6hbh.rs:84`. This
+  silently skips validation of all trailing options in the header and delivers packets carrying
+  unknown options whose high action bits (`10` or `11`) require mandatory packet discard under
+  RFC 8200 §4.2 (e.g., placed after four 1-byte `Pad1` options).
+- **Fix**: Validate all options directly over `Ipv6OptionsIterator` across the full Hop-by-Hop
+  header byte slice for RFC 8200 §4.2 action-bit compliance without heap allocation or 4-option
+  truncation.
+
+#### RN-11. [LOW] Derive Initial RTT Sample From Validated Timestamp on SYN-Cookie Promotion
+- **Locations**: `src/sys/sys-io/netstack/src/iface/interface/listen.rs:1049-1068, 1186-1190`;
+  `src/sys/sys-io/netstack/src/iface/interface/syn_cookies.rs:56-86, 265-282`.
+- **Mechanism**: `syn_cookies::check_cookie_ack` / `validate_tsecr` verifies `TSecr` age against
+  `ts_now` when timestamps are negotiated, but discards the elapsed delta, and
+  `ListenTable::try_promote_cookie` passes `initial_rtt_us: None` (unlike tracked `SynRequest`
+  promotions at `listen.rs:1186-1190`), leaving cookie-restored connections on conservative fallback
+  RTO until post-handshake data is ACKed.
+- **Fix**: Return the validated `ts_now.wrapping_sub(tsecr)` RTT sample (accounting for cookie
+  `TSval` rounding) from `syn_cookies::check_cookie_ack` and seed `initial_rtt_us` in
+  `ListenTable::try_promote_cookie`.
+
+#### RN-12. [MEDIUM] Process In-Window TCP Payload & `FIN` Despite Old `SEG.ACK < SND.UNA`
+- **Locations**: `src/sys/sys-io/netstack/src/socket/tcp.rs:2892-2907`.
+- **Mechanism**: `Socket::process` returns `None` immediately when `ack_number < ack_min`
+  (`self.local_seq_no`), discarding valid in-window payload or `FIN` carried by reordered segments
+  with `SEG.ACK < SND.UNA` (contrary to RFC 9293 §3.10.7.4 step 5, where old ACKs in synchronized
+  states are ignored while segment text/controls still run).
+- **Fix**: In synchronized states, ignore stale `SEG.ACK < SND.UNA` for cumulative ACK advancement
+  while continuing to process in-window payload and `FIN`.
+
+#### RN-13. [LOW] Separate Mandatory Keepalive/Dup-ACK Replies From RFC 5961 Challenge-ACK Limiting
+- **Locations**: `src/sys/sys-io/netstack/src/socket/tcp.rs:727, 847, 1292, 2717-2731,
+  3031-3037, 3104-3110`; `src/sys/sys-io/netstack/src/iface/interface/time_wait.rs:668`;
+  `src/sys/sys-io/netstack/src/iface/interface/listen.rs:1160`.
+- **Mechanism**: `Socket::process` routes only out-of-window segments with `segment_len() > 0 &&
+  control != Syn` to `immediate_ack_reply`, sending 0-byte out-of-window probes (such as peer TCP
+  keepalives `SEQ = RCV.NXT - 1, LEN = 0`) through the 1/s `challenge_ack_timer` shared with blind
+  spoofed `SYN`s, `RST`s, PAWS failures, and ghost `ACK`s (and similarly on
+  `TimeWaitTable`/`ListenTable` `challenge_ack_at`).
+- **Fix**: Separate RFC 5961 challenge-ACK rate limiting (spoofed in-window `SYN`/`RST` and
+  invalid-ACK challenges) from ordinary duplicate-ACK / keepalive responses.
+
+#### RN-14. [MEDIUM] Distinguish `SYN` ACK From `FIN` ACK When Closing in `SynReceived`
+- **Locations**: `src/sys/sys-io/netstack/src/socket/tcp.rs:1477-1496` (`:1484`), `2788-2798,
+  3172-3183, 3310, 3319`.
+- **Mechanism**: Calling `Socket::close()` (reachable via simultaneous open `SynSent ->
+  SynReceived` followed by `SHUT_WR`) transitions `State::SynReceived => State::FinWait1`. In
+  `FinWait1`, `Socket::process` sets `(sent_syn, sent_fin) = (false, true)` while `local_seq_no` is
+  still `ISS`, misinterpreting the peer's `ISS + 1` ACK of our `SYN` as `ack_of_fin = true` and
+  advancing to `FinWait2` without ever transmitting a `FIN`.
+- **Fix**: Track whether `SYN` has been ACKed (or defer queuing/advancing `FIN` sequence space
+  until `ISS + 1` is acknowledged) before transitioning out of `SynReceived`/`FinWait1`.
+
+#### RN-15. [MEDIUM] Karn's Rule on RACK/TLP Retransmits & Single-Segment PTO Allowance
+- **Locations**: `src/sys/sys-io/netstack/src/socket/tcp.rs:330-353, 2363-2420, 4023-4027,
+  4043-4083, 4150, 4175-4181`.
+- **Mechanism**: `rtte.on_retransmit(rto_expired)` is invoked only on RTO / `Timer::FastRetransmit`
+  (`:4150`), not when TLP (`:4043-4083`) or RACK (`:2363-2396, 4023-4027, 4175-4181`) retransmits
+  the sampled sequence range, polluting RTT estimates with ambiguous ACKs. Additionally,
+  `Socket::tlp_arm` (`:2402-2420`) computes `pto = (2 * srtt).max(Duration::from_millis(10))`
+  (`:2417`, clamped to `rto`) without adding RFC 8985 §7.2's delayed-ACK allowance when
+  `flight_size == 1`, causing spurious tail-loss probes against delayed-ACK peers.
+- **Fix**: Call `rtte.on_retransmit()` whenever RACK or TLP retransmits over the active RTT sample,
+  and include the RFC 8985 §7.2 delayed-ACK allowance in single-segment flight PTO calculation.
+
+#### RN-16. [LOW] Gate `TS.Recent` Updates on `Last.ACK.sent` (`remote_last_ack`) Per RFC 7323 §4.3
+- **Locations**: `src/sys/sys-io/netstack/src/socket/tcp.rs:3592-3599`.
+- **Mechanism**: `Socket::process` updates `last_remote_tsval` (`TS.Recent`) using
+  `segment_start <= window_start` (`RCV.NXT`) instead of `Last.ACK.sent` (`self.remote_last_ack`).
+  Because `RCV.NXT` advances before a delayed ACK is sent, a delayed ACK can echo the second
+  segment's timestamp rather than the first, causing peers relying on `TSecr` to slightly
+  underestimate RTT.
+- **Fix**: Compare `segment_start` against `self.remote_last_ack` (falling back to `window_start`
+  before the first ACK is sent) when updating `last_remote_tsval`.
+
+#### RN-17. [LOW] Emit Negotiated TCP Timestamps on Challenge ACKs Regardless of `RST` Options
+- **Locations**: `src/sys/sys-io/netstack/src/socket/tcp.rs:2601-2628` (`:2614-2617`).
+- **Mechanism**: `Socket::ack_reply` populates `timestamp` via `repr.timestamp.and_then(...)`,
+  omitting the negotiated TCP Timestamp option on RFC 5961 §3.2 challenge ACKs whenever the
+  triggering in-window `RST` lacked timestamps (risking strict RFC 7323 §3.2 peers discarding the
+  challenge ACK).
+- **Fix**: Populate `timestamp` on `Socket::ack_reply` whenever `self.timestamps_enabled` is true
+  using `self.tsval_generator` and `self.last_remote_tsval.unwrap_or(0)`.
+
+#### RN-18. [MEDIUM] Deliver Validated ICMP Error Quotes to Originating TCP & Connected UDP Sockets
+- **Locations**: `src/sys/sys-io/netstack/src/iface/interface/ipv4.rs:521-583` (`:562-582`);
+  `src/sys/sys-io/netstack/src/iface/interface/ipv6.rs:1162-1185`.
+- **Mechanism**: `process_icmpv4` and `process_icmpv6` handle only `FragRequired` / `PktTooBig` for
+  PMTU updates and drop all other ICMP destination/port/host/network-unreachable, time-exceeded,
+  and parameter-problem quotes (`_ => None`), forcing `SYN-SENT` TCP connects to wait for timeout
+  rather than failing fast on unreachable errors and never delivering asynchronous ICMP errors to
+  connected UDP sockets.
+- **Fix**: Validate quoted inner 4-tuples (and TCP sequence numbers in `SYN-SENT` per RFC 5927) and
+  deliver actionable soft/hard ICMP errors to matching `tcp::Socket` and connected `udp::Socket`
+  instances.
+
+#### RN-19. [LOW] Defend Assigned IPv4 Addresses Against RFC 5227 `0.0.0.0` ARP Probes
+- **Locations**: `src/sys/sys-io/netstack/src/iface/interface/ipv4.rs:436-519`.
+- **Mechanism**: `process_arp` drops ARP requests with `source_protocol_addr == 0.0.0.0` at
+  `!source_protocol_addr.x_is_unicast()` (`:464`) and
+  `!self.in_same_network(&arp.source_protocol_addr)` (`:469`), failing to defend assigned IPv4
+  addresses against RFC 5227 §2.1.1 duplicate-address ARP probes (unlike IPv6 DAD, which defends
+  static and post-DAD addresses).
+- **Fix**: When `arp.operation == ArpOperation::Request`,
+  `arp.source_protocol_addr.is_unspecified()`, `arp.source_hardware_addr.is_unicast()`, and
+  `self.has_ip_addr(arp.target_protocol_addr)`, reply with a defending ARP Reply (broadcast per
+  RFC 5227 §2.4) without inserting `0.0.0.0` into `NeighborCache`.
+
+#### RN-20. [LOW] Document ARP/NDP Unsolicited Cache-Refresh Rules & Gateway Static-Neighbor Policy
+- **Locations**: `src/sys/sys-io/netstack/src/iface/interface/ipv4.rs:483-502`;
+  `src/sys/sys-io/netstack/src/iface/interface/ipv6.rs:1268-1340`;
+  `src/sys/sys-io/netstack/src/iface/neighbor.rs:164-201`; `docs/networking.md:309-312`;
+  `img_files/motor-toolchain/user/lib/www/networking.html:656-660`.
+- **Mechanism**: While `process_ndisc` honors `OVERRIDE` on `NeighborAdvert` and verifies
+  `self.has_ip_addr(target_addr)` before `fill_neighbor_unsolicited` on `NeighborSolicit`,
+  `NeighborCache::fill_unsolicited` still overwrites an already-cached neighbor's MAC immediately
+  on an NS targeted at the VM (and on in-subnet ARP frames) rather than using RFC 4861 §7.2.3
+  `STALE` probing, and static gateway neighbor pinning remains undecided.
+- **Fix**: Decide whether `fill_unsolicited` on NS should avoid overwriting an unexpired correlated
+  MAC (or whether deployments need static `sys-net.toml` neighbor entries for gateways), and
+  document the exact ARP/NDP refresh rules in `docs/networking.md` and `networking.html`.
+
+#### RN-21. [LOW] Define Scope for IP Multicast, Raw Sockets, and Additional IPv6 Extension Headers
+- **Locations**: `src/sys/lib/rt.vdso/src/net/rt_net.rs:451-467`;
+  `src/sys/sys-io/netstack/src/iface/interface/ipv6.rs:812-819, 987-1091`;
+  `docs/networking.md:220, 234-238`.
+- **Mechanism**: IGMP/MLD and `socket/raw` were removed during the netstack slimming (`rt_net`
+  multicast options return `E_NOT_IMPLEMENTED`), and `process_ipv6` parses only `HopByHop` and
+  `Ipv6Frag` extension headers (emitting `ParamProblem::UnrecognizedNxtHdr` on `Ipv6Opts`
+  Destination Options or `Ipv6Route` Type-0/0-segments-left headers).
+- **Fix**: Decide and document whether multicast, capability-gated raw sockets, or bounded
+  Destination-Options parsing are needed for target Motor OS workloads or remain explicitly out of
+  scope.
+
+#### RN-22. [MEDIUM] RFC 6724 Policy-Table Labels (ULA vs. GUA) & Multi-NIC IPv6 Source Selection
+- **Locations**: `src/sys/sys-io/netstack/src/wire/ipv6.rs:33-65, 159-185`;
+  `src/sys/sys-io/src/runtime/net/config.rs:354-438, 483-492`.
+- **Mechanism**: `SourceRank` implements RFC 6724 Rules 1, 2, 3, and 8, but classifies both Unique
+  Local Addresses (`fc00::/7`) and public Global Unicast Addresses (`2000::/3`) as global scope
+  (`0x0e`) without Rule 6 policy-table labels (`::1`, `::/0`, `fc00::/7`, `::ffff:0:0/96`, etc.).
+  On an interface holding both a ULA (e.g., `fd00::1/64`) and a GUA (`2001:db8::1/128`), ULA ties
+  GUA on scope and wins Rule 8 (`common_prefix_len`) for any public IPv6 destination starting with
+  `>= 0x80` (or on 0-bit prefix ties when configured first), selecting an unroutable ULA source for
+  public traffic. Multi-NIC route/source lookup also lacks Rule 5 outgoing-interface tie-breaking
+  across candidate sources when routes tie.
+- **Fix**: Add RFC 6724 §2.1 default policy-table label matching (Rule 6, separating ULA
+  `fc00::/7` from GUA) to `SourceRank` in `moto-netstack` and `sys-io`, and include
+  outgoing-interface source preference (Rule 5) across tied multi-NIC routes.
+
+#### RN-23. [MEDIUM] Legacy `get_source_address_ipv6` Emits `::1` or `fe80::` on External NICs
+- **Locations**: `src/sys/sys-io/netstack/src/iface/interface/ipv6.rs:541-573, 578-612, 1406`;
+  `src/sys/sys-io/netstack/src/iface/interface/mod.rs:3155`;
+  `src/sys/sys-io/netstack/src/socket/icmp.rs:649`.
+- **Mechanism**: Unlike `select_source_address_ipv6` (`ipv6.rs:578-612`, used by TCP and UDP),
+  legacy `get_source_address_ipv6` (`:541-573`) lacks link-local scope matching and falls back to
+  `Ipv6Address::LOCALHOST` (`::1`) when no IPv6 address is assigned. It is still called by
+  `icmpv6_reply` (on multicast destinations such as `ff02::1` triggering
+  `ParamProblem::UnrecognizedOption`), NDISC `NeighborSolicit` egress (`mod.rs:3155`), and
+  `icmp::Socket::dispatch` (`socket/icmp.rs:649`), causing an IPv4-only or pre-DAD Ethernet NIC to
+  transmit wire frames with `src_addr = ::1` (or `src_addr = fe80::...` toward global peers).
+- **Fix**: Migrate `icmpv6_reply`, `NeighborSolicit` dispatch, and `icmp::Socket::dispatch` to
+  `select_source_address_ipv6`, suppressing egress when `None` is returned, and delete
+  `get_source_address_ipv6`.
 
 ---
 
@@ -203,62 +259,42 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   unprivileged VM-halt/panic/hang vectors, protocol/data-corruption bugs, significant
   performance/boot-latency bottlenecks, and high-leverage architectural/code simplifications aligned
   with Motor OS's priorities (*security first, correctness second, simple/clean code third*).
-- **Excluded**: Minor style issues and items tracked separately in `docs/plans/sched-followup.md`,
-  `docs/plans/networking-remaining-steps.md`, and `docs/plans/boot-time.md`. Open items from the
-  former `docs/plans/future-work.md` have been merged into the sections below (with **IO-7**,
-  **IO-8**, and **IO-9** identifying the root causes of its VirtIO/WireGuard stall investigations).
+- **Excluded**: Minor style issues and items tracked separately in `docs/plans/sched-followup.md`
+  and `docs/plans/boot-time.md`. Open items from the former `docs/plans/future-work.md` have been
+  merged into the sections below.
 - **Governance note (`AGENTS.md`)**: Fixes that touch `src/sys/lib/moto-rt` or introduce static
-  variables under `src/sys/` require explicit vetting before implementation. Every not-yet-fixed
-  item below is **one logical issue** scoped for a focused 100–300 LOC patch with tests wired into
+  variables under `src/sys/` require explicit vetting before implementation. Every item below is
+  **one logical issue** scoped for a focused 100–300 LOC patch with tests wired into
   `src/tests/core-test.sh` / `src/tests/full-test.sh`.
 
 ---
 
 ## Executive Summary — Top Priorities
 
-1. **Unprivileged (`MOTOR_OS_CAPS=0`) Ring-0 Memory Corruption, Hardware Protection Bypass, Crypto
-   Leakage, and VM-Halt Vectors**:
-   - Userspace can unmap its own live `UserStack` via `SysMem::unmap`, causing Ring 0 to write
-     `current_cpu` into a freed/reallocated physical page (**K-1**, fixed).
-   - `syscall_handler_asm` overwrites popped user `r11` (`RFLAGS`) with stale `tcb.rflags`, latching
-     `RFLAGS.DF = 1` across future syscalls and silently corrupting userspace `memcpy`/`memset`
-     (**K-2**, fixed).
-   - Ring-3 `wrgsbase` tricks `slow_swapgs()` into swapping Ring-0 `GS_BASE` to a user-controlled
-     address on nested kernel exceptions/NMIs, and Ring-3 `RFLAGS.AC = 1` survives preemption into
-     Ring 0, disabling `CR4.SMAP` (**K-3**, fixed).
-   - Cross-process `SysCpu::wait` (`pause`/`resume`) and `switch_to` leave live `XMM`/`YMM`/`x87`
-     registers unscrubbed, leaking `russhd` crypto state to unprivileged processes (**K-4**, fixed).
-   - Unchecked `SysCpu::spawn` arguments (`thread_fn`, `stack_size`) and Ring-3 `#SS`, `#NP`, `#DE`,
-     `#DB`, `#OF`, `#BR` exceptions halt or infinite-loop the entire guest VM (**K-5**, fixed).
-   - `SysRay::OP_DBG` allows `Interactive` users to attach to `CAP_SYS`/`CAP_IO_MANAGER` services,
-     trigger unbounded kernel-heap panics, and create OOM-immune `Arc`-leaked paused processes
-     (**K-6**, fixed).
-2. **`sys-io` & `motor-fs` Crash, UB, and Disk-Bricking Bugs**:
-   - Server-side IPC decoders across `api_fs`, TCP, UDP, and vsock call `sender.get_page` instead of
-     `sender.get_remote_page`, letting any `MOTOR_OS_CAPS=0` client alias/free `sys-io`'s own in-use
-     server pages (**IO-1**, fixed).
-   - `motor-fs` B+-tree underflow on previously truncated trees aborts `sys-io` and permanently
-     bricks the root disk image once such a file sits on `freelist_head` (**IO-2**, fixed).
-   - Unchecked `u64` `offset + len` wraparound in `motor-fs` (**IO-3**, fixed), 16-slot
-     `Txn::txn_cache` overflow on clean reads (**IO-4**, fixed), non-idempotent journal replay
-     (**IO-5**, fixed), and silent post-I/O-error transaction commits (**IO-6**, fixed) abort
-     `sys-io` or scramble/lose blocks.
-   - TCP SYN cookies fail to bind the client's SYN sequence number, silently deleting the prefix of
-     a TCP stream under initial packet reordering/loss (**IO-18**, fixed).
-3. **Root Cause of VirtIO/WireGuard Stalls**:
-   - `LocalRuntime` starves `SysCpu::wait` (and therefore `Virtqueue::reclaim_task`) under sustained
-     UDP/WireGuard load because UDP paths omit `yield_to_io()` (**IO-7**, fixed), compounded by
-     TX-gated `receive()` (**IO-8**, fixed) and a `u16` wraparound lost-kick bug in `virtio-async`
-     (**IO-9**, fixed).
-4. **High-Leverage Simplifications (~5,400+ LOC removable across single-issue patches)**:
-   - Replacing pre-spawned TCP listener socket pools with table-driven passive open (**S-1**,
-     fixed), collapsing per-socket multi-task webs (**S-2**, partially landed) and sharing listener
-     supervision (**S-3**), deduplicating `io_channel` (**S-6**) + `Send + Sync` `FsClient`
-     (**S-7**) + `rt.vdso` I/O runtimes/relays/wakers (**S-8** fixed, **S-9**, **S-10** partially
-     landed), removing kernel `StaticPerCpu` and `Process`/`Thread` `get_mut` UB (**S-11**,
-     **S-12**) and streamlining `timers` (**S-13**), `SegmentCache` (**S-14**), `paging`
-     (**S-15**), and `virt_intrusive` (**S-16**), and consolidating `sys-io`'s three ELF loaders
-     (**S-18**) + dead `BlockCache::pinned_blocks` (**S-19**).
+1. **`sys-io` Privilege, Admission & Resource-Exhaustion Bugs**: `CMD_SPAWN` eager `PT_LOAD`
+   mapping under `System` class before cap checks (**IO-13**), unbounded synchronous `DT_RELASZ`
+   scan (**IO-14**), unbounded granted file locks & missing access check (**IO-12**), `None`-role
+   writes in system trees (**IO-30**), infallible `BlockHolder::new` / unreclaimed `free_blocks`
+   (**IO-17**), and `rmux` service-name squatting (**K-23**).
+2. **Networking Correctness, Timeout, & Port-Lifecycle Bugs**: Disappearing late TCP errors after
+   half-close when both I/O tasks exit (**IO-36**), immediate expiry of short TCP connect deadlines
+   from `>> 27` tick truncation (**IO-37**), TCP port-reservation split allowing listener/ephemeral
+   collisions with active connections (**IO-43**), missing `on_last_close` on
+   `RtTcpListener`/`RtTcpStream` (**RT-12**), `AcceptPump` 1,023-RPC storm & late-poll hang on
+   device removal (**RT-47**), `NetPool` slot-free wakeup gap (**RT-25**), and vsock
+   `SHUTDOWN_RECEIVE` / `RST` defects (**IO-19**).
+3. **Userspace Runtime & IPC Soundness / DoS Vectors**: Unchecked arithmetic & POD/aliasing UB
+   across `ipc::sync`, `io_channel`, and `TcpSocketStatsV1` (**RT-4**, **RT-22**, **RT-23**,
+   **RT-24**, **RT-28**), untrusted `StdioPipe` counter panics in `sys-tty`/`russhd` (**RT-5**),
+   `u32` arg/env encoding overflow (**RT-8**), 100% CPU spin after polled `ChildFd` exit
+   (**RT-9**), `FsClient` cancelled-RPC `IoPage` leak (**RT-13**), `oneshot` send/drop race
+   (**RT-40**), and Motor OS `std::net` empty/multi-address connect handling (**RT-45**).
+4. **High-Leverage Simplifications & Boot/I/O Performance**: Eliminating kernel `StaticPerCpu` and
+   `{Process, Thread}::get_mut` `&mut`-from-`&` UB (**S-11**, **S-12**), deleting boot-time
+   `BlockCache::pinned_blocks` reads (**P-1** / **S-19**) and redundant spawn/stat RPCs (**P-4**,
+   **P-33**, **S-18**), deduplicating `io_channel` (**S-6**), `Send + Sync` `FsClient` (**S-7**),
+   `sys-io` shadow net tables (**S-24**), and slimming 8.1k LoC of debug-boot `sys-io` net
+   self-tests (**S-33**).
 
 ---
 
@@ -266,152 +302,18 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 
 ### 1.1 Kernel (`src/sys/kernel` & `src/sys/lib/moto-sys`)
 
-#### K-1. [FIXED] [CRITICAL] Userspace Can Unmap Live `UserStack`s -> Ring-0 UAF & Frame Corruption
-
-Added an internal `MappingOptions::USER_STACK` policy bit rejected by user-facing
-`UserAddressSpace::unmap` (using an internal unmap helper in `do_drop_user_stack`), and pinned the
-UTCB page in `Thread` with an owning `SlabArc<Frame>` until `Thread::cleanup`.
-
-#### K-2. [FIXED] [CRITICAL] `syscall_handler_asm` Clobbers User `RFLAGS` With Stale `tcb.rflags`
-
-Removed the stale `mov r11, [rbx + 40]` reload before `sysretq` so `r11` comes from the syscall
-stack frame, and passed `&mut SyscallResult` from assembly to load return registers after
-`syscall_handler_rust` returns.
-
-#### K-3. [FIXED] [CRITICAL] Ring-0 `GS_BASE` Hijack, `RFLAGS.AC` SMAP Bypass & `IA32_FMASK` Gaps
-
-Fixed `slow_swapgs()` to branch on `uspace` (`cs & 3 == 3`) and compare `GS_BASE` against the CPU's
-kernel GS block on kernel entries, zeroed and per-thread saved/restored user `GS_BASE`, cleared
-`RFLAGS.AC` on interrupt/exception entry, and masked `TF | IF | DF | IOPL | NT | AC` (`0x47700`) in
-`IA32_FMASK`.
-
-#### K-4. [FIXED] [CRITICAL] Cross-Process `XMM`/`YMM`/`x87` Disclosure Across `SysCpu::wait` & IPC
-
-Cross-address-space `resume()` and `switch_to()` now reset x87/SSE/AVX registers via `XRSTOR` from
-a zero `XSTATE_BV` image before restoring `MXCSR` and the x87 control word, skipping the reset for
-same-process switches.
-
-#### K-5. [FIXED] [CRITICAL] Unprivileged Userspace Guest VM Halt & Infinite-Fault-Loop Vectors
-
-Validated `is_user(thread_entry_point)` (`< VMEM_USER_END`) and `1 <= stack_size <= (1 << 30)` in
-`Process::spawn_thread`, checked overflow in `stats_user_add`, implemented `Thread::kill`, killed
-user threads on Ring-3 `#SS`/`#NP`/`#DE`/`#DB`/`#OF`/`#BR`, removed bogus `EOI` from
-`kill_current_thread`, and assigned an IST stack to NMI/MCE.
-
-#### K-6. [FIXED] [CRITICAL] `SysRay::OP_DBG` Escalation, Heap Panic, `Arc` Leak & Detach Panics
-
-Gated `sys_dbg_attach` on capability dominance (protecting `CAP_SYS`/`CAP_IO_MANAGER`), capped
-`sys_dbg_get_mem` to a 1024-byte stack buffer, switched `DebugSession` to `Weak<Process>` with
-auto-detach/resume on handle release (**S-12**) and last-resort OOM eligibility, and deferred first
-userspace entry for threads starting under `PausedDebuggee`.
-
-#### K-7. [FIXED] [CRITICAL] KHEAP OOM Bypass & Recursive `KProcessStats` Drop Stack Overflow
-
-Added an RAII `HandlePermit` capping per-process handles at 65,536, enforced `Retry::check_kheap`
-with recipient-class refill, wired `mm::kheap::reclaim()` into OOM recovery and teardown, and made
-`KProcessStats::drop` unwind parent chains iteratively via `Arc::into_inner`.
-
-#### K-8. [FIXED] [HIGH] Missing Syscall Cap Checks, `F_KILL_PID` Escalation & PID-Wrap Aliasing
-
-Enforced monotonic `kernel_pid()` ancestry checks and role/`CAP_SYS`/`CAP_IO_MANAGER` protections
-across `SysCpu::OP_KILL`, fixed concurrent handle-drop races in `Process::kill`, gated
-`OP_SYS_PANIC_NOTIFY`, `SysMem::OP_RECLAIM`, and `SysMem::OP_QUERY` (plus `is_user` + own address
-space), and fixed `!pte_l3`/`!pte_l2` presence checks in `paging.rs`.
-
-#### K-9. [FIXED] [HIGH] SMP Lost-Wakeup / Permanent Idle Halt in `Scheduler::sched_loop`
-
-Published per-CPU idle state in a shared 64-bit bitmap with `SeqCst` ordering paired against
-`GLOBAL_QUEUE_LENGTH` increments in `post_runnable`, and re-checked `wake`, `queue_length`, and
-`GLOBAL_QUEUE_LENGTH` before halting.
-
-#### K-10. [FIXED] [HIGH] Torn `KernelStaticPage` Clock Updates & Time Conversion Overflows
-
-Moved shared `#[repr(C)] TscScale` with exact saturating `u128` conversions into `moto-sys`,
-initialized static `KernelStaticPage` fields during `KernelAddressSpace::new()`, and published
-wall-clock refreshes atomically under an odd/even `version` seqlock (`read_clock`).
-
-#### K-11. [FIXED] [HIGH] Kernel Log Routing, Panic Self-Deadlocks & Unbounded `get_backtrace`
-
-Unified per-CPU log reentrancy on `LOGGER.in_log` using `SpinLock::try_lock()`, poked a scheduler
-after `log_to_uspace`'s `wake_irq`, switched `panic()`/`log_backtrace()` to lock-free
-`write_serial!`, terminated kernel frame chains with `xor ebp, ebp` within bounded stack ranges,
-and read user backtrace frames via checked `read_from_user_into`.
-
-#### K-12. [FIXED] [HIGH] `F_CUSTOM_USER` Missing `total_usage` Accounting & Boundary Off-by-One
-
-Unified custom/normal region lookup via `UserAddressSpaceBase::region_for`, validated sizes and
-exclusive end bounds with checked arithmetic, and charged `stats_user_add` (with rollback) and
-`retry.check_space` on `F_CUSTOM_USER` allocations.
-
-#### K-13. [FIXED] [MEDIUM-HIGH] APs Retain Stale Low-Memory TLB Entries After `init_paging_bsp`
-
-Added `INIT_STATUS_PAGING` so APs reload `CR3` via `flush_kpt()` after `init_paging_bsp()` clears
-`table_l4[0]` and before `phys::release_low_memory()`, and unified the BSP/AP stack pivot into
-`enter_cpu_main`.
-
-#### K-14. [FIXED] [HIGH] `HandlePermit::add_at` Skips `HANDLES_CLOSED`, Stranding IPC Endpoints
-
-Moved per-process handle state into `process::handles::HandleTable` so both `HandlePermit::add` and
-`add_endpoint` check `HANDLES_CLOSED` under the table lock, close late arrivals outside the lock,
-and count wakes from endpoint creation across `shared::{create, get}` and `create_ipc_pair`.
-
-#### K-15. [FIXED] [HIGH] `Thread::oom_wait` Overloads `InWait`, Colliding With User & Object Wakes
-
-Separated `OomWait` (wakeable only by `oom_resume` or kill) from `InWait`, serialized early resume
-delivery and thread/direct-switch wake claiming under the thread status lock, preserved pending
-user/object wakes across OOM parks, and scoped timeouts to their own `InWait`.
-
-#### K-16. [FIXED] [MEDIUM-HIGH] Killed Threads Leak Armed Timers & `SysObject` Wait Registrations
-
-`Thread::on_thread_exited` now cancels armed timers, unregisters `SysObject` waits, and drops the
-wait list before waking joiners or releasing handles; `new_timeout` publishes `timer_cpu` before
-`timer_id`, object wake paths ignore terminal threads, and `Thread::cleanup` frees wait/handle
-buffers.
-
-#### K-17. [FIXED] [HIGH] Kernel Aliasing & Data-Race UB Reading Userspace-Mutable UTCB Memory
-
-Replaced kernel borrows of user UTCB memory with `UtcbPtr` (`offset_of!` volatile accesses and
-relaxed atomic stores to `current_cpu`), guarded debugger reads with the thread status lock, and
-copied/validated thread names into kernel-owned `ThreadDataV1` buffers.
-
-#### K-18. [FIXED] [CRITICAL] `SysObj::OP_GET` Post-Publication Peer-Wake Rollback Panics Ring 0
-
-Rejected `F_WAKE_PEER` on capabilities, IRQs, and the serial console in `OP_GET`, woke listeners in
-`HandlePermit::add_connected_endpoint` before publishing client handles (dropping on failure without
-consuming an ID), and resolved/woke `main_thread` before publishing its reserved handle.
-
-#### K-19. [FIXED] [MEDIUM] Unsound `Arc::get_mut_unchecked` Usage in IPC Pair Construction
-
-Added `SysObject::new_cyclic` and `Shared::new_sharer` to initialize `Shared::sharer` from the
-cyclic `Weak<SysObject>` before sharing, eliminating both unsafe writes and the kernel's
-`#![feature(get_mut_unchecked)]` gate.
-
-#### K-20. [FIXED] [HIGH] Safe `UserAddressSpace::process_static_page_mut(&self)` Aliasing UB in Ring 0
-
-Replaced `process_static_page_mut(&self) -> &'static mut ProcessStaticPage` with one-time exclusive
-`init_process_static_page` (coupled with `claim_for_process`/`release_claim`) and a lifetime-bound
-`process_static_page(&self) -> &ProcessStaticPage` checked unconditionally against release, and
-marked `release_user_memory` `unsafe` with `mm::user` and `uspace::process` boot self-tests.
-
-#### K-21. [FIXED] [CRITICAL] Userspace Can Map Read-Only/vDSO Frames `WRITABLE` via `shared:` IPC
-
-Restricted user `shared:` IPC to `normal_memory`, rejected `WRITABLE | EXECUTABLE` user PTEs,
-tracked installed `MappingOptions` on `VmemSegment` so `share_range_with` requires `WRITABLE`
-sources and never upgrades read-only destinations, and flipped `alloc_shared` to allocate the
-writable alias before sharing into the target.
-
 #### K-22. [LOW] Service Ownership Conflicts in `shared::create`
-- **Locations**: `src/sys/kernel/src/uspace/shared.rs:198-237` (conflict return at `:217-223`);
+- **Locations**: `src/sys/kernel/src/uspace/shared.rs:198-237` (conflict return at `:219-227`);
   `src/sys/kernel/src/uspace/sys_obj.rs:159-161`;
   `src/sys/tests/systest/src/ipc_service.rs:34, 94, 275-307, 421, 430`; `docs/caps.md:309-310`.
 - **Mechanism**: `shared::create()` checks malformed range arguments via `check_shared_range()`
   (`E_INVALID_ARGUMENT`), then under `LISTENERS.lock()` rejects a name already held by a different
-  live `Process` with the same `E_INVALID_ARGUMENT` (`shared.rs:223`), conflating ownership
+  live `Process` with the same `E_INVALID_ARGUMENT` (`shared.rs:226`), conflating ownership
   collision with invalid arguments. Other kernel ownership conflicts already return
   `E_ALREADY_IN_USE` (e.g., `UserAddressSpaceBase::claim_for_process`, `pager::init`), while
   `systest/src/ipc_service.rs` and `docs/caps.md` currently assert/document `E_INVALID_ARGUMENT`.
 - **Fix**: Decide whether live-owner conflicts in `shared::create()` should return
-  `moto_rt::E_ALREADY_IN_USE`. If approved, update `shared.rs:223`, audit callers
+  `moto_rt::E_ALREADY_IN_USE`. If approved, update `shared.rs:226`, audit callers
   (`LocalServer::add_listener` in `moto-sdk/src/ipc/sync.rs` and `rmux/src/sys/ipc.rs`), update
   `systest/src/ipc_service.rs`, add a `shared::self_test` distinguishing malformed range
   (`E_INVALID_ARGUMENT`) from ownership conflict (`E_ALREADY_IN_USE`), and sync `docs/caps.md` and
@@ -431,9 +333,9 @@ writable alias before sharing into the target.
 - **Fix**: Requires a kernel design decision before coding. Prefer a generic capability-binding
   mechanism rather than app-specific reserved names: e.g., an optional capability-mask binding in
   `shared:` URLs (keying `LISTENERS` by `(url, Option<u64>)` where `shared::create` verifies the
-  creator's capability mask matches the bound mask and `shared::get` matches the same key), isolating
-  per-mask namespaces so lower-privilege processes cannot squat higher-privilege service names. Gate
-  with `shared::self_test` and `rmux` permission tests.
+  creator's capability mask matches the bound mask and `shared::get` matches the same key),
+  isolating per-mask namespaces so lower-privilege processes cannot squat higher-privilege service
+  names. Gate with `shared::self_test` and `rmux` permission tests.
 
 #### K-24. [LOW] Optional Change to the Victimless OOM Abort Policy
 - **Locations**: `src/sys/kernel/src/uspace/oom.rs:342-363`;
@@ -456,17 +358,17 @@ writable alias before sharing into the target.
 
 #### K-25. [MEDIUM] Memory and Process Accounting
 - **Locations**: `src/sys/kernel/src/xray/stats.rs:172-173, 285-380, 480-496, 801-865, 978-1007`;
-  `src/sys/kernel/src/mm/virt_intrusive.rs:372, 661, 987`;
+  `src/sys/kernel/src/mm/virt_intrusive.rs:414, 459, 634, 844, 989`;
   `src/sys/kernel/src/uspace/oom.rs:365-379`; `src/sys/lib/moto-sys/src/stats.rs:25-56`.
 - **Mechanism**: (1) `MemStats` tracks only live `pages_used` and `pages_resident` with no
   per-process high-water mark, so transient resident peaks between polls are lost (and `oom::report`
-  logs tracked virtual `total()`, not resident/peak). (2) `VmemSegment::{map_frame,
-  share_range_with, release_pages}` unconditionally add/subtract full frame sizes to `pages_resident`
-  and `SYSTEM_STATS.mem_stats_user.pages_resident` regardless of `Frame` refcount, double-counting
-  shared IPC pages, `rt.vdso`, and kernel-static mappings. (3) `SysRay::list_processes_v1/v2` is
-  poll-only and keyed by wrapping 31-bit `user_pid` rather than `KProcessStats`'s monotonic
-  `kernel_pid`, missing short-lived descendants between polls with no start/exit event stream or
-  drop counter.
+  logs tracked virtual `total()`, not resident/peak). (2) `VmemSegment::{construct, map_frame,
+  fix_pagefault, share_range_with, release_pages}` unconditionally add/subtract full frame sizes
+  to `pages_resident` and `SYSTEM_STATS.mem_stats_user.pages_resident` regardless of `Frame`
+  refcount, double-counting shared IPC pages, `rt.vdso`, and kernel-static mappings. (3)
+  `SysRay::list_processes_v1/v2` is poll-only and keyed by wrapping 31-bit `user_pid` rather than
+  `KProcessStats`'s monotonic `kernel_pid`, missing short-lived descendants between polls with no
+  start/exit event stream or drop counter.
 - **Fix**: Split into focused patches: (1) add `pages_resident_high_water: AtomicU64` (updated via
   `fetch_max` in `add_resident`) and publish `MetricType::MemoryResidentPeak` via the dynamic
   `SysRay` metric catalog plus resident counts in `oom::report()`; (2) define private vs. shared
@@ -479,87 +381,20 @@ writable alias before sharing into the target.
 
 ### 1.2 `sys-io`, Netstack, Storage & VirtIO (`sys-io`, `motor-fs`, `virtio-async`, `moto-sdk`)
 
-#### IO-1. [FIXED] [CRITICAL] Shared-Page Pool Confusion (`get_page`) -> `&mut [u8]` UB in `sys-io`
-
-Switched FS, TCP, UDP, and vsock decoders to `get_remote_page`, required a connected channel for
-raw server access, released all distinct donated pages even on decode error or refusal, and added
-`send_with_owned_page` for unpublished pages (see
-[SDK migration](../crates.md#unpublished-sdk-channel-changes)).
-
-#### IO-2. [FIXED] [CRITICAL] `motor-fs` B+-Tree Underflow on Truncated Trees Bricks Disk Images
-
-Fixed B+-tree underflow/truncation to unlink empty non-root nodes through their parent, restrict
-sole-child assimilation to the root, update routing keys on slot-0 shifts, tag all new tree nodes
-with `BlockType::TreeNode`, account for all freed nodes on shrink, cap files at 8 PiB, and enforce
-Motor FS v2 consistency (rejecting v1 superblocks).
-
-#### IO-3. [FIXED] [CRITICAL] Unchecked `offset + len` Wrap & Missing `MAX_FILE_SIZE` in `motor-fs`
-
-Added checked `offset + len` arithmetic across `MotorFs` `read`, `write`, and `copy_file_range`
-(saturating in `prefetch`), and enforced an 8 PiB (`1 << 53`) `MAX_FILE_SIZE` cap returning
-`FileTooLarge` on oversize writes/resizes and invalid data on oversized on-disk entries.
-
-#### IO-4. [FIXED] [HIGH] `motor-fs` 16-Slot `Txn::txn_cache` Overflow Panic on Clean B+-Tree Reads
-
-Raised the per-transaction cache limit to 32 blocks (`MAX_BLOCKS_IN_TXN`) and checked capacity in
-`Txn::get_block` and `get_empty_block_mut` before fetching or clearing so oversized transactions
-fail cleanly and roll back.
-
-#### IO-5. [FIXED] [CRITICAL] Non-Idempotent Journal Replay & Unvalidated Metadata in `TxnLogger`
-
-Switched `TxnBatch` to deterministic `BTreeMap` ordering, validated superblock and replay headers
-before spawning `committer_task` or writing, made replay write/flush main-area runs before block 0
-without mutating the journal, identified batches explicitly across flushes/timers/rotations, and
-made `BlockCache` latch write/flush errors and drop cold `get_empty_block` misses on rollback.
-
-#### IO-6. [FIXED] [HIGH] `motor-fs` accepted transactions after the committer failed
-
-Latched the first checkpoint, device, or shutdown error in `BlockCache` and checked it on
-transaction admission and queue-wait resumption, discarded failed batches in the committer while
-still answering flushes, and disconnected Motor MPSC channels on receiver drop before running
-queued destructors.
-
-#### IO-7. [FIXED] [CRITICAL] VirtIO IRQ & Timer Starvation in `LocalRuntime` Under UDP/WG Load
-
-Bounded `LocalRuntime` task polls to 64 before servicing I/O with `Instant::nan()` (`F_DONTBLOCK`)
-when handles are armed, reused/rearmed handle waits across IPC and VirtIO with counted
-`WaitingToSend` registrations and immediate drop removal (**RT-10**), and handled UDP TX/drops
-inline in `serve_net_client` yielding every 32 messages with bounded FIFO reply flushing.
-
-#### IO-8. [FIXED] [HIGH] TX-Gated `receive()` in `VirtioDevice`/`PacketDevice` Stalls RX Delivery
-
-Decoupled `Device::receive` from TX availability via optional reply tokens, bounded VirtIO RX
-buffering with dedicated 16 KiB reply headroom and surplus spillover, prioritized RX on shared-pool
-devices with one-slot egress holdback, and updated TCP to commit replies only on dispatch while
-keeping standalone ACK/SACKs ahead of probes and Nagle-withheld data.
-
-#### IO-9. [FIXED] [HIGH] VirtIO `EVENT_IDX` Wraparound Suppresses Kick After 65,536 Available Ring Entries
-
-Replaced `Virtqueue::last_kick_idx` with a `KickWindow` counter capped at `queue_size` and reset
-only after ringing the doorbell. The non-`EVENT_IDX` path checks the `VIRTQ_USED_F_NO_NOTIFY` bit.
-Self-tests exercise 65,536 counter increments at queue sizes 1 and 32,768. Queue tests advance
-idle ring indices near wraparound and cover re-arming between immediate submissions, deferred
-batches, and changes to `VIRTQ_USED_F_NO_NOTIFY`.
-
-#### IO-10. [FIXED] [CRITICAL] Unthrottled Recursive `fs.rs::spawn_new_listener` OOM Spin-Bomb
-
-Eight permanent listener tasks replace recursive `fs.rs::spawn_new_listener`. Startup waits for
-the first successful FS registration. Each task reclaims caches under memory pressure, registers
-its replacement before handing a client to `serve_fs_client`, and re-arms immediately on early
-peer disconnect. Registration errors such as `E_OUT_OF_MEMORY` delay that slot by 100 ms.
-Dedicated listener-OOM backoff and recovery test coverage is tracked under **T-9**.
-
 #### IO-11. [HIGH] Unbounded `TcpState::tx_queue` Client-Page Accumulation Against Zero-Window Peers
-- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:300, 2234-2302`.
-- **Mechanism**: Unlike vsock (`MAX_PENDING_TX_PAGES = 16`), `TcpState::tx_queue` has no depth cap,
-  allowing a client writing against a zero-window peer to push unlimited `PendingTxPage` entries
-  into `sys-io`'s heap.
-- **Fix**: Bound `TcpState::tx_queue` depth per stream (applying backpressure before draining more
-  client TX messages, unified in **S-2**).
+- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:218, 1592-1668` (compare vsock
+  `MAX_PENDING_TX_PAGES = 16` at `src/sys/sys-io/src/runtime/net/vsock.rs:29, 777`);
+  `src/sys/lib/moto-sdk/src/io/net/channel.rs:27-28, 193-250`.
+- **Mechanism**: While `moto-sdk` bounds each subchannel to 16 `IoPage`s (`64 KiB`), `sys-io`
+  imposes no depth cap on `TcpState::tx_queue` (unlike vsock's `MAX_PENDING_TX_PAGES = 16`),
+  allowing a raw IPC client writing against a zero-window peer to push unlimited `PendingTxPage`
+  entries into `sys-io`'s heap.
+- **Fix**: Bound `TcpState::tx_queue` depth per stream in `sys-io` (applying backpressure before
+  draining more client TX messages, unified in **S-2**).
 
 #### IO-12. [HIGH] Unbounded Granted File Locks & Missing Access Check in `on_cmd_file_lock`
 - **Locations**: `src/sys/sys-io/src/runtime/fs/lock_manager.rs:73-121`;
-  `src/sys/sys-io/src/runtime/fs.rs:781-863`.
+  `src/sys/sys-io/src/runtime/fs.rs:764-846`.
 - **Mechanism**: `LockManager::acquire` caps queued waiters (`64`) but puts no cap on `Granted`
   locks per connection (an `open_id = 0..N` loop on `ROOT_ID` grows `sys-io` heap without bound),
   and `on_cmd_file_lock` validates neither target entry existence nor caller read/access
@@ -584,37 +419,28 @@ Dedicated listener-OOM backoff and recovery test coverage is tracked under **T-9
 - **Fix**: Bound `DT_RELASZ` against valid ELF segment bounds/limits and yield periodically during
   large relocation scans.
 
-#### IO-15. [FIXED] [HIGH] Infallible Allocation in `VirtioTxToken::consume` OOM Fallback Aborts `sys-io`
-
-Fixed with **RN-4**: `VirtioDevice` now pre-allocates one 64 KiB `tx_drop_scratch` buffer at init
-and skips allocating log formatting on DMA buffer exhaustion.
-
-#### IO-16. [MEDIUM-HIGH] Unconditional 256 KiB Infallible Allocation per Loopback `icmp::echo`
-- **Locations**: `src/sys/sys-io/src/runtime/net/icmp.rs:157-184`.
-- **Mechanism**: Loopback `icmp::echo` allocates `vec![0u8; 262060]` on the infallible `sys-io` heap
-  for every loopback ping regardless of actual payload size.
-- **Fix**: Size loopback ICMP packet buffers to validated `ICMP_HEADER_LEN + payload_len` (within
-  MTU/IPv4 bounds) using fallible allocation.
+#### IO-16. [MEDIUM] Infallible Large Loopback Buffer Allocations in `icmp::echo`
+- **Locations**: `src/sys/sys-io/src/runtime/net/icmp.rs:34-39, 126-203`.
+- **Mechanism**: `icmp::echo` sizes buffers to `icmp_len = request.data_len as usize + 8` (avoiding
+  unconditional 256 KiB allocations on small pings), but on loopback (`ip_mtu = 65_535`) a max-size
+  ping (`data_len = 65_507`) still performs infallible `vec!` allocations (`262,060 + 65,515 +
+  65,507` bytes) on `sys-io`'s abort-on-OOM heap.
+- **Fix**: Use fallible allocation in `icmp::echo` and tighten `rx_payload` sizing.
 
 #### IO-17. [HIGH] Infallible `BlockHolder::new` & Unbounded/Unreclaimed `BlockCache::free_blocks`
-- **Locations**: `src/sys/lib/moto-sdk/src/async_fs/block_cache.rs:52, 304`.
+- **Locations**: `src/sys/lib/moto-sdk/src/async_fs/block_cache.rs:55-59, 318`.
 - **Mechanism**: `BlockHolder::new()` calls `IoBuf::new_from_size_align(4096).unwrap()` (aborting
   `sys-io` on OOM), while `SupportingCaches::free_blocks` grows without cap and is not wired to
   `FreeCaches::reclaim()`.
 - **Fix**: Make `BlockHolder` allocation fallible, bound `SupportingCaches::free_blocks`, and
   release cached free buffers on `reclaim()`.
 
-#### IO-18. [FIXED] [HIGH] TCP SYN Cookies Omit Client `sseq`, Deleting Stream Prefix on Packet Reordering
-
-Fixed with **RN-6** and **S-1**: `ListenTable` + `SynCookies` now bind client `sseq`, keep
-post-restore `TSval` monotonic, and deliver completing-ACK payload immediately on inline promotion.
-
 #### IO-19. [HIGH] Vsock `SHUTDOWN_RECEIVE` Buffers RX Data & `RST` Misses Queued Control Frames
 - **Locations**: `src/sys/sys-io/src/runtime/vsock/connection.rs:150-195, 257-269`;
-  `src/sys/sys-io/src/runtime/vsock.rs:1609`.
+  `src/sys/sys-io/src/runtime/net/vsock.rs:154-174, 996-1070, 1580-1594`; `docs/vsock.md:79`.
 - **Mechanism**: `request_shutdown(SHUTDOWN_RECEIVE)` fails to clear `self.receive` and
   `Connection::receive` keeps buffering incoming bytes after `vsock_client_rx_task` exits (violating
-  `docs/vsock.md:78`), causing `take_orderly_reset_if_ready()` to stay `false` forever and pinning
+  `docs/vsock.md:79`), causing `take_orderly_reset_if_ready()` to stay `false` forever and pinning
   one of 64 global vsock slots for the 8 s forced-reset timeout on drop; when that `RST` is queued,
   `queue_vsock_reset` sets `pending_reset` without upgrading queued `PendingControl::Stream` entries
   to `RST`.
@@ -622,14 +448,14 @@ post-restore `TSval` monotonic, and deliver completing-ACK payload immediately o
   upgrade queued control entries to `RST` in `queue_vsock_reset`.
 
 #### IO-20. [MEDIUM-HIGH] Missing `subchannel_mask` Validation in `TcpListener::accept`
-- **Locations**: `src/sys/sys-io/src/runtime/net/tcp_listener.rs:564, 729`.
+- **Locations**: `src/sys/sys-io/src/runtime/net/tcp_listener.rs:522-542, 841-926`.
 - **Mechanism**: Unlike vsock, `TcpListener::accept` does not validate client-supplied
   `subchannel_mask` (`0` deadlocks RX; `u64::MAX` claims all 64 channel pages).
 - **Fix**: Validate `subchannel_mask == io_channel::subchannel_mask(idx)` in `TcpListener::accept`
   (unified in **S-2**).
 
 #### IO-21. [MEDIUM] Net Stats Responder Not Spawned on Vsock-Only VMs
-- **Locations**: `src/sys/sys-io/src/runtime/net.rs:1184`.
+- **Locations**: `src/sys/sys-io/src/runtime/net.rs:1466-1468`.
 - **Mechanism**: `net::init` skips `spawn_stats_responder` whenever `device_idx == 0`, breaking `ss`
   and socket stats queries on vsock-only VMs without VirtIO-net NICs.
 - **Fix**: Spawn the net stats responder unconditionally in `net::init`.
@@ -664,7 +490,7 @@ post-restore `TSval` monotonic, and deliver completing-ACK payload immediately o
 #### IO-24. [MEDIUM-HIGH] Prevent `ss` From Panicking During Boot
 - **Locations**: `src/sys/sys-io/src/main.rs:88-92`;
   `src/sys/sys-io/src/runtime/mod.rs:129-131, 193-199`;
-  `src/sys/sys-io/src/runtime/net/stats.rs:733-741, 843-857`;
+  `src/sys/sys-io/src/runtime/net/stats.rs:764-783, 928-945`;
   `src/sys/tools/sysbox/src/commands/ss.rs:13-22`.
 - **Mechanism**: Although `runtime::spawn_async()` already waits until `net::init` initializes
   `STATS_REQUESTS` (`runtime/mod.rs:129-131`), `sys-io/src/main.rs:89-91` sleeps 500 ms after
@@ -678,31 +504,26 @@ post-restore `TSval` monotonic, and deliver completing-ACK payload immediately o
   in `sysbox/src/commands/ss.rs` with clean stderr diagnostics and exit status `1`, and test `ss` as
   the first SSH command after boot in `cross-test.sh`.
 
-#### IO-25. [FIXED] [MEDIUM-HIGH] Blocked TCP Write Deadline (`shutdown(Write)`)
-
-**RN-2** lets the deadline watchdog shut down a blocked write without waiting for
-the peer to reopen its window. The Motor OS timed-write regression test runs again.
-
 #### IO-26. [MEDIUM] Filesystem Error Codes (`DirectoryNotEmpty`, `IsADirectory`)
 - **Locations**: `src/sys/lib/moto-rt/src/error.rs:7-38, 65-91`;
-  `src/sys/sys-io/src/util.rs:21-22`; `src/sys/lib/rt.vdso/src/rt_fs.rs:369-371`;
+  `src/sys/sys-io/src/util.rs:21-22`; `src/sys/lib/rt.vdso/src/rt_fs.rs:371-373`;
   backends already producing exact `ErrorKind`s at `src/sys/lib/motor-fs/src/{fs.rs:847,
   layout.rs:1010, txn.rs:307, 358, 446}` and `src/sys/lib/memfs/src/lib.rs:108, 116, 451`.
 - **Mechanism**: Both `motor-fs` and `memfs` already return `ErrorKind::IsADirectory` and
   `ErrorKind::DirectoryNotEmpty`, but `moto_rt::Error` lacks variants for both, so
   `sys-io/src/util.rs:21-22` maps `IsADirectory => InvalidArgument` and
-  `DirectoryNotEmpty => FileTooLarge`, and `rt_fs.rs:370` returns `InvalidArgument` on opening a
+  `DirectoryNotEmpty => FileTooLarge`, and `rt_fs.rs:372` returns `InvalidArgument` on opening a
   non-file. This obscures file-over-directory rename failures and forces `sysbox` tools into
   `metadata(path).is_dir()` workarounds (**S-27**).
 - **Fix**: *(Requires vetting per `AGENTS.md` Notes 3 & 4 for `moto-rt` and external Rust
   stdlib/`mlibc` changes.)* Append `IsADirectory` and `DirectoryNotEmpty` (and `E_*` constants)
-  before `Error::Max` in `moto-rt/src/error.rs`, map them in `sys-io/src/util.rs`, `rt_fs.rs:370`,
+  before `Error::Max` in `moto-rt/src/error.rs`, map them in `sys-io/src/util.rs`, `rt_fs.rs:372`,
   external Rust stdlib's `sys/io/error/motor.rs`, and `mlibc` (`EISDIR`/`ENOTEMPTY`), and add unit
   and `systest` coverage for non-empty `rmdir`, opening a directory as a file, and file-over-dir
   rename.
 
 #### IO-27. [MEDIUM] Stale Entry IDs in `CMD_STAT`
-- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:885-907`;
+- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:869-890`;
   `src/sys/lib/motor-fs/src/fs.rs:253-260, 566-581, 750-782`;
   `src/sys/lib/motor-fs/src/layout.rs:670-685, 710-748`; `src/sys/lib/memfs/src/lib.rs:181-187`.
 - **Mechanism**: `DirEntryBlock::validate_entry(entry_id)` (`layout.rs:710-748`) is shared between
@@ -721,7 +542,7 @@ the peer to reopen its window. The Motor OS timed-write regression test runs aga
 
 #### IO-28. [MEDIUM-HIGH] Open-Time Access Checks
 - **Locations**: `src/sys/lib/rt.vdso/src/rt_fs.rs:322-406, 658-661`;
-  `src/sys/sys-io/src/runtime/fs.rs:685-734`;
+  `src/sys/sys-io/src/runtime/fs.rs:668-717`;
   `src/sys/lib/motor-fs/src/fs.rs:566-581, 832-844, 912-923`;
   `src/sys/lib/memfs/src/lib.rs:212-222`.
 - **Mechanism**: `rt.vdso::file_open_inner` (`rt_fs.rs:336-346`) checks only the process's local
@@ -733,29 +554,30 @@ the peer to reopen its window. The Motor OS timed-write regression test runs aga
 - **Fix**: Add server-side access verification in `sys-io` at open time (e.g., `CMD_CHECK_ACCESS` or
   access-mode flags on path open/stat) checking `Need::Read` for `O_READ` and `Need::Write` +
   writable mount for `O_WRITE | O_APPEND | O_TRUNCATE` against the authenticated role's
-  `RolePermissions`. Retain existing per-operation `require_access` checks on `read`/`write`/`resize`
-  so post-open `chmod` revocations still take effect immediately, and add `systest`/`sys-io` tests.
+  `RolePermissions`. Retain existing per-operation `require_access` checks on
+  `read`/`write`/`resize` so post-open `chmod` revocations still take effect immediately, and add
+  `systest`/`sys-io` tests.
 
 #### IO-29. [MEDIUM-HIGH] Directory Enumeration Under Mutation (`readdir` Cursor)
 - **Locations**: `src/sys/lib/rt.vdso/src/rt_fs.rs:1209-1219, 1528-1595`;
-  `src/sys/sys-io/src/runtime/fs.rs:1491-1555`; `src/sys/lib/motor-fs/src/fs.rs:703-786`;
+  `src/sys/sys-io/src/runtime/fs.rs:1492-1538`; `src/sys/lib/motor-fs/src/fs.rs:703-786`;
   `src/sys/lib/memfs/src/lib.rs:265-282`.
 - **Mechanism**: `rt.vdso`'s `ReadDir` stores a prefetched `ReadDirCursor::Next(EntryId)` from
   `CMD_GET_NEXT_ENTRY` and issues 3 separate RPCs per entry (`get_next_entry`, `metadata`, `name`).
   If a concurrent mutator (such as Lorry's pipelined native executor) deletes the prefetched next
   entry before the following `readdir()` call (or removes the entry between those 3 RPCs),
   `validate_entry`/`self.entry` fails, `readdir()` errors out, and the cursor remains at
-  `ReadDirCursor::Done` (`rt_fs.rs:1541`), losing the remainder of the directory listing.
+  `ReadDirCursor::Done` (`rt_fs.rs:1546`), losing the remainder of the directory listing.
 - **Fix**: Add a value-cursor directory-read RPC (e.g., `CMD_READDIR_NEXT` or batched `CMD_READDIR`)
   taking `(dir_id, (last_hash, last_name))` and returning `(entry_id, name, metadata, next_cursor)`
-  under one filesystem read lock. In `motor-fs`, seek the directory B+-tree to `last_hash` and select
-  the lexicographically smallest collision-chain name `> last_name` before advancing to
+  under one filesystem read lock. In `motor-fs`, seek the directory B+-tree to `last_hash` and
+  select the lexicographically smallest collision-chain name `> last_name` before advancing to
   `next_child(last_hash)` (guaranteeing progress across hash collisions, deletions, and slot reuse);
   in `memfs`, use `BTreeMap::range((Excluded(last_name), Unbounded))`. Add unit and `systest` tests
   for concurrent next-entry deletion, slot reuse, and hash collisions.
 
 #### IO-30. [HIGH] `None`-Role Writes in System Trees
-- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:924-1489`;
+- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:907-1472`;
   `src/sys/sys-io/src/runtime/fs/mounts.rs:53-118, 281-318`;
   `img_files/motor-os-base/system/cfg/sys-fs.toml:1-14`;
   `src/sys/lib/motor-fs/src/fs.rs:788-798`; `src/sys/lib/memfs/src/lib.rs:56, 284-287`.
@@ -769,23 +591,23 @@ the peer to reopen its window. The Motor OS timed-write regression test runs aga
   grant `Role::None` write bits there. For implementation, tag sub-mounts in `MountTable` with their
   owning tree at mount time (O(1) for `/system/tmp`, `/user/tmp`, `/none/tmp`), resolve `/system`
   and `/user` root IDs on mount 0 at boot, and benchmark `get_parent` ancestor walks (only on
-  `Role::None` mutations / `chmod` granting `None` write — 2–6 cached parent reads with zero cost on
-  `System`/`Interactive` and no rename re-tagging complexity) vs. maintaining tree membership across
-  renames. Add `sys-io` self-tests covering `chmod`, sub-mounts, and renames.
+  `Role::None` mutations / `chmod` granting `None` write — 2–6 cached parent reads with zero
+  cost on `System`/`Interactive` and no rename re-tagging complexity) vs. maintaining tree
+  membership across renames. Add `sys-io` self-tests covering `chmod`, sub-mounts, and renames.
 
 #### IO-31. [MEDIUM] Global Filesystem Flush Authority
 - **Locations**: `src/sys/lib/moto-sdk/src/sys_io/api_fs.rs:46-66`;
-  `src/sys/sys-io/src/runtime/fs.rs:560-566, 664-674, 736-739, 1476-1489`;
+  `src/sys/sys-io/src/runtime/fs.rs:647-657, 696, 719-722, 1459-1472`;
   `src/sys/sys-io/src/runtime/fs/mounts.rs:321-348`;
-  `src/sys/lib/rt.vdso/src/rt_fs.rs:1084-1095`; `src/sys/lib/rt.vdso/src/stdio.rs:994, 1064`;
-  `src/sys/sys-io/src/runtime/fs/self_test.rs:883-945`.
+  `src/sys/lib/rt.vdso/src/rt_fs.rs:1092-1103`; `src/sys/lib/rt.vdso/src/stdio.rs:994, 1064`;
+  `src/sys/sys-io/src/self_tests/fs/mod.rs:378-420`.
 - **Mechanism**: **Partially enforced**: `sys-io` already rejects `CMD_FLUSH` with `E_NOT_ALLOWED`
-  when `CAP_FS_WRITE == 0` because `CMD_FLUSH` is excluded from `is_read_command` (`fs.rs:667`).
+  when `CAP_FS_WRITE == 0` because `CMD_FLUSH` is excluded from `is_read_command` (`fs.rs:650`).
   Open design questions remain: (1) any `CAP_FS_WRITE` client (even via a read-only fd, since
-  `rt_fs.rs:1086` only short-circuits when `!self.writable && CAP_FS_WRITE == 0`) triggers
+  `rt_fs.rs:1094-1097` only short-circuits when `!self.writable && CAP_FS_WRITE == 0`) triggers
   `mounts::flush()`, taking exclusive write locks across all writable mounts and stalling other
-  clients; (2) unknown commands bypass the `!can_write` gate (`fs.rs:667`) and return `InvalidData`
-  at `:736-739`; and (3) inherited file-backed stdio relays execute in the parent using the parent's
+  clients; (2) unknown commands bypass the `!can_write` gate (`fs.rs:650`) and return `InvalidData`
+  at `:719-722`; and (3) inherited file-backed stdio relays execute in the parent using the parent's
   `CAP_FS_WRITE`/role, letting a confined child drive writes through its relay parent.
 - **Fix**: Confirm and document the policy for (a) keeping `CMD_FLUSH` gated on `CAP_FS_WRITE` vs.
   narrowing to per-mount/per-entry flush on writable handles, (b) making `File::flush` a no-op on
@@ -810,12 +632,12 @@ the peer to reopen its window. The Motor OS timed-write regression test runs aga
   without overflow), and measure the boot-time PCI VM-exit delta.
 
 #### IO-33. [MEDIUM-HIGH] VirtIO Descriptor Allocation Waiters
-- **Locations**: `src/sys/lib/virtio-async/src/virtio_queue.rs:161-204, 246, 629-635`;
+- **Locations**: `src/sys/lib/virtio-async/src/virtio_queue.rs:163-212, 662-692`;
   callers at `src/sys/lib/virtio-async/src/virtio_net.rs:480, 560` (variable `1 + num_runs` TX
   chains) and `src/sys/lib/virtio-async/src/virtio_blk.rs:322`.
-- **Mechanism**: `VqAlloc::poll` (`virtio_queue.rs:199`) pushes `cx.local_waker().clone()` onto
+- **Mechanism**: `VqAlloc::poll` (`virtio_queue.rs:209`) pushes `cx.local_waker().clone()` onto
   `virtq.alloc_waiters` on every `Poll::Pending` (duplicating entries on repolls) and implements no
-  `Drop` (leaking cancelled waiters). `free_descriptor_chain` (`:629-635`) pops and wakes at most 2
+  `Drop` (leaking cancelled waiters). `free_descriptor_chain` (`:686-691`) pops and wakes at most 2
   head entries regardless of requested descriptor count; if those 2 entries are stale/cancelled or
   need more descriptors than are free (e.g., a multi-segment `virtio_net` TX chain), smaller fitting
   waiters queued behind them are never woken and stall permanently.
@@ -826,32 +648,242 @@ the peer to reopen its window. The Motor OS timed-write regression test runs aga
   in `virtio_queue/tests.rs` for repoll deduplication, cancellation removal, and small-waiter
   progress behind an unfitting larger waiter.
 
+#### IO-34. [LOW] DHCPv6 Request Reply Pre-Compaction Can Withdraw a Renewed Address
+- **Locations**: `src/sys/sys-io/netstack/src/socket/dhcpv6.rs:671-701, 1430-1752` (`tracked`
+  snapshot at `:1537-1542`, early `withdraw_marked_tracked` at `:1570-1582`, slot-indexed update
+  loop at `:1615-1666`); `src/sys/sys-io/src/runtime/net/device.rs:1264-1268`.
+- **Mechanism**: In `handle_stateful_reply`, when `is_requesting` is true and a `Reply`
+  (`top_status == Success`, `ia_na.status == Success`) simultaneously withdraws slot 0 (`A`) and
+  renews slot 1 (`B`), `withdraw_marked_tracked` at `:1574` removes `A` and compacts `self.leases`
+  (`B` shifts into `self.leases[0]`) *before* `:1615-1664` applies `ia_na.tracked` by pre-compaction
+  index `i`. Index `0` (`Withdrawn`) then deletes `B`, emptying all leases, emitting
+  `Event::Deconfigured` (clearing DHCPv6 DNS), and restarting discovery.
+- **Fix**: Consolidate the duplicated `!is_requesting` / `is_requesting` reply branches in
+  `handle_stateful_reply`: run early withdrawal only on failure-return paths, and for a successful
+  reply apply all withdrawals/updates against stable pre-compaction `self.leases[i]` slots before
+  calling `compact_leases()` and `reconcile_config()` once.
+
+#### IO-35. [LOW] DHCPv6 Configuration Ownership Marks Non-Owner Active Leases Deprecated
+- **Locations**: `src/sys/sys-io/netstack/src/socket/dhcpv6.rs:819-838` (`best_assigned_lease`,
+  `sync_dad_claims`); `src/sys/sys-io/netstack/src/wire/ipv6.rs:36-64`;
+  `src/sys/sys-io/src/runtime/net/device.rs:1182-1190`;
+  `src/sys/sys-io/src/runtime/net/config.rs:354-393`.
+- **Mechanism**: When a DHCPv6 server grants multiple valid non-deprecated `IA_NA` addresses (e.g.,
+  a ULA with preferred lifetime 240 s and a GUA with preferred lifetime 120 s),
+  `best_assigned_lease` picks the longer-preferred grant as `ConfigOwner` and `sync_dad_claims`
+  (`:832-837`) passes `pref = Some(now)` for every other active grant, marking them deprecated.
+  Because RFC 6724 Rule 3 (`!deprecated`) outranks Rule 8 (`common_prefix_len`) (and Rule 6 once
+  **RN-22** lands), the `ConfigOwner` overrides source selection for all destinations.
+- **Fix**: Preserve `l.preferred_until` in `sync_dad_claims` for every current non-superseded grant
+  (`LeaseRole::Active`, or `RetiringOwner` while no `Active` lease is assigned), clamping only
+  superseded `Draining` / retired leases to `Some(now)`.
+
+#### IO-36. [HIGH] Late TCP Failure Lost After Half-Close When Both I/O Tasks Exit
+- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:902-907, 1004-1015, 1078-1080,
+  1138-1198, 1877-1909`; `src/sys/sys-io/netstack/src/socket/tcp.rs:1474-1492, 1551-1585,
+  2965-2971`; `docs/networking.md:276-283`.
+- **Mechanism**: After peer `FIN` (`CloseWait`), `tcp_read_loop` emits `WriteOnly` and exits
+  (`:1004-1014`). Once local writes drain into netstack's `tx_buffer` and the client calls
+  `shutdown(Write)` (`CloseWait -> LastAck` at `:1885-1909`), `tcp_write_task` sees
+  `!tcp.may_send()`, emits `ReadOnly`, and also exits (`:1078, 1138-1173`) while bytes + `FIN` are
+  still unacknowledged in `LastAck` (and symmetrically in `FinWait1`/`FinWait2`/`Closing` after
+  `SHUT_WR` + peer `FIN` or `SHUT_RD`, noting `SHUT_RD` at `:1877-1883` also omits waking
+  `rx_waker`). If a peer `RST`, RTO timeout, or local IP withdrawal then aborts the socket before
+  the client closes its FD, no task remains watching `netstack_socket`, so
+  `EvtTcpStreamStateChanged(Closed, TCP_STATE_CHANGE_CAUSE_RESET)` is never sent and both `SO_ERROR`
+  and `POLL_ERROR` are silently lost.
+- **Fix**: Keep `TcpStreamSetOption(SHUT_WR)` acknowledgement immediate, wake `rx_waker` on
+  `SHUT_RD`, and have whichever per-socket task (`tcp_read_task` or `tcp_write_task`) finishes
+  second continue awaiting `netstack_socket` state transitions (cancelled immediately on `lingering`
+  / detach) until `!netstack_socket.is_open()` (`Closed | TimeWait`), emitting
+  `EvtTcpStreamStateChanged(Closed, cause)` if `closed_with_error()` is set.
+
+#### IO-37. [HIGH] Truncated `>> 27` IPC Connect Deadlines Expire Short TCP Timeouts Immediately
+- **Locations**: `src/sys/lib/moto-sdk/src/sys_io/api_net.rs:251-279`;
+  `src/sys/lib/moto-rt/src/time.rs:6-35`; `src/sys/sys-io/src/runtime/net/socket/tcp.rs:1525-1545`;
+  `src/sys/lib/moto-sdk/README.md:11-21`.
+- **Mechanism**: `tcp_stream_connect_timeout_request` encodes absolute `moto_rt::time::Instant` raw
+  TSC ticks into 32-bit `msg.flags` via `timeout.as_u64() >> 27`, truncating the deadline downward
+  by up to `2^27 - 1` ticks (`67.1 ms` at 2 GHz, `134.2 ms` at 1 GHz). Short connect timeouts (e.g.,
+  `20 ms`) frequently arrive in `sys-io` with `deadline <= now`, which `MotoSocket::tcp_connect`
+  (`:1532-1535`) clamps to a `10 µs` timeout, failing the connect immediately.
+- **Fix**: Pass the full untruncated 64-bit monotonic `Instant::as_u64()` across `TcpStreamConnect`
+  IPC (e.g., in an unused 64-bit `io_channel::Msg` field such as `wake_handle` or `handle` with `0`
+  / `u64::MAX` sentinel for no deadline), keeping `moto-sdk/README.md` wire compatibility notes in
+  sync.
+
+#### IO-38. [MEDIUM] DHCPv4 Rebind Ack Retains Stale Primary Server Address and Identifier
+- **Locations**: `src/sys/sys-io/netstack/src/socket/dhcpv4.rs:301-310, 355-370, 612-619`;
+  `src/sys/sys-io/src/runtime/net/device.rs:1635-1641`.
+- **Mechanism**: When a backup DHCPv4 server acknowledges a broadcast `Rebind`
+  (`ClientState::Renewing` with `state.rebinding == true`), `dhcpv4::Socket::process` (`:355-362`)
+  passes the old `state.config.server` into `Self::parse_ack` instead of adopting
+  `ServerInfo { address: src_ip, identifier: server_identifier }`. `dhcp.toml` keeps reporting the
+  dead primary server and the next `T1` unicast renewal (`:615`) is sent to the dead primary,
+  forcing a full `T2` timeout on every renewal cycle.
+- **Fix**: On accepted `Rebind` `Ack`s (preserving separate `address: src_ip` and
+  `identifier: server_identifier` fields, while requiring matching `server_identifier` on unicast
+  `Renew`), update `config.server` to the responding server.
+
+#### IO-39. [LOW] DHCPv4 `Repr::{buffer_len, emit}` Omit T1 and T2 Options
+- **Locations**: `src/sys/sys-io/netstack/src/wire/dhcpv4.rs:651-699, 773-778, 861-943`.
+- **Mechanism**: `wire::dhcpv4::Repr::parse` decodes options 58 (`OPT_RENEWAL_TIME_VALUE`,
+  `renew_duration`) and 59 (`OPT_REBINDING_TIME_VALUE`, `rebind_duration`), but `Repr::buffer_len`
+  omits their 6-byte lengths and `Repr::emit` never serializes them, silently dropping `T1`/`T2` on
+  `Repr` round-trips.
+- **Fix**: Account for `renew_duration` and `rebind_duration` (`+ 6` bytes each) in
+  `Repr::buffer_len` and serialize `OPT_RENEWAL_TIME_VALUE` and `OPT_REBINDING_TIME_VALUE` in
+  `Repr::emit`.
+
+#### IO-40. [LOW] ICMPv6 Echo Reply Validation Fails Across Source Renumbering
+- **Locations**: `src/sys/sys-io/src/runtime/net/icmp.rs:104-114, 129-131, 187-224`;
+  `src/sys/sys-io/netstack/src/socket/icmp.rs:584-598, 648-674`.
+- **Mechanism**: `runtime/net/icmp.rs` computes the request checksum against `find_route`'s
+  `local_addr` at enqueue time, whereas `icmp::Socket::dispatch`
+  (`netstack/src/socket/icmp.rs:649`) selects a fresh IPv6 source at poll time and re-emits the
+  packet. If DAD completion, deprecation, or withdrawal changes the selected source before
+  `dispatch`, `process_v6` stores the reply checksummed against the new wire address while
+  `runtime/net/icmp.rs:212-221` validates it against stale `local_addr`, failing checksum
+  verification until timeout.
+- **Fix**: Carry the bound/actual local IP address in `icmp::Socket` TX/RX metadata (matching
+  `UdpMetadata::local_address`, verifying local source ownership at `dispatch` per **RN-23**), and
+  validate ICMPv6 replies against the actual local destination address received.
+
+#### IO-41. [MEDIUM] Duplicate Low-Memory Sweeps on `TcpStreamClose` Reset Pending-TX Orphans
+- **Locations**: `src/sys/sys-io/src/runtime/net.rs:256-264, 277-295, 798-803`;
+  `src/sys/sys-io/src/runtime/net/socket/tcp.rs:1314-1362`;
+  `src/sys/sys-io/src/runtime/net/orphan.rs:264-277`; `docs/networking.md:195-200`;
+  `img_files/motor-toolchain/user/lib/www/networking.html`.
+- **Mechanism**: `serve_net_client` (`net.rs:801`) and `close_tcp_socket_sync`
+  (`socket/tcp.rs:1320`) each invoke `reclaim_if_pressured()` before classifying the closing socket.
+  Under persistent `moto_sys::low_memory()`, those two sweeps evict up to
+  `2 * LOW_MEMORY_ORPHAN_BATCH = 32` orphans, and `OrphanQueue::pop_for_pressure`'s `.unwrap_or(0)`
+  fallback resets older pending-TX orphans even when the incoming close is an immediate
+  `Abort`/`DropTimeWait` (which only frees memory) or an empty zero-TX close — contradicting
+  `docs/networking.md:195-200`'s statement that empty closes never evict pending-TX orphans.
+- **Fix**: Remove the duplicate pressure sweep, classify `Decision` before sweeping (`Abort` and
+  `DropTimeWait` need no eviction), avoid resetting pending-TX orphans on behalf of incoming empty
+  closes, and clarify queue-admission vs. low-memory eviction semantics in `docs/networking.md` and
+  `networking.html`.
+
+#### IO-42. [LOW] Reject Unknown `sys-net.toml` Keys & Collapse Duplicate `iface::Config` Backlogs
+- **Locations**: `src/sys/sys-io/src/runtime/net/config.rs:102-170`;
+  `src/sys/sys-io/src/runtime/net/device.rs:928-931`;
+  `src/sys/sys-io/netstack/src/iface/interface/mod.rs:458-476, 538-544`; `docs/networking.md:8`.
+- **Mechanism**: Neither `NetConfig` nor `DeviceCfg` sets `#[serde(deny_unknown_fields)]`, so stale
+  keys such as pre-rewrite `max_half_open_global` / `max_half_open_per_listener` (or typos in
+  operator `sys-net.toml` files) are silently ignored instead of preventing `sys-io` startup as
+  `docs/networking.md:8` documents. Separately, `moto_netstack::iface::Config` still carries four
+  separate `tcp_max_{half_open,backlog}_{global,per_listener}` fields copied from the two
+  `max_backlog_*` limits.
+- **Fix**: Add `#[serde(deny_unknown_fields)]` to `sys-net.toml` config structs with self-test
+  coverage for unknown/legacy keys, and evaluate collapsing `iface::Config`'s four backlog fields to
+  match `sys-io`'s two-limit model.
+
+#### IO-43. [MEDIUM-HIGH] TCP Port-Reservation Split Allows Listener/Ephemeral Collisions
+- **Locations**: `src/sys/sys-io/src/runtime/net.rs:196-209, 1228-1254`;
+  `src/sys/sys-io/src/runtime/net/tcp_listener.rs:483-529, 686-740`;
+  `src/sys/sys-io/src/runtime/net/socket/tcp.rs:280-303, 647, 672`;
+  `src/sys/sys-io/src/runtime/net/device.rs:1027-1029, 1975-2050`;
+  `src/sys/sys-io/netstack/src/iface/interface/listen.rs:277-300`.
+- **Mechanism**: TCP port tracking is split across `NetDev::tcp_ports_in_use` (ephemeral ports
+  only), `ListenTable`, and linear `MotoSocket::occupies_tcp_tuple` scans (**P-29**): (1) accepted
+  streams on an explicit-port listener (`49152..=65535`) have `ephemeral_port: None`; if that
+  listener is dropped while accepted streams stay live, `NetRuntimeInner::get_ephemeral_tcp_port`
+  (`net.rs:196-209`) passes `|_| false` and assigns the active stream's port to a new `bind("ip:0")`
+  listener; and (2) explicit `TcpListener::bind("ip:P")` checks only `ListenTable`, permitting a
+  listener bind on the exact local port of an active outbound or accepted TCP connection.
+- **Fix**: Unify explicit and ephemeral port reservation within each transport against live
+  `DemuxIndex` tuples, `ListenTable`, and `TimeWaitTable` (preserving wildcard binds, live TCP
+  4-tuples, and loopback simultaneous open, and eliminating **P-29**'s linear scan; pairs with
+  **S-24**).
+
+#### IO-44. [MEDIUM] Report Oversized IPv6 Egress Errors & Preflight PMTU in `icmp::echo`
+- **Locations**: `src/sys/sys-io/netstack/src/iface/interface/mod.rs:3421-3427`;
+  `src/sys/sys-io/src/runtime/net/icmp.rs:138-148`.
+- **Mechanism**: When an outbound non-UDP IPv6 packet exceeds `path_mtu` (or exceeds the fragmenter
+  buffer), `dispatch_ip_with_neighbor_reserve` (`mod.rs:3421-3427`) returns `Ok(())` and silently
+  discards the packet. Meanwhile `icmp::echo` (`icmp.rs:138-148`) validates `icmp_len` only against
+  static `device.ip_mtu()` rather than `device.iface.ip_mtu_for(dst)`, causing oversized IPv6 pings
+  to a reduced-PMTU destination to hang silently until `timeout_ms`.
+- **Fix**: Return a distinct `DispatchError` when an oversized non-UDP IPv6 packet cannot be
+  fragmented/transmitted, and preflight `icmp::echo` payload length against
+  `device.iface.ip_mtu_for(...)`.
+
+#### IO-45. [LOW] Track VirtIO-Net Link-Status (`VIRTIO_NET_F_STATUS`) Carrier Changes
+- **Locations**: `src/sys/lib/virtio-async/src/virtio_net.rs:30-31, 359-367`;
+  `src/sys/sys-io/src/runtime/net/device.rs`; `docs/networking.md:266-267`.
+- **Mechanism**: `VIRTIO_NET_F_STATUS` negotiation and configuration-change IRQ handling are
+  commented out in `virtio_net.rs`, so guest interfaces do not observe virtual link-down/link-up
+  carrier transitions (e.g., to fail fast or refresh DHCPv4/SLAAC/DHCPv6 on reconnect).
+- **Fix**: Negotiate `VIRTIO_NET_F_STATUS` when offered, surface carrier state transitions from
+  `virtio-async` to `sys-io`, define DHCP/autoconf revalidation behavior on carrier restore, and
+  update `docs/networking.md` + `networking.html`.
+
+#### IO-46. [MEDIUM] Per-Process Network Channel, Socket, Listener, and Ring-Memory Quotas
+- **Locations**: `src/sys/sys-io/src/runtime/channel_budget.rs:6-61`;
+  `src/sys/sys-io/src/runtime/net.rs:554-724`; `docs/networking.md:258-262`.
+- **Mechanism**: `ChannelBudget` enforces only a system-wide limit (`MAX_CHANNELS_PER_KIND = 896`,
+  ~3,584 subchannels across all processes), with no per-process quota on channels, sockets,
+  listeners, or committed TCP ring memory, allowing one `CAP_NET` process to exhaust all network
+  channels, kernel wait-handle slots, and socket RAM.
+- **Fix**: Design and enforce per-process admission limits (keyed by authenticated peer PID / role)
+  across network channels, listeners, sockets, and committed ring memory, sized against idle,
+  half-open, and established socket + wait-handle costs.
+
+#### IO-47. [LOW] Privileged Service-Port Reservation Policy Among `CAP_NET` Roles
+- **Locations**: `src/sys/sys-io/src/runtime/net/tcp_listener.rs:483-529`;
+  `src/sys/sys-io/src/runtime/net/socket/udp.rs:437-510`; `docs/networking.md:261-262`.
+- **Mechanism**: Any process holding `CAP_NET` (regardless of whether it runs under `System`,
+  `Interactive`, or `None`) can bind any TCP or UDP port `1..=65535`, including well-known service
+  ports (`< 1024` or configured daemon ports).
+- **Fix**: Decide whether binding privileged/service ports requires `System` role or an explicit
+  capability/configuration policy on multi-tenant Motor OS deployments, and enforce/document the
+  chosen rule.
+
+#### IO-48. [MEDIUM] Preserve Distinct Refused, Reset, Unreachable, and Broken-Pipe Net Errors
+- **Locations**: `src/sys/sys-io/src/util.rs:8-18`;
+  `src/sys/sys-io/src/runtime/net/socket/tcp.rs:733`; `src/sys/lib/moto-rt/src/error.rs:7-38`;
+  `docs/networking.md:280-282`.
+- **Mechanism**: `io_err_to_rt` and `on_connect_failed` collapse `ConnectionRefused`,
+  `ConnectionReset`, `ConnectionAborted`, `HostUnreachable`, `NetworkUnreachable`, and `BrokenPipe`
+  into `moto_rt::Error::NotConnected`, losing diagnostic distinction for `std::net` and POSIX
+  callers.
+- **Fix**: *(Requires vetting per `AGENTS.md` Notes 3 & 4 for `moto-rt` and external Rust
+  stdlib/`mlibc`, coordinating with **IO-26** and **RT-33**.)* Add the distinct network/pipe
+  `moto_rt::Error` variants and preserve them end-to-end from `moto-netstack`/`sys-io` through
+  `rt.vdso`, Rust `std`, and `mlibc`.
+
+#### IO-49. [LOW] Surface or Account Unroutable UDP Sends on `SendError::Unaddressable`
+- **Locations**: `src/sys/sys-io/src/runtime/net/socket/udp.rs:688-718`;
+  `src/sys/sys-io/netstack/src/iface/interface/mod.rs:2555-2567`.
+- **Mechanism**: Although `udp_tx` releases the client's send credit (`need_udp_tx_ack`,
+  `udp.rs:717`) on `BoundaryBlocked`, `NoSource`, `InvalidPeer`, and `SendError::Unaddressable`
+  (`:688-693`), fire-and-forget `UdpSocketTxRx` silently drops unroutable datagrams without
+  surfacing an error or incrementing a dedicated unroutable-drop metric (`TODO` at `:691`).
+- **Fix**: Decide how asynchronous `UdpSocketTxRx` should report unroutable sends (e.g., recording
+  socket `SO_ERROR` / counter or synchronous preflight on connected/bound routes) and add drop
+  accounting + tests.
+
+#### IO-50. [LOW] `sys-io` UDP Handlers Omit `IpSocketPublication::Published` Guard
+- **Locations**: `src/sys/sys-io/src/runtime/net/socket/udp.rs:522-527, 557-595, 720-778,
+  780-816, 818-866`; compare `src/sys/sys-io/src/runtime/net/socket/tcp.rs:1690-1728`
+  (`lookup_client_tcp_socket` at `:1719-1725`) and
+  `src/sys/sys-io/src/runtime/net/socket.rs:405-446` (`publish_ip_socket` /
+  `defer_publish_ip_socket`).
+- **Mechanism**: When a client's reply ring is full during `UdpSocketBind`,
+  `defer_publish_ip_socket` parks in `IpSocketPublication::Sending` before delivering the bind
+  reply and spawning `udp_rx`. Unlike `lookup_client_tcp_socket`, `udp_tx`, `udp_getsockopt`,
+  `udp_setsockopt`, and `udp_socket_drop` do not verify `IpSocketPublication::Published`, allowing
+  a raw-IPC client guessing the sequential `socket_id` to drop the unpublished socket while
+  `defer_publish_ip_socket` still replies `E_OK` with the destroyed `socket_id`.
+- **Fix**: Factor a `lookup_client_udp_socket` helper requiring
+  `matches!(socket_ref.base.ip_backend().publication, IpSocketPublication::Published)` across all
+  UDP socket handlers.
+
 ---
 
 ### 1.3 Userspace Runtime, SDK & Core Services (`rt.vdso`, `moto-sdk`, `moto-rt` & System Daemons)
-
-#### RT-1. [FIXED] [CRITICAL] Process allocator ignored alignment above 4 KiB
-
-Updated `rt.vdso`'s process allocator to reserve aligned subranges (recording the original mapping
-base for free), made FRUSA use page-aligned batches and forward over-aligned requests, and added
-`VirtioIoBuf::new_for_dma` to cap network DMA pool alignment at one page.
-
-#### RT-2. [FIXED] [HIGH] Zero-sized requests at the vDSO allocator boundary
-
-`rt.vdso` now rejects zero-sized allocation and resize requests before calling `GlobalAlloc`,
-preserving the old allocation on refused resizes (`moto-dns` already rejected empty successes).
-
-#### RT-3. [FIXED] [CRITICAL] Reentrant `&'static mut ThreadBlock` Aliasing UB in TLS Map Edits
-
-Wrapped the TLS map in `RefCell` alongside `Cache4K` with disjoint raw-pointer field access and
-scoped `with_thread_cache` borrows, falling back to the shared allocator on OOM and clearing
-`utcb.tls` and releasing map borrows before running TLS destructors on exit.
-
-#### RT-3.1. [FIXED] [HIGH] Safe `UserThreadControlBlock::{get, get_mut}` Alias Live UTCB Mutations
-
-Replaced `UserThreadControlBlock::{get, get_mut, get_thread_name}` with `raw_ptr()` and by-value
-accessors (excluding live UTCB access on host builds), and updated `set_current_thread_name` to
-validate length upfront and use volatile writes ordered by release fences (matching **K-17**).
 
 #### RT-4. [HIGH] Unchecked Offset/Size Arithmetic Wraparound in `moto_sdk::ipc::sync::RawChannel`
 - **Locations**: `src/sys/lib/moto-sdk/src/ipc/sync.rs:81-146`.
@@ -902,14 +934,8 @@ validate length upfront and use volatile writes ordered by release fences (match
 - **Fix**: Exit `unmanaged_readiness_task` (after latching readable/exit readiness) once the
   underlying child process has exited.
 
-#### RT-10. [FIXED] [HIGH] `SysHandleFuture::drop` Leaks Armed Waits and Steals Process Wakeups
-
-Indexed armed waits in an ordered `(handle, seq)` map on the owning runtime (held via weak ref) so
-dropping a `SysHandleFuture` immediately removes its registration and releases its waker outside
-runtime borrows, keeping one kernel wait entry per handle.
-
 #### RT-11. [MEDIUM-HIGH] `YieldToIo` Wakes Outer Task Header Instead of `cx.waker()`
-- **Locations**: `src/sys/lib/moto-sdk/src/async_runtime/local_runtime.rs:1149-1169, 1325-1336`.
+- **Locations**: `src/sys/lib/moto-sdk/src/async_runtime/local_runtime.rs:640-650, 1355-1376`.
 - **Mechanism**: `YieldToIo::poll` wakes the outer task header instead of `cx.waker()` (hanging
   inside `select!` / `FuturesUnordered` sub-wakers) and trips `debug_assert!` when two `join!`
   branches call `yield_to_io()` in the same outer poll.
@@ -917,7 +943,8 @@ runtime borrows, keeping one kernel wait entry per handle.
   `yield_to_io()` call per outer task poll.
 
 #### RT-12. [HIGH] Missing `descriptor_count` / `on_last_close` on `RtTcpListener` and `RtTcpStream`
-- **Locations**: `src/sys/lib/rt.vdso/src/net/rt_tcp.rs:307-368, 606-647`.
+- **Locations**: `src/sys/lib/rt.vdso/src/net/rt_tcp.rs:206-261, 406-441` (compare
+  `src/sys/lib/rt.vdso/src/net/rt_udp.rs:129-137`).
 - **Mechanism**: Unlike `RtUdpSocket`, `RtTcpListener` and `RtTcpStream` omit
   `descriptor_count()`/`on_last_close()`, so closing the last FD fails to synchronously release
   ports (`EADDRINUSE` on immediate re-bind), stop `AcceptPump`, or wake concurrent blocked FD
@@ -967,7 +994,7 @@ runtime borrows, keeping one kernel wait entry per handle.
   truncate on UTF-8 char boundaries in `stats::encode_fixed`.
 
 #### RT-18. [MEDIUM] Non-Char-Boundary UTF-8 Truncation in `LogRequest::prepare` Drops Loggers
-- **Locations**: `src/sys/lib/moto-sdk/src/log.rs:271-276`.
+- **Locations**: `src/sys/lib/moto-sdk/src/log.rs:230-258` (`:253-257`).
 - **Mechanism**: `LogRequest::prepare` slices `> 4064`-byte log messages at a fixed byte index
   without `floor_char_boundary`, sending invalid UTF-8 when splitting a multi-byte character and
   causing `strobe` to disconnect the logging service permanently.
@@ -986,45 +1013,38 @@ runtime borrows, keeping one kernel wait entry per handle.
 - **Fix**: Resolve the `CNAME` chain (`<= 16` hops) to a fixed point of accepted owner names before
   collecting `A`/`AAAA` records.
 
-#### RT-21. [FIXED] [MEDIUM-HIGH] Safe `RtVdsoVtable::get()` & Off-Motor Fixed Vaddrs (GitHub #51)
-
-Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `unsafe`, made
-`to_result!` safe/checked, enforced once-only `rt.vdso` init and sealed/shared
-`RT_VDSO_VTABLE_VADDR` read-only, and rejected non-Motor targets at compile time in `moto-rt` and
-`moto-sys` (cross-process `shared:` amplification fixed separately in **K-21**).
-
 #### RT-25. [MEDIUM-HIGH] Wake Callers When a `NetPool` Channel Slot Becomes Free
-- **Locations**: `src/sys/lib/rt.vdso/src/net/pool.rs:98-156, 208-277`;
-  `src/sys/lib/moto-sdk/src/io/net/channel.rs:1176-1239, 1624-1648, 2415-2422`;
-  `src/sys/lib/moto-sdk/src/sys_io/api_net.rs:143`.
+- **Locations**: `src/sys/lib/rt.vdso/src/net/pool.rs:77-176, 195-268`;
+  `src/sys/lib/moto-sdk/src/io/net/channel.rs:935, 1194-1219, 1325, 1862-1884`;
+  `src/sys/lib/moto-sdk/src/sys_io/api_net.rs:141`.
 - **Mechanism**: When all existing `NetChannel`s (`IO_SUBCHANNELS = 4` each) are full,
   `NetPool::reserve` parks callers in `PoolInner::waiters` and starts a new channel connect when
   `waiters.len() > provisions_in_flight * IO_SUBCHANNELS` (preventing permanent deadlock, since each
   waiter is covered by an in-flight connect). When an existing channel's socket finishes closing,
-  `DriverRecord._reservation` drops after its queued writes and close enter the `io_channel` ring
-  (`channel.rs:1233-1237`) and `client_release_reservation()` decrements `client_state`, but never
-  notifies `NetPool`. Parked waiters therefore sleep until a new channel connects — or fail in
-  `fail_waiters` under `sys-io` admission/listener caps — even while newly freed slots are stolen by
-  newer `reserve()` callers (see also **P-11**, **S-8**; note **RT-22**–**RT-24** are in Section
-  4).
+  the `ControlTxEntry::Driver` / `PendingSend` reservation drops after its queued writes and close
+  enter the `io_channel` ring (`channel.rs:935, 1194-1219`) and `client_release_reservation()`
+  decrements `client_state`, but never notifies `NetPool`. Parked waiters therefore sleep until a
+  new channel connects — or fail in `fail_waiters` under `sys-io` admission/listener caps — even
+  while newly freed slots are stolen by newer `reserve()` callers (see also **P-11**; note
+  **RT-22**–**RT-24** are in Section 4).
 - **Fix**: Register a release hook on published `NetChannel`s invoked from
   `client_release_reservation()` only on `N -> N-1` transitions where `N > 1` (preserving the
   `1 -> 0` `CLIENT_CLOSED`/`begin_exit()` final-channel shutdown ordering). In `NetPool`, pop live
-  waiters (skipping cancelled receivers as in `run_channel:247-267`) and satisfy them via
+  waiters (skipping cancelled receivers as in `run_channel`) and satisfy them via
   `try_reserve(&client)`. Add a deterministic test verifying a parked waiter wakes and acquires a
   freed slot while new channel connect is blocked.
 
 #### RT-26. [MEDIUM-HIGH] Bound Idle Unauthenticated Connections in `strobe` and `dns-resolver`
-- **Locations**: `src/sys/strobe/src/logging.rs:245-343` (`max_connections = 11` at `:334`);
-  `src/sys/dns-resolver/src/main.rs:19-20, 102-160` (`4 * 8 = 32` slots);
+- **Locations**: `src/sys/strobe/src/logging.rs:251-345` (`max_connections = 11` at `:332`);
+  `src/sys/dns-resolver/src/main.rs:18-20, 109-173` (`4 * 8 = 32` slots);
   `src/sys/lib/moto-sdk/src/ipc/sync.rs:640-735` (`LocalServer::wait`).
 - **Mechanism**: `LocalServer::wait` (`sync.rs:724-728`) promotes every connecting peer into
-  `active_conns` before any request arrives, while `CAP_LOG` (`logging.rs:268`) and `CAP_NET`
-  (`dns-resolver/src/main.rs:112`) are checked only when `conn.have_req()` is true. An unprivileged
-  client can open `11` silent connections to `"sys-log"` or `32` to `dns-resolver` and permanently
-  exhaust all slots. Additionally, `dns-resolver` does not disconnect forbidden peers after sending
-  `E_NOT_ALLOWED`, and `strobe`'s `closing` set (`logging.rs:289-294`) holds a slot indefinitely if
-  the forbidden peer never closes or wakes again.
+  `active_conns` before any request arrives, while `CAP_LOG` (`logging.rs:274`) and `CAP_NET`
+  (`dns-resolver/src/main.rs:119-121`) are checked only when `conn.have_req()` is true. An
+  unprivileged client can open `11` silent connections to `"sys-log"` or `32` to `dns-resolver`
+  and permanently exhaust all slots. Additionally, `dns-resolver` does not disconnect forbidden
+  peers after sending `E_NOT_ALLOWED`, and `strobe`'s `closing` set (`logging.rs:259, 300, 314`)
+  holds a slot indefinitely if the forbidden peer never closes or wakes again.
 - **Fix**: Track per-handle auth state (`Unauthenticated { connected_at }` /
   `Closing { replied_at }` vs. `Authenticated`), extend `LocalServer::wait` with an optional
   deadline so idle unauthenticated and post-`NotAllowed` closing connections are evicted cleanly
@@ -1034,32 +1054,33 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
   forbidden requests still receive `NotAllowed`.
 
 #### RT-27. [MEDIUM-HIGH] Fallible Allocations on Socket Bind
-- **Locations**: `src/sys/lib/rt.vdso/src/net/rt_net.rs:37-41, 182-246`;
-  `src/sys/lib/rt.vdso/src/net/{rt_tcp.rs:394-404, 456-468, rt_udp.rs:39-48,
-  accept_pump.rs:115-123}`;
-  `src/sys/lib/moto-sdk/src/io/net/{channel.rs:2002-2085, tcp.rs:384-396, udp.rs:274-289,
-  vsock.rs:84-88}`; `src/sys/lib/moto-sdk/src/async_runtime/oneshot.rs:39-52`.
-- **Mechanism**: While `NetPool::reserve` and `NetChannel::client_try_reserve` propagate
-  `OutOfMemory`, the bind path still performs infallible allocations: `rt_net::bind` allocates
-  `Arc<EventSourceManaged>`, `Arc<ListenerEvents>`, `Arc<AcceptPump>`, `Arc<RtTcpListener>` /
-  `Arc<RtUdpSocket>`, and `io_runtime::spawn` closures via `Arc::new`/`Box::new`; `rpc_bind` and
-  `rpc_bind_udp` call infallible `oneshot()` and `BTreeMap::insert`; and post-RPC constructors
-  allocate socket `Arc`s and insert into `tcp_listeners`/`udp_sockets` infallibly — aborting the
-  process on OOM instead of returning `E_OUT_OF_MEMORY`.
-- **Fix**: Add `try_oneshot()` (`Arc::try_new`) in `oneshot.rs`; replace `BTreeMap` for
-  `rpc_map`/`tcp_listeners`/`udp_sockets` (at most `IO_SUBCHANNELS = 4` sockets, matching the
-  existing `TODO` at `channel.rs:734-735`) with fixed-capacity or fallibly-reserved storage; and in
-  `rt_net::bind`, use `Arc::try_new`, fallible `io_runtime::try_spawn`, and fallible
-  `posix::push_file` before committing `PendingBind::into_result()` so OOM rolls back the `sys-io`
-  handle cleanly. Add an OOM pressure test verifying `bind()` returns `E_OUT_OF_MEMORY` without
-  leaking slots.
+- **Locations**: `src/sys/lib/rt.vdso/src/net/rt_net.rs:19-23, 155-221`;
+  `src/sys/lib/rt.vdso/src/net/{rt_tcp.rs:271-276, 312-322, rt_udp.rs:23-29,
+  accept_pump.rs:115-123}`; `src/sys/lib/rt.vdso/src/{io_runtime.rs:33-47, posix.rs:302-309}`;
+  `src/sys/lib/moto-sdk/src/io/net/{channel.rs:1611, 1631, tcp.rs:359-368, udp.rs:286,
+  vsock.rs:85}`; `src/sys/lib/moto-sdk/src/async_runtime/oneshot.rs:39-53`.
+- **Mechanism**: While `NetPool::reserve`, `NetChannel::client_try_reserve`, and `NetChannel`'s
+  fixed subchannel tables avoid heap growth, the bind path still performs infallible allocations:
+  `channel.rs:1611, 1631` call infallible `oneshot()` (`oneshot.rs:39-53`); post-RPC constructors
+  allocate socket `Arc`s infallibly in `TcpListener::bind_inner` (`tcp.rs:359-368`),
+  `UdpSocket::on_bind_response` (`udp.rs:286`), and `VsockListener::bind_reserved` (`vsock.rs:85`);
+  and `rt.vdso` allocates `Arc<EventSourceManaged>`, `Arc<ListenerEvents>`, `Arc<AcceptPump>`,
+  `Arc<RtTcpListener>`, `Arc<RtUdpSocket>`, `io_runtime::spawn` closures, and POSIX FD table slots
+  infallibly (`rt_net.rs:19-23, 155-221`, `rt_udp.rs:23-29`, `rt_tcp.rs:271-276, 312-322`,
+  `accept_pump.rs:115-123`, `io_runtime.rs:33-47`, `posix.rs:302-309`) — aborting the process on
+  OOM instead of returning `E_OUT_OF_MEMORY`.
+- **Fix**: Add `try_oneshot()` (`Arc::try_new`) in `oneshot.rs`, switch socket/listener
+  constructors and `rt_net::bind` wrappers to `Arc::try_new`, fallible `io_runtime::try_spawn`, and
+  fallible `posix::push_file` before committing `PendingBind::into_result()` so OOM rolls back the
+  `sys-io` handle cleanly. Add an OOM pressure test verifying `bind()` returns `E_OUT_OF_MEMORY`
+  without leaking slots.
 
 #### RT-28. [MEDIUM-HIGH] Sequence-Number Mismatch Handling in `ClientConnection::do_rpc`
-- **Locations**: `src/sys/lib/moto-sdk/src/ipc/sync.rs:251-285` (`assert_eq!` at `:259-260, 272`;
-  compare server-side error handling at `:501-517, 541-552`).
+- **Locations**: `src/sys/lib/moto-sdk/src/ipc/sync.rs:283-322` (`assert_eq!` at `:290-291, 307`;
+  compare server-side error handling at `:499-515, 549-560`).
 - **Mechanism**: `ClientConnection` shares its single-page buffer read-write with the server. In
-  `do_rpc()`, lines `259-260` assert `seq == self.seq` and `seq & 1 == 0` after `fetch_add(1)` on
-  the shared `RequestHeader::seq`, and line `272` asserts `self.seq == seq` on any reply `seq` not
+  `do_rpc()`, lines `290-291` assert `seq == self.seq` and `seq & 1 == 0` after `fetch_add(1)` on
+  the shared `RequestHeader::seq`, and line `307` asserts `self.seq == seq` on any reply `seq` not
   equal to `self.seq + 1`. A buggy, delayed, or malicious server modifying `seq` on the shared page
   panics the client, whereas `LocalServerConnection` (`have_req`, `finish_rpc_deferred`) already
   handles peer `seq` corruption as a protocol error (see also **RT-4**, **RT-23**).
@@ -1076,7 +1097,7 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
   teardown) ran. Any TLS destructor that unconditionally re-populates its key via `tls::set` hangs
   thread teardown forever and leaks the thread block/`Cache4K`. Bounding rounds naively must avoid
   skipping Rust std's cleanup guard (which defers itself by one round to run after ordinary TLS
-  destructors, `rt_tls.rs:217-225`) or skipping libc's `LAST_KEY_SLOT` (see also **RT-3**).
+  destructors, `rt_tls.rs:217-225`) or skipping libc's `LAST_KEY_SLOT`.
 - **Fix**: Bound ordinary destructor rounds to a fixed limit (e.g., `PTHREAD_DESTRUCTOR_ITERATIONS`
   = 4–8, verified against external Rust stdlib's `DEFER -> RUN` cleanup guard state machine so the
   cleanup guard still runs after ordinary destructors settle) and bound `run_last_dtor()` so libc
@@ -1084,29 +1105,30 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
   self-repopulating TLS destructor verifying bounded exit while normal `thread_local!` `Drop` runs.
 
 #### RT-30. [MEDIUM] Network Channel Memory Ordering Audit
-- **Locations**: `src/sys/lib/moto-sdk/src/io/net/channel.rs:253-263, 873-874, 1176-1215`
-  (`SeqCst` fences at `:873` and `:1209`);
+- **Locations**: `src/sys/lib/moto-sdk/src/io/net/channel.rs:192-251, 365-437, 721-722, 923-927`
+  (`SeqCst` fences at `:722` and `:926`);
   `src/sys/lib/moto-sdk/src/ipc/io_channel.rs:536-629, 994-1104`.
-- **Mechanism**: `dispatch_incoming` and `tx_send_batch` execute full `fence(Ordering::SeqCst)`
-  (`mfence` on x86_64) on every received and transmitted message, even though `io_channel` ring
-  slots already publish via `slot.stamp.store(..., Release)` / `load(Acquire)` (`io_channel.rs:1032,
-  1066`). The comment at `channel.rs:253-263` notes prior failures when those fences were removed,
-  leaving unclear whether an `Acquire`/`Release` gap remains in `IoPage`/`PendingStreamTx`/`mpmc`
-  publication or whether the fences are leftover from the deleted legacy I/O thread. Separately,
-  `io_channel.rs:536-629` uses genuine Dekker store-load `SeqCst` fences for wait/page-wait bits.
-- **Fix**: Audit each TX (`IoPage` write -> `PendingStreamTx`/`send_queue` -> `io_channel::send`),
+- **Mechanism**: `dispatch_incoming` (`channel.rs:722`) and `tx_send_batch` (`:926`) execute full
+  `fence(Ordering::SeqCst)` (`mfence` on x86_64) on every received and transmitted message, even
+  though `io_channel` ring slots already publish via `slot.stamp.store(..., Release)` /
+  `load(Acquire)` (`io_channel.rs:1032, 1066`). Although `PendingStreamTx`/`mpmc` were replaced by
+  `SubchannelSlot` and `ControlTxRing`, it remains unverified whether an `Acquire`/`Release` gap
+  persists in `IoPage`/`SubchannelSlot`/`ControlTxRing` publication or whether those `SeqCst` fences
+  are leftover from the deleted legacy I/O thread. Separately, `io_channel.rs:536-629` uses genuine
+  Dekker store-load `SeqCst` fences for wait/page-wait bits.
+- **Fix**: Audit each TX (`IoPage` write -> `SubchannelSlot`/`ControlTxRing` -> `io_channel::send`),
   RX (`io_channel::recv` -> `dispatch_incoming` -> socket queue/oneshot), and page bitmap
   (`alloc_page`/`free_page` + Dekker wait bits) ordering edge individually; fix any missing
   `Acquire`/`Release` pair, remove proven-redundant `SeqCst` fences one at a time while keeping
   `io_channel`'s Dekker wait-bit fences intact, and validate with stress/soak tests and benchmarks.
 
 #### RT-31. [MEDIUM] Final Kernel Log Drain on Orderly `sys-tty` Exit
-- **Locations**: `src/sys/sys-tty/src/main.rs:181-268` (early break at `:219-221`);
-  `src/sys/sys-tty/src/forwarder.rs:193-283`; `src/sys/sys-tty/src/kernel_log.rs:28-80`.
+- **Locations**: `src/sys/sys-tty/src/main.rs:181-268` (early break at `:216-218`);
+  `src/sys/sys-tty/src/forwarder.rs:213-229`; `src/sys/sys-tty/src/kernel_log.rs:28-80`.
 - **Mechanism**: When `sys-tty`'s child exits, `stdin_thread` checks `exit1.load(Relaxed)` at the
-  top of its loop (`main.rs:219-221`) and breaks immediately without draining remaining frames from
+  top of its loop (`main.rs:216-218`) and breaks immediately without draining remaining frames from
   `kernel_log_buf` (nor handling a final `DrainStatus::Busy` frame). `Forwarder::start` drops its
-  worker `JoinHandle` (`forwarder.rs:205-210`) and provides no shutdown/drain/ack method, so
+  worker `JoinHandle` (`forwarder.rs:221-227`) and provides no shutdown/drain/ack method, so
   `main()` exits immediately and discards up to 1 MiB of records buffered in `FileQueue` or
   in-flight to `strobe`, with no defined reporting rule when the sink fails or on panic paths (see
   also **RT-7**).
@@ -1146,8 +1168,8 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
   `BrokenPipe` variant, so `StdioPipe` and `ChildStdio::write` report orderly `reader_closing()` as
   `E_NOT_CONNECTED` (`ErrorKind::NotConnected`); and (2) dropping a directly captured reader
   (`ChildStdio` with `is_reader == true`) never calls `close_reader()` because
-  `descriptor_count()` returns `None` (`stdio.rs:1810-1812`), causing the writer's `SysCpu::wake` to
-  surface raw `E_BAD_HANDLE`. External Rust stdlib's `stdio/motor.rs:96-98` classifies
+  `descriptor_count()` returns `None` (`stdio.rs:1816-1818`), causing the writer's `SysCpu::wake`
+  to surface raw `E_BAD_HANDLE`. External Rust stdlib's `stdio/motor.rs:96-98` classifies
   `E_BAD_HANDLE` as `is_ebadf`, causing `std::io::Stdout::handle_ebadf` to silently turn broken-pipe
   writes into `Ok(())`.
 - **Fix**: *(Requires vetting per `AGENTS.md` Notes 3 & 4 for `moto-rt` and external Rust stdlib.)*
@@ -1177,6 +1199,192 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
   helpers from stealing terminal input — or (b) keeping explicit `MOTURUS_STDIO_NO_TERMINAL=true`
   opt-outs in every terminal owner. Update `docs/tui.md` (and synced HTML) and
   `src/sys/tests/systest/src/stdio_terminal.rs` to match.
+
+#### RT-35. [LOW] Link-Local IPv6 Interface Scope Lost in `dns-resolver` and `api_net` Addresses
+- **Locations**: `src/sys/dns-resolver/src/config.rs:69-119`;
+  `src/sys/dns-resolver/src/dns.rs:69-125`; `src/sys/lib/moto-sdk/src/sys_io/api_net.rs:437-447`;
+  `src/sys/sys-io/src/runtime/net/config.rs:483-492`.
+- **Mechanism**: `dns-resolver`'s `Config::nameservers` strips the owning device and deduplicates
+  servers as bare `IpAddr`, `dns.rs` constructs `SocketAddr` with `scope_id = 0`, and
+  `api_net::{put_socket_addr, get_socket_addr}` serializes only 16 IPv6 address bytes + 2 port bytes
+  (discarding `SocketAddrV6::scope_id` even though `moto-rt/src/netc.rs:81-103` preserves
+  `sin6_scope_id`). On a multi-NIC VM where DHCPv6 (or static config) advertises `fe80::53` on the
+  second interface, `sys-io`'s unscoped `find_route` sends DNS queries out the first `fe80::/64`
+  interface.
+- **Fix**: *(Migrate `dns-resolver` inline `self_test`s in a preparatory patch first — **S-34**.)*
+  Carry `SocketAddrV6::scope_id` across `api_net` (keeping `moto-sdk/README.md` in sync) and honor
+  nonzero `scope_id` for link-local IPv6 routing/binding in `sys-io`, then preserve
+  `(IpAddr, scope_id)` for link-local nameservers through `dns-resolver` deduplication, UDP queries,
+  and TCP fallback.
+
+#### RT-36. [MEDIUM] `moto-sdk` Nonblocking TCP `writable()` Resolves Prematurely During Connect
+- **Locations**: `src/sys/lib/moto-sdk/src/io/net/tcp.rs:970-991, 1042-1059`;
+  `src/sys/lib/moto-sdk/src/io/net/stream.rs:400-406, 598-603, 956-987`; compare
+  `src/sys/lib/rt.vdso/src/net/rt_tcp.rs:171-181`.
+- **Mechanism**: `TcpStream::connect_nonblocking_*` sets `FLAG_CONNECTING`, causing
+  `StreamCore::can_write_now()` (`stream.rs:598-603`) to return `false`. `StreamWritable::poll`
+  (`:959-964`, check at `:962`) tests `if !core.can_write_now() || core.have_write_buffer_space()`
+  and returns `Poll::Ready(())` immediately while still connecting, so native `moto-sdk` callers
+  wake immediately and hit `try_write -> Err(E_NOT_CONNECTED)`. In addition,
+  `StreamCore::finish_tcp_connect_ok` (`:400-406`) clears `FLAG_CONNECTING` without calling
+  `self.channel().wake_tx_wakers()`.
+- **Fix**: Keep `StreamWritable::poll` pending (registered on `channel().add_tx_waker(...)` with a
+  post-registration recheck) while `FLAG_CONNECTING` is set and the channel has not failed, and call
+  `self.channel().wake_tx_wakers()` in `finish_tcp_connect_ok`.
+
+#### RT-37. [MEDIUM] Late `RtUdpSocket` Poll Registration Misses Invalidation and `SO_ERROR`
+- **Locations**: `src/sys/lib/moto-sdk/src/io/net/udp.rs:85-120, 540-544`;
+  `src/sys/lib/rt.vdso/src/net/rt_udp.rs:83, 88-99, 139-151`.
+- **Mechanism**: On `EvtUdpSocketInvalidated` or channel failure, `UdpSocket::close_inner(true)`
+  clears `rx_queue`/`tx_queue` and signals current waiters once, storing only `closed: AtomicBool`
+  with no latched error. A subsequent `RtUdpSocket::poll_add` / `poll_set` calls
+  `maybe_raise_events` (`rt_udp.rs:88-98`), which checks only queue occupancy; a read-only poll
+  therefore receives `0` events and blocks indefinitely while `getsockopt(SO_ERROR)` (`:83`) reports
+  `E_OK`.
+- **Fix**: Distinguish remote invalidation / channel failure from local `close()` on
+  `moto_sdk::io::net::udp::UdpSocket` with a latched error code, surface `take_error()` via
+  `RtUdpSocket::getsockopt(SO_ERROR)`, and replay terminal readiness/error events in
+  `RtUdpSocket::maybe_raise_events` on late poll registration.
+
+#### RT-38. [MEDIUM] Per-Page Lock in `StreamCore::stage_write` Interleaves Multi-Page Writes
+- **Locations**: `src/sys/lib/moto-sdk/src/io/net/stream.rs:724-759`;
+  `src/sys/lib/moto-sdk/src/io/net/vsock.rs:217-220`;
+  `src/sys/lib/moto-sdk/src/io/net/tcp.rs:1104-1113`.
+- **Mechanism**: `StreamCore::stage_write` acquires `self.write_admission.lock()` inside the
+  `while written < total` per-page loop (`stream.rs:729-757`), paying `N` lock/unlock pairs for an
+  `N`-page write and allowing concurrent callers sharing `&VsockStream`, `&TcpStream`, or `dup`'d
+  stream FDs to interleave multi-page `try_write` calls page-by-page (changing pre-rewrite
+  serialized `try_write` behavior).
+- **Fix**: Hoist `let _admission = self.write_admission.lock();` outside the `while written < total`
+  loop in `StreamCore::stage_write` so each `try_write` stages atomically under one lock hold.
+
+#### RT-39. [MEDIUM] Eagerly Prune Cancelled `TcpListener::accept` Waiters on Idle Listeners
+- **Locations**: `src/sys/lib/moto-sdk/src/io/net/tcp.rs:193-214, 394-415`.
+- **Mechanism**: `TcpListener::accept` pushes a `oneshot::Sender` onto `AcceptDispatch::waiters`
+  with no drop guard on cancellation, so repeatedly cancelling `accept()` futures (e.g., inside
+  `tokio::select!` timeouts) on an idle listener accumulates dead waiter entries in
+  `AcceptDispatch::waiters` until an incoming connection or channel failure drains them.
+- **Fix**: Use an indexed waiter slot with a cancellation `Drop` guard (or compact dead waiters on
+  cancellation) so dropped `TcpListener::accept` futures remove their entry from
+  `AcceptDispatch::waiters` immediately.
+
+#### RT-40. [MEDIUM-HIGH] Atomic Delivery vs. Receiver-Drop Agreement in `async_runtime::oneshot`
+- **Locations**: `src/sys/lib/moto-sdk/src/async_runtime/oneshot.rs:56-71, 160-170`.
+- **Mechanism**: `Sender::send` checks `state.load(Acquire) == CHANNEL_CLOSED` (`:57`), writes
+  `data` (`:65`), and unconditionally stores `state.store(CHANNEL_FULL, Release)` (`:68`) returning
+  `Ok(())`. If `Receiver::drop` executes `compare_exchange(CHANNEL_EMPTY, CHANNEL_CLOSED)`
+  (`:163-168`) between `:57` and `:68`, `Sender::send` overwrites `CHANNEL_CLOSED` with
+  `CHANNEL_FULL` and falsely returns `Ok(())` even though no receiver remains to observe `value`
+  — causing callers that rely on `Err(returned)` for redelivery/rollback (such as
+  `TcpListener::dispatch_accept` for error notifications or `NetPool` waiter handoff) to drop the
+  event silently.
+- **Fix**: Write `data` while `state == CHANNEL_EMPTY`, then transition via
+  `compare_exchange(CHANNEL_EMPTY, CHANNEL_FULL, AcqRel, Acquire)`; if `Receiver::drop` already
+  transitioned `state` to `CHANNEL_CLOSED`, reclaim `data` via `assume_init()` and return
+  `Err(value)`.
+
+#### RT-41. [MEDIUM] Queue Nonblocking TCP Connect Requests When Ordinary Staging Fills
+- **Locations**: `src/sys/lib/moto-sdk/src/io/net/tcp.rs:970-991`;
+  `src/sys/lib/moto-sdk/src/io/net/channel.rs:35, 591-600, 1490-1496, 1718-1741`.
+- **Mechanism**: `TcpStream::connect_nonblocking_inner` calls `NetChannel::post_rpc`, which routes
+  through `stage_msg` (`push_ordinary`, capped at `ORDINARY_TX_CAP = 64`). When ordinary TX staging
+  is full, a nonblocking connect fails synchronously with `Err(E_NOT_READY)` (`EAGAIN` on `connect`)
+  instead of queuing the open request and returning an in-progress connecting stream (even though
+  `ControlTxRing` reserves `MAX_OPEN_RPCS = 16` extra slots up to `CONTROL_TX_CAP = 84`).
+- **Fix**: Allow nonblocking `TcpStreamConnect` (which holds one of the 4 subchannel reservations)
+  to stage into reserved per-slot/open-RPC control capacity so nonblocking `connect` starts cleanly
+  without spurious `NotReady` failures.
+
+#### RT-42. [LOW] Count Client UDP RX Drops & Align UDP TX Queue Limits With Subchannel Budget
+- **Locations**: `src/sys/lib/moto-sdk/src/io/net/udp.rs:542-544`;
+  `src/sys/lib/moto-sdk/src/io_internal/udp_queues.rs:15, 41-42, 288-303`.
+- **Mechanism**: `UdpSocket::process_incoming_msg` discards the drop indicator returned by
+  `UdpDefragmentingQueue::push_back` when client RX buffering hits `UDP_QUEUE_MAX_BYTES`
+  (`256 KiB`), leaving client-side UDP RX overflow invisible, while `UdpFragmentingQueue::new_tx`
+  permits `256 KiB` of queued user heap fragments per socket — 4× the socket's 16-page (`64 KiB`)
+  subchannel page budget.
+- **Fix**: Count client-side UDP RX queue-overflow drops (exposing them for diagnostics/tests) and
+  bound per-socket UDP TX staging relative to the subchannel's `IoPage` budget.
+
+#### RT-43. [LOW] Expose Bound Local Address During In-Progress Nonblocking TCP Connect
+- **Locations**: `src/sys/lib/moto-sdk/src/io/net/tcp.rs:946, 1050, 1185-1187`;
+  `src/sys/lib/rt.vdso/src/net/rt_net.rs:348-369` (`:352-356`);
+  `src/sys/sys-io/src/runtime/net/socket/tcp.rs:753-785` (`:780`), `1479-1575`.
+- **Mechanism**: `TcpStream::socket_addr` returns `None` (`getsockname` -> `E_INVALID_ARGUMENT`)
+  while a nonblocking TCP connect is in progress because `sys-io` only reports `local_addr` in
+  `on_socket_connected` after the 3-way handshake completes, even though `MotoSocket::tcp_connect`
+  allocates the local address and ephemeral port synchronously when sending `SYN`.
+- **Fix**: Either allocate/acknowledge the bound `(local_ip, local_port)` on connect initiation (or
+  resolve it lazily on `socket_addr()` query, matching `7656513dd` for UDP) so `local_addr()` /
+  `getsockname()` succeeds while `SYN-SENT`.
+
+#### RT-44. [LOW] Expose Configurable TCP Keepalive Socket Options
+- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:761-763`;
+  `src/sys/sys-io/src/runtime/net/tcp_listener.rs:170-171`; `src/sys/lib/rt.vdso/src/net/rt_tcp.rs`;
+  `docs/networking.md:225`.
+- **Mechanism**: `sys-io` hardcodes TCP keepalive to a 20 s interval and 300 s idle/timeout on all
+  streams and accepted sockets, with no `SO_KEEPALIVE` / `TCP_KEEPIDLE` / `TCP_KEEPINTVL` /
+  `TCP_KEEPCNT` configuration through `api_net`, `rt.vdso`, or `mlibc`/Rust `std`.
+- **Fix**: Expose configurable keepalive enable/interval/timeout socket options across `api_net`,
+  `moto-sdk`, and `rt.vdso` (vetting any `moto-rt` / external `std` / `mlibc` touch per `AGENTS.md`
+  Notes 3 & 4) and update `docs/networking.md` + `networking.html`.
+
+#### RT-45. [MEDIUM-HIGH] Handle Empty & Multi-Address `ToSocketAddrs` in Motor OS `std::net`
+- **Locations**: External Motor OS Rust stdlib fork
+  (`library/std/src/sys/net/connection/motor.rs:30, 185, 245, 389`); `docs/networking.md:282-283`.
+- **Mechanism**: In the external Motor OS Rust `std` port, `TcpStream::connect`,
+  `TcpListener::bind`, `UdpSocket::bind`, and `UdpSocket::connect` call
+  `addr.to_socket_addrs()?.next().unwrap()`, panicking if a custom `ToSocketAddrs` implementation
+  yields an empty iterator and failing on the first unreachable address (e.g., broken IPv6 path on
+  dual-stack hosts) instead of iterating through remaining resolved `SocketAddr`s like `each_addr`
+  in upstream Rust `std`.
+- **Fix**: *(Requires vetting and explicit external-repo coordination per `AGENTS.md` Note 3.)*
+  Replace `.next().unwrap()` in `library/std/src/sys/net/connection/motor.rs` with `each_addr`
+  iteration returning `ErrorKind::InvalidInput` on empty address iterators and trying subsequent
+  resolved addresses on failure, add `systest` coverage with empty and multi-address
+  `ToSocketAddrs`, and update `docs/networking.md` + `networking.html`.
+
+#### RT-46. [LOW] Define and Document Socket Inheritance Policy Across Child `stdio` Spawns
+- **Locations**: `src/sys/lib/rt.vdso/src/stdio.rs:1244-1261, 1286-1334`; `docs/networking.md`;
+  `img_files/motor-toolchain/user/lib/www/networking.html`.
+- **Mechanism**: `prepare_stdio_value` and `prepare_inherited_stdio` reject
+  `PosixKind::{TcpStream, TcpListener, UdpSocket}` descriptors as child stdin/stdout/stderr with
+  `E_NOT_IMPLEMENTED`, while `docs/networking.md` does not state whether socket-backed child stdio
+  is intentionally unsupported or planned via parent relays.
+- **Fix**: Decide whether child stdio socket inheritance should remain explicitly unsupported
+  (inetd-style patterns out of scope) or be bridged via `rt.vdso` parent relays, and document the
+  contract in `docs/networking.md` and `networking.html`.
+
+#### RT-47. [MEDIUM-HIGH] `AcceptPump` 1,023-RPC Storm & Late-Poll Hang on Device Removal
+- **Locations**: `src/sys/lib/moto-sdk/src/io/net/tcp.rs:176-187, 248-278`;
+  `src/sys/lib/rt.vdso/src/net/rt_tcp.rs:284-291, 385, 399-403, 422-436`;
+  `src/sys/lib/rt.vdso/src/net/accept_pump.rs:158-174`;
+  `src/sys/sys-io/src/runtime/net/tcp_listener.rs:332-364, 384-388, 839-849`.
+- **Mechanism**: When an `IpDevice` (e.g., WireGuard) is removed while a nonblocking `RtTcpListener`
+  (`backlog = 1024`) is bound to that device's IP, `sys-io` deletes `listener_id` and fails the
+  standing `TcpListenerAccept` RPC with `E_NOT_CONNECTED`. `TcpListener::on_accept_response`
+  (`moto-sdk/src/io/net/tcp.rs:178-186`) pushes `Err(E_NOT_CONNECTED)` to `dispatch.ready` and
+  raises `READABLE | ERROR` without latching `self.error`, causing `ListenerEvents` to poke
+  `AcceptPump`, which sees `requests == 0 && ready < 1024` and immediately loops through **1,023
+  back-to-back failing `TcpListenerAccept` RPCs** (`E_INVALID_DATA`) against `sys-io`. Separately,
+  after `on_channel_failed()` clears `dispatch.ready`, late `RtTcpListener::poll_add` / `poll_set`
+  (`rt_tcp.rs:422-436`, calling `maybe_raise_events` at `:399-403`) raises no events and hangs
+  forever while `getsockopt(SO_ERROR)` (`:385`) hardcodes `E_OK`.
+- **Fix**: Latch terminal listener errors (`E_NOT_CONNECTED` / `E_INVALID_DATA` / `E_NOT_FOUND`) in
+  `TcpListener::on_accept_response`, stop `AcceptPump::run` once a terminal error is latched, wire
+  `RtTcpListener::getsockopt(SO_ERROR)` to `take_error()`, and replay terminal readiness/error
+  events on late `RtTcpListener` poll registrations.
+
+#### RT-48. [LOW] `RtTcpListener::setsockopt(SO_NONBLOCKING)` Overwrites `listen(max_backlog)`
+- **Locations**: `src/sys/lib/rt.vdso/src/net/rt_tcp.rs:336-356`;
+  `src/sys/lib/rt.vdso/src/net/accept_pump.rs:132-135`.
+- **Mechanism**: `RtTcpListener::setsockopt(SO_NONBLOCKING)` unconditionally calls
+  `self.pump.set_backlog(DEFAULT_ACCEPT_BACKLOG)` (`1024`) on every `false -> true` transition,
+  clobbering any explicit `max_backlog` previously configured via `listen(fd, max_backlog)` and
+  leaving `AcceptPump` running at `1024` if toggled back to blocking.
+- **Fix**: Only initialize `DEFAULT_ACCEPT_BACKLOG` when `AcceptPump::backlog` has not yet been set
+  by `listen()` (e.g., `compare_exchange(0, DEFAULT_ACCEPT_BACKLOG)`), and pause/gate prefetching
+  cleanly when nonblocking mode is cleared if desired.
 
 ---
 
@@ -1208,9 +1416,10 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
 - **Mechanism**: `refuse_inproc_caps` (`exec.rs:542-555`) checks `has_explicit_env("MOTOR_OS_CAPS",
   assigns)`, which returns `true` for both command-prefix assignments and exported `MOTOR_OS_CAPS`.
   Because `launches_child` returns `false` for builtins, after `export MOTOR_OS_CAPS=0x44` every
-  in-process builtin — including `unset MOTOR_OS_CAPS` and `exit` — fails with status `126`, leaving
-  no in-process way to undo the export (whereas child shells launched with `MOTOR_OS_CAPS=... sh`
-  already have `rt.vdso` consume the env var at spawn and cannot widen their immutable mask).
+  in-process builtin — including `unset MOTOR_OS_CAPS` and `exit` — fails with status `126`,
+  leaving no in-process way to undo the export (whereas child shells launched with
+  `MOTOR_OS_CAPS=... sh` already have `rt.vdso` consume the env var at spawn and cannot widen
+  their immutable mask).
 - **Fix**: Decide whether to retain the strict fail-closed contract in [Capabilities](../caps.md) or
   allow bare `unset MOTOR_OS_CAPS` (and optionally `exit`) only when `MOTOR_OS_CAPS` is exported and
   **not** supplied as a command-prefix assignment (no prefix, no redirections), continuing to refuse
@@ -1236,7 +1445,8 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
   original file's permissions) via `FsClient::create_entry_with_permissions` (or a vetted
   `moto-rt::fs` open-with-mode primitive), or (2) use bounded memory staging with a defined
   write-back failure recovery policy (no target truncation before transform completes, fallback to
-  private staging above the memory bound). Add a `utilities.rs` test checking staging/`.bak` privacy.
+  private staging above the memory bound). Add a `utilities.rs` test checking staging/`.bak`
+  privacy.
 
 #### U-4. [LOW] QuickJS REPL Multiline Paste Queuing
 - **Locations**: External upstream QuickJS-NG `v0.18.0` (`repl.js` -> `gen/repl.c`) patched by
@@ -1258,7 +1468,7 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
 - **Locations**: External standalone `moturus/gears` repository (not bundled in Motor OS); in-repo
   references at `docs/tui.md:301, 337`, `img_files/motor-toolchain/user/lib/www/{devtools.html:484,
   index.html:334, rust.html:460}`; in-repo Motor OS lock primitive at
-  `src/sys/lib/moto-rt/src/fs.rs:73-77, 192-202` and `src/sys/sys-io/src/runtime/fs.rs:732, 781-835`
+  `src/sys/lib/moto-rt/src/fs.rs:73-77, 192-202` and `src/sys/sys-io/src/runtime/fs.rs:715, 764-846`
   (`on_cmd_file_lock`).
 - **Mechanism**: Cannot inspect `moturus/gears` directly inside this workspace. A create-then-write
   `.jsonl.lock` PID file has an inherent race window between creating the file and publishing the
@@ -1272,10 +1482,10 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
   info only while holding the lock), and cover lock contention and crash recovery in `gears` tests.
 
 #### U-6. [MEDIUM] Sysbox Broken-Pipe Handling (`sort`, `uniq`, `cut`, `tr`, `echo`)
-- **Locations**: Missing `BrokenPipe` handling at `src/sys/tools/sysbox/src/commands/{sort.rs:250-256,
-  uniq.rs:93-98, 171, cut.rs:12-15, 227-230, 242-245, 284-286, tr.rs:140-147, echo.rs:133-139}`;
-  existing `BrokenPipe`-quiet handlers at `head.rs:464-474` (shared by `tail.rs:12-16, 64, 104`) and
-  `diff.rs:95-101`.
+- **Locations**: Missing `BrokenPipe` handling at
+  `src/sys/tools/sysbox/src/commands/{sort.rs:250-256, uniq.rs:93-98, 171, cut.rs:12-15, 227-230,
+  242-245, 284-286, tr.rs:140-147, echo.rs:133-139}`; existing `BrokenPipe`-quiet handlers at
+  `head.rs:464-474` (shared by `tail.rs:12-16, 64, 104`) and `diff.rs:95-101`.
 - **Mechanism**: While `head`, `tail`, and `diff` suppress stderr diagnostics on
   `ErrorKind::BrokenPipe`, `sort`, `uniq`, `cut`, `tr`, and `echo` print ordinary write-error
   messages when a downstream pipeline reader exits early (and `cut` also prints `Try 'cut --help'`).
@@ -1284,23 +1494,23 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
   `exit_write_error(cmd, err, is_stdout, exit_code)`) that exits quietly on stdout `BrokenPipe`
   while continuing to report errors on explicit output files (`sort -o`, `uniq IN OUT`), migrate
   `head`, `tail`, `diff`, `sort`, `uniq`, `cut`, `tr`, and `echo` to it, and add closed-stdout pipe
-  tests in `sysbox/tests/` (gating Motor assertions on **RT-33**).
+  tests in `sysbox/tests/` (gating Motor OS assertions on **RT-33**).
 
 #### U-7. [LOW] `xargs` EOF Quoting and `-I` Scope
-- **Locations**: `src/sys/tools/sysbox/src/commands/xargs_tokens.rs:80-91`;
-  `src/sys/tools/sysbox/src/commands/xargs.rs:219-243` (line `220`);
+- **Locations**: `src/sys/tools/sysbox/src/commands/xargs_tokens.rs:83-92`;
+  `src/sys/tools/sysbox/src/commands/xargs.rs:234-258` (line `235`);
   `src/sys/tools/sysbox/tests/utilities/xargs.rs:261-269`; `docs/tools.md:274-287`.
-- **Mechanism**: (1) In `xargs_tokens.rs:80-91`, EOF checks `quote.filter(|_| !value.is_empty())`
+- **Mechanism**: (1) In `xargs_tokens.rs:83-92`, EOF checks `quote.filter(|_| !value.is_empty())`
   (accepting an unterminated empty quote `'`/`"` at EOF without trailing `\n`) and
   `if active && (!value.is_empty() || delimiter.is_some())` (dropping an empty quoted argument
   `''`/`""` at EOF without trailing `\n`, unlike `''\n`). Empirically, GNU findutils 4.9.0 has this
-  exact EOF quirk. (2) `-I` command-name scope at `xargs.rs:220` (`let literal = index == 0 ||
+  exact EOF quirk. (2) `-I` command-name scope at `xargs.rs:235` (`let literal = index == 0 ||
   (default && index == 1);`) **already matches** POSIX `xargs` and GNU findutils 4.9.0 (neither
   substitutes `-I` into `argv[0]`).
 - **Fix**: Decide whether to prefer strict consistency with newline-terminated input over GNU
-  findutils's EOF quirk: if strict, drop `.filter(|_| !value.is_empty())` at `xargs_tokens.rs:80`
-  and emit `if active` at `:88` (with unit tests in `utilities/xargs.rs` for `''`, `""`, `'`, `"`,
-  and `a ''` at EOF). Keep `xargs.rs:220` unchanged (do not substitute `-I` in `argv[0]`) and add a
+  findutils's EOF quirk: if strict, drop `.filter(|_| !value.is_empty())` at `xargs_tokens.rs:83`
+  and emit `if active` at `:90` (with unit tests in `utilities/xargs.rs` for `''`, `""`, `'`, `"`,
+  and `a ''` at EOF). Keep `xargs.rs:235` unchanged (do not substitute `-I` in `argv[0]`) and add a
   test verifying `xargs -I{} {} arg` keeps `{}` literal as the command name.
 
 #### U-8. [LOW] Sysbox `sort -hf`, `tr` Class-Length, and `cut` Newline Buffering
@@ -1311,12 +1521,12 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
 - **Mechanism**: (1) `sort -hf` folds `suffix.to_ascii_uppercase()` (`sort_numeric.rs:71-79`),
   which **already matches** GNU coreutils 9.4 (`LC_ALL=C sort -hf` yields `999, 1K, 1m, 2M`); only
   `docs/tools.md` omits `-hf`. (2) `tr_sets::Array` stores `classes: Vec<(usize, String)>` without
-  expanded class length, so `tr.rs:77` hardcodes `offset + 26 == second.bytes.len()`, misclassifying
+  expanded class length, so `tr.rs:75` hardcodes `offset + 26 == second.bytes.len()`, misclassifying
   non-26-byte classes such as `[:digit:]` (10 bytes) followed by 16 literal bytes. (3)
   `cut.rs:212-233` calls `input.read_to_end(&mut bytes)` whenever `self.fields && delimiter ==
   b'\n'`, buffering entire files or infinite streams in RAM.
 - **Fix**: Split into small patches: (1) document `-hf` suffix folding in `docs/tools.md`; (2)
-  store `(offset, len, name)` in `tr_sets::Array::classes` and replace `offset + 26` in `tr.rs:77`
+  store `(offset, len, name)` in `tr_sets::Array::classes` and replace `offset + 26` in `tr.rs:75`
   with `span.offset + span.len` + regression test; (3) stream `read_until(b'\n', &mut line)` field
   by field in `cut.rs:212-233` (O(single line) memory) with tests covering `-d $'\n'`, `-s`,
   `--complement`, undelimited single-line input, and trailing newlines.
@@ -1338,8 +1548,8 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
   `img_files/motor-toolchain/user/lib/www/gix.html`.
 
 #### U-10. [LOW] `gix rebase REV`
-- **Locations**: External `moturus/gix` (`src/build-scripts/external-sources.sh:24`); in-repo docs at
-  `docs/gix.md:83, 90, 394, 552`, `img_files/motor-toolchain/user/lib/www/gix.html`.
+- **Locations**: External `moturus/gix` (`src/build-scripts/external-sources.sh:24`); in-repo docs
+  at `docs/gix.md:83, 90, 394, 552`, `img_files/motor-toolchain/user/lib/www/gix.html`.
 - **Mechanism**: `gix` already implements the rebase engine, conflict markers, `gix recover`
   journal, and `gix rebase --continue|--skip|--abort` (`docs/gix.md:392-445`), but only starts a
   rebase from `gix pull --rebase`, offering no standalone `gix rebase <REV>` command for local
@@ -1369,8 +1579,8 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
 
 ### 2.1 Boot-Time, Process-Spawn & Core Services
 
-#### P-1. 64 Serialized 4 KiB VirtIO Reads at Boot for Unused `BlockCache::pinned_blocks`
-- **Locations**: `src/sys/lib/moto-sdk/src/async_fs/block_cache.rs:579-594`.
+#### P-1. [MEDIUM-HIGH] 64 Serialized 4 KiB VirtIO Reads at Boot for `BlockCache::pinned_blocks`
+- **Locations**: `src/sys/lib/moto-sdk/src/async_fs/block_cache.rs:634-648`.
 - **Bottleneck**: Before `sys-io` starts `sys-init`, every `MotorFs` mount issues 64 sequential
   single-block VirtIO reads (64 queue kicks/VM exits/IRQs) and pins 256 KiB of RAM in
   `pinned_blocks`, even though clean boots inspect only 1 block (`txn_log_start`) and
@@ -1378,20 +1588,20 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
 - **Fix**: Delete `pinned_blocks` (**S-19**), reading `txn_log_start` once and batch-reading replay
   blocks only when the journal is dirty.
 
-#### P-2. 8× Full 64-Page `FsClient` Setups at Boot in `strobe::io_thread`
+#### P-2. [MEDIUM] 8× Full 64-Page `FsClient` Setups at Boot in `strobe::io_thread`
 - **Locations**: `src/sys/strobe/src/io_thread.rs:46-105`.
 - **Bottleneck**: `strobe` constructs and tears down two `LocalRuntime` + 64-page `io_channel`
   instances per initial log file (8× at boot).
 - **Fix**: Keep one persistent `(LocalRuntime, FsClient)` across `strobe::io_thread`'s lifetime.
 
-#### P-3. Unused `Stdio::piped()` Shared-Memory Allocations per Daemon in `sys-init`
+#### P-3. [LOW] Unused `Stdio::piped()` Shared-Memory Allocations per Daemon in `sys-init`
 - **Locations**: `src/sys/sys-init/src/main.rs:174-183`.
 - **Bottleneck**: `sys-init::spawn_service` allocates 3 shared-memory `Stdio::piped()` pairs per
   service and immediately drops `_child`, wasting boot allocations and leaving daemons with broken
   `E_BAD_HANDLE` pipes.
 - **Fix**: Spawn headless background services with `Stdio::null()`.
 
-#### P-4. 6–7 Sequential FS RPCs per `Command::spawn` in `rt.vdso`
+#### P-4. [MEDIUM-HIGH] 6–7 Sequential FS RPCs per `Command::spawn` in `rt.vdso`
 - **Locations**: `src/sys/lib/rt.vdso/src/rt_process.rs:433, 586-610`;
   `src/sys/sys-io/src/runtime/fs/spawn.rs`.
 - **Bottleneck**: Every `Command::spawn` executes `stat` -> (`$PATH` `stat`) -> `open` -> `metadata`
@@ -1400,28 +1610,28 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
   returning a distinct shebang response for `#!` scripts so native ELF spawns take 1–2 RPCs
   (paired with **S-18** for `rt.vdso` template caching).
 
-#### P-5. Per-Lookup `moto_dns::Client` IPC Connection Setup/Teardown in `rt.vdso`
-- **Locations**: `src/sys/lib/rt.vdso/src/net/rt_net.rs:139`.
+#### P-5. [MEDIUM] Per-Lookup `moto_dns::Client` IPC Connection Setup/Teardown in `rt.vdso`
+- **Locations**: `src/sys/lib/rt.vdso/src/net/rt_net.rs:102`.
 - **Bottleneck**: `rt_net::dns_lookup` connects and tears down a fresh `moto_dns::Client` IPC
   channel on every `ToSocketAddrs` / `getaddrinfo` lookup.
 - **Fix**: Reuse a persistent process-wide `moto_dns::Client` connection (reconnecting on channel
   disconnect).
 
-#### P-6. `dns-resolver` Per-Query Disk Re-Read and TOML Re-Parse of Config and `hosts` Files
-- **Locations**: `src/sys/dns-resolver/src/{bridge.rs:34, config.rs:108}`.
+#### P-6. [MEDIUM] `dns-resolver` Per-Query Disk Re-Read & TOML Re-Parse of Config/`hosts`
+- **Locations**: `src/sys/dns-resolver/src/{bridge.rs:18-33, 56-71, config.rs:123-155}`.
 - **Bottleneck**: Every incoming DNS query re-reads and re-parses `hosts`, `sys-net.toml`, and
   `dhcp.toml` from disk.
 - **Fix**: Cache parsed resolver configuration and `hosts` entries in memory, refreshing `dhcp.toml`
   only on mtime or TTL expiry.
 
-#### P-7. Sequential `A` Then `AAAA` Upstream UDP Queries in `dns-resolver`
+#### P-7. [MEDIUM] Sequential `A` Then `AAAA` Upstream UDP Queries in `dns-resolver`
 - **Locations**: `src/sys/dns-resolver/src/dns.rs:69`.
 - **Bottleneck**: `dns-resolver` awaits upstream `A` and `AAAA` UDP queries sequentially, doubling
   WAN DNS lookup latency.
 - **Fix**: Send and await `A` and `AAAA` queries concurrently on a single UDP socket.
 
 #### P-30. [MEDIUM] Boot Timestamps From `kloader` Entry
-- **Locations**: `src/boot/x64.kloader/src/main.rs:149-166`;
+- **Locations**: `src/boot/x64.kloader/src/main.rs:36-49`;
   `src/boot/x64.kloader/src/loader.rs:27-33, 89-95`; `src/sys/kernel/src/init.rs:173-179, 409-415`;
   `src/sys/kernel/src/arch/x64/time.rs:252-255`; `src/sys/kernel/src/xray/logger.rs:42, 81`;
   `src/sys/kernel/src/mm/virt.rs:945`; `src/sys/sys-tty/src/main.rs:114`;
@@ -1429,9 +1639,9 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
 - **Mechanism**: `x64.kloader` already captures `rdtsc()` at `bsp_start` entry and passes it to the
   kernel in `KernelBootupInfo.start_tsc`, but the kernel ignores it and hardcodes
   `time::system_start_time()` to `Instant::from_u64(0)` (`time.rs:252-255`). Because the VMM
-  initializes the guest TSC at vCPU creation — potentially seconds before any guest instruction runs
-  while syncing a freshly copied qcow2 image — all boot timestamps (`kernel up`, `most services up`,
-  kernel log prefixes, `since_system_start()`) include pre-guest VMM time.
+  initializes the guest TSC at vCPU creation — potentially seconds before any guest instruction
+  runs while syncing a freshly copied qcow2 image — all boot timestamps (`kernel up`, `most
+  services up`, kernel log prefixes, `since_system_start()`) include pre-guest VMM time.
 - **Fix**: Store `boot_info.start_tsc` in `arch::x64::time` before `populate_kernel_static_page`
   (`mm/virt.rs:945`), verify CPU accounting in `xray/stats.rs` and `sysbox` `top`/`uptime` against a
   non-zero `system_start_time()` (guarding `now >= start_tsc`), expose `start_tsc` consistently for
@@ -1444,23 +1654,33 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
   `src/sys/sys-tty/src/forwarder.rs:258-279`, `src/sys/strobe/src/logging.rs:199-243`,
   `src/sys/strobe/src/io_thread.rs:167-169, 334-368, 476-480`,
   `src/sys/kernel/src/xray/logger.rs:36-65`.
-- **Mechanism**: (1) External `toolchain-native-install.sh` runs `find "$destination" -type d | xargs
-  chmod` and `find "$destination" -type f` *inside* `for overlay`, walking and `chmod`ing merged
-  trees such as `/user/lib/rust` (populated by both `rustc` and `rust-analyzer` overlays) multiple
-  times. (2) In `KernelLogMode::Strobe`, `strobe::io_thread::process_raw_log_record` calls
+- **Mechanism**: (1) External `toolchain-native-install.sh` runs `find "$destination" -type d |
+  xargs chmod` and `find "$destination" -type f` *inside* `for overlay`, walking and `chmod`ing
+  merged trees such as `/user/lib/rust` (populated by both `rustc` and `rust-analyzer` overlays)
+  multiple times. (2) In `KernelLogMode::Strobe`, `strobe::io_thread::process_raw_log_record` calls
   `self.submit(record.data, true)` (`flush = true`, `io_thread.rs:361`), forcing `File::write` +
-  `File::flush()` (`CMD_FLUSH` global filesystem flush in `sys-io`) on every raw kernel log batch —
-  unlike ordinary log entries, which flush only on `WARN`/`ERROR` (`io_thread.rs:167-169`) — with
-  no counter or test budget detecting chatty per-operation kernel logging.
-- **Fix**: (1) In external `motor-os-toolchain` *(flag external-repo change)*, move the `find`/`chmod`
-  pass outside `for overlay` so modes are applied once per unique merged destination tree. (2) In
-  `strobe::io_thread`, coalesce/defer `flush()` for routine info/debug raw kernel log batches
-  (flushing immediately on `WARN`/`ERROR` or timer), and expose/assert a kernel-log record/batch
-  counter in tests to catch per-operation kernel-logging regressions.
+  `File::flush()` (`CMD_FLUSH` global filesystem flush in `sys-io`) on every raw kernel log batch
+  — unlike ordinary log entries, which flush only on `WARN`/`ERROR` (`io_thread.rs:167-169`) —
+  with no counter or test budget detecting chatty per-operation kernel logging.
+- **Fix**: (1) In external `motor-os-toolchain` *(flag external-repo change)*, move the
+  `find`/`chmod` pass outside `for overlay` so modes are applied once per unique merged destination
+  tree. (2) In `strobe::io_thread`, coalesce/defer `flush()` for routine info/debug raw kernel
+  log batches (flushing immediately on `WARN`/`ERROR` or timer), and expose/assert a kernel-log
+  record/batch counter in tests to catch per-operation kernel-logging regressions.
+
+#### P-49. [MEDIUM] Evaluate `dns-resolver` Concurrency Beyond Four Synchronous Workers
+- **Locations**: `src/sys/dns-resolver/src/main.rs:17-19, 134-169`;
+  `src/sys/dns-resolver/src/dns.rs:10-11, 29-39`.
+- **Bottleneck**: `dns-resolver` runs `WORKER_COUNT = 4` synchronous worker threads, each blocking
+  across sequential `A` and `AAAA` upstream UDP/TCP queries with 1 s timeouts and retries (**P-7**),
+  so 4 slow or unresponsive external lookups stall all IPC DNS resolution system-wide for seconds.
+- **Fix**: Pair with **P-6** and **P-7**: benchmark concurrent DNS load and either move upstream
+  queries onto an async multiplex loop (bounded in-flight upstream sockets) or size worker/timeout
+  budgets so slow upstream queries cannot starve local/`hosts` or cached lookups.
 
 ### 2.2 Userspace Allocator, vDSO, Async Runtime & Stdio
 
-#### P-8. Userspace Double-Zeroing of Every `> 4 KiB` `GlobalAlloc::alloc_zeroed`
+#### P-8. [MEDIUM] Userspace Double-Zeroing of Every `> 4 KiB` `GlobalAlloc::alloc_zeroed`
 - **Locations**: `src/sys/lib/rt.vdso/src/rt_alloc.rs:19-27, 117-122`;
   `src/sys/lib/frusa/src/lib.rs`.
 - **Bottleneck**: Neither `BackEndAllocator`, `Frusa4K`, nor `CachedAlloc` overrides
@@ -1470,29 +1690,22 @@ Marked `RtVdsoVtable::get`, `moto_rt::init`, and `moto_rt::internal_helper` `uns
   kernel-zeroed) and forward `> 4 KiB` `alloc_zeroed` requests directly in `Frusa4K` and
   `CachedAlloc`.
 
-#### P-9. 4 Heap Allocations and `BTreeMap` Churn per `LocalRuntime::spawn`
-- **Locations**: `src/sys/lib/moto-sdk/src/async_runtime/local_runtime.rs:884-908`.
+#### P-9. [MEDIUM-HIGH] 4 Heap Allocations and `BTreeMap` Churn per `LocalRuntime::spawn`
+- **Locations**: `src/sys/lib/moto-sdk/src/async_runtime/local_runtime.rs:891-916`.
 - **Bottleneck**: Every `LocalRuntime::spawn` performs 4 heap allocations (`oneshot`, `Box::pin(f)`,
   `Box::pin(wrapper)`, `Arc<MotoWaker>`) plus `BTreeMap` insert, per-poll lookup, and remove.
 - **Fix**: Unify `Task` and `MotoWaker` into a single intrusive `Arc<Task>` node (and add
   `spawn_detached` skipping `oneshot`).
 
-#### P-10. [FIXED] Per-Interrupt `SysHandleFuture` Allocation in `Virtqueue::reclaim_task`
-
-`Virtqueue::reclaim_task` now creates one `SysHandleFuture` before its loop and calls `rearm()`
-after each completed wait (with **IO-7** / **RT-10**).
-
-#### P-11. `NetPool` Eager `1 -> 0` 65-Page `io_channel` Teardown
-- **Locations**: `src/sys/lib/rt.vdso/src/net/pool.rs:133-288`;
-  `src/sys/lib/moto-sdk/src/io/net/channel.rs`.
-- **Bottleneck**: OS-thread creation/teardown per channel was eliminated by multiplexing
-  `NetDriver`s onto `rt::io_runtime` (**S-8**, fixed). However, closing the last active socket
-  still immediately tears down the 65-page (`260 KiB`) `io_channel`, forcing processes like
-  `dns-resolver` (which opens and closes one `UdpSocket` per query) to pay full shared-memory
-  channel setup/teardown on every query.
+#### P-11. [MEDIUM] `NetPool` Eager `1 -> 0` 65-Page `io_channel` Teardown
+- **Locations**: `src/sys/lib/rt.vdso/src/net/pool.rs:120-268`;
+  `src/sys/lib/moto-sdk/src/io/net/channel.rs:1194-1219`.
+- **Bottleneck**: Closing the last active socket immediately tears down the 65-page (`260 KiB`)
+  `io_channel`, forcing processes like `dns-resolver` (which opens and closes one `UdpSocket` per
+  query) to pay full shared-memory channel setup/teardown on every query.
 - **Fix**: Retain one warm `NetChannel` per process.
 
-#### P-12. Double `Vec` Heap Allocation on Every `readv` / `writev` Across `moto-rt` and `rt.vdso`
+#### P-12. [LOW] Double `Vec` Allocation on Every `readv` / `writev` Across `moto-rt` & `rt.vdso`
 - **Locations**: `src/sys/lib/moto-rt/src/fs.rs:254-307`;
   `src/sys/lib/rt.vdso/src/posix.rs:146-196`.
 - **Bottleneck**: Vectored I/O allocates temporary `Vec`s on both sides of the vDSO vtable boundary
@@ -1500,7 +1713,7 @@ after each completed wait (with **IO-7** / **RT-10**).
 - **Fix**: Pass `(iov_ptr, iov_cnt)` directly across the vDSO entry point without intermediate `Vec`
   conversions (*vet `moto-rt` ABI touch per `AGENTS.md` Note 4*).
 
-#### P-13. Unconditional `SysCpu::sched_yield()` on Every `StdioImpl::write` and `flush`
+#### P-13. [MEDIUM] Unconditional `SysCpu::sched_yield()` on Every `StdioImpl::write` and `flush`
 - **Locations**: `src/sys/lib/rt.vdso/src/stdio.rs:215, 226, 674, 866`.
 - **Bottleneck**: Every write/flush to `stdout` or `stderr` — including `Stdio::null()` and
   non-blocking descriptors — issues a `SysCpu::sched_yield()` syscall after `StdioPipe` already
@@ -1529,14 +1742,15 @@ after each completed wait (with **IO-7** / **RT-10**).
 #### P-33. [MEDIUM-HIGH] Filesystem Client Per-Request Task/Slot and Path-`stat` Overhead
 - **Locations**: `src/sys/lib/rt.vdso/src/rt_fs.rs:224-237, 417-445, 545-550`;
   `src/sys/lib/moto-sdk/src/io/fs.rs:274-338, 689-696`;
-  `src/sys/sys-io/src/runtime/fs.rs:916-927, 1350-1367`;
+  `src/sys/sys-io/src/runtime/fs.rs:899-910, 1333-1350`;
   `src/sys/lib/moto-sdk/src/sys_io/api_fs.rs:33, 305, 648`.
 - **Mechanism**: (1) Every synchronous FS call goes through `AsyncFsClient::blocking_run` ->
-  `async_run`, allocating a `oneshot()` (`Arc`) + boxed closure + `Box::pin`, and on `rt::io_runtime`
-  `main_runtime_task` calls `LocalRuntime::spawn(...)` (4 more heap allocations + `BTreeMap` churn
-  per **P-9**). (2) `rt_fs::stat(path)` (`rt_fs.rs:545-550`) issues `CMD_STAT_PATH` followed by a
-  second `CMD_METADATA` RPC, paying two IPC round-trips, two mount/FS read-lock acquisitions, and
-  two role-permission checks per `stat(2)` / `std::fs::metadata(path)` call.
+  `async_run`, allocating a `oneshot()` (`Arc`) + boxed closure + `Box::pin`, and on
+  `rt::io_runtime` `main_runtime_task` calls `LocalRuntime::spawn(...)` (4 more heap allocations +
+  `BTreeMap` churn per **P-9**). (2) `rt_fs::stat(path)` (`rt_fs.rs:545-550`) issues
+  `CMD_STAT_PATH` followed by a second `CMD_METADATA` RPC, paying two IPC round-trips, two
+  mount/FS read-lock acquisitions, and two role-permission checks per `stat(2)` /
+  `std::fs::metadata(path)` call.
 - **Fix**: Replace per-request `LocalRuntime::spawn` + `oneshot` in `AsyncFsClient` with a bounded
   pool of resident workers or reusable typed request slots (or eliminate `AsyncFsClient` via
   **S-7**) while keeping `run_response_pump` runnable. Add a combined path-stat+metadata command in
@@ -1545,7 +1759,7 @@ after each completed wait (with **IO-7** / **RT-10**).
 
 #### P-34. [LOW] Rush Non-Socket `stdin` Peek Overhead
 - **Locations**: `src/bin/rush/src/sys/motor.rs:114-120`; `src/bin/rush/src/sys/mod.rs:67-105`;
-  `src/bin/rush/src/sys/unix.rs:60-76`; `src/sys/lib/rt.vdso/src/net/rt_net.rs:367-389`;
+  `src/bin/rush/src/sys/unix.rs:60-76`; `src/sys/lib/rt.vdso/src/net/rt_net.rs:329-351`;
   `src/sys/lib/rt.vdso/src/stdio.rs:189-201, 394-415`;
   `src/sys/lib/moto-sdk/src/ipc/stdio_pipe.rs:660-683`.
 - **Mechanism**: `rush` cannot buffer past `\n` on `stdin` without stealing input from a subsequent
@@ -1560,9 +1774,18 @@ after each completed wait (with **IO-7** / **RT-10**).
   `rt.vdso` if measurements confirm acceptable cost while preserving pipe and terminal input
   boundaries.
 
+#### P-53. [LOW] Combine Deferred Peer Wake With Non-Blocking `SysCpu::wait` in `LocalRuntime`
+- **Locations**: `src/sys/lib/moto-sdk/src/async_runtime/local_runtime.rs:670-705`.
+- **Bottleneck**: Every 64 task polls under sustained TCP/vsock load, `poll_io_nonblocking` takes
+  `self.wake_on_sleep` and issues a standalone `SysCpu::wake(handle)` syscall (`:676-678`)
+  immediately before calling `self.wait(Some(Instant::nan()), SysHandle::NONE)` (`:685`), issuing
+  two syscalls when `LocalRuntimeInner::wait` already delivers `wake_target` inside `SysCpu::wait`.
+- **Fix**: Pass `self.wake_on_sleep.take().unwrap_or(SysHandle::NONE)` directly as `wake_target` to
+  `self.wait(Some(Instant::nan()), wake_target)`.
+
 ### 2.3 Kernel SMP, Memory Management & Syscall Hot Paths
 
-#### P-14. Burst-Wake Idle-CPU Convoy and Duplicate IPI Storm
+#### P-14. [MEDIUM-HIGH] Burst-Wake Idle-CPU Convoy and Duplicate IPI Storm
 - **Locations**: `src/sys/kernel/src/sched/scheduler.rs`; `src/sys/kernel/src/sched/idle.rs`.
 - **Bottleneck**: Because an idle CPU's bit in the idle bitmap stays set until the target vCPU exits
   `hlt` (~25 µs), burst wakes (e.g., `futex_wake_all`) repeatedly pick the *same* lowest-numbered
@@ -1570,29 +1793,29 @@ after each completed wait (with **IO-7** / **RT-10**).
 - **Fix**: Atomically claim or rotate target bits in the idle bitmap on wakeup dispatch so
   concurrent burst wakes fan out across distinct idle CPUs without duplicate IPIs.
 
-#### P-15. Global `KERNEL_STATS` `Arc` Refcount Bouncing on Every IRQ, Tick, and Wait
-- **Locations**: `src/sys/kernel/src/xray/stats.rs:1098` (24 hot kernel call sites).
+#### P-15. [MEDIUM] Global `KERNEL_STATS` `Arc` Refcount Bouncing on Every IRQ, Tick, and Wait
+- **Locations**: `src/sys/kernel/src/xray/stats.rs:1135` (24 hot kernel call sites).
 - **Bottleneck**: Calling `kernel_stats()` clones the global `Arc<KProcessStats>` (2 atomic RMWs per
   call, 4–6 global cacheline bounces per timer IRQ) when
   `kernel_stats_ref() -> &'static KProcessStats` already exists.
 - **Fix**: Replace `kernel_stats()` calls with `kernel_stats_ref()`.
 
-#### P-16. Per-Process `PerCpuStats` 84-Metric Allocation Bloat for Kernel-Only Counters
+#### P-16. [MEDIUM] Per-Process `PerCpuStats` 84-Metric Allocation Bloat for Kernel-Only Counters
 - **Locations**: `src/sys/kernel/src/xray/stats.rs:390-460`.
 - **Bottleneck**: Every process allocates all 84 kernel metrics per CPU (`11.2 KiB`/process on 16
   CPUs), even though ~89% of counters are kernel-only and permanently zero on user processes.
 - **Fix**: Split the ~12 per-process counters from global kernel-only counters and make the metric
   catalog `static`.
 
-#### P-17. Silent Single-Page Truncation of Process CPU Stats in `fill_percpu_stats_page`
-- **Locations**: `src/sys/kernel/src/xray/stats.rs:1147-1175`.
+#### P-17. [MEDIUM] Silent Single-Page Truncation of Process CPU Stats in `fill_percpu_stats_page`
+- **Locations**: `src/sys/kernel/src/xray/stats.rs:1165-1215`.
 - **Bottleneck**: `fill_percpu_stats_page` stops without indication once a single 4 KiB page fills
   (truncating after ~14 processes on 16 CPUs or ~6 processes on 32 CPUs).
 - **Fix**: Add cursor-based pagination to `get_percpu_stats_v1` so userspace collectors read all
   active processes cleanly.
 
-#### P-18. Spinlock-Held Eager Page Zeroing and Missing `total_small_pages()` Preflight
-- **Locations**: `src/sys/kernel/src/mm/virt.rs:421-506`;
+#### P-18. [MEDIUM-HIGH] Spinlock-Held Eager Page Zeroing & Missing `total_small_pages()` Check
+- **Locations**: `src/sys/kernel/src/mm/virt.rs:490-585`;
   `src/sys/kernel/src/mm/virt_intrusive.rs:477-545`.
 - **Bottleneck**: Eager allocations zero backing frames while holding `used_segments.lock()` and
   lack a preflight check against `phys::total_small_pages()` (allowing impossible requests to
@@ -1600,48 +1823,48 @@ after each completed wait (with **IO-7** / **RT-10**).
 - **Fix**: Preflight eager page counts against `total_small_pages()` and allocate/zero frames
   outside `used_segments.lock()`.
 
-#### P-19. Unbatched Per-Page TLB Shootdowns in `share_range_with`
+#### P-19. [MEDIUM] Unbatched Per-Page TLB Shootdowns in `share_range_with`
 - **Locations**: `src/sys/kernel/src/mm/virt_intrusive.rs:885-924`.
 - **Bottleneck**: `share_range_with` calls `remap_page` in a per-page loop, issuing one cross-CPU
   TLB shootdown IPI per 4 KiB page across 64-page `io_channel` setups.
 - **Fix**: Batch PTE updates in `share_range_with` and issue a single range TLB invalidation after
   updating the range.
 
-#### P-20. Full-CR3 TLB Flushes on Small 2 MiB Huge-Page Unmaps
+#### P-20. [LOW] Full-CR3 TLB Flushes on Small 2 MiB Huge-Page Unmaps
 - **Locations**: `src/sys/kernel/src/arch/x64/paging.rs:692-712, 1006`.
 - **Bottleneck**: Unmapping even a single 2 MiB huge page passes `num_pages` in 4 KiB units
   (`512 > 33`), triggering a full CR3 flush instead of one `invlpg`.
 - **Fix**: Count invalidated TLB leaf entries rather than 4 KiB sub-pages when choosing between
   `invlpg` and full CR3 reload.
 
-#### P-21. `Slab4096` Linear Bitmap Scan From Index 0 on Every Allocation
+#### P-21. [LOW] `Slab4096` Linear Bitmap Scan From Index 0 on Every Allocation
 - **Locations**: `src/sys/kernel/src/mm/slab.rs:180`.
 - **Bottleneck**: `Slab4096::alloc` linearly scans full bitmap words from index 0 on every slab
   allocation.
 - **Fix**: Track a `next_word: AtomicU8` hint in `Slab4096` updated on allocation and free.
 
-#### P-22. Per-Handle `wait_objects` Spinlock Thrashing in `SysCpu::wait`
+#### P-22. [MEDIUM] Per-Handle `wait_objects` Spinlock Thrashing in `SysCpu::wait`
 - **Locations**: `src/sys/kernel/src/uspace/sys_cpu.rs:80-110, 159`.
 - **Bottleneck**: `SysCpu::wait` acquires and releases `wait_objects.lock()` `H + W` times per
   syscall (`H` waited handles + `W` woken handles).
 - **Fix**: Batch handle resolution and wake acknowledgments under two lock holds per `SysCpu::wait`.
 
-#### P-23. Heap Allocation Churn in `SysObj` URL Parsing
+#### P-23. [LOW] Heap Allocation Churn in `SysObj` URL Parsing
 - **Locations**: `src/sys/kernel/src/uspace/sys_obj.rs`.
 - **Bottleneck**: `SysObj` URL parsing performs 5–6 small kernel-heap allocations (`String`/`Vec`)
   on every IPC `get`/`create`/`listen` call.
 - **Fix**: Parse and validate `SysObj` URL slices in-place using a bounded stack buffer.
 
 #### P-35. [MEDIUM] Coalesce Cross-CPU Broadcasts at Process Exit
-- **Locations**: `src/sys/kernel/src/mm/user.rs:141-165` (`UserAddressSpace::release_user_memory`);
+- **Locations**: `src/sys/kernel/src/mm/user.rs:145-177` (`UserAddressSpace::release_user_memory`);
   `src/sys/kernel/src/mm/virt.rs:394-401, 1013-1015`;
   `src/sys/kernel/src/mm/virt_intrusive.rs:1166-1187`;
-  `src/sys/kernel/src/arch/x64/paging.rs:589-598, 975-989`;
+  `src/sys/kernel/src/arch/x64/paging.rs:589-598, 994-1007`;
   `src/sys/kernel/src/arch/x64/tlb.rs:10-18, 45-188`.
 - **Mechanism**: Every process exit issues two back-to-back all-CPU broadcast TLB shootdowns in
   `release_user_memory()`: first `tlb::evict_user_page_table(page_table.phys_addr())`
-  (`user.rs:152`, using sentinel `num_pages == EVICT_PAGE_TABLE`), and immediately afterward
-  `KERNEL_ADDRESS_SPACE.free_cached_stacks(...)` (`user.rs:158-163`), which unmaps the process's
+  (`user.rs:156`, using sentinel `num_pages == EVICT_PAGE_TABLE`), and immediately afterward
+  `KERNEL_ADDRESS_SPACE.free_cached_stacks(...)` (`user.rs:162-167`), which unmaps the process's
   cached kernel stack(s) (`GLOBAL` PTEs) and calls `tlb::invalidate(kernel_pt, ...)` — doubling
   cross-CPU IPI rendezvous latency even for single-threaded processes.
 - **Fix**: Add `evict_page_table: AtomicU64` (`0` = none) to `TlbShootdownMessage` (`tlb.rs:10-18`)
@@ -1653,28 +1876,28 @@ after each completed wait (with **IO-7** / **RT-10**).
 
 #### P-36. [MEDIUM] Descending Dense Unmap Order in `unmap_page`
 - **Locations**: `src/sys/kernel/src/arch/x64/paging.rs:150-157` (`HwPageTable::is_empty`),
-  `434-505` (`unmap_page`), `975-989` (`PageTable::unmap_pages`);
-  `src/sys/kernel/src/mm/virt_intrusive.rs:348-353, 1174-1179` (`VmemSegment::mapped_pages`);
-  `src/sys/kernel/src/mm/virt.rs:413-421` (`VmemRegion::clear`).
-- **Mechanism**: After clearing each PTE, `PageTableImpl::unmap_page` calls `HwPageTable::is_empty()`
-  which scans `entries[0..512]` from index `0`. Because `VmemSegment::mapped_pages` iterates
-  ascending (`self.pages.iter()`) and `VmemRegion::clear` pops segments ascending (`pop_first()`),
-  unmapping a full 512-entry L1 table reads every already-cleared slot on each page (~256.5 reads
-  per page, `131,328` u64 reads per 2 MiB table, and similarly for L2/L3). In descending order,
-  `entries[0]` stays live until the final entry, exiting on the first read for 511/512 pages (`>125×`
-  fewer PTE loads).
+  `434-505` (`unmap_page`), `994-1007` (`PageTable::unmap_pages`);
+  `src/sys/kernel/src/mm/virt_intrusive.rs:392-398, 1174-1179` (`VmemSegment::mapped_pages`);
+  `src/sys/kernel/src/mm/virt.rs:480-488` (`VmemRegion::clear`).
+- **Mechanism**: After clearing each PTE, `PageTableImpl::unmap_page` calls
+  `HwPageTable::is_empty()` which scans `entries[0..512]` from index `0`. Because
+  `VmemSegment::mapped_pages` iterates ascending (`self.pages.iter()`) and `VmemRegion::clear` pops
+  segments ascending (`pop_first()`), unmapping a full 512-entry L1 table reads every
+  already-cleared slot on each page (~256.5 reads per page, `131,328` u64 reads per 2 MiB table,
+  and similarly for L2/L3). In descending order, `entries[0]` stays live until the final entry,
+  exiting on the first read for 511/512 pages (`>125×` fewer PTE loads).
 - **Fix**: Measure a large small-page `SysMem::unmap` and large process exit first, then switch
-  `VmemSegment::mapped_pages()` (`virt_intrusive.rs:348`) to `self.pages.iter().rev()` and pop
-  segments descending in `VmemRegion::clear()` (`virt.rs:416`) (`PageTable::unmap_pages` already
+  `VmemSegment::mapped_pages()` (`virt_intrusive.rs:395`) to `self.pages.iter().rev()` and pop
+  segments descending in `VmemRegion::clear()` (`virt.rs:483`) (`PageTable::unmap_pages` already
   computes `[min, max)` order-independently). Add a `paging.rs` boot self-test verifying descending
   unmap and L1/L2/L3 table retirement.
 
 #### P-37. [MEDIUM] Skip Per-Thread User-Stack TLB Shootdowns at Process Exit
-- **Locations**: `src/sys/kernel/src/uspace/process.rs:862-978` (`Process::on_thread_exited`),
+- **Locations**: `src/sys/kernel/src/uspace/process.rs:867-1026` (`Process::on_thread_exited`),
   `2462-2481` (`Thread::cleanup`); `src/sys/kernel/src/mm/user.rs:463-489` (`drop_stacks`);
   `src/sys/kernel/src/arch/x64/paging.rs:589-598` (`flush_pages`).
-- **Mechanism**: In `Process::on_thread_exited()`, `exited_thread.cleanup()` runs at line `958`
-  *before* `release_user_memory()` marks the page table dead at line `977`. `drop_stacks()` unmaps
+- **Mechanism**: In `Process::on_thread_exited()`, `exited_thread.cleanup()` runs at line `954`
+  *before* `release_user_memory()` marks the page table dead at line `982`. `drop_stacks()` unmaps
   `self.user_stack` via `free_user_stack()`, issuing a targeted user-PT TLB shootdown even when
   `threads.is_empty()` or `ProcessStatus::Exiting(_)` guarantees the process is exiting and
   `release_user_memory()` is about to evict all CPUs and clear `normal_memory` with zero shootdowns.
@@ -1689,7 +1912,8 @@ after each completed wait (with **IO-7** / **RT-10**).
 #### P-38. [MEDIUM] System-Wide Kernel Stack Pool / Reuse
 - **Locations**: `src/sys/kernel/src/mm/cache.rs:1-203` (`SegmentCache`);
   `src/sys/kernel/src/mm/user.rs:50-54, 73, 158-165, 424-489`;
-  `src/sys/kernel/src/uspace/process.rs:1265-1269`; `src/sys/kernel/src/mm/virt.rs:978-986, 1013-1015`.
+  `src/sys/kernel/src/uspace/process.rs:1265-1269`;
+  `src/sys/kernel/src/mm/virt.rs:978-986, 1013-1015`.
 - **Mechanism**: Kernel stacks are cached only per `UserAddressSpace` in `SegmentCache` (rounding
   `6 -> 8` pages in release, `10 -> 16` in debug; see **S-14**). Every process creation therefore
   allocates physical frames and maps `GLOBAL` kernel PTEs for a new stack, and every process exit
@@ -1704,8 +1928,8 @@ after each completed wait (with **IO-7** / **RT-10**).
 
 #### P-39. [LOW] Lock-Free `PageTable::phys_addr` and Atomic `is_dead`
 - **Locations**: `src/sys/kernel/src/arch/x64/paging.rs:782-867` (`phys_addr` at `:810-812`,
-  `mark_dead` at `:857-862`, `is_dead` at `:864-866`); callers at `src/sys/kernel/src/mm/virt.rs:830`
-  and `src/sys/kernel/src/mm/user.rs:100, 143, 152`.
+  `mark_dead` at `:857-862`, `is_dead` at `:864-866`); callers at
+  `src/sys/kernel/src/mm/virt.rs:830` and `src/sys/kernel/src/mm/user.rs:100, 143, 152`.
 - **Mechanism**: `PageTable::phys_addr()` acquires `SpinLock<PageTableImpl>` to read an immutable
   L4 root physical address, and `PageTable::is_dead()` acquires the same spinlock on every
   `UserAddressSpace::check_allocation()` preflight (`SysMem::OP_MAP`, `spawn_thread`, pager ops,
@@ -1719,7 +1943,7 @@ after each completed wait (with **IO-7** / **RT-10**).
 
 #### P-40. [MEDIUM] Reclaim Empty `PageAllocatorInner` Descriptor Slabs
 - **Locations**: `src/sys/kernel/src/mm/virt_intrusive.rs:107-237` (`PageAllocatorInner` /
-  `PageAllocator`), `356-375` (`VmemSegment::release_pages`), `1058-1276` (`SegmentMap` duplicates
+  `PageAllocator`), `400-423` (`VmemSegment::release_pages`), `1058-1276` (`SegmentMap` duplicates
   the same non-reclaiming slab pattern; see **S-16**).
 - **Mechanism**: Each 4 KiB direct-mapped `PageSlab` stores 55 usable 72-byte `Page` descriptors.
   `PageAllocatorInner::free_page()` pushes freed descriptors onto a single flat `SinglyLinkedList`
@@ -1737,12 +1961,13 @@ after each completed wait (with **IO-7** / **RT-10**).
 
 #### P-41. [MEDIUM] Shared CoW Zero Page and Immutable Executable Page Sharing
 - **Locations**: CoW zero page: `src/sys/kernel/src/mm/virt_intrusive.rs:766-852`
-  (`VmemSegment::fix_pagefault`), `src/sys/kernel/src/mm/virt.rs:223` (unused
+  (`VmemSegment::fix_pagefault`), `src/sys/kernel/src/mm/virt.rs:232` (unused
   `VaddrMapStatus::ZeroPageMapped`). Executable fills & double copy:
   `src/sys/sys-io/src/runtime/fs/spawn/pager.rs:163-191, 297-312`,
   `src/sys/kernel/src/uspace/pager.rs:230-280`, `src/sys/kernel/src/mm/user.rs:647-668`,
-  `src/sys/kernel/src/mm/virt_intrusive.rs:703-730`, `src/sys/sys-io/src/runtime/fs/spawn.rs:210-245`
-  (compare shared `rt.vdso` via `share_into_fixed` at `spawn/vdso.rs:146-168` and `mm/virt.rs:1505-1534`).
+  `src/sys/kernel/src/mm/virt_intrusive.rs:703-730`,
+  `src/sys/sys-io/src/runtime/fs/spawn.rs:210-245` (compare shared `rt.vdso` via `share_into_fixed`
+  at `spawn/vdso.rs:146-168` and `mm/virt.rs:1505-1534`).
 - **Mechanism**: (1) `fix_pagefault` rejects all present-page faults (`(error_code & 1) != 0`) and
   allocates a private zeroed `Frame` even on read-only faults in `F_LAZY` segments (such as sparse
   Wasm `memory64` reservations). (2) Although `sys-io` holds `ExecLocks` preventing mutation of
@@ -1763,8 +1988,8 @@ after each completed wait (with **IO-7** / **RT-10**).
   `src/sys/kernel/src/sched/idle.rs:8-40`.
 - **Mechanism**: `post_runnable()` scans `IdleCpus` starting from `last_cpu` for cache/TLB affinity
   without distinguishing a `polling` idle CPU (~1 µs IPI-elided wake) from a `hlt` CPU (~25 µs
-  VM-exit wake). Meanwhile `Scheduler::halt_poll()` uses fixed constants (`HALT_POLL = 200 µs` for 3
-  misses, then `HALT_POLL_IDLE = 10 µs`), burning up to 600 µs of host CPU after every sporadic
+  VM-exit wake). Meanwhile `Scheduler::halt_poll()` uses fixed constants (`HALT_POLL = 200 µs` for
+  3 misses, then `HALT_POLL_IDLE = 10 µs`), burning up to 600 µs of host CPU after every sporadic
   timer wake and never dropping to `0 µs` when truly idle.
 - **Fix**: Land **P-14** first so burst-wake IPIs do not skew measurements. Then benchmark
   `systest wakebench`, RPC ping-pong, multi-threaded compute, and 60 s idle host CPU utilization
@@ -1793,7 +2018,7 @@ after each completed wait (with **IO-7** / **RT-10**).
 
 ### 2.4 `sys-io` Demand Pager, Storage & Networking Hot Paths
 
-#### P-24. Per-Fault `SysMem::map` / `unmap` TLB Shootdowns for `PageBuf` in `sys-io`'s Demand Pager
+#### P-24. [MEDIUM-HIGH] Per-Fault `SysMem::map`/`unmap` TLB Shootdowns in Demand Pager
 - **Locations**: `src/sys/sys-io/src/runtime/fs/spawn/pager.rs:163-191, 299`;
   `src/sys/sys-io/src/runtime/fs/spawn.rs:147`.
 - **Bottleneck**: Every multi-page demand fault (`8..128 KiB`) allocates and frees a temporary
@@ -1803,8 +2028,8 @@ after each completed wait (with **IO-7** / **RT-10**).
 - **Fix**: Reuse a small bounded pool of `128 KiB` `PageBuf`s in `Pager` and skip `prefetch` when
   `first_key == last_key`.
 
-#### P-25. `#[async_trait]` Heap Boxing on Concrete `FS` Enum in `sys-io`
-- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:137-371`;
+#### P-25. [MEDIUM] `#[async_trait]` Heap Boxing on Concrete `FS` Enum in `sys-io`
+- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:122-356`;
   `src/sys/lib/motor-fs/src/fs.rs:569, 959`.
 - **Bottleneck**: `dyn FileSystem` is unused in `sys-io`, yet `#[async_trait]` heap-boxes every
   `MemFs` operation and double-boxes every `MotorFs` 4 KiB chunk (with `MotorFs::copy_file_range`'s
@@ -1813,41 +2038,37 @@ after each completed wait (with **IO-7** / **RT-10**).
 - **Fix**: Use native `async fn` / concrete `FS` dispatch without `Box<dyn Future>` boxing (paired
   with **S-20**).
 
-#### P-26. Redundant `Entry` Block Fetches and `get_empty_block` Double-Buffer CoW in `MotorFs`
-- **Locations**: `src/sys/lib/motor-fs/src/fs.rs:571-595`;
-  `src/sys/lib/moto-sdk/src/async_fs/block_cache.rs:902-907`.
+#### P-26. [MEDIUM] Redundant `Entry` Block Fetches in `MotorFs`
+- **Locations**: `src/sys/lib/motor-fs/src/fs.rs:571-595`.
 - **Bottleneck**: `MotorFs` metadata/write paths fetch and validate the same `Entry` block up to 4
-  times per RPC, while `BlockCache::get_empty_block` zeroes a clean block only for the caller to
-  immediately CoW-allocate and zero a second dirty block.
-- **Fix**: Pass already-fetched `CachedBlock`s into `check_access`/`lookup_child`. (**Partially
-  fixed** by **IO-5**: `BlockCache::get_empty_block` now clears the dirty buffer directly, skipping
-  clean-buffer allocation/zeroing on a miss and skipping the before-image copy on a hit.)
+  times per RPC.
+- **Fix**: Pass already-fetched `CachedBlock`s into `check_access`/`lookup_child`.
 
-#### P-27. Per-Batch Detached 500 ms Flush-Timer Task Spawns in `MotorFs` `TxnLogger`
-- **Locations**: `src/sys/lib/motor-fs/src/txn_log.rs:172`.
+#### P-27. [LOW] Per-Batch Detached 500 ms Flush-Timer Task Spawns in `MotorFs` `TxnLogger`
+- **Locations**: `src/sys/lib/motor-fs/src/txn_log.rs:195-215, 417`.
 - **Bottleneck**: `TxnLogger` spawns a fresh detached 500 ms timer task on every transaction batch
   even when the batch flushes immediately before the timer expires.
 - **Fix**: Drive batch flush deadlines from a single reusable timer inside `committer_task`.
 
-#### P-28. Vsock 3× RX Wakeup Amplification and Per-Page `CreditUpdate` Traffic
-- **Locations**: `src/sys/sys-io/src/runtime/vsock.rs:1237, 1451, 2138`.
+#### P-28. [MEDIUM] Vsock 3× RX Wakeup Amplification and Per-Page `CreditUpdate` Traffic
+- **Locations**: `src/sys/sys-io/src/runtime/net/vsock.rs:1208, 1422, 1429-1430, 2109-2110,
+  2125-2162`.
 - **Bottleneck**: Vsock triggers 3 `state_notify.notify_one()` wakeups per incoming RX frame and
   emits a `CreditUpdate` VirtIO frame on every single 4 KiB page consumed.
 - **Fix**: Coalesce vsock RX notifications into one wakeup per frame and watermark `CreditUpdate`
   emissions (e.g., at 25% of `buf_alloc`).
 
-#### P-29. O(N) TCP Socket Scans on Unmatched SYNs and Ephemeral Port Probes
-- **Locations**: `src/sys/sys-io/netstack/src/iface/interface/tcp.rs:131, 194`;
-  `src/sys/sys-io/src/runtime/net.rs:942`.
-- **Bottleneck**: Because `DemuxIndex` does not index listening/bound local TCP ports by port,
-  `netstack` linearly scans all sockets before unmatched-SYN `RST` rate limiting and `net.rs`
-  linearly scans all sockets on every ephemeral TCP port probe.
-- **Fix**: Index bound/listening local TCP ports in `DemuxIndex` (paired with **S-1** and **S-24**)
-  so listener lookup and ephemeral port conflict checks are O(1) while unmatched-SYN rate limiting
-  runs without scanning sockets.
+#### P-29. [MEDIUM] O(N) `MotoSocket::occupies_tcp_tuple` Scan on Ephemeral TCP Port Probes
+- **Locations**: `src/sys/sys-io/src/runtime/net.rs:1228-1254`;
+  `src/sys/sys-io/src/runtime/net/socket/tcp.rs:280-303`.
+- **Bottleneck**: `NetRuntime::get_ephemeral_tcp_port` linearly scans all `MotoSocket` entries via
+  `MotoSocket::occupies_tcp_tuple` on every ephemeral TCP port probe.
+- **Fix**: Unify TCP port reservation against `DemuxIndex`, `ListenTable`, and `TimeWaitTable`
+  (paired with **IO-43** and **S-24**) so ephemeral port conflict checks are O(1) without scanning
+  all sockets.
 
 #### P-44. [MEDIUM] Dynamic Block Cache Capacity Scaling (`RAM/16`)
-- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:59-70` (`block_cache_blocks`);
+- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:46-57` (`block_cache_blocks`);
   `src/sys/sys-io/src/runtime/mod.rs:25-39`;
   `src/sys/lib/moto-sdk/src/async_fs/block_cache.rs:317-379` (`SupportingCaches::free_blocks`);
   `src/sys/sys-io/src/runtime/fs/memory.rs:9-46` (`FreeCaches::reclaim_if_pressured`);
@@ -1866,17 +2087,17 @@ after each completed wait (with **IO-7** / **RT-10**).
   and docs (`architecture.html`, `filesystem.html`).
 
 #### P-45. [MEDIUM-HIGH] Multi-Block `on_cmd_write_multi` Transactions & Journaling Overhead
-- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:1110-1155` (`on_cmd_write_multi`);
+- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:1097-1138` (`on_cmd_write_multi`);
   `src/sys/lib/motor-fs/src/fs.rs:912-923`; `src/sys/lib/motor-fs/src/txn.rs:348-433`
   (`Txn::do_write_txn`); `src/sys/lib/motor-fs/src/layout.rs:34-35` (`MAX_BLOCKS_IN_TXN = 32`,
   `MAX_BLOCKS_IN_TXN_LOG = 64`); `src/sys/lib/motor-fs/src/txn_log.rs:64-85, 374-415`.
 - **Mechanism**: `on_cmd_write_multi` batches up to 8 pages (32 KiB) under one `FsRuntime` write
-  lock, but calls `fs_guard.write()` once per 4 KiB chunk — executing a separate `Txn::do_write_txn`
-  (entry validation, B+-tree walk, size/mtime update, `lookup_cursors` invalidation, and commit)
-  for every block. Moreover, `motor-fs` journals full data+metadata into a fixed 64-block journal
-  (`txn_log_start = total_blocks - MAX_BLOCKS_IN_TXN_LOG`), forcing a full journal rotation and
-  double-write checkpoint every ~60 dirty data blocks while enlarging the journal would change the
-  on-disk format.
+  lock, but calls `fs_guard.write()` once per 4 KiB chunk — executing a separate
+  `Txn::do_write_txn` (entry validation, B+-tree walk, size/mtime update, `lookup_cursors`
+  invalidation, and commit) for every block. Moreover, `motor-fs` journals full data+metadata into
+  a fixed 64-block journal (`txn_log_start = total_blocks - MAX_BLOCKS_IN_TXN_LOG`), forcing a
+  full journal rotation and double-write checkpoint every ~60 dirty data blocks while enlarging
+  the journal would change the on-disk format.
 - **Fix**: (1) Add a format-compatible bounded multi-block write transaction (`write_multi` capped
   within `MAX_BLOCKS_IN_TXN`) that amortizes entry validation, B+-tree leaf traversal, size/mtime
   updates, and cursor invalidation per batch while preserving exact partial-write counts on
@@ -1887,16 +2108,16 @@ after each completed wait (with **IO-7** / **RT-10**).
 
 #### P-46. [MEDIUM] VirtIO Block I/O Request & Completion Overhead
 - **Locations**: `src/sys/sys-io/src/runtime/fs/block_io.rs:80-156, 207-254`;
-  `src/sys/sys-io/src/runtime/fs/devices.rs:102` (`channel(64)`);
+  `src/sys/sys-io/src/runtime/fs/devices.rs:109` (`channel(64)`);
   `src/sys/sys-io/src/runtime/fs/virtio_partition.rs:84-184`;
   `src/sys/lib/virtio-async/src/virtio_blk.rs:146-190`;
-  `src/sys/lib/virtio-async/src/virtio_queue.rs:956-988` (`VqCompletion::do_poll`);
-  `src/sys/lib/moto-sdk/src/async_runtime/channel.rs:321-355` (`BUSY_LOOP_ITERS = 12`).
+  `src/sys/lib/virtio-async/src/virtio_queue.rs:1012-1046` (`VqCompletion::do_poll`);
+  `src/sys/lib/moto-sdk/src/async_runtime/channel.rs:198, 327-350` (`BUSY_LOOP_ITERS = 12`).
 - **Mechanism**: Each single-chunk block request heap-allocates `vec![phys_addr]` in
   `VirtioPartition`, `Rc<RefCell<Response>>` + a `FuturesUnordered` future in `block_io`, and
   `Vec<UserData>` in `virtio_blk::try_request`. `VqCompletion::do_poll` waits for `reclaim_task`
   without opportunistically draining ready used-ring entries at poll entry, and `block_io::run`'s
-  `inbox.recv()` spins `12` iterations on empty polls (`channel.rs:328-343`) despite running on
+  `inbox.recv()` spins `12` iterations on empty polls (`channel.rs:327-350`) despite running on
   `sys-io`'s single-threaded `LocalRuntime` where no other thread can enqueue during the spin.
 - **Fix**: Benchmark each change separately against sequential throughput (`fs-bench`), threaded
   tail latency, and `rnetbench` networking under disk load: (1) inline single-chunk response
@@ -1905,14 +2126,53 @@ after each completed wait (with **IO-7** / **RT-10**).
   `has_new_used()`; (3) non-spinning local receive for `block_io`'s `inbox`; and (4) `inbox` depth
   tuning relative to VirtIO queue size and concurrent networking.
 
-#### P-47. [FIXED] [LOW] Lightweight TCP `TIME-WAIT` Footprint
+#### P-48. [MEDIUM] Quadratic Listener Rescan in `reap_failed_pending_sockets` on Device Poll
+- **Locations**: `src/sys/sys-io/src/runtime/net.rs:464-478`;
+  `src/sys/sys-io/src/runtime/net/tcp_listener.rs:569-612`.
+- **Bottleneck**: Whenever `runtime.completed` is non-empty anywhere in `sys-io`, every poll of any
+  device calls `reap_failed_pending_sockets(&this, device_idx)`, scanning all `tcp_listeners` (even
+  listeners not bound on `device_idx`) and restarting the outer listener scan from scratch +
+  recomputing `sync_accept_budgets()` after every single failed-empty socket removal.
+- **Fix**: Filter to listeners bound on `device_idx`, sweep `pending_sockets` in one `retain` pass
+  collecting dead `socket_id`s, release `CompletedBacklog` entries in batch, drop sockets outside
+  the borrow, and call `sync_accept_budgets()` once per affected listener.
 
-Moved `TIME-WAIT` wire handling into a compact per-interface `TimeWaitTable`
-(`src/sys/sys-io/netstack/src/iface/interface/time_wait.rs`, 512 entries or 128 below 256 MiB RAM,
-fixed 10 s monotonic expiry). Detached `MotoSocket` and `SocketSet` entries are dropped immediately
-on `TIME-WAIT` entry, attached clients keep unread RX until closed, and `collect_tcp_socket_stats`
-reports each `TIME-WAIT` connection once. Small TCP writes and receive batching remain tracked in
-the [networking plan](networking-remaining-steps.md).
+#### P-50. [LOW] Profile Default TCP Ring Sizes, RX Autotuning, & ABI `TcpState` Projection
+- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:79-108, 133`;
+  `src/sys/sys-io/netstack/src/socket/tcp.rs:1300-1311, 2072-2085`;
+  `src/sys/lib/moto-sdk/src/sys_io/api_net.rs:182-192`.
+- **Bottleneck**: Default TCP ring sizes (`128/64/32 KiB` RAM-scaled) and two-step passive-accept
+  ring growth (`16 KiB` floor -> `128 KiB` on admission, costing extra cold-allocator work when
+  pages are not reused) use fixed capacities with no RX autotuning, and `sys-io` projects 11
+  protocol states onto 7 `api_net::TcpState` ABI values.
+- **Fix**: Measure memory footprint, Motor OS allocator ring reuse on passive opens, and
+  `rnetbench` throughput on target VM workloads before changing `PASSIVE_RING_FLOOR`, raising
+  default TCP buffers, adding RX autotuning, or altering `api_net::TcpState`.
+
+#### P-51. [LOW] Measure Small-Packet RX Batching, Read Wakeups, & VirtIO RX Coalescing
+- **Locations**: `src/sys/sys-io/src/runtime/net/device.rs:43, 250`;
+  `src/sys/lib/virtio-async/src/virtio_net.rs:34-43`.
+- **Bottleneck**: Small host-to-guest TCP writes pay per-batch polling and read-side IPC wakeups,
+  while guest VirtIO receive offloads (`VIRTIO_NET_F_GUEST_TSO4/6`, `MRG_RXBUF`) remain disabled
+  alongside 2 KiB small RX buffers.
+- **Fix**: Measure bounded RX batching and wakeups-per-packet on small writes, separate Cloud
+  Hypervisor tap packet-rate limits from guest processing, and evaluate guest receive coalescing
+  only together with appropriately sized RX buffers.
+
+#### P-52. [LOW] Profile Copies, `get_remote_pages` Vecs, Ring-Wrap TSO, Checksums, & Netstack Logs
+- **Locations**: `src/sys/lib/moto-sdk/src/ipc/io_channel.rs:1617-1638`;
+  `src/sys/sys-io/netstack/src/socket/tcp.rs:3862`;
+  `src/sys/sys-io/netstack/src/storage/ring_buffer.rs:230-241`;
+  `src/sys/sys-io/netstack/src/wire/ip.rs:724-752`;
+  `src/sys/lib/virtio-async/src/virtio_net.rs:158-179`;
+  `src/sys/sys-io/netstack/src/phy/mod.rs` (`DeviceCapabilities`); `src/sys/sys-io/Cargo.toml:23`.
+- **Bottleneck**: Candidate micro-bottlenecks across the data path include 3 copies per stream
+  direction, `Vec<IoPage>` heap allocation per multi-page TX in `Sender::get_remote_pages`,
+  single-slice TSO truncation at `RingBuffer` wraparound, 16-bit `u16` checksum accumulation loops,
+  per-packet `DeviceCapabilities::clone()`, and `moto-netstack/log` trace formatting compiled into
+  `sys-io`.
+- **Fix**: Profile on Motor OS guests with `rnetbench` before changing any of these paths, landing
+  only simplifications or optimizations with measured net wins.
 
 ---
 
@@ -1920,49 +2180,43 @@ the [networking plan](networking-remaining-steps.md).
 
 Each item below is a single cohesive simplification scoped for an incremental 100–300 LOC patch.
 
-#### S-1. [FIXED] Table-Driven TCP Passive Open in `moto-netstack` (~1,500 LOC & ~1 MiB/Listener Removed)
+#### S-2. [LOW] Evaluate Merging Remaining Per-Socket TCP/Vsock I/O Tasks
+- **Current complexity**: Shared IPC framing (`StreamIo`), synchronous `tcp_tx` fast-path writes,
+  shared client `StreamCore`, and removal of `tcp_linger_task`/`tcp_listen_task` are in place. Only
+  per-open-socket `tcp_read_task`/`tcp_write_task` and `vsock_client_rx_task` remain separate tasks,
+  alongside unbounded raw-IPC `TcpState::tx_queue` (**IO-11**).
+- **Simplification**: Evaluate whether merging per-open-socket `tcp_read_task`/`tcp_write_task` and
+  `vsock_client_rx_task` simplifies lifecycle state (including **IO-36**), alongside bounding
+  `TcpState::tx_queue` for raw IPC clients (**IO-11**).
 
-Added `ListenTable` (`src/sys/sys-io/netstack/src/iface/interface/listen.rs`) with bounded
-half-open `SynRequest` slots and seamless hardened SYN-cookie overflow (**RN-6** / **IO-18**),
-allocating full `tcp::Socket` rings only upon 3WHS completion. Migrated `sys-io` `TcpListener` and
-`wg/host-peer`, deleted `backlog.rs`, `half_open.rs`, `tcp_listen_task`, and pre-spawned listener
-pools, and unified listener caps on `max_backlog_global` (128) and `max_backlog_per_listener` (32).
-
-#### S-2. Single Per-Stream Event Loop & Shared `StreamChannelIo` for TCP/Vsock (Partially Landed)
-- **Current complexity**: Shared IPC page validation and framing
-  (`sys-io/src/runtime/net/stream_io.rs`), synchronous `tcp_tx` fast-path writes, and shared client
-  `StreamCore` (`moto-sdk/src/io/net/stream.rs`) have landed, and `tcp_linger_task` /
-  `tcp_listen_task` were removed. Active TCP connections still run per-open-socket `tcp_read_task`
-  and `tcp_write_task`, and raw IPC clients remain unbounded on `TcpState::tx_queue` (**IO-11**).
-- **Simplification**: Collapse remaining per-stream TCP/Vsock read/write tasks if profiling or
-  maintenance warrants it, and bound `TcpState::tx_queue` for raw IPC clients (**IO-11**).
-
-#### S-3. Shared `io_channel` Listener Supervisor With OOM Backoff (~200 LOC Removed)
+#### S-3. [LOW] Shared `io_channel` Listener Supervisor With OOM Backoff (~200 LOC Removed)
+- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:491-536, 554-565`;
+  `src/sys/sys-io/src/runtime/net.rs:46-48, 436-438, 554-724, 747-755`.
 - **Current complexity**: `fs.rs` and `net.rs` maintain separate `io_channel::listen` pool
-  supervisors (**IO-10**, fixed in `fs.rs`) and pre-fill 64-element `mpsc` channels with `()`
-  tickets per connection.
+  supervisors and pre-fill 64-element `mpsc` channels with `()` tickets per connection.
 - **Simplification**: Extract one shared `io_channel` listener supervisor and a lightweight
   counter+`LocalNotify` semaphore for `FS_URL` and `NET_URL`.
 
-#### S-4. Delete Unused `src/sys/lib/timeq` Crate (~135 LOC Removed)
+#### S-4. [LOW] Delete Unused `src/sys/lib/timeq` Crate (~135 LOC Removed)
 - **Current complexity**: `src/sys/lib/timeq` (135 LOC) has zero callers across the workspace.
 - **Simplification**: Remove the unused `timeq` crate from `src/sys/lib/` and workspace manifests.
 
-#### S-5. Prune Dead `Select` Scaffolding From `moto_sdk::mpmc` (~350 LOC Removed)
+#### S-5. [LOW] Prune Dead `Select` Scaffolding From `moto_sdk::mpmc` (~350 LOC Removed)
 - **Current complexity**: `moto-sdk/src/mpmc` retains ~350 LOC of unused multi-channel `Select`
   scaffolding with no callers.
 - **Simplification**: Remove the dead `Select` modules and helpers from `moto_sdk::mpmc`.
 
-#### S-6. Remove Duplicate `io_channel::{ClientConnection, ServerConnection}` (~500 LOC Removed)
-- **Current complexity**: `moto-sdk/src/ipc/io_channel.rs` (2,089 LOC) maintains two parallel
-  ring/page implementations: legacy `ClientConnection`/`ServerConnection` (used only by `NetChannel`
-  and `icmp.rs`, with `listen()` constructing and `ManuallyDrop`-dismantling `ServerConnection`)
-  alongside `Arc<IoChannelImpl>` `(Sender, Receiver)`.
+#### S-6. [MEDIUM] Remove Duplicate `io_channel::{ClientConnection, ServerConnection}` (~500 LOC)
+- **Current complexity**: `moto-sdk/src/ipc/io_channel.rs` (2,131 LOC) maintains two parallel
+  ring/page implementations: legacy `ClientConnection`/`ServerConnection` (`NetChannel` is now the
+  sole production `ClientConnection` caller, as `icmp.rs` already uses `Sender`, while
+  `listen_with_ready` at `io_channel.rs:2099-2131` still constructs `ServerConnection` and manually
+  clears its `raw_channel` and `wait_handle` fields at `:2120-2121` to transfer ownership into
+  `(Sender, Receiver)`) alongside `Arc<IoChannelImpl>` `(Sender, Receiver)`.
 - **Simplification**: Expose non-blocking `try_send`/`try_recv`/`try_alloc_page` on
-  `(Sender, Receiver)`, migrate `NetChannel` and `icmp.rs`, and delete
-  `ClientConnection`/`ServerConnection`.
+  `(Sender, Receiver)`, migrate `NetChannel`, and delete `ClientConnection`/`ServerConnection`.
 
-#### S-7. Make `FsClient` `Send + Sync` and Delete `rt_fs::AsyncFsClient` Proxy (~300 LOC Removed)
+#### S-7. [MEDIUM] Make `FsClient` `Send + Sync` & Delete `rt_fs::AsyncFsClient` Proxy (~300 LOC)
 - **Current complexity**: `FsClient` uses `!Send` `RefCell`, forcing `rt.vdso/src/rt_fs.rs` to
   maintain the `AsyncFsClient` task-hopping proxy with `unsafe` cross-thread raw-pointer buffer
   passing (**RT-14**).
@@ -1970,32 +2224,20 @@ pools, and unified listener caps on `max_backlog_global` (128) and `max_backlog_
   `(NetClient, NetDriver)`), letting caller threads enqueue FS requests directly and deleting
   `AsyncFsClient`.
 
-#### S-8. [FIXED] Multiplex `rt.vdso` `NetPool` / `NetDriver` Onto `rt::io_runtime` (~200 LOC Removed)
-
-Extended `LocalRuntime::set_wake_on_sleep` to support multiple handles on one runtime, made
-`rt::io_runtime::spawn` re-entrant on the runtime thread, and ran all pooled `NetDriver` tasks on
-`rt::io_runtime` instead of spawning dedicated OS worker threads in `rt.vdso/src/net/pool.rs`.
-
-#### S-9. Unify `stdio_relay.rs` Thread Relays With `rt::io_runtime` Tasks (~150 LOC Removed)
+#### S-9. [MEDIUM] Unify `stdio_relay.rs` Thread Relays With `rt::io_runtime` Tasks (~150 LOC)
 - **Current complexity**: `rt.vdso` maintains two separate stdio relay implementations: dedicated OS
   threads in `stdio_relay.rs` and async tasks in `stdio.rs`.
 - **Simplification**: Consolidate stdio relay forwarding onto `rt::io_runtime` async tasks and
   delete `stdio_relay.rs`.
 
-#### S-10. Consolidate `net/blocking.rs` & Custom Wakers Onto `sync_bridge` (Partially Landed)
-- **Current complexity**: `rt.vdso/src/net/blocking.rs` and shared POSIX socket descriptor helpers
-  have been consolidated; non-network custom `RawWaker` implementations in `rt.vdso` remain
-  separate from `sync_bridge`.
-- **Simplification**: Standardize the remaining custom wakers on `WaitSet` + `AtomicNotify`.
-
-#### S-11. Remove `StaticPerCpu::get_per_cpu() -> &'static mut T` UB (~60 LOC Net Cleanup)
+#### S-11. [HIGH] Remove `StaticPerCpu::get_per_cpu() -> &'static mut T` UB (~60 LOC Net Cleanup)
 - **Current complexity**: `StaticPerCpu::get_per_cpu()` hands out `&'static mut T` from `&self` and
   is called reentrantly from IRQ handlers on `Scheduler` and `X2APIC`, creating concurrent aliasing
   `&mut` references.
 - **Simplification**: Make `StaticPerCpu` return `&'static T` only, moving `Scheduler`'s two local
   load counters onto `sched_loop`'s stack and using `&self` / direct MSR accesses on `X2APIC`.
 
-#### S-12. Eliminate Kernel `{Process, Thread}::get_mut` `&mut`-From-`&` UB (~150 LOC Net Cleanup)
+#### S-12. [HIGH] Eliminate Kernel `{Process, Thread}::get_mut` `&mut`-From-`&` UB (~150 LOC)
 - **Current complexity**: `Process::get_mut` and `Thread::get_mut` (`uspace/process.rs`) manufacture
   `&mut` references from `&self` via `UnsafeCell` casts across concurrent thread/process operations.
 - **Simplification**: Wrap mutable `Process` and `Thread` lifecycle state in
@@ -2003,20 +2245,20 @@ Extended `LocalRuntime::set_wake_on_sleep` to support multiple handles on one ru
   `ProcessStatus` to `Exiting(code)` as soon as `threads.is_empty()`, and tie `DebugSession`
   (`Weak<Process>`) detach/resume to `Process::release_object`.
 
-#### S-13. Replace Dual-Map `sched/timers.rs` With One `BTreeMap<(Instant, u64), Job>` (~100 LOC)
+#### S-13. [LOW] Replace Dual-Map `sched/timers.rs` With One `BTreeMap` (~100 LOC)
 - **Current complexity**: `src/sys/kernel/src/sched/timers.rs` maintains two synchronized maps
   (`BTreeMap<Instant, BTreeSet<u64>>` + `BTreeMap<u64, Timer>`) plus unused `Ord` implementations.
 - **Simplification**: Store `(Instant, timer_id) -> Job` in one `BTreeMap<(Instant, u64), Job>`
   (passing `(Instant, u64)` handles directly to `cancel_timer`).
 
-#### S-14. Replace 30-Lock `SegmentCache` With Exact-Size `KernelStackCache` (~120 LOC Removed)
+#### S-14. [MEDIUM] Replace 30-Lock `SegmentCache` With Exact-Size `KernelStackCache` (~120 LOC)
 - **Current complexity**: `SegmentCache` embeds 30 power-of-two `SpinLock<Vec<...>>` buckets inside
   every `UserAddressSpace` (~700 bytes), 29 of which are permanently unused, forcing kernel stacks
   (`6` pages release / `10` pages debug) to round up to `8` / `16` pages.
 - **Simplification**: Replace `SegmentCache` with a ~40-line exact-size `KernelStackCache`,
   shrinking `UserAddressSpace` and saving 2 physical frames per thread in release (6 in debug).
 
-#### S-15. Unify `paging.rs` Walkers and Inline `SpinLock<PageTableImpl>` (~160 LOC Removed)
+#### S-15. [MEDIUM] Unify `paging.rs` Walkers & Inline `SpinLock<PageTableImpl>` (~160 LOC)
 - **Current complexity**: `paging.rs` duplicates 4-level page-table walks across `user_phys_addr`,
   `virt_to_phys`, `is_readable`, `leaf_kind`, and `copy_from_user`, and heap-boxes `PageTable` via
   `UnsafeRef<SpinLock<PageTableImpl>>`.
@@ -2024,18 +2266,18 @@ Extended `LocalRuntime::set_wake_on_sleep` to support multiple handles on one ru
   `PageTable::copy_from_user` and `user_phys_addr`), unify the remaining page-table walks into one
   helper, and inline `SpinLock<PageTableImpl>` directly inside `PageTable`.
 
-#### S-16. Share One Direct-Map Intrusive Node Slab in `mm/virt_intrusive.rs` (~70 LOC Removed)
+#### S-16. [LOW] Share One Direct-Map Intrusive Node Slab in `mm/virt_intrusive.rs` (~70 LOC)
 - **Current complexity**: `mm/virt_intrusive.rs` duplicates two identical direct-map intrusive node
   slabs (`PageAllocatorInner` and `SegmentMap`).
 - **Simplification**: Extract one shared 45-line generic direct-map intrusive node slab in
   `virt_intrusive.rs`.
 
-#### S-17. Delete Dead `PageSize*` Types in `kernel::mm` (~50 LOC Removed)
+#### S-17. [LOW] Delete Dead `PageSize*` Types in `kernel::mm` (~50 LOC Removed)
 - **Current complexity**: `src/sys/kernel/src/mm/mod.rs:83-150` retains unused `PageSize*`
   trait/struct definitions with zero callers.
 - **Simplification**: Remove the dead `PageSize*` types from `mm/mod.rs`.
 
-#### S-18. Unify `sys-io` ELF Parsers & Pre-Relocate `rt.vdso` Once at Boot (~300 LOC Removed)
+#### S-18. [MEDIUM] Unify `sys-io` ELF Parsers & Pre-Relocate `rt.vdso` Once at Boot (~300 LOC)
 - **Current complexity**: `sys-io` links `third_party/elfloader` solely to re-parse and re-relocate
   `rt.vdso` (`rt_vdso.rs`, `spawn/vdso.rs`) on every child spawn alongside its own `spawn/elf.rs`
   parser (**P-4**).
@@ -2043,43 +2285,49 @@ Extended `LocalRuntime::set_wake_on_sleep` to support multiple handles on one ru
   writable segment template for child spawns, and remove the `third_party/elfloader` dependency from
   `sys-io`.
 
-#### S-19. Delete Unused `BlockCache::pinned_blocks` (~70 LOC Removed)
+#### S-19. [MEDIUM] Delete Unused `BlockCache::pinned_blocks` (~70 LOC Removed)
 - **Current complexity**: `moto-sdk/src/async_fs/block_cache.rs` maintains `pinned_blocks` state
   populated by 64 serialized VirtIO reads at mount (**P-1**) that is never accessed after
   initialization.
 - **Simplification**: Remove `pinned_blocks` from `BlockCache` and read journal blocks directly
   during `TxnLogger` replay only when needed.
 
-#### S-20. Unify `copy_file_range` & Share `async_fs::checks` Policy Helpers (~180 LOC Removed)
+#### S-20. [MEDIUM] Unify `copy_file_range` & Share `async_fs::checks` Policy Helpers (~180 LOC)
 - **Current complexity**: `MotorFs` and `MemFs` each implement `copy_file_range` (with
   `MotorFs::copy_file_range` holding a 4 KiB array across `.await`, **P-25**, and diverging on
   partial-write error semantics) and duplicate chmod/create/move validation checks.
 - **Simplification**: Implement `copy_file_range` once at the `sys-io` `FS` layer using reusable
   page buffers and share pure validation helpers in `moto_sdk::async_fs::checks`.
 
-#### S-21. Replace `stats_server.rs` Throwaway `LocalRuntime`s With One Channel (~80 LOC Removed)
+#### S-21. [LOW] Replace `stats_server.rs` Throwaway `LocalRuntime`s With One Channel (~80 LOC)
 - **Current complexity**: `sys-io/src/stats_server.rs` constructs two throwaway
   `LocalRuntime::new()` instances on every stats scrape.
 - **Simplification**: Query `sys-io:runtime` over one persistent cross-thread stats channel
   initialized at startup.
 
-#### S-22. Delete Dead Helpers in `sys-io/src/util.rs` (~110 LOC Removed)
+#### S-22. [LOW] Delete Dead Helpers in `sys-io/src/util.rs` (~110 LOC Removed)
 - **Current complexity**: `sys-io/src/util.rs:52-160` (109 LOC) has no callers.
 - **Simplification**: Remove the unused helpers from `sys-io/src/util.rs`.
 
-#### S-23. Remove Unused `crc` Crate & Dead `city_hash.rs` Variants in `motor-fs` (~500 LOC)
+#### S-23. [LOW] Remove Unused `crc` Crate & Dead `city_hash.rs` Variants in `motor-fs` (~500 LOC)
 - **Current complexity**: The `crc` dependency in `motor-fs/Cargo.toml` and ~500 LOC of unused hash
   variants in `motor-fs/src/city_hash.rs` have no callers.
 - **Simplification**: Remove `crc` from `motor-fs/Cargo.toml` and prune unused functions from
   `motor-fs/src/city_hash.rs`.
 
-#### S-24. Remove Shadow CIDR, Route & Port Tables Duplicating `moto-netstack` (~300 LOC Removed)
-- **Current complexity**: `sys-io/src/runtime/net.rs` and `net/device.rs` maintain parallel
-  `ip_addresses: HashMap<IpCidr, usize>`, `ipv4_routes`, `ipv6_routes`, `assigned_tcp_ports`, and
-  `assigned_udp_ports` structures mirroring state already owned and indexed by `moto-netstack`'s
-  `Interface` (`ip_addrs`, `routes`, `DemuxIndex`).
+#### S-24. [MEDIUM] Remove Shadow CIDR, Route & Port Tables Duplicating `moto-netstack` (~300 LOC)
+- **Locations**: `src/sys/sys-io/src/runtime/net.rs:163, 1056-1142`;
+  `src/sys/sys-io/src/runtime/net/config.rs:102-122` (`:113-121`);
+  `src/sys/sys-io/src/runtime/net/device.rs:1027-1029`.
+- **Current complexity**: `sys-io` maintains parallel shadow tables —
+  `NetRuntimeInner::ip_addresses: HashMap<IpAddr, usize>`,
+  `DeviceCfg::{cidrs, routes, deprecated_ipv6}`, and
+  `NetDev::{udp_addresses_in_use, tcp_ports_in_use}` — mirroring state already owned and indexed
+  by `moto-netstack`'s `Interface` (`ip_addrs`, `routes`, `DemuxIndex`, `ListenTable`,
+  `TimeWaitTable`).
 - **Simplification**: Query `moto-netstack`'s `Interface` and `SocketSet`/`DemuxIndex` directly as
-  the single source of truth for local address ownership, route selection, and port binding.
+  the single source of truth for local address ownership, route selection, and port binding (paired
+  with **IO-43** and **P-29**).
 
 #### S-25. [LOW] Evaluate `LocalServer` `retired` Endpoint Retention
 - **Locations**: `src/sys/lib/moto-sdk/src/ipc/sync.rs:386-393, 572-735`
@@ -2109,9 +2357,9 @@ Extended `LocalRuntime::set_wake_on_sleep` to support multiple handles on one ru
   capping the 64-endpoint pool at 32 clients.
 - **Fix**: Evaluate migrating `rmux` to one bidirectional `io_channel` per client while weighing
   `io_channel`'s 64-page (256 KiB) ring footprint vs. 2 × 4 KiB pages today on small guests and the
-  async-runtime vs. thread-based server trade-off. Any prototype must preserve immediate connect-time
-  `SysObj::get_capabilities` checks, bounded backpressure and `FAREWELL` drain, hangup vs. refusal
-  distinction, and `rmux-probe` coverage for states the normal client cannot emit.
+  async-runtime vs. thread-based server trade-off. Any prototype must preserve immediate
+  connect-time `SysObj::get_capabilities` checks, bounded backpressure and `FAREWELL` drain, hangup
+  vs. refusal distinction, and `rmux-probe` coverage for states the normal client cannot emit.
 
 #### S-27. [LOW] Share Sysbox Error Formatting, Directory Mapping, and Option Parsing
 - **Locations**: `src/sys/tools/sysbox/src/commands/wc.rs:353-360` (`pub(super) fn strerror`,
@@ -2121,7 +2369,7 @@ Extended `LocalRuntime::set_wake_on_sleep` to support multiple handles on one ru
   `src/sys/tools/sysbox/src/commands/head.rs:37-113, 144-273, 380-480` (with fn pointers and
   `command.name == "tail"` branches at `:192, 224`) and imported by `tail.rs:12-15, 40-50`.
 - **Mechanism**: Shared cross-command utilities (`strerror`) live inside `wc.rs`, six commands
-  duplicate the same Motor `IsADirectory` fallback (workaround for **IO-26**), and `tail.rs`
+  duplicate the same Motor OS `IsADirectory` fallback (workaround for **IO-26**), and `tail.rs`
   reaches into `head.rs` via command-specific function pointers and string comparisons.
 - **Fix**: Extract a small shared helper module in `src/sys/tools/sysbox/src/commands/` for
   `strerror`, a single `open_file_or_is_dir` helper (removable once **IO-26** lands), and a shared
@@ -2146,12 +2394,12 @@ Extended `LocalRuntime::set_wake_on_sleep` to support multiple handles on one ru
 #### S-29. [LOW] Deduplicate Sysbox Test `stderr` Filtering
 - **Locations**: Duplicated broad `<digits>:<digits>: ` filter at
   `src/sys/tools/sysbox/tests/commands/sysbox_{diff.rs:76-94, head.rs:77-95, tail.rs:79-97}`;
-  narrower debug-Motor `rt.vdso` filter at `src/sys/tools/sysbox/tests/utilities.rs:43-80`;
+  narrower debug Motor OS `rt.vdso` filter at `src/sys/tools/sysbox/tests/utilities.rs:43-80`;
   shared command harness at `src/sys/tools/sysbox/tests/commands/main.rs:1-64`.
 - **Mechanism**: Three command test files copy-paste an overly broad `messages()` filter (active on
-  all builds, not even gated on debug Motor) that strips any `stderr` line matching
+  all builds, not even gated on debug Motor OS) that strips any `stderr` line matching
   `<num>:<num>: `, risking hiding real command diagnostics, while `tests/utilities.rs` uses a
-  narrower `runtime_debug` rule matching only `rt.vdso` `DEBUG` records on debug Motor builds
+  narrower `runtime_debug` rule matching only `rt.vdso` `DEBUG` records on debug Motor OS builds
   (caused by **T-2**).
 - **Fix**: If **T-2** stops routine `rt.vdso` `DEBUG` records from polluting command `stderr`,
   delete all four filters outright. Otherwise, move `utilities.rs`'s narrow `runtime_debug` filter
@@ -2173,6 +2421,61 @@ Extended `LocalRuntime::set_wake_on_sleep` to support multiple handles on one ru
   directly without `fetch()` (offline-safe under `file://`) or a lightweight build-time check
   script, keeping `docs/` Markdown in sync per `AGENTS.md` Note 6.
 
+#### S-31. [LOW] Reuse `find_route` Source in UDP Egress & Stream `NetDev::ip_addresses`
+- **Locations**: `src/sys/sys-io/src/runtime/net/socket/udp.rs:49-82`;
+  `src/sys/sys-io/src/runtime/net.rs:184-190, 1064, 1432`;
+  `src/sys/sys-io/src/runtime/net/device.rs:1827-1835, 1884-1958`.
+- **Current complexity**: `resolve_udp_peer_source` (`udp.rs:49-82`) calls
+  `inner.udp_route_allowed` (`net.rs:184-190`), which runs `find_route` and discards the selected
+  source IP only for `dev.select_udp_source` (`device.rs:1884-1958`) to recompute source selection;
+  meanwhile `NetDev::ip_addesses` (`device.rs:1827-1835`, misspelled) allocates a `Vec<IpAddr>` on
+  every call just for callers (`net.rs:1064, 1432`) to iterate and drop it.
+- **Simplification**: Reuse `find_route`'s `(device_idx, src_ip)` in `resolve_udp_peer_source` when
+  the target device and live address state match (preserving local-delivery and route-expiry
+  checks), and change `NetDev::ip_addresses` to return `impl Iterator<Item = IpAddr> + '_`.
+
+#### S-32. [LOW] Delete Write-Only `CLIENT_EVER` Bit From `NetChannel`
+- **Locations**: `src/sys/lib/moto-sdk/src/io/net/channel.rs:40, 45, 1176`.
+- **Current complexity**: `channel.rs:40, 45, 1176` defines `const CLIENT_EVER: u32 = 1 << 16;` and
+  ORs it into `client_state` in `client_try_reserve`, but never reads it anywhere.
+- **Simplification**: Delete `CLIENT_EVER` and its comment from `moto-sdk/src/io/net/channel.rs`.
+
+#### S-33. [MEDIUM] Slim Boot-Time `sys-io` Net Self-Tests & Prune Redundant `netstack/tests`
+- **Locations**: `src/sys/sys-io/src/self_tests/net/{mod.rs, device.rs, protocols.rs, config.rs}`;
+  `src/sys/sys-io/netstack/tests/{dhcpv6.rs, tcp.rs}`.
+- **Current complexity**: `src/sys/sys-io/src/self_tests/net/` grew during the rewrite from ~3.8k
+  LoC to **8,069 LoC** (`mod.rs` 4,144, `device.rs` 1,492, `protocols.rs` 1,421, `config.rs`
+  1,012), executing multi-device protocol integration tests synchronously on every debug VM boot,
+  while `src/sys/sys-io/netstack/tests/` totals **19,703 LoC** (including 6,459 LoC in `dhcpv6.rs`
+  and 6,690 LoC in `tcp.rs`).
+- **Simplification**: Move user-visible IPC/protocol integration scenarios out of boot-time
+  `sys-io/src/self_tests/net/` into `systest` or host/native `netstack/tests/` so debug boot
+  `self_tests` stay fast and strictly focused on `sys-io`-internal invariants, and prune redundant
+  permutations in `netstack/tests/`.
+
+#### S-34. [LOW] Migrate Inline Runtime Tests Out of `dns-resolver` and `wg` Crates
+- **Locations**: `src/sys/dns-resolver/src/{main.rs, server.rs, dns.rs, config.rs, bridge.rs,
+  order.rs}`; `src/sys/tools/wg/src/motor_files.rs:193`.
+- **Current complexity**: `src/sys/dns-resolver/src/` still embeds `self_test()` functions inside
+  runtime modules, and `src/sys/tools/wg` retains inline `#[cfg(test)] mod tests`, sidecar
+  `*_tests.rs` files under `src/`, and a `fail_write_for_test` production hook
+  (`motor_files.rs:193`).
+- **Simplification**: Relocate `dns-resolver` and `wg` tests into `<crate>/tests/` and remove
+  `fail_write_for_test` to match the repository-wide `AGENTS.md` test separation bar.
+
+#### S-35. [LOW] Fix Stale `on_channel_error` Comment and Retired Plan References in Comments
+- **Locations**: `src/sys/sys-io/src/runtime/mod.rs:58-72`;
+  `src/sys/lib/rt.vdso/src/rt_alloc.rs:107`; `src/sys/sys-io/src/runtime/net/socket/tcp.rs:128`;
+  `src/sys/sys-io/src/runtime/net/stats.rs:125`; `src/tests/full-native-test.sh:208`;
+  `src/tests/cross-test.sh:2480`; `src/sys/lib/frusa/src/tests.rs:872`.
+- **Current complexity**: `on_channel_error` (`runtime/mod.rs:58-72`) documents that a server-page
+  double free panics `sys-io`, whereas the code unconditionally terminates the remote peer
+  (`SysCpu::kill_remote`) for all `FreeingUnusedPage` errors; additionally, comments across the
+  six runtime/test files listed above still cite retired plan documents (the deleted networking
+  follow-up plan or `docs/plans/future-work.md`).
+- **Simplification**: Update `on_channel_error`'s doc comment to match its kill-peer behavior and
+  point stale plan comments to `docs/plans/active-backlog.md` (or make the comments self-contained).
+
 ---
 
 ## 4. GitHub Issue 52
@@ -2180,8 +2483,8 @@ Extended `LocalRuntime::set_wake_on_sleep` to support multiple handles on one ru
 These items stem from https://github.com/moturus/motor-os/issues/52.
 
 #### RT-22. [MEDIUM] `IoPage::bytes_mut(&self)` & Duplicate `get_remote_page` `&mut [u8]` Aliasing
-- **Locations**: `src/sys/lib/moto-sdk/src/ipc/io_channel.rs:367-384, 898-904, 1111-1117, 1420-1426,
-  1609-1611, 1896-1898`; `src/sys/sys-io/src/runtime/net/socket/tcp.rs:2751-2753`.
+- **Locations**: `src/sys/lib/moto-sdk/src/ipc/io_channel.rs:367-384, 902-904, 1123-1129,
+  1380-1386, 1430-1433, 1612-1614, 1888-1890`.
 - **Mechanism**:
   1. `IoPage::bytes_mut(&self) -> &mut [u8]` delegates to `RawChannel::page_bytes`
      (`#[allow(clippy::mut_from_ref)]`), allowing safe Rust to obtain multiple overlapping
@@ -2192,14 +2495,14 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
      not track locally live recovered peer pages, allowing safe code to call `get_remote_page(idx)`
      twice and hold two distinct `mut IoPage` instances aliasing the same peer page before either
      drops.
-- **Fix**: Change `IoPage::bytes_mut` (and `TcpRxBuf::bytes_mut`) to take `&mut self`, and reject
-  duplicate concurrent `get_remote_page` recoveries of the same peer page (or restrict remote pages
-  to non-`&mut` access) so safe code cannot construct two live mutable handles to one page.
+- **Fix**: Change `IoPage::bytes_mut` to take `&mut self`, and reject duplicate concurrent
+  `get_remote_page` recoveries of the same peer page (or restrict remote pages to non-`&mut`
+  access) so safe code cannot construct two live mutable handles to one page.
 
 #### RT-23. [MEDIUM-HIGH] Unsound Typed Reinterpretation & Unmapped Access in `ipc::sync` & `stats`
 - **Locations**: `src/sys/lib/moto-sdk/src/ipc/sync.rs:29-44, 322-340, 401-430, 451-464, 533-551`;
-  `src/sys/lib/moto-sdk/src/stats/mod.rs:134-153`; `src/sys/lib/moto-sdk/src/sys_io/stats.rs:16-48`;
-  `src/sys/sys-io/src/runtime/net/stats.rs:890-898`.
+  `src/sys/lib/moto-sdk/src/stats/mod.rs:134-153`; `src/sys/lib/moto-sdk/src/sys_io/stats.rs:14-56`;
+  `src/sys/sys-io/src/runtime/net/stats.rs:972-981`.
 - **Mechanism**:
   1. **Arbitrary-type & over-aligned reinterpretation**: `ClientConnection::{req, resp}` and
      `LocalServerConnection::{req, resp}` accept any `T: Sized`, checking only
@@ -2264,10 +2567,11 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   to detect `OomWait` before running `system_probes` and asserting `parked && completed`
   (`:719, 743`), which flakes if victims exit and wake the child before the parent samples it.
 - **Fix**: Assert the exact victim-selection invariant (`kills == kills_before + 5`, all 4 small
-  victims + the large victim exited, `free_before_go + small_resident_pages < 768`, `run_delta >= 1`)
-  or decide whether kernel recovery should wait for `pending_victim` teardown so `run_delta == 1`.
-  Replace parent polling of `in_map` with deterministic synchronization (e.g., pausing a victim or
-  using a deterministic kernel self-test / victimless-park fixture for `OomWait` wake isolation).
+  victims + the large victim exited, `free_before_go + small_resident_pages < 768`,
+  `run_delta >= 1`) or decide whether kernel recovery should wait for `pending_victim` teardown so
+  `run_delta == 1`. Replace parent polling of `in_map` with deterministic synchronization (e.g.,
+  pausing a victim or using a deterministic kernel self-test / victimless-park fixture for
+  `OomWait` wake isolation).
 
 #### T-2. [MEDIUM-HIGH] `rt.vdso` `DEBUG` Records in Exact Command-Output Comparisons
 - **Locations**: `src/sys/lib/rt.vdso/src/util/logging.rs:13-43, 83-90` (`LevelFilter::Debug` under
@@ -2276,8 +2580,8 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   Rush tests at `src/bin/rush/tests/{phase0.rs:69, phase3.rs:439, 481, 513, 523, phase5.rs:434,
   phase6.rs:256-288, 511-512, 843, 874-878, shared_input.rs:70}`; affected `rmux` pane tests at
   `src/bin/rmux/tests/motor/terminal.rs:88-100`; ad-hoc workarounds at
-  `src/sys/tools/sysbox/tests/utilities.rs:45-80`, `src/sys/tests/wasm-smoke-suite/src/output.rs:8-60`,
-  `src/tests/cross-test.sh:2500-2503`.
+  `src/sys/tools/sysbox/tests/utilities.rs:45-80`,
+  `src/sys/tests/wasm-smoke-suite/src/output.rs:8-60`, `src/tests/cross-test.sh:2500-2503`.
 - **Mechanism**: In debug builds, `rt.vdso` enables `LevelFilter::Debug` and writes records directly
   to `stderr_pipe()`. Routine first-FS (`AsyncFsClient created.`) and `spawn` debug records pollute
   command `stderr`, breaking exact `stderr` comparisons in Rush tests and shifting cursor rows /
@@ -2313,24 +2617,26 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   `AsyncFileBlockDevice`), `src/sys/lib/motor-fs/tests/committer.rs:1-80` (already dual-platform via
   `LocalRuntime` + in-memory `Device`), `src/tests/full-native-test.sh:183-189`. `netstack`:
   `src/tests/full-native-test.sh:203-211`. `frusa`: `src/sys/lib/frusa/src/tests.rs:870-895`
-  (`stress_test` ignored on Motor release).
+  (`stress_test` ignored on Motor OS release).
 - **Mechanism**: (1) `motor-fs/src/tests.rs` depends on `tokio` and host `AsyncFileBlockDevice`, so
-  native Motor runs only `--test committer`. (2) `netstack` unit tests are skipped on native Motor
-  release due to ~3.5 min Lorry release build cost. (3) `frusa::tests::stress_test` runs 8 threads ×
-  1M steps with allocations up to 8 MiB, triggering millions of raw `SysMem::alloc`/`free` TLB
-  shootdowns because `Frusa4K` caches only `<= 4 KiB` (**P-32**).
-- **Fix**: (1) Port `motor-fs/src/tests.rs`'s fixture to `LocalRuntime` + a disposable Motor-capable
-  in-memory/file block device (matching `tests/committer.rs`) and enable full `motor-fs` unit tests
-  in `full-native-test.sh`. (2) Split `frusa::tests::stress_test` into a slab-focused `<= 4 KiB`
-  concurrent stress test (run on Motor release) plus a bounded large-allocation test (re-evaluating
-  after **P-32**). (3) Track native release build cost for `netstack` and update stale
-  `docs/plans/future-work.md` comments in `full-native-test.sh:210` and `frusa/src/tests.rs:872`.
+  native Motor OS runs only `--test committer`. (2) `netstack` unit tests are skipped on native
+  Motor OS release due to ~3.5 min Lorry release build cost. (3) `frusa::tests::stress_test` runs 8
+  threads × 1M steps with allocations up to 8 MiB, triggering millions of raw
+  `SysMem::alloc`/`free` TLB shootdowns because `Frusa4K` caches only `<= 4 KiB` (**P-32**).
+- **Fix**: (1) Port `motor-fs/src/tests.rs`'s fixture to `LocalRuntime` + a disposable
+  Motor OS-capable in-memory/file block device (matching `tests/committer.rs`) and enable full
+  `motor-fs` unit tests in `full-native-test.sh`. (2) Split `frusa::tests::stress_test` into a
+  slab-focused `<= 4 KiB` concurrent stress test (run on Motor OS release) plus a bounded
+  large-allocation test (re-evaluating after **P-32**). (3) Track native release build cost for
+  `netstack` and update stale `docs/plans/future-work.md` comments in `full-native-test.sh:208` and
+  `frusa/src/tests.rs:872` (**S-35**).
 
 #### T-5. [LOW] Wasm Suite on Below-256-MiB Guests
 - **Locations**: `src/tests/cross-test.sh:3334, 4083-4084` (`MOTO_MEMORY_MIB=256` in `cross_wasm`);
-  `src/sys/sys-io/src/runtime/mod.rs:25-38` (`guest_ram_mib()` adds 10 MiB, `SMALL_GUEST_MIB = 256`);
-  below-256-MiB branches at `src/sys/sys-io/src/runtime/{fs.rs:63, net/config.rs:199-203,
-  net/socket/tcp.rs:135}`; `src/sys/tests/javy-smoke/src/inputs.rs:27-34` (96 MiB linear memory).
+  `src/sys/sys-io/src/runtime/mod.rs:25-38` (`guest_ram_mib()` adds 10 MiB,
+  `SMALL_GUEST_MIB = 256`); below-256-MiB branches at `src/sys/sys-io/src/runtime/{fs.rs:48,
+  net/config.rs:209-216, net/socket/tcp.rs:133}`; `src/sys/tests/javy-smoke/src/inputs.rs:27-34`
+  (96 MiB linear memory).
 - **Mechanism**: Because `guest_ram_mib()` computes `(available >> 20) + 10`, `MOTO_MEMORY_MIB=256`
   evaluates `ram_mib >= 256` and never exercises `sys-io`'s `< 256 MiB` policies (smaller block
   cache, quartered TCP limits, 64 KiB TCP rings), while debug `javy build` exceeds 224 MiB RAM.
@@ -2340,7 +2646,7 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 
 #### T-6. [LOW] 96 MiB `systest` Suite Scope
 - **Locations**: `src/sys/tests/systest/src/spawn_wait_kill.rs:414-434` (`CHILDREN = 32`, asserts
-  all exit `success()`); callers at `src/sys/tests/systest/src/lib.rs:2330, 2632`.
+  all exit `success()`); callers at `src/sys/tests/systest/src/lib.rs:2314, 2616`.
 - **Mechanism**: `test_first_calls_at_once` spawns 32 concurrent `systest` children to saturate
   `sys-io`/`dns-resolver` listener pools and requires every child to exit `0`. On a 96 MiB guest,
   32 simultaneous `systest` working sets exceed RAM, causing the kernel OOM killer to terminate
@@ -2351,8 +2657,8 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   12–16 on `< 128 MiB` guests) so listener-refill saturation stays covered without triggering OOM.
 
 #### T-7. [MEDIUM] One-vCPU Poll Contention Coverage
-- **Locations**: `src/sys/tests/systest/src/poll.rs:658-790, 799-840` (`test_add_races_source_close`,
-  `test_registration_races_source_close` tight `hammer` threads);
+- **Locations**: `src/sys/tests/systest/src/poll.rs:658-790, 799-840`
+  (`test_add_races_source_close`, `test_registration_races_source_close` tight `hammer` threads);
   `src/sys/lib/rt.vdso/src/runtime.rs:857-958` (`registry.pollees`);
   `src/sys/lib/moto-rt/src/mutex.rs:64-104` (non-fair barging futex mutex).
 - **Mechanism**: Both tests run an unthrottled `hammer` thread calling `poll::add`/`del` in a tight
@@ -2368,13 +2674,11 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 #### T-8. [MEDIUM-HIGH] WireGuard Under Sustained UDP Load (`systest wireguard-load`)
 - **Locations**: `src/tests/cross-test.sh:2477-2480` (disabled `systest wireguard-load`);
   `src/sys/tests/systest/src/wireguard_load.rs:1-77` (2 s 1372-byte UDP flood + FS R/W + single
-  1 s ICMP echo); `src/sys/sys-io/src/runtime/net/icmp.rs:1-259`;
-  `src/sys/lib/virtio-async/src/virtio_queue.rs` (**IO-9**, fixed).
-- **Mechanism**: **IO-7** (bounded `LocalRuntime` polls + inline UDP TX yielding), **IO-8**
-  (TX-independent RX + reply headroom), and **IO-9** (`Virtqueue` `u16` wraparound lost kick) are
-  now fixed, while `wireguard-load` remains disabled in `cross-test.sh:2477`. Under a 2 s UDP flood
-  + FS I/O, any RX replenishment/TX kick stall or host-tap tail drop while `sys-io` is off-CPU drops
-  the single unretried ICMP echo reply.
+  1 s ICMP echo); `src/sys/sys-io/src/runtime/net/icmp.rs:1-256`;
+  `src/sys/lib/virtio-async/src/virtio_queue.rs`.
+- **Mechanism**: `wireguard-load` remains disabled in `cross-test.sh:2477`. Under a 2 s UDP flood +
+  FS I/O, any VirtIO RX replenishment/TX kick stall or host-tap tail drop while `sys-io` is off-CPU
+  drops the single unretried ICMP echo reply.
 - **Fix**: Run `systest wireguard-load` with instrumentation capturing VirtIO RX/TX ring indices,
   `avail_event`, host tap drops, `sys-io` off-CPU intervals, and ICMP counters to verify whether any
   RX-progress stall remains. Re-enable `systest wireguard-load` in `cross-test.sh:2477` only after
@@ -2382,15 +2686,15 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   longer timeouts).
 
 #### T-9. [MEDIUM] `sys-io` Listener Registration OOM Backoff and Recovery Coverage
-- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:508-553` (`spawn_fs_listeners`, **IO-10**),
-  `src/sys/sys-io/src/runtime/net.rs:472-514` (`spawn_new_listener`),
-  `src/sys/lib/moto-sdk/src/ipc/io_channel.rs:2101-2142` (`listen`, `listen_with_ready`),
+- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:491-536` (`spawn_fs_listeners`),
+  `src/sys/sys-io/src/runtime/net.rs:554-597` (`spawn_new_listener`),
+  `src/sys/lib/moto-sdk/src/ipc/io_channel.rs:2091-2131` (`listen`, `listen_with_ready`),
   `src/tests/core-test.sh` / `src/tests/cross-test.sh` (System OOM checks).
-- **Mechanism**: **IO-10** replaced recursive `fs.rs` listener spawning with 8 permanent iterative
-  tasks that sleep 100 ms on `ServerConnection::create` errors (`E_OUT_OF_MEMORY`) and gate startup
-  on `io_channel::listen_with_ready`, without adding test-only dependency-injection hooks to
-  `fs.rs` (`AGENTS.md` Note 7). Because slot 0 succeeds synchronously on normal boots and exhausting
-  kernel memory or `sys-io`'s handle table inside live `sys-io` boot self-tests is unsafe, the
+- **Mechanism**: `fs.rs` runs 8 permanent iterative listener tasks that sleep 100 ms on
+  `ServerConnection::create` errors (`E_OUT_OF_MEMORY`) and gate startup on
+  `io_channel::listen_with_ready`, without test-only dependency-injection hooks (`AGENTS.md` Note
+  7). Because slot 0 succeeds synchronously on normal boots and exhausting kernel memory or
+  `sys-io`'s handle table inside live `sys-io` boot self-tests is unsafe, the
   `ServerConnection::create` OOM backoff, startup retry wait, and post-OOM listener replenishment
   paths lack direct automated test coverage.
 - **Fix**: Exercise `sys-io` FS and NET listener replenishment under real memory exhaustion in an
@@ -2398,59 +2702,110 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   verifying that `sys-io` does not spin during listener registration OOM and recovers full accept
   capacity once memory pressure clears, without adding test-only abstraction layers to `sys-io`.
 
+#### T-10. [MEDIUM] Guest Coverage: SYN Cookies, Multi-Listener Backlog, & Queued-Accept Exit
+- **Locations**: `src/sys/tests/systest/src/tcp.rs:3195-3266`;
+  `src/sys/sys-io/src/self_tests/net/mod.rs:2539-2691`; `src/tests/cross-test.sh`.
+- **Mechanism**: SYN-cookie overflow/promotion is tested only in host `moto-netstack/tests/tcp.rs`,
+  `systest` exercises `max_backlog_per_listener` on a single listener rather than
+  `max_backlog_global` across multiple listeners over real cross-process IPC, and queued-accept
+  revocation when a client process exits mid-accept lacks a multi-process `systest` regression test.
+- **Fix**: Add guest `systest` / `cross-test.sh` cases covering end-to-end SYN-cookie restoration
+  through `sys-io` + `rt.vdso`, multi-listener `max_backlog_global` saturation across processes, and
+  child process termination with a `TcpListenerAccept` request queued (including under reply-ring
+  backpressure).
+
+#### T-11. [LOW] Malformed `sys-net.toml` Boot, Undersized TX Queue, `rdrand`, & Checksum Tests
+- **Locations**: `src/tests/cross-test.sh:3107, 3216-3266`;
+  `src/sys/lib/virtio-async/src/virtio_net.rs:97-105, 125-204, 273-280`;
+  `src/sys/lib/rt.vdso/src/main.rs:269-300` (`fill_random_bytes` 10-attempt `RDRAND` retry loop;
+  single-step `rdrand()` in `src/sys/lib/moto-sys/src/lib.rs:84-94`).
+- **Mechanism**: `cross-test.sh` `reject_guest` boots malformed `sys-fs.toml` images but never a
+  malformed `sys-net.toml` image; `virtio_net.rs` checks `tx_queue_size < MAX_TX_DESCS` (`18`) only
+  via compile-time `const` assertions rather than testing `NetDevice::init` rejection, and lacks
+  dedicated unit tests for `maybe_set_needs_csum` Ethernet/IPv4/IPv6 pseudo-header seeding and
+  fragment fallbacks; and `rdrand` retry handling has no unit test when modified.
+- **Fix**: Add a malformed-`sys-net.toml` fail-stop boot check alongside `reject_guest` in
+  `cross-test.sh` and unit tests in `virtio-async/tests/` covering undersized TX queue rejection and
+  `maybe_set_needs_csum` packet variants.
+
+#### T-12. [LOW] UDP TX Drop, Fragmented RX Limit, & Non-Self-Sourced IPv6 NA Tests
+- **Locations**: `src/sys/sys-io/src/runtime/net/socket/udp.rs:633-638, 711-714`;
+  `src/sys/lib/moto-sdk/src/io_internal/udp_queues.rs:288-303`;
+  `src/sys/sys-io/netstack/src/iface/interface/ipv6.rs:1245-1290`.
+- **Mechanism**: Existing tests assert only `udp_tx_buffer_full_drops == 0` on happy paths without
+  exercising `udp::SendError::BufferFull` or `tx_queue` overflow accounting; no `moto-sdk` test hits
+  `UDP_QUEUE_MAX_BYTES` (`256 KiB`) mid-fragmented UDP datagram delivery; and all IPv6 Neighbor
+  Advertisement tests use outer `ip_repr.src_addr == target_addr` rather than valid RFC 4861 §7.1.2
+  router/proxy advertisements where `src_addr != target_addr`.
+- **Fix**: Add targeted tests in `moto-netstack/tests/`, `moto-sdk/tests/`, and `systest` covering
+  non-zero `udp_tx_buffer_full_drops`, fragmented UDP RX limit enforcement, and
+  `src_addr != target_addr` Neighbor Advertisements.
+
+#### T-13. [MEDIUM] Deterministic Offline Negative and Partial-Family-Failure DNS Test Fixture
+- **Locations**: `src/sys/dns-resolver/src/main.rs:412-430, 463-474`;
+  `src/sys/dns-resolver/src/bridge.rs:146-171`; `src/sys/dns-resolver/src/dns.rs:492-531`.
+- **Mechanism**: `dns-resolver`'s `ipc_self_test` queries live external DNS for
+  `"motor-os-resolver-does-not-exist.invalid"` with a 30 s retry loop, and local
+  `transport_self_test` exercises only positive UDP/TC->TCP responses — leaving
+  `NXDOMAIN`/`NODATA` across both families and `merge_failures` (one family returning
+  `SERVFAIL`/timeout while the other returns `NXDOMAIN` or a valid record) without a deterministic
+  local fixture.
+- **Fix**: Replace the live `.invalid` lookup with a deterministic local loopback mock-DNS fixture
+  covering name-wide `NXDOMAIN`/`NODATA` and single-family `SERVFAIL`/timeout combinations without
+  external network access.
+
 ### 5.3 Open Failure Investigations (Unconfirmed Root Cause)
 
 #### INV-1. [MEDIUM] Occasional Loopback Resets in Debug `systest`
 - **Locations**: Tests: `src/sys/tests/systest/src/poll.rs:103-163`,
   `src/sys/tests/systest/src/net_driver.rs`. Reset paths:
-  `src/sys/sys-io/src/runtime/net/socket/tcp.rs`, `src/sys/sys-io/src/runtime/net/orphan.rs`,
-  `src/sys/sys-io/src/runtime/net.rs`, `src/sys/sys-io/netstack/src/socket/tcp.rs`,
+  `src/sys/sys-io/src/runtime/net/socket/tcp.rs:1295-1433`,
+  `src/sys/sys-io/src/runtime/net/orphan.rs`, `src/sys/sys-io/src/runtime/net.rs`,
+  `src/sys/sys-io/netstack/src/socket/tcp.rs:3117-3142`,
   `src/sys/lib/moto-sdk/src/io/net/channel.rs`,
   `src/sys/lib/rt.vdso/src/net/rt_tcp.rs` (**RT-12**).
-- **Mechanism**: Six distinct branches can emit RST on loopback close: `linger_secs == Some(0)`,
-  unread peer data `recv_queue() > 0`, `stat_tx_bytes == 0` (racing with `on_connection_done`
-  channel teardown), `OrphanQueue` `MAX_DEAD_CLIENT_ORPHANS` (`8`, reachable under eager `1 -> 0`
-  channel teardown / **P-11**), `DEFAULT_LINGER_SECS` orphan deadline expiry, and netstack
-  post-FIN `rx_shutdown` RST. **IO-7**, **IO-8**, **IO-18**, **K-9**, **RT-10**, **P-47**, and
-  **S-8** (fixed) reduced debug starvation and simplified teardown; **RT-12** and **P-11** remain
-  open intersections.
-- **Fix**: Add a `ResetReason` enum + diagnostic log/counters across `close_tcp_socket_inner`,
-  `reclaim_tcp_socket`, `OrphanQueue` eviction/expiry, and netstack `rx_shutdown` recording
-  `(socket_id, reason, stat_tx_bytes, recv_queue, send_queue, tx_queue_len, dead_client_orphans,
-  protocol_state)`. On recurrence, fix the identified branch (alongside **RT-12**/**P-11**) with a
+- **Mechanism**: Six distinct branches in `MotoSocket::close_tcp_socket_sync`
+  (`socket/tcp.rs:1295-1433`) and netstack (`netstack/src/socket/tcp.rs:3117-3142`) can emit RST on
+  loopback close: `linger_ms == Some(0)`, unread RX (including prefetched SDK bytes),
+  `dead_client && is_passive_unadmitted()`, `OrphanQueue` cap/OOM eviction (reachable under eager
+  `1 -> 0` channel teardown / **P-11** and duplicate sweeps / **IO-41**), `DEFAULT_LINGER_MS` 30 s
+  expiry, and `RxClosure` post-close payload RST. **RT-12**, **P-11**, **IO-36**, and **IO-41**
+  remain open intersections.
+- **Fix**: Add a `ResetReason` enum + diagnostic log/counters across `close_tcp_socket_sync`,
+  `reclaim_tcp_socket`, `OrphanQueue` eviction/expiry, and netstack `RxClosure` RSTs recording
+  `(socket_id, reason, recv_queue, send_queue, tx_queue_len, dead_client_orphans, protocol_state)`.
+  On recurrence, fix the identified branch (alongside **RT-12**/**P-11**/**IO-41**) with a
   deterministic regression test.
 
 #### INV-2. [HIGH] Native Lorry Self-Build Stall
 - **Locations**: Lorry: `src/bin/lorry/src/{executor.rs:447-520, 1147, process.rs:117-170,
   motor_child.rs:200-245}`; harness: `src/tests/cross-test.sh:336-358`; open shared-stall vectors:
-  **IO-14** (`elf.rs:175-260`), **RT-9** (`runtime.rs:397-417`), **RT-25** (`pool.rs:112-160`);
-  diagnostic limit: `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165` (`has_ancestor` at `:152`).
+  **IO-14** (`elf.rs:175-260`), **IO-17** (`block_cache.rs:55-59`), **RT-9** (`runtime.rs:397-417`),
+  **RT-25** (`pool.rs:77-176`); diagnostic limit:
+  `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165` (`has_ancestor` at `:152`).
 - **Mechanism**: A blocked `rustc` or pipe EOF issue in `process.rs:135-168` alone cannot freeze a
-  separate SSH status query. A shared stall implies a kernel/OOM stall (historically **K-9**,
-  **K-14**, **K-15** — fixed), a `sys-io`/VirtIO single-thread stall (historically **IO-5**,
-  **IO-6**, **IO-7**, **IO-8**, **IO-9**, **IO-10**, **RT-10** — fixed; **IO-14**, **IO-17** —
-  still open), or a `russhd` runtime stall (**RT-9**, **RT-25** — open). Note that
-  `sys_ray_dbg.rs:152` blocks `mdbg print-stacks 2` (`sys-io`) from shells descended from `sys-io`.
-- **Fix**: Fix open whole-runtime stall bugs (**RT-9**, **RT-25**) first. On
-  recurrence, capture from the serial console: `ps`, `top`, `free`, `ss`, `stats`, and
-  `mdbg print-stacks` for `lorry`, its worker, `rustc`, and `russhd`, plus `sys-io` (PID 2) stacks
-  via VMM/GDB; add opt-in tracing in `lorry` (`executor.rs`, `process.rs`) for unit ID, child PID,
-  pipe EOF timestamps, and `child.wait()`.
+  separate SSH status query. A shared stall implies a `sys-io`/VirtIO single-thread stall
+  (**IO-14**, **IO-17**), a `russhd` runtime stall (**RT-9**, **RT-25**), or an undetected
+  kernel/OOM wait stall. Note that `sys_ray_dbg.rs:152` blocks `mdbg print-stacks 2` (`sys-io`)
+  from shells descended from `sys-io`.
+- **Fix**: Fix open whole-runtime stall bugs (**RT-9**, **RT-25**) first. On recurrence, capture
+  from the serial console: `ps`, `top`, `free`, `ss`, `stats`, and `mdbg print-stacks` for `lorry`,
+  its worker, `rustc`, and `russhd`, plus `sys-io` (PID 2) stacks via VMM/GDB; add opt-in tracing in
+  `lorry` (`executor.rs`, `process.rs`) for unit ID, child PID, pipe EOF timestamps, and
+  `child.wait()`.
 
 #### INV-3. [MEDIUM-HIGH] `strobe` Logging Rotation RPC Stall
-- **Locations**: `src/sys/strobe/src/logging.rs:163-199, 251-331` (`sync_channel(64)` at `:327`,
-  `max_connections = 11` at `:331`); `src/sys/strobe/src/io_thread.rs:46-105, 158-165, 324-419`
+- **Locations**: `src/sys/strobe/src/logging.rs:163-199, 251-345` (`sync_channel(64)` at `:328`,
+  `max_connections = 11` at `:332`); `src/sys/strobe/src/io_thread.rs:46-105, 158-165, 324-419`
   (**P-2**); `src/sys/lib/moto-sdk/src/ipc/sync.rs:289-321, 647-725` (`do_rpc(None)`);
-  `src/sys/tests/systest/src/logging.rs:271-318`; `src/sys/sys-io/src/runtime/fs.rs:1471`;
+  `src/sys/tests/systest/src/logging.rs:251-295`; `src/sys/sys-io/src/runtime/fs.rs:1459`;
   `src/sys/lib/motor-fs/src/txn_log.rs:546-573`.
-- **Mechanism**: Single-threaded `LogServer` blocks in `sender.send(...)` (`logging.rs:195`) once
+- **Mechanism**: Single-threaded `LogServer` blocks in `sender.send(...)` (`logging.rs:197`) once
   `io_thread`'s 64-entry `sync_channel` fills (saturated by `systest::logging::rotation`'s ~1,039
   back-to-back `do_rpc(None)` calls). If `io_thread` stalls during rotation — in `file.flush()` or
   in `available_bytes`/`reclaim_previous_logs`/`create_log_file` (each opening a fresh 64-page
   `FsClient` + `LocalRuntime`, **P-2**) — `LogServer` blocks and clients hang indefinitely while
-  kernel serial logging and other services continue. **IO-5**, **IO-6**, **IO-7**, **IO-9**,
-  **IO-10**, **K-9**, and **RT-10** (fixed) eliminated major flush/wake hangs; **P-2** and
-  **RT-26** remain open vectors.
+  kernel serial logging and other services continue. **P-2** and **RT-26** remain open vectors.
 - **Fix**: Add lightweight phase instrumentation in `strobe` (last `LogServer` `(handle, cmd, seq)`,
   `sender.send` vs. `ipc_server.wait`, queue depth, and `io_thread`'s active rotation/flush phase)
   logged via `moto_rt::moto_log!` on stall thresholds; on recurrence capture `mdbg print-stacks` of
@@ -2475,16 +2830,16 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   channel closure (after draining stdout) from transport death, with deterministic unit tests.
 
 #### INV-5. [MEDIUM] VirtIO RX Monitor Intervention State Capture
-- **Locations**: `src/sys/lib/virtio-async/src/virtio_queue.rs:181-205` (**IO-33**), `365-444`
-  (`spawn_monitoring_task` `#[cfg(debug_assertions)]` and `reclaim_task`), `enable_irq`,
-  `reclaim_used_and_rearm`.
-- **Mechanism**: `spawn_monitoring_task` (`virtio_queue.rs:409-413`) logs only `(device_kind,
+- **Locations**: `src/sys/lib/virtio-async/src/virtio_queue.rs:163-212` (**IO-33**), `409-483`
+  (`spawn_monitoring_task` `#[cfg(debug_assertions)]` at `:409-473` and `reclaim_task` at
+  `:475-483`), `enable_irq`, `reclaim_used_and_rearm`.
+- **Mechanism**: `spawn_monitoring_task` (`virtio_queue.rs:409-473`) logs only `(device_kind,
   queue_num, waiter counts, driver_used_idx, device_used_idx, cw_idx)`, omitting `used_event`,
   `next_available_idx`, `avail_event`, `kick_window`, ring flags, `event_idx_negotiated`,
   `reclaim_task`'s IRQ wake count, and per-slot `in_use_by_device`/`in_use_by_completion` flags
-  (and it runs `reclaim_used_and_rearm()` *before* dumping `completion_waiters`). **IO-7**,
-  **IO-8**, **IO-9**, **P-10**, **K-9**, and **RT-10** are now fixed; **IO-33** remains open.
-- **Fix**: Increment an `irq_wake_count: u64` counter in `reclaim_task` (`virtio_queue.rs:441`),
+  (and it runs `reclaim_used_and_rearm()` *before* dumping `completion_waiters`). **IO-33** remains
+  an open descriptor-waiter stall vector.
+- **Fix**: Increment an `irq_wake_count: u64` counter in `reclaim_task` (`virtio_queue.rs:480-481`),
   and snapshot/log all ring indices (`driver_used_idx`, `device_used_idx`, `avail_idx`,
   `used_event`, `avail_event`, `kick_window`, flags, `event_idx_negotiated`), `irq_wake_count`,
   waiter counts, and waiting-slot ownership flags *before* calling `reclaim_used_and_rearm()`. Fix
@@ -2498,38 +2853,35 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   `src/sys/lib/rt.vdso/src/net/{rt_tcp.rs, pool.rs}` (**RT-12**, **RT-25**). Stack capture limit:
   `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165`.
 - **Mechanism**: Symptom matches either a system-wide `sys-io`/VirtIO-net stall (**IO-11**, or
-  teardown deadlock in `on_connection_done`; historically also **IO-7**, **IO-8**, **IO-9**,
-  **IO-10**, **IO-15**/**RN-4**, **RN-5**, **K-9**, **K-14**, **RT-10**, now fixed) or a
-  `russhd`-local hang on child exit/disconnect (**RT-9** 100% CPU spin on exited `ChildFd`,
-  **RT-25** unnotified `NetPool` waiter, or **RT-12** delayed socket close).
-- **Fix**: Fix the implicated open bugs (**RT-9**, **RT-12**, **RT-25**). On
-  recurrence from the serial console, run `top`, `ss` (tests `sys-io:runtime` liveness), `stats`
-  (`net.poll_runs`, RX/TX packet counts, `net_listeners_armed`, `clients_refused`, `tcp_sockets`),
-  `ping` (loopback + gateway), `mdbg print-stacks` on `russhd` and busy user PIDs, and capture
-  `sys-io` (PID 2) stacks via VMM/GDB (since `mdbg` rejects ancestor PID 2 at `sys_ray_dbg.rs:152`).
+  teardown deadlock in `on_connection_done`) or a `russhd`-local hang on child exit/disconnect
+  (**RT-9** 100% CPU spin on exited `ChildFd`, **RT-25** unnotified `NetPool` waiter, or **RT-12**
+  delayed socket close).
+- **Fix**: Fix the implicated open bugs (**RT-9**, **RT-12**, **RT-25**). On recurrence from the
+  serial console, run `top`, `ss` (tests `sys-io:runtime` liveness), `stats` (`net.poll_runs`,
+  RX/TX packet counts, `net_listeners_armed`, `clients_refused`, `tcp_sockets`), `ping` (loopback
+  + gateway), `mdbg print-stacks` on `russhd` and busy user PIDs, and capture `sys-io` (PID 2)
+  stacks via VMM/GDB (since `mdbg` rejects ancestor PID 2 at `sys_ray_dbg.rs:152`).
 
 #### INV-7. [HIGH] Unresolved `sys-io` Abort During Listener Exhaustion (2026-09-10)
 - **Locations**: Panic/abort config & hook: `src/sys/Cargo.toml:54, 57` (`panic = "abort"`),
-  `src/sys/sys-io/src/main.rs:49-65`, `src/sys/kernel/src/uspace/process.rs:1017-1019, 2483-2492`.
-  Already-fallible TCP ring growth & table-driven passive open:
-  `src/sys/sys-io/netstack/src/storage/ring_buffer.rs`,
-  `src/sys/sys-io/netstack/src/iface/interface/listen.rs` (**S-1**, fixed),
-  `src/sys/sys-io/src/runtime/net/device.rs` (**IO-15**/**RN-4**, fixed). Remaining open infallible
-  abort/panic sites under OOM: **IO-17** (`block_cache.rs:52`), `SocketSet::add` +
-  `LocalRuntime::spawn` (**P-9**), and remaining listener/map allocation sites in
-  `tcp_listener.rs`, `net/socket.rs`, and `net/completed.rs`.
-- **Mechanism**: **IO-15** (`vec![0u8; len]` on TX OOM) and **S-1** (pre-spawned listener pools,
-  `backlog.rs`, `half_open.rs`) are now fixed, and TCP `RingBuffer::grow_to`/`release_to` degrade
-  gracefully on OOM. Under extreme memory pressure, however, **IO-17**, `SocketSet::add`,
-  `LocalRuntime::spawn`, and remaining infallible map/vector sites can still abort `sys-io`
-  (halting the VM). Moreover, Rust's alloc-error handler bypasses `std::panic::set_hook`
-  (`main.rs:49`), and even when the panic hook runs under OOM, `log::error!("{info}")`
-  (`main.rs:62`) allocates before `log_backtrace(-1)` (`:63`), risking a silent double-abort with
-  no backtrace.
-- **Fix**: Fix **IO-17** and remaining infallible OOM sites (**P-9**). In
-  `sys-io/src/main.rs:49-65`, call `moto_rt::error::log_backtrace(-1)` and log a stack-formatted
-  (allocation-free) panic location + `MemoryStats` via `SysRay::log` *before* any heap-allocating
-  `log::error!`. On recurrence, retain the full kernel serial log (symbolicating `KILLED: sys-io:
-  backtrace:` from `process.rs:2483`) alongside `MemoryStats` and `NetStats` (`tcp_sockets`,
-  `tcp_listening_sockets`, `tcp_half_open`, `tcp_accept_backlog`, `tcp_cookies_sent`,
-  `device_tx_allocation_drops`).
+  `src/sys/sys-io/src/main.rs:49-64`, `src/sys/kernel/src/uspace/process.rs:1017-1019, 2483-2492`.
+  Remaining open infallible abort/panic sites under OOM: **IO-17** (`block_cache.rs:55-59`,
+  `.unwrap()` at `:57`), `SocketSet::add`/`DemuxIndex::resync`
+  (`src/sys/sys-io/netstack/src/iface/socket_set.rs:43-89, 329-352`), `LocalRuntime::spawn`
+  (**P-9**), `MotoSocket::new_*` (`src/sys/sys-io/src/runtime/net/socket.rs:472-567`, `Rc::new` at
+  `:491, 521, 554`), and `TcpListener::{resolve_bind_addresses, bind}`
+  (`src/sys/sys-io/src/runtime/net/tcp_listener.rs:466-498, 760-784`).
+- **Mechanism**: Although TCP `RingBuffer::grow_to`/`release_to` and `TcpListener::accept`
+  reservations degrade gracefully on OOM, under extreme memory pressure **IO-17**,
+  `SocketSet::add`/`DemuxIndex::resync`, `LocalRuntime::spawn` (**P-9**), `MotoSocket::new_*`, and
+  `TcpListener::{resolve_bind_addresses, bind}` can still abort `sys-io` (halting the VM). Moreover,
+  Rust's alloc-error handler bypasses `std::panic::set_hook` (`main.rs:49`), and even when the panic
+  hook runs under OOM, `log::error!("{info}")` (`main.rs:60`) allocates before `log_backtrace(-1)`
+  (`:61`), risking a silent double-abort with no backtrace.
+- **Fix**: Fix **IO-17** and remaining infallible OOM sites (**P-9**, `SocketSet`, `MotoSocket`,
+  `TcpListener`). In `sys-io/src/main.rs:49-64`, call `moto_rt::error::log_backtrace(-1)` and log a
+  stack-formatted (allocation-free) panic location + `MemoryStats` via `SysRay::log` *before* any
+  heap-allocating `log::error!`. On recurrence, retain the full kernel serial log (symbolicating
+  `KILLED: sys-io: backtrace:` from `process.rs:2483`) alongside `MemoryStats` and `NetStats`
+  (`tcp_sockets`, `tcp_listening_sockets`, `tcp_half_open`, `tcp_accept_backlog`,
+  `tcp_cookies_sent`, `device_tx_allocation_drops`).
