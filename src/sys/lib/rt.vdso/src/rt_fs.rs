@@ -1424,6 +1424,9 @@ pub extern "C" fn truncate(rt_fd: i32, size: u64) -> moto_rt::ErrorCode {
     let Some(file) = (posix_file.as_ref() as &dyn Any).downcast_ref::<File>() else {
         return moto_rt::E_BAD_HANDLE;
     };
+    if !file.writable {
+        return moto_rt::E_NOT_ALLOWED;
+    }
 
     AsyncFsClient::get()
         .unwrap()

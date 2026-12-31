@@ -1133,7 +1133,17 @@ fn resize_test() {
     assert_eq!(file.metadata().unwrap().len(), LEN as u64);
 
     println!("    ---- FS: resize_test resizing...");
+    // A read-only handle must be refused before anything is resized.
+    assert_eq!(
+        std::io::ErrorKind::PermissionDenied,
+        file.set_len(8192 + 11).unwrap_err().kind()
+    );
+    assert_eq!(file.metadata().unwrap().len(), LEN as u64);
+    drop(file);
+
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     file.set_len(8192 + 11).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 8192 + 11);
 
     drop(file);
     std::fs::remove_file(&path).unwrap();
