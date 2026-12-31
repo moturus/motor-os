@@ -13,10 +13,12 @@ Version 0.3.1 requires `moto-sys 0.5.0`, `moto-rt 0.17.11`, and the matching
 RX byte count on `TcpStreamClose` for unread-close `RST` handling, full 64-bit
 monotonic connect deadlines on `TcpStreamConnect`, millisecond
 `TCP_OPTION_LINGER` precision with `0` reserved for abortive close, concrete
-accepted local endpoints on `TcpListenerAccept`, and `UDP_OPTION_LOCAL_ADDR`
+accepted local endpoints on `TcpListenerAccept`, optional RPC acknowledgement
+on `TcpListenerDrop` when `msg.id != 0`, and `UDP_OPTION_LOCAL_ADDR`
 wildcard/connected endpoint resolution), so direct `moto-sdk` networking
 clients must upgrade to `0.3.1` (image-matched `std::net` and `rt.vdso`
-programs use it automatically). It adds `TcpStream::pending_error`,
+programs use it automatically). It adds `TcpListener::{close, close_async,
+is_closed}`, `TcpStream::{close, pending_error}`,
 `UdpSocket::is_wildcard_bind`, and `UdpSocket::resolve_local_addr_async`,
 returns immediately on zero-length TCP reads, and removes the internal
 `test-support` feature.

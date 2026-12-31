@@ -16,7 +16,6 @@ use moto_sdk::io::net::udp::UdpSocket;
 pub struct RtUdpSocket {
     inner: Arc<UdpSocket>,
     desc: SocketDesc,
-    descriptors: AtomicU32,
 }
 
 impl RtUdpSocket {
@@ -24,7 +23,6 @@ impl RtUdpSocket {
         Arc::new(Self {
             inner,
             desc: SocketDesc::new(events, false),
-            descriptors: AtomicU32::new(0),
         })
     }
 
@@ -127,7 +125,7 @@ impl PosixFile for RtUdpSocket {
     }
 
     fn descriptor_count(&self) -> Option<&AtomicU32> {
-        Some(&self.descriptors)
+        Some(self.desc.descriptor_count())
     }
 
     /// Release the bound UDP address synchronously on last FD close so a

@@ -209,7 +209,7 @@ pub extern "C" fn bind(proto: u8, addr: *const netc::sockaddr) -> RtFd {
                 &crate::net::pool::NET_POOL,
                 Arc::downgrade(&listener),
             );
-            observer.set_pump(pump.clone());
+            observer.set_pump(Arc::downgrade(&pump));
             {
                 let pump = pump.clone();
                 crate::io_runtime::spawn(move || pump.run());
@@ -234,6 +234,9 @@ pub extern "C" fn accept(rt_fd: RtFd, peer_addr: *mut netc::sockaddr) -> RtFd {
         let accepted = if nonblocking {
             listener.inner().try_accept_observed(&new_event_source)
         } else {
+            if listener.inner().is_closed() {
+                return -(moto_rt::E_NOT_CONNECTED as RtFd);
+            }
             match reserve_slot() {
                 Ok(reservation) => listener.inner().post_accept(reservation),
                 Err(err) => return -(err as RtFd),

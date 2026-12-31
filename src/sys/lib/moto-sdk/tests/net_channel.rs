@@ -541,6 +541,209 @@ fn tcp_stream_established_reset_records_and_signals_error_once() {
     });
 }
 
+/// Bind an initial explicit loopback port below `EPHEMERAL_PORT_MIN` (49152) so
+/// concurrent `#[test]` threads calling `bind("127.0.0.1:0")` or `connect`
+/// cannot be handed `bound_addr` between `close_async()` and immediate rebind.
+async fn bind_initial_rebind_target(
+    client: &NetClient,
+    ports: core::ops::Range<u16>,
+) -> Arc<TcpListener> {
+    for port in ports {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        match TcpListener::bind_reserved(client.try_reserve().unwrap(), &addr, None, None).await {
+            Ok(listener) => return listener,
+            Err(moto_rt::E_ALREADY_IN_USE) => continue,
+            Err(err) => panic!("bind_reserved({addr}) failed unexpectedly: {err}"),
+        }
+    }
+    panic!("no free explicit loopback port in test range");
+}
+
+#[test]
+fn tcp_listener_and_stream_close_are_idempotent_while_arc_held() {
+    LocalRuntime::new().block_on(async {
+        let (client1, driver1) = connect().await.unwrap();
+        let driver1_task = LocalRuntime::spawn(driver1.run());
+        let (client2, driver2) = connect().await.unwrap();
+        let driver2_task = LocalRuntime::spawn(driver2.run());
+
+        // Keep client1 open across close_async so we also test slot reuse on it.
+        let keep_c1 = client1.try_reserve().unwrap();
+
+        let listener = bind_initial_rebind_target(&client1, 41200..41264).await;
+        let bound_addr = *listener.socket_addr();
+
+        // Hold an extra Arc clone across close_async(); synchronous port release
+        // must free `bound_addr` for an immediate cross-channel rebind on client2.
+        let keep_listener = listener.clone();
+        listener.close_async().await;
+        assert!(listener.is_closed());
+        assert_eq!(listener.try_accept().err(), Some(moto_rt::E_NOT_CONNECTED));
+        assert_eq!(listener.ttl_async().await, Err(moto_rt::E_NOT_CONNECTED));
+
+        let rebound =
+            TcpListener::bind_reserved(client2.try_reserve().unwrap(), &bound_addr, None, None)
+                .await
+                .unwrap();
+        assert_eq!(*rebound.socket_addr(), bound_addr);
+
+        // Repeated close / close_async / Drop must be idempotent.
+        listener.close();
+        listener.close_async().await;
+        drop(keep_listener);
+        drop(listener);
+
+        // Connect a stream pair, hold an extra Arc clone of the client stream,
+        // and verify close() delivers FIN to peer while the Arc is still alive.
+        rebound.post_accept(client2.try_reserve().unwrap());
+        let (stream, accepted) = futures_join(
+            TcpStream::connect_reserved(
+                reserve_with_retry(&client1).await,
+                &bound_addr,
+                None,
+                None,
+                None,
+            ),
+            rebound.accept(),
+        )
+        .await;
+        let stream = stream.unwrap();
+        let (peer, _) = accepted.unwrap();
+        let keep_stream = stream.clone();
+
+        write_all(&stream, b"before-close").await;
+        stream.close();
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            stream.try_read(&mut [&mut buf], false),
+            Err(moto_rt::E_NOT_CONNECTED)
+        );
+        assert_eq!(stream.try_write(&[b"x"]), Err(moto_rt::E_NOT_CONNECTED));
+        assert_eq!(read_all_until_eof(&peer).await, b"before-close");
+        peer.set_linger_async(Some(Duration::ZERO)).await.unwrap();
+
+        // Repeated close() and final Drop must be idempotent.
+        stream.close();
+        drop(keep_stream);
+        drop(stream);
+        drop(peer);
+
+        // Verify unread prefetched RX emits RST on close() while Arc is held.
+        rebound.post_accept(reserve_with_retry(&client2).await);
+        let (unread, accepted2) = futures_join(
+            TcpStream::connect_reserved(
+                reserve_with_retry(&client1).await,
+                &bound_addr,
+                None,
+                None,
+                None,
+            ),
+            rebound.accept(),
+        )
+        .await;
+        let unread = unread.unwrap();
+        let (peer2, _) = accepted2.unwrap();
+        let keep_unread = unread.clone();
+        write_all(&peer2, b"unread-bytes").await;
+        unread.readable().await;
+        assert!(unread.has_rx_bytes());
+        unread.close();
+        let mut pbuf = [0u8; 8];
+        assert_eq!(
+            peer2.read_future(&mut [&mut pbuf], false).await,
+            Err(moto_rt::E_CONNECTION_RESET)
+        );
+        drop(keep_unread);
+        drop(unread);
+        drop(peer2);
+
+        rebound.close_async().await;
+        drop(rebound);
+        drop(keep_c1);
+        driver1_task.await;
+        driver2_task.await;
+    });
+}
+
+#[test]
+fn tcp_listener_cancelled_close_async_keeps_slot_until_reply() {
+    LocalRuntime::new().block_on(async {
+        let (client1, driver1) = connect().await.unwrap();
+        let driver1_task = LocalRuntime::spawn(driver1.run());
+        let (client2, driver2) = connect().await.unwrap();
+        let driver2_task = LocalRuntime::spawn(driver2.run());
+        let keep_c2 = client2.try_reserve().unwrap();
+
+        // 1. Sole slot on `client1`: poll `close_async()` once to stage
+        // `TcpListenerDrop` into `rpc_table`, then drop the future. The slot
+        // must remain reserved until `sys-io` replies (preventing premature
+        // `1 -> 0` `begin_exit()`), after which `driver1` drains cleanly and
+        // `bound_addr` is free for rebinding on `client2`.
+        let init_keep = client1.try_reserve().unwrap();
+        let listener = bind_initial_rebind_target(&client1, 41300..41364).await;
+        drop(init_keep);
+        let bound_addr = *listener.socket_addr();
+        assert_eq!(client1.reservations(), 1);
+
+        {
+            let mut close_fut = Box::pin(listener.close_async());
+            let mut polled_pending = false;
+            core::future::poll_fn(|cx| {
+                polled_pending = close_fut.as_mut().poll(cx).is_pending();
+                Poll::Ready(())
+            })
+            .await;
+            assert!(polled_pending);
+        }
+        assert!(listener.is_closed());
+        assert_eq!(client1.reservations(), 1);
+
+        driver1_task.await;
+        assert_eq!(client1.reservations(), 0);
+        drop(listener);
+
+        // 2. Shared channel (`client2`): cancelling `close_async()` keeps the
+        // listener's slot reserved until `sys-io` replies, then frees it for
+        // reuse and immediate rebind on the same address.
+        let rebound =
+            TcpListener::bind_reserved(client2.try_reserve().unwrap(), &bound_addr, None, None)
+                .await
+                .unwrap();
+        assert_eq!(client2.reservations(), 2);
+
+        {
+            let mut close_fut = Box::pin(rebound.close_async());
+            let mut polled_pending = false;
+            core::future::poll_fn(|cx| {
+                polled_pending = close_fut.as_mut().poll(cx).is_pending();
+                Poll::Ready(())
+            })
+            .await;
+            assert!(polled_pending);
+        }
+        assert_eq!(client2.reservations(), 2);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while client2.reservations() > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancelled close_async() never released its slot"
+            );
+            sleep(Duration::from_millis(1)).await;
+        }
+        drop(rebound);
+
+        let rebound2 =
+            TcpListener::bind_reserved(client2.try_reserve().unwrap(), &bound_addr, None, None)
+                .await
+                .unwrap();
+        rebound2.close_async().await;
+        drop(rebound2);
+        drop(keep_c2);
+        driver2_task.await;
+    });
+}
+
 async fn futures_join<F1: Future, F2: Future>(f1: F1, f2: F2) -> (F1::Output, F2::Output) {
     let mut f1 = core::pin::pin!(f1);
     let mut f2 = core::pin::pin!(f2);

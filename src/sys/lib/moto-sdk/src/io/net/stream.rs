@@ -232,6 +232,7 @@ const FLAG_LOCAL_RX_SHUTDOWN: u32 = 1 << 4;
 const FLAG_LOCAL_TX_SHUTDOWN: u32 = 1 << 5;
 const FLAG_PEER_RESET: u32 = 1 << 6;
 const FLAG_DEVICE_FAILED: u32 = 1 << 7;
+const FLAG_LOCAL_CLOSED: u32 = 1 << 8;
 
 const SO_ERROR_SHIFT: u32 = 48;
 const SO_ERROR_MASK: u64 = (u16::MAX as u64) << SO_ERROR_SHIFT;
@@ -241,17 +242,17 @@ const _: () = assert!(moto_rt::E_OK == 0);
 /// [`super::vsock::VsockStream`].
 pub(super) struct StreamCore {
     kind: StreamKind,
-    channel_reservation: Option<ChannelReservation>,
+    channel: Arc<NetChannel>,
+    // Owns the subchannel slot while open and serializes byte staging,
+    // SHUT_WR, and connect completion against `close()`. Held only across
+    // nonblocking steps, never across await or external callbacks.
+    reservation: Mutex<Option<ChannelReservation>>,
     handle: AtomicU64,
     subchannel_mask: u64,
     event_listener: Option<Arc<dyn NetEventListener>>,
     recv_queue: Arc<Mutex<InnerRxStream>>,
     rx_waiters: WaitSet,
     state: AtomicU64,
-    // Serializes byte staging + TX marker posting with SHUT_WR publication.
-    // Held only across nonblocking staging steps, never across await or
-    // external callbacks (wakers / NetEventListener).
-    write_admission: Mutex<()>,
 }
 
 impl StreamCore {
@@ -263,27 +264,28 @@ impl StreamCore {
         recv_queue: Arc<Mutex<InnerRxStream>>,
         event_listener: Option<Arc<dyn NetEventListener>>,
     ) -> Self {
+        let channel = channel_reservation.channel().clone();
         let subchannel_mask = channel_reservation.subchannel_mask();
         let initial_flags = if connecting { FLAG_CONNECTING } else { 0 };
         Self {
             kind,
-            channel_reservation: Some(channel_reservation),
+            channel,
+            reservation: Mutex::new(Some(channel_reservation)),
             handle: AtomicU64::new(handle),
             subchannel_mask,
             event_listener,
             recv_queue,
             rx_waiters: WaitSet::new(),
             state: AtomicU64::new(initial_flags as u64),
-            write_admission: Mutex::new(()),
         }
     }
 
-    pub(super) fn reservation(&self) -> &ChannelReservation {
-        self.channel_reservation.as_ref().unwrap()
+    pub(super) fn reservation(&self) -> &Mutex<Option<ChannelReservation>> {
+        &self.reservation
     }
 
     pub(super) fn channel(&self) -> &NetChannel {
-        self.reservation().channel()
+        &self.channel
     }
 
     pub(super) fn handle_value(&self) -> u64 {
@@ -300,10 +302,6 @@ impl StreamCore {
 
     pub(super) fn recv_queue(&self) -> &Arc<Mutex<InnerRxStream>> {
         &self.recv_queue
-    }
-
-    pub(super) fn write_admission(&self) -> &Mutex<()> {
-        &self.write_admission
     }
 
     pub(super) fn has_rx_bytes(&self) -> bool {
@@ -333,11 +331,15 @@ impl StreamCore {
     }
 
     pub(super) fn is_read_closed_or_local_shutdown(&self) -> bool {
-        self.flags() & (FLAG_READ_CLOSED | FLAG_LOCAL_RX_SHUTDOWN) != 0
+        self.flags() & (FLAG_READ_CLOSED | FLAG_LOCAL_RX_SHUTDOWN | FLAG_LOCAL_CLOSED) != 0
     }
 
     pub(super) fn local_rx_shutdown(&self) -> bool {
         self.flags() & FLAG_LOCAL_RX_SHUTDOWN != 0
+    }
+
+    pub(super) fn is_local_closed(&self) -> bool {
+        self.flags() & FLAG_LOCAL_CLOSED != 0
     }
 
     pub(super) fn is_terminal(&self) -> bool {
@@ -405,11 +407,14 @@ impl StreamCore {
         assert_ne!(prev & FLAG_CONNECTING, 0);
     }
 
-    pub(super) fn finish_tcp_connect_err(&self, err: ErrorCode) {
+    pub(super) fn record_tcp_connect_err(&self, err: ErrorCode) {
         let next = (FLAG_READ_CLOSED | FLAG_WRITE_CLOSED | FLAG_TERMINAL) as u64
             | (u64::from(err) << SO_ERROR_SHIFT);
         let prev = self.state.swap(next, Ordering::AcqRel) as u32;
         assert_ne!(prev & FLAG_CONNECTING, 0);
+    }
+
+    pub(super) fn notify_tcp_connect_err(&self) {
         // READABLE|WRITABLE ride along like epoll's EPOLLOUT on a failed
         // connect (mio's is_writable requires the OUT bit).
         self.raise_readiness(
@@ -420,7 +425,7 @@ impl StreamCore {
                 | Readiness::ERROR,
         );
         self.wake_rx_waiters();
-        self.channel().wake_tx_wakers();
+        self.channel.wake_tx_wakers();
     }
 
     /// Apply TCP half-close and peer-reset bits atomically. `SO_ERROR` and
@@ -448,6 +453,9 @@ impl StreamCore {
             .state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
                 let prev_flags = prev as u32;
+                if prev_flags & FLAG_LOCAL_CLOSED != 0 {
+                    return None;
+                }
                 let mut next = prev | add as u64;
                 if peer_reset
                     && prev_flags & (FLAG_PEER_RESET | FLAG_TERMINAL) == 0
@@ -523,8 +531,10 @@ impl StreamCore {
     }
 
     pub(super) fn record_device_failure(&self) {
-        let admission = self.write_admission.lock();
-        self.reservation().clear_tx_pages();
+        let reservation = self.reservation.lock();
+        if let Some(reservation) = reservation.as_ref() {
+            reservation.clear_tx_pages();
+        }
         let mut queue = self.recv_queue.lock();
         clear_rx_queue_locked(&mut queue, self.channel(), self.kind);
         let add = FLAG_READ_CLOSED | FLAG_WRITE_CLOSED | FLAG_TERMINAL | FLAG_DEVICE_FAILED;
@@ -535,15 +545,18 @@ impl StreamCore {
                 Some(next_flags as u64 | (moto_rt::E_INTERNAL_ERROR as u64) << 32)
             });
         drop(queue);
-        drop(admission);
+        drop(reservation);
         self.wake_rx_waiters();
-        self.channel().wake_tx_wakers();
+        self.channel.wake_tx_wakers();
     }
 
     pub(super) fn on_channel_failed(&self) {
         {
-            let _admission = self.write_admission.lock();
-            self.reservation().clear_tx_pages();
+            let reservation = self.reservation.lock();
+            let Some(reservation) = reservation.as_ref() else {
+                return;
+            };
+            reservation.clear_tx_pages();
             let add = FLAG_READ_CLOSED | FLAG_WRITE_CLOSED | FLAG_TERMINAL;
             let _ = self
                 .state
@@ -561,7 +574,7 @@ impl StreamCore {
                 });
         }
         self.wake_rx_waiters();
-        self.channel().wake_tx_wakers();
+        self.channel.wake_tx_wakers();
         self.raise_readiness(
             Readiness::READABLE
                 | Readiness::WRITABLE
@@ -569,6 +582,49 @@ impl StreamCore {
                 | Readiness::WRITE_CLOSED
                 | Readiness::ERROR,
         );
+    }
+
+    /// Close the stream immediately, waking parked readers/writers and handing
+    /// buffered TX and close teardown to the channel driver. Idempotent so
+    /// both `on_last_close()` and `Drop` can call it.
+    pub(super) fn close(&self) {
+        let (reservation, handle, consumed_rx_bytes) = {
+            let mut reservation_guard = self.reservation.lock();
+            let Some(reservation) = reservation_guard.take() else {
+                return;
+            };
+            let handle = self.handle_value();
+            let consumed_rx_bytes = {
+                let mut rxq = self.recv_queue.lock();
+                let _ = self
+                    .state
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |prev| {
+                        let next_flags = ((prev as u32) & !FLAG_CONNECTING)
+                            | FLAG_LOCAL_CLOSED
+                            | FLAG_READ_CLOSED
+                            | FLAG_WRITE_CLOSED
+                            | FLAG_TERMINAL;
+                        Some((prev & !0xffff_ffff_u64) | next_flags as u64)
+                    });
+                clear_rx_queue_locked(&mut rxq, &self.channel, self.kind);
+                rxq.consumed_bytes
+            };
+            (reservation, handle, consumed_rx_bytes)
+        };
+
+        self.wake_rx_waiters();
+        self.channel.wake_tx_wakers();
+
+        if handle == 0 {
+            drop(reservation);
+            return;
+        }
+
+        let close_msg = match self.kind {
+            StreamKind::Tcp => super::channel::tcp_stream_close_msg(handle, consumed_rx_bytes),
+            StreamKind::Vsock => api_vsock::close_request(handle),
+        };
+        self.channel.close_stream(reservation, close_msg);
     }
 
     fn record_flags(&self, add: u32, cause: Option<ErrorCode>) {
@@ -590,6 +646,8 @@ impl StreamCore {
     pub(super) fn zero_io_result(&self) -> Result<usize, ErrorCode> {
         if self.device_failed() {
             Err(moto_rt::E_INTERNAL_ERROR)
+        } else if self.is_local_closed() {
+            Err(moto_rt::E_NOT_CONNECTED)
         } else {
             Ok(0)
         }
@@ -597,13 +655,52 @@ impl StreamCore {
 
     pub(super) fn can_write_now(&self) -> bool {
         self.flags()
-            & (FLAG_CONNECTING | FLAG_WRITE_CLOSED | FLAG_LOCAL_TX_SHUTDOWN | FLAG_TERMINAL)
+            & (FLAG_CONNECTING
+                | FLAG_WRITE_CLOSED
+                | FLAG_LOCAL_TX_SHUTDOWN
+                | FLAG_LOCAL_CLOSED
+                | FLAG_TERMINAL)
             == 0
-            && !self.channel().is_failed()
+            && !self.channel.is_failed()
     }
 
     pub(super) fn have_write_buffer_space(&self) -> bool {
-        self.reservation().has_tx_room() || self.channel().may_alloc_page(self.subchannel_mask)
+        let guard = self.reservation.lock();
+        let Some(reservation) = guard.as_ref() else {
+            return false;
+        };
+        reservation.has_tx_room() || self.channel.may_alloc_page(self.subchannel_mask)
+    }
+
+    /// Check for TX room while holding `reservation` so `close()` cannot release
+    /// and reuse the subchannel slot during the probe; when full, optionally arm
+    /// `write_waiters` and touch `alloc_page` to arm sys-io's page-wait bits.
+    pub(super) fn probe_write_buffer_space(&self, arm_write_waiter: bool) -> bool {
+        let guard = self.reservation.lock();
+        let Some(reservation) = guard.as_ref() else {
+            return false;
+        };
+        if !self.can_write_now() {
+            return false;
+        }
+        if reservation.has_tx_room() || self.channel.may_alloc_page(self.subchannel_mask) {
+            return true;
+        }
+        if arm_write_waiter {
+            self.channel.add_write_waiter(reservation.slot_idx());
+            if reservation.has_tx_room() || self.channel.may_alloc_page(self.subchannel_mask) {
+                return true;
+            }
+        }
+        match self.channel.alloc_page(self.subchannel_mask) {
+            Ok(page) => {
+                drop(page);
+                true
+            }
+            Err(_) => {
+                reservation.has_tx_room() || self.channel.may_alloc_page(self.subchannel_mask)
+            }
+        }
     }
 
     pub(super) fn read_ready(&self) -> bool {
@@ -614,9 +711,12 @@ impl StreamCore {
         if self.device_failed() {
             return Err(moto_rt::E_INTERNAL_ERROR);
         }
+        if self.is_local_closed() {
+            return Err(moto_rt::E_NOT_CONNECTED);
+        }
         match self.kind {
             StreamKind::Tcp => {
-                if self.channel().is_failed() {
+                if self.channel.is_failed() {
                     Err(moto_rt::E_NOT_CONNECTED)
                 } else if self.peer_reset() && !self.local_rx_shutdown() {
                     Err(moto_rt::E_CONNECTION_RESET)
@@ -639,6 +739,9 @@ impl StreamCore {
     }
 
     pub(super) fn dead_write_error(&self) -> ErrorCode {
+        if self.is_local_closed() {
+            return moto_rt::E_NOT_CONNECTED;
+        }
         match self.kind {
             StreamKind::Tcp => {
                 if self.peer_reset() {
@@ -665,6 +768,9 @@ impl StreamCore {
         let mut recv_q = self.recv_queue.lock();
         if self.device_failed() {
             return Err(moto_rt::E_INTERNAL_ERROR);
+        }
+        if self.is_local_closed() {
+            return Err(moto_rt::E_NOT_CONNECTED);
         }
         if self.kind == StreamKind::Vsock && self.local_rx_shutdown() {
             return Ok(0);
@@ -727,7 +833,7 @@ impl StreamCore {
         }
         let mut written = 0;
         while written < total {
-            let _admission = self.write_admission.lock();
+            let guard = self.reservation.lock();
             if !self.can_write_now() {
                 return if written == 0 {
                     Err(self.dead_write_error())
@@ -735,6 +841,13 @@ impl StreamCore {
                     Ok(written)
                 };
             }
+            let Some(reservation) = guard.as_ref() else {
+                return if written == 0 {
+                    Err(self.dead_write_error())
+                } else {
+                    Ok(written)
+                };
+            };
             let handle = self.handle_value();
             if handle == 0 {
                 return if written == 0 {
@@ -743,12 +856,11 @@ impl StreamCore {
                     Ok(written)
                 };
             }
-            let reservation = self.reservation();
             written += reservation.append_tx(bufs, written);
             if written == total {
                 break;
             }
-            let Ok(page) = self.channel().alloc_page(self.subchannel_mask) else {
+            let Ok(page) = self.channel.alloc_page(self.subchannel_mask) else {
                 return if written == 0 {
                     Err(moto_rt::E_NOT_READY)
                 } else {
@@ -804,20 +916,7 @@ impl StreamCore {
 
 impl Drop for StreamCore {
     fn drop(&mut self) {
-        let handle = self.handle_value();
-        if handle == 0 {
-            return;
-        }
-        let reservation = self.channel_reservation.take().unwrap();
-        let channel = reservation.channel().clone();
-        let consumed_rx_bytes = clear_rx_queue(&self.recv_queue, &channel, self.kind);
-        assert!(self.recv_queue.lock().is_empty());
-
-        let close_msg = match self.kind {
-            StreamKind::Tcp => super::channel::tcp_stream_close_msg(handle, consumed_rx_bytes),
-            StreamKind::Vsock => api_vsock::close_request(handle),
-        };
-        channel.close_stream(reservation, close_msg);
+        self.close();
     }
 }
 
@@ -964,25 +1063,11 @@ impl core::future::Future for StreamWritable<'_> {
             return Poll::Ready(());
         }
         core.channel().add_tx_waker(&mut this.waiter_id, cx.waker());
-        if !core.can_write_now() || core.have_write_buffer_space() {
+        if !core.can_write_now() || core.probe_write_buffer_space(false) || !core.can_write_now() {
             core.channel().remove_tx_waker(&mut this.waiter_id);
-            return Poll::Ready(());
-        }
-        // A failed alloc arms the subchannel's page-wait bits that sys-io watches.
-        match core.channel().alloc_page(core.subchannel_mask) {
-            Ok(page) => {
-                drop(page);
-                core.channel().remove_tx_waker(&mut this.waiter_id);
-                Poll::Ready(())
-            }
-            Err(_) => {
-                if !core.can_write_now() || core.have_write_buffer_space() {
-                    core.channel().remove_tx_waker(&mut this.waiter_id);
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            }
+            Poll::Ready(())
+        } else {
+            Poll::Pending
         }
     }
 }

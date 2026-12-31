@@ -249,12 +249,15 @@ impl VsockStream {
             .rpc_with(
                 request,
                 |msg| {
-                    let _admission = self.core.write_admission().lock();
+                    let guard = self.core.reservation().lock();
+                    let Some(reservation) = guard.as_ref() else {
+                        return Err(moto_rt::E_NOT_CONNECTED);
+                    };
                     if self.core.device_failed() {
                         return Err(moto_rt::E_INTERNAL_ERROR);
                     }
                     if flags & api_vsock::SHUTDOWN_SEND != 0 {
-                        self.core.reservation().stage_shut_wr(msg)?;
+                        reservation.stage_shut_wr(msg)?;
                         self.core.mark_local_tx_shutdown();
                     } else {
                         channel.stage_msg(msg)?;
@@ -323,15 +326,23 @@ impl VsockStream {
             }
         };
 
+        let guard = self.core.reservation().lock();
+        let Some(reservation) = guard.as_ref() else {
+            return Some(api_vsock::close_request(handle));
+        };
         *self.local_addr.lock() = Some(local);
         if let Some(peer) = peer {
             *self.peer_addr.lock() = Some(peer);
         }
         debug_assert!(self.peer_addr.lock().is_some());
         self.channel()
-            .register_vsock_stream(self.core.reservation().slot_idx(), self, handle);
+            .register_vsock_stream(reservation.slot_idx(), self, handle);
         // Publish the usable handle only after endpoints and routing exist.
         self.core.set_handle(handle);
+        drop(guard);
+        if self.channel().is_failed() {
+            self.on_channel_failed();
+        }
         self.channel().wake_tx_wakers();
         None
     }
@@ -354,7 +365,10 @@ impl VsockStream {
                 // Shutdown commits its flag and clears under this same lock,
                 // so an in-flight page is rejected here or included in clear.
                 let mut queue = self.core.recv_queue().lock();
-                if self.core.local_rx_shutdown() || self.core.device_failed() {
+                if self.core.local_rx_shutdown()
+                    || self.core.is_local_closed()
+                    || self.core.device_failed()
+                {
                     drop(queue);
                     claim_rx_page(
                         self.channel(),
@@ -380,7 +394,11 @@ impl VsockStream {
                         // Keep final read closure behind every preceding RX
                         // page. Early terminal/write closure is deliberately
                         // not queued: more validated RX may still follow.
-                        self.core.recv_queue().lock().push_back(msg);
+                        let mut queue = self.core.recv_queue().lock();
+                        if !self.core.is_local_closed() && !self.core.device_failed() {
+                            queue.push_back(msg);
+                        }
+                        drop(queue);
                         self.core.apply_vsock_state(change.flags, change.cause);
                         self.core.wake_rx_waiters();
                     }

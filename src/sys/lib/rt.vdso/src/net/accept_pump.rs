@@ -155,6 +155,9 @@ impl AcceptPump {
             let Some(listener) = self.listener.upgrade() else {
                 return;
             };
+            if listener.is_closed() {
+                return;
+            }
 
             let (requests, ready) = listener.accept_load();
             let backlog = self.backlog.load(Ordering::Acquire) as usize;

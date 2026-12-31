@@ -6,7 +6,7 @@ use crate::runtime::EventSourceManaged;
 use alloc::sync::Arc;
 use core::future::Future;
 use core::num::NonZeroU64;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use moto_rt::RtFd;
 use moto_rt::poll::{EventBits, Interests, Token};
@@ -16,6 +16,7 @@ use moto_sys::ErrorCode;
 /// Common POSIX open-file-description state shared across socket wrappers.
 pub(super) struct SocketDesc {
     events: Arc<EventSourceManaged>,
+    descriptors: AtomicU32,
     nonblocking: AtomicBool,
     read_timeout_ns: AtomicU64,
     write_timeout_ns: AtomicU64,
@@ -25,10 +26,15 @@ impl SocketDesc {
     pub(super) fn new(events: Arc<EventSourceManaged>, nonblocking: bool) -> Self {
         Self {
             events,
+            descriptors: AtomicU32::new(0),
             nonblocking: AtomicBool::new(nonblocking),
             read_timeout_ns: AtomicU64::new(u64::MAX),
             write_timeout_ns: AtomicU64::new(u64::MAX),
         }
+    }
+
+    pub(super) fn descriptor_count(&self) -> &AtomicU32 {
+        &self.descriptors
     }
 
     pub(super) fn is_nonblocking(&self) -> bool {

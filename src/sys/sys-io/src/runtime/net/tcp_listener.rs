@@ -1072,6 +1072,12 @@ impl TcpListener {
 
         Self::unregister_and_drop(runtime, tcp_listener).await;
 
+        if msg.id != 0 {
+            let mut resp = msg;
+            resp.status = moto_rt::E_OK;
+            let _ = sender.send(resp).await;
+        }
+
         Ok(())
     }
 }

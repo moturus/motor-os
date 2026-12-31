@@ -27,9 +27,9 @@ const NUM_SLOTS: usize = IO_SUBCHANNELS as usize;
 const PAGES_PER_SUBCHANNEL: usize = io_channel::CHANNEL_PAGE_COUNT / NUM_SLOTS;
 const _: () = assert!(NUM_SLOTS == 4 && PAGES_PER_SUBCHANNEL == 16);
 
-const RPC_TABLE_CAP: usize = 32;
 const MAX_OPEN_RPCS: usize = 16;
-const MAX_ORDINARY_RPCS: usize = RPC_TABLE_CAP - MAX_OPEN_RPCS;
+const MAX_ORDINARY_RPCS: usize = 16;
+const RPC_TABLE_CAP: usize = MAX_OPEN_RPCS + MAX_ORDINARY_RPCS + NUM_SLOTS;
 
 const ORDINARY_TX_CAP: usize = io_channel::CHANNEL_PAGE_COUNT;
 const CONTROL_TX_CAP: usize = ORDINARY_TX_CAP + MAX_OPEN_RPCS + NUM_SLOTS;
@@ -420,11 +420,26 @@ pub(super) enum RpcWaiter {
         event_listener: Option<Arc<dyn super::readiness::NetEventListener>>,
         tx: crate::async_runtime::oneshot::Sender<Result<Arc<UdpSocket>, ErrorCode>>,
     },
+    Teardown {
+        reservation: ChannelReservation,
+        tx: crate::async_runtime::oneshot::Sender<io_channel::Msg>,
+    },
 }
 
 impl RpcWaiter {
     fn is_open_claim(&self) -> bool {
-        !matches!(self, Self::Response(_))
+        matches!(
+            self,
+            Self::Connect { .. }
+                | Self::VsockOpen { .. }
+                | Self::Accept { .. }
+                | Self::Bind { .. }
+                | Self::UdpBind { .. }
+        )
+    }
+
+    fn is_ordinary(&self) -> bool {
+        matches!(self, Self::Response(_))
     }
 }
 
@@ -434,7 +449,8 @@ struct RpcEntry {
 }
 
 /// Fixed-capacity table of in-flight RPC waiters (16 open-capable slots +
-/// 16 ordinary RPC slots). Zero heap allocations after `NetChannel::with_conn`.
+/// 16 ordinary RPC slots + `NUM_SLOTS` per-slot teardown slots). Zero heap
+/// allocations after `NetChannel::with_conn`.
 struct RpcTable {
     entries: Box<[Option<RpcEntry>]>,
     ordinary_count: usize,
@@ -464,8 +480,19 @@ impl RpcTable {
         *slot = Some(RpcEntry { id, waiter });
     }
 
+    fn insert_teardown(&mut self, id: u64, waiter: RpcWaiter) {
+        debug_assert!(matches!(waiter, RpcWaiter::Teardown { .. }));
+        debug_assert!(!self.contains(id));
+        let slot = self
+            .entries
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .expect("teardown RPC table capacity exhausted");
+        *slot = Some(RpcEntry { id, waiter });
+    }
+
     fn try_insert_ordinary(&mut self, id: u64, waiter: RpcWaiter) -> Result<(), RpcWaiter> {
-        debug_assert!(!waiter.is_open_claim());
+        debug_assert!(waiter.is_ordinary());
         debug_assert!(!self.contains(id));
         if self.ordinary_count == MAX_ORDINARY_RPCS {
             return Err(waiter);
@@ -484,7 +511,7 @@ impl RpcTable {
         for slot in self.entries.iter_mut() {
             if slot.as_ref().is_some_and(|e| e.id == id) {
                 let entry = slot.take().unwrap();
-                if !entry.waiter.is_open_claim() {
+                if entry.waiter.is_ordinary() {
                     self.ordinary_count -= 1;
                 }
                 return Some(entry.waiter);
@@ -784,8 +811,7 @@ impl NetChannel {
             }
             Some(RpcWaiter::Connect { stream, tx }) => {
                 let orphan = if let Some(stream) = stream.upgrade() {
-                    let _ = stream.on_connect_response(msg);
-                    None
+                    stream.on_connect_response(msg)
                 } else if msg.status().is_ok() {
                     Some(tcp_stream_close_msg(msg.handle, 0))
                 } else {
@@ -849,6 +875,10 @@ impl NetChannel {
                     msg,
                     event_listener,
                 ));
+            }
+            Some(RpcWaiter::Teardown { reservation, tx }) => {
+                drop(reservation);
+                let _ = tx.send(msg);
             }
             None if self.is_failed() => {}
             None => panic!("unexpected msg"),
@@ -1313,6 +1343,10 @@ impl NetChannel {
             RpcWaiter::UdpBind { tx, .. } => {
                 let _ = tx.send(Err(moto_rt::E_NOT_CONNECTED));
             }
+            RpcWaiter::Teardown { reservation, tx } => {
+                drop(reservation);
+                let _ = tx.send(resp);
+            }
         }
     }
 
@@ -1398,9 +1432,6 @@ impl NetChannel {
             Some(StreamKind::Tcp),
             WeakSocket::TcpStream(stream.weak()),
         );
-        if self.is_failed() {
-            stream.on_channel_failed();
-        }
     }
 
     pub(super) fn register_vsock_stream(&self, slot_idx: u8, stream: &VsockStream, handle: u64) {
@@ -1410,9 +1441,6 @@ impl NetChannel {
             Some(StreamKind::Vsock),
             WeakSocket::VsockStream(stream.weak()),
         );
-        if self.is_failed() {
-            stream.on_channel_failed();
-        }
     }
 
     pub(super) fn register_tcp_listener(&self, slot_idx: u8, listener: &Arc<TcpListener>) {
@@ -1683,16 +1711,19 @@ impl NetChannel {
     }
 
     /// Synchronously queue an accept RPC using the reservation's guaranteed
-    /// open-RPC + driver-TX budget.
-    pub(super) fn enqueue_accept_rpc(&self, req: io_channel::Msg, listener: Weak<TcpListener>) {
+    /// open-RPC + driver-TX budget. Returns `false` without invoking the
+    /// listener if the channel has already failed.
+    pub(super) fn enqueue_accept_rpc(
+        &self,
+        req: io_channel::Msg,
+        listener: Weak<TcpListener>,
+    ) -> bool {
         assert_ne!(0, req.id);
         let waiter = RpcWaiter::Accept { listener };
         {
             let mut rpc_table = self.rpc_table.lock();
             if self.is_failed() {
-                drop(rpc_table);
-                self.fail_rpc_waiter(req.id, waiter);
-                return;
+                return false;
             }
             self.acquire_open_claim();
             rpc_table.insert_open(req.id, waiter);
@@ -1700,7 +1731,7 @@ impl NetChannel {
         let mut queue = self.control_tx.lock();
         if self.is_failed() {
             drop(queue);
-            return;
+            return true;
         }
         queue.push_reserved(ControlTxEntry::Driver {
             msg: req,
@@ -1711,6 +1742,7 @@ impl NetChannel {
             self.discard_queued_work();
         }
         self.maybe_wake_io_thread();
+        true
     }
 
     /// Nonblocking connect RPC: stages immediately or removes the waiter and
@@ -1775,6 +1807,63 @@ impl NetChannel {
         self.maybe_wake_io_thread();
     }
 
+    /// Synchronously register a teardown RPC (`msg.id != 0`) using the slot's
+    /// reserved RPC + driver-TX budget. `reservation` moves into `rpc_table`
+    /// and is released only when `sys-io` replies (or the channel fails), so
+    /// cancelling the awaiting future keeps `rx_task` and the slot alive until
+    /// teardown completes. Falls back to fire-and-forget `enqueue_teardown` if
+    /// `CLIENT_CLOSED` is already set.
+    pub(super) fn start_teardown_rpc(
+        &self,
+        reservation: ChannelReservation,
+        mut msg: io_channel::Msg,
+    ) -> Option<crate::async_runtime::oneshot::Receiver<io_channel::Msg>> {
+        debug_assert!(core::ptr::eq(self, reservation.channel().as_ref()));
+        debug_assert_eq!(msg.id, 0);
+        if self.is_failed() {
+            drop(reservation);
+            return None;
+        }
+        if self.client_state.load(Ordering::Acquire) & CLIENT_CLOSED != 0 {
+            self.enqueue_teardown(reservation, msg);
+            return None;
+        }
+
+        let (tx, rx) = crate::async_runtime::oneshot();
+        let msg = {
+            let mut rpc_table = self.rpc_table.lock();
+            if self.is_failed() {
+                drop(rpc_table);
+                drop(reservation);
+                return None;
+            }
+            if self.client_state.load(Ordering::Acquire) & CLIENT_CLOSED != 0 {
+                drop(rpc_table);
+                self.enqueue_teardown(reservation, msg);
+                return None;
+            }
+            msg.id = self.new_req_id();
+            rpc_table.insert_teardown(msg.id, RpcWaiter::Teardown { reservation, tx });
+            msg
+        };
+
+        let mut queue = self.control_tx.lock();
+        if self.is_failed() {
+            drop(queue);
+            return Some(rx);
+        }
+        queue.push_reserved(ControlTxEntry::Driver {
+            msg,
+            reservation: None,
+        });
+        drop(queue);
+        if self.is_failed() {
+            self.discard_queued_work();
+        }
+        self.maybe_wake_io_thread();
+        Some(rx)
+    }
+
     fn on_orphan_message(&self, msg: io_channel::Msg) {
         let Ok(cmd) = api_net::NetCmd::try_from(msg.command) else {
             log::warn!(
@@ -1799,6 +1888,7 @@ impl NetChannel {
                 );
             }
             api_net::NetCmd::EvtTcpStreamStateChanged
+            | api_net::NetCmd::TcpListenerDrop
             | api_net::NetCmd::TcpStreamClose
             | api_net::NetCmd::VsockStreamTx
             | api_net::NetCmd::EvtVsockStreamStateChanged

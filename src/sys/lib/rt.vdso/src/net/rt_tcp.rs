@@ -5,7 +5,8 @@
 use super::socket::{self, SocketDesc};
 use crate::posix::{PosixFile, PosixKind};
 use crate::runtime::EventSourceManaged;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
+use core::sync::atomic::AtomicU32;
 use core::time::Duration;
 use moto_rt::RtFd;
 use moto_rt::poll::{Interests, Token};
@@ -239,6 +240,17 @@ impl PosixFile for RtTcpStream {
         self.desc.close(rt_fd)
     }
 
+    fn descriptor_count(&self) -> Option<&AtomicU32> {
+        Some(self.desc.descriptor_count())
+    }
+
+    /// Close the underlying TCP stream when the last user FD closes so blocked
+    /// readers/writers wake immediately and peer teardown does not wait for
+    /// background `Arc` references to drop.
+    fn on_last_close(&self) {
+        self.inner.close();
+    }
+
     fn poll_add(&self, registration: &Arc<crate::runtime::Registration>) -> Result<(), ErrorCode> {
         self.desc
             .poll_add(registration, |i| self.maybe_raise_events(i))
@@ -264,19 +276,19 @@ impl PosixFile for RtTcpStream {
 /// pokes the accept pump on `READABLE` completions.
 pub struct ListenerEvents {
     events: Arc<EventSourceManaged>,
-    pump: moto_rt::mutex::Mutex<Option<Arc<crate::net::accept_pump::AcceptPump>>>,
+    pump: moto_rt::mutex::Mutex<Weak<crate::net::accept_pump::AcceptPump>>,
 }
 
 impl ListenerEvents {
     pub fn new(events: Arc<EventSourceManaged>) -> Arc<Self> {
         Arc::new(Self {
             events,
-            pump: moto_rt::mutex::Mutex::new(None),
+            pump: moto_rt::mutex::Mutex::new(Weak::new()),
         })
     }
 
-    pub fn set_pump(&self, pump: Arc<crate::net::accept_pump::AcceptPump>) {
-        *self.pump.lock() = Some(pump);
+    pub fn set_pump(&self, pump: Weak<crate::net::accept_pump::AcceptPump>) {
+        *self.pump.lock() = pump;
     }
 }
 
@@ -284,7 +296,7 @@ impl moto_sdk::io::net::readiness::NetEventListener for ListenerEvents {
     fn on_readiness(&self, edges: moto_sdk::io::net::readiness::Readiness) {
         self.events.on_readiness(edges);
         if edges.contains(moto_sdk::io::net::readiness::Readiness::READABLE)
-            && let Some(pump) = &*self.pump.lock()
+            && let Some(pump) = self.pump.lock().upgrade()
         {
             pump.poke();
         }
@@ -334,6 +346,9 @@ impl RtTcpListener {
     }
 
     pub fn listen(&self, max_backlog: u32) -> ErrorCode {
+        if self.inner.is_closed() {
+            return moto_rt::E_NOT_CONNECTED;
+        }
         if !self.is_nonblocking() || max_backlog == 0 {
             return moto_rt::E_INVALID_ARGUMENT;
         }
@@ -417,6 +432,22 @@ impl PosixFile for RtTcpListener {
 
     fn close(&self, rt_fd: RtFd) -> Result<(), ErrorCode> {
         self.desc.close(rt_fd)
+    }
+
+    fn descriptor_count(&self) -> Option<&AtomicU32> {
+        Some(self.desc.descriptor_count())
+    }
+
+    /// Stop the accept pump, wake blocked `accept()` callers, and wait for
+    /// `sys-io` to release the bound port before `close()` returns so an
+    /// immediate re-bind on the same address cannot race with `Drop`.
+    fn on_last_close(&self) {
+        self.pump.stop();
+        if crate::io_runtime::is_current_thread() {
+            self.inner.close();
+        } else {
+            moto_sdk::async_runtime::block_on_sync(self.inner.close_async());
+        }
     }
 
     fn poll_add(&self, registration: &Arc<crate::runtime::Registration>) -> Result<(), ErrorCode> {

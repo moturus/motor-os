@@ -27,6 +27,17 @@ static SPAWNER: AtomicUsize = AtomicUsize::new(SPAWNER_NONE);
 const SPAWNER_NONE: usize = 0;
 const SPAWNER_PENDING: usize = 1;
 
+/// Whether the calling thread is the `rt::io_runtime` thread itself.
+/// Never spawns the runtime thread if it has not been initialized yet.
+pub fn is_current_thread() -> bool {
+    let addr = SPAWNER.load(Ordering::Acquire);
+    if addr <= SPAWNER_PENDING {
+        return false;
+    }
+    let spawner = unsafe { &*(addr as *const Spawner) };
+    spawner.self_handle.load(Ordering::Acquire) == moto_sys::current_thread().as_u64()
+}
+
 /// Spawn the future `make_task` builds onto the core IO runtime, creating the
 /// runtime thread on first use. Safe to call re-entrantly from tasks already
 /// running on the IO runtime thread (spawns directly onto its `LocalRuntime`).

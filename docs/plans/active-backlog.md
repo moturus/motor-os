@@ -277,10 +277,10 @@ This review covers Motor OS's core subsystems under `src/sys/`:
    writes in system trees (**IO-30**), infallible `BlockHolder::new` / unreclaimed `free_blocks`
    (**IO-17**), and `rmux` service-name squatting (**K-23**).
 2. **Networking Correctness, Timeout, & Port-Lifecycle Bugs**: TCP port-reservation split allowing
-   listener/ephemeral collisions with active connections (**IO-43**), missing `on_last_close` on
-   `RtTcpListener`/`RtTcpStream` (**RT-12**), `AcceptPump` 1,023-RPC storm & late-poll hang on
-   device removal (**RT-47**), `NetPool` slot-free wakeup gap (**RT-25**), and vsock
-   `SHUTDOWN_RECEIVE` / `RST` defects (**IO-19**). (**IO-36**, **IO-37** `[FIXED]`.)
+   listener/ephemeral collisions with active connections (**IO-43**), `AcceptPump` 1,023-RPC storm
+   & late-poll hang on device removal (**RT-47**), `NetPool` slot-free wakeup gap (**RT-25**), and
+   vsock `SHUTDOWN_RECEIVE` / `RST` defects (**IO-19**). (**IO-36**, **IO-37**, **RT-12**
+   `[FIXED]`.)
 3. **Userspace Runtime & IPC Soundness / DoS Vectors**: Unchecked arithmetic & POD/aliasing UB
    across `ipc::sync`, `io_channel`, and `TcpSocketStatsV1` (**RT-22**, **RT-23**, **RT-24**,
    **RT-28**), `u32` arg/env encoding overflow (**RT-8**), `FsClient` cancelled-RPC `IoPage` leak
@@ -1054,16 +1054,32 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 - **Fix**: Clone/queue `cx.waker()` in `YieldToIo::poll` without assuming at most one
   `yield_to_io()` call per outer task poll.
 
-#### RT-12. [HIGH] Missing `descriptor_count` / `on_last_close` on `RtTcpListener` and `RtTcpStream`
-- **Locations**: `src/sys/lib/rt.vdso/src/net/rt_tcp.rs:206-261, 406-441` (compare
-  `src/sys/lib/rt.vdso/src/net/rt_udp.rs:129-137`).
-- **Mechanism**: Unlike `RtUdpSocket`, `RtTcpListener` and `RtTcpStream` omit
-  `descriptor_count()`/`on_last_close()`, so closing the last FD fails to synchronously release
+#### RT-12. [FIXED] [HIGH] Missing `on_last_close` on `RtTcpListener` and `RtTcpStream`
+- **Locations**: `src/sys/lib/rt.vdso/src/io_runtime.rs`;
+  `src/sys/lib/rt.vdso/src/net/{socket.rs, rt_udp.rs, rt_tcp.rs, rt_net.rs, accept_pump.rs}`;
+  `src/sys/lib/moto-sdk/src/io/net/{tcp.rs, stream.rs, channel.rs, vsock.rs}`;
+  `src/sys/sys-io/src/runtime/net/tcp_listener.rs`;
+  `src/sys/lib/moto-sdk/tests/net_channel.rs`; `src/sys/tests/systest/src/tcp.rs`.
+- **Mechanism**: Unlike `RtUdpSocket`, `RtTcpListener` and `RtTcpStream` omitted
+  `descriptor_count()`/`on_last_close()`, so closing the last FD failed to synchronously release
   ports (`EADDRINUSE` on immediate re-bind), stop `AcceptPump`, or wake concurrent blocked FD
-  threads while background `Arc` upgrades remain alive.
-- **Fix**: Implement `descriptor_count()` and `on_last_close()` on `RtTcpListener` and `RtTcpStream`
-  to close the underlying socket/listener and wake blocked waiters immediately when the last user FD
-  closes.
+  threads while background `Arc` upgrades remained alive.
+- **Fix**: Unified `descriptors: AtomicU32` inside `SocketDesc` for `RtUdpSocket`,
+  `RtTcpStream`, and `RtTcpListener`; added idempotent `TcpListener::{close, close_async,
+  is_closed}` backed by dedicated `NetChannel::start_teardown_rpc` (`RpcWaiter::Teardown`,
+  holding the slot reservation until `sys-io` acknowledges `TcpListenerDrop` with `msg.id != 0`),
+  `accept_requests`-serialized close vs. `post_accept_reservation`, waiter wakeup, unclaimed-accept
+  abort, and `io_runtime::is_current_thread()` reentrancy guard; added `TcpStream::close()`
+  (merging `StreamCore`'s reservation and write-admission lock so `close()` wakes blocked
+  readers/writers, drains `recv_queue` with `consumed_rx_bytes` preserved, handles late in-flight
+  connect replies via orphan close, and preserves `SO_LINGER` / unread-RX `RST` semantics).
+  Implemented `descriptor_count()` and `on_last_close()` on `RtTcpListener` (stopping `AcceptPump`
+  and calling `close_async()`) and `RtTcpStream` (calling `close()`), and weakened
+  `ListenerEvents::pump` to `Weak<AcceptPump>`. Covered by `moto-sdk/tests/net_channel.rs`
+  (`tcp_listener_and_stream_close_are_idempotent_while_arc_held`,
+  `tcp_listener_cancelled_close_async_keeps_slot_until_reply`) and `systest::tcp`
+  (`test_tcp_listener_close_wakes_accept_and_rebinds`, `test_tcp_stream_close_wakes_blocked_io`,
+  `test_tcp_dup_last_close_semantics`).
 
 #### RT-13. [HIGH] Cancelled `FsClient` `ResponseFuture` Leaks Channel `IoPage`s Until Deadlock
 - **Locations**: `src/sys/lib/moto-sdk/src/io/fs.rs:53-133`.
@@ -2874,19 +2890,19 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   `src/sys/sys-io/src/runtime/net/orphan.rs`, `src/sys/sys-io/src/runtime/net.rs`,
   `src/sys/sys-io/netstack/src/socket/tcp.rs:3117-3142`,
   `src/sys/lib/moto-sdk/src/io/net/channel.rs`,
-  `src/sys/lib/rt.vdso/src/net/rt_tcp.rs` (**RT-12**).
+  `src/sys/lib/rt.vdso/src/net/rt_tcp.rs` (**RT-12**, fixed).
 - **Mechanism**: Six distinct branches in `MotoSocket::close_tcp_socket_sync`
   (`socket/tcp.rs:1295-1433`) and netstack (`netstack/src/socket/tcp.rs:3117-3142`) can emit RST on
   loopback close: `linger_ms == Some(0)`, unread RX (including prefetched SDK bytes),
   `dead_client && is_passive_unadmitted()`, `OrphanQueue` cap/OOM eviction (reachable under eager
   `1 -> 0` channel teardown / **P-11** and duplicate sweeps / **IO-41**), `DEFAULT_LINGER_MS` 30 s
-  expiry, and `RxClosure` post-close payload RST. **RT-12**, **P-11**, and **IO-41**
-  remain open intersections (**IO-36** is `[FIXED]`).
+  expiry, and `RxClosure` post-close payload RST. **P-11** and **IO-41** remain open intersections
+  (**IO-36** and **RT-12** are `[FIXED]`).
 - **Fix**: Add a `ResetReason` enum + diagnostic log/counters across `close_tcp_socket_sync`,
   `reclaim_tcp_socket`, `OrphanQueue` eviction/expiry, and netstack `RxClosure` RSTs recording
   `(socket_id, reason, recv_queue, send_queue, tx_queue_len, dead_client_orphans, protocol_state)`.
-  On recurrence, fix the identified branch (alongside **RT-12**/**P-11**/**IO-41**) with a
-  deterministic regression test.
+  On recurrence, fix the identified branch (alongside **P-11**/**IO-41**) with a deterministic
+  regression test.
 
 #### INV-2. [HIGH] Native Lorry Self-Build Stall
 - **Locations**: Lorry: `src/bin/lorry/src/{executor.rs:447-520, 1147, process.rs:117-170,
@@ -2961,12 +2977,12 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   `src/sys/sys-io/src/runtime/net/socket/tcp.rs` (**IO-11**, fixed). `russhd`/`rt.vdso` vectors:
   `src/bin/russhd/src/main.rs:265-277, 667-675`,
   `src/sys/lib/rt.vdso/src/runtime.rs` (**RT-9**, fixed),
-  `src/sys/lib/rt.vdso/src/net/{rt_tcp.rs, pool.rs}` (**RT-12**, **RT-25**). Stack capture limit:
-  `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165`.
+  `src/sys/lib/rt.vdso/src/net/{rt_tcp.rs, pool.rs}` (**RT-12** fixed, **RT-25**). Stack capture
+  limit: `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165`.
 - **Mechanism**: Symptom matches either a system-wide `sys-io`/VirtIO-net stall (teardown deadlock
   in `on_connection_done`; **IO-11** is fixed) or a `russhd`-local hang on child exit/disconnect
-  (**RT-25** unnotified `NetPool` waiter or **RT-12** delayed socket close; **RT-9** is fixed).
-- **Fix**: Fix the remaining implicated open bugs (**RT-12**, **RT-25**; **RT-9** is fixed). On
+  (**RT-25** unnotified `NetPool` waiter; **RT-9** and **RT-12** are fixed).
+- **Fix**: Fix the remaining implicated open bug (**RT-25**; **RT-9** and **RT-12** are fixed). On
   recurrence from the serial console, run `top`, `ss` (tests `sys-io:runtime` liveness), `stats`
   (`net.poll_runs`, RX/TX packet counts, `net_listeners_armed`, `clients_refused`, `tcp_sockets`),
   `ping` (loopback + gateway), `mdbg print-stacks` on `russhd` and busy user PIDs, and capture

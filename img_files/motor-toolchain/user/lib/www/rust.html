@@ -543,12 +543,15 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   deadlines on <code>TcpStreamConnect</code>, millisecond
   <code>TCP_OPTION_LINGER</code> precision with <code>0</code> reserved for
   abortive close, concrete accepted local endpoints on
-  <code>TcpListenerAccept</code>, and <code>UDP_OPTION_LOCAL_ADDR</code>
-  wildcard/connected endpoint resolution), so direct <code>moto-sdk</code>
-  networking clients must upgrade to <code>0.3.1</code> with the matching
-  <code>sys-io</code> service (image-matched <code>std::net</code> and
-  <code>rt.vdso</code> programs use it automatically). It adds
-  <code>TcpStream::pending_error</code>,
+  <code>TcpListenerAccept</code>, optional RPC acknowledgement on
+  <code>TcpListenerDrop</code> when <code>msg.id != 0</code>, and
+  <code>UDP_OPTION_LOCAL_ADDR</code> wildcard/connected endpoint resolution),
+  so direct <code>moto-sdk</code> networking clients must upgrade to
+  <code>0.3.1</code> with the matching <code>sys-io</code> service
+  (image-matched <code>std::net</code> and <code>rt.vdso</code> programs use
+  it automatically). It adds
+  <code>TcpListener::{close, close_async, is_closed}</code>,
+  <code>TcpStream::{close, pending_error}</code>,
   <code>UdpSocket::is_wildcard_bind</code>, and
   <code>UdpSocket::resolve_local_addr_async</code>, returns immediately on
   zero-length TCP reads, and removes the internal <code>test-support</code>

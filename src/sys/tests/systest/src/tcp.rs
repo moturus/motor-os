@@ -3730,6 +3730,332 @@ fn test_tcp_tx_queue_is_bounded() {
     println!("test_tcp_tx_queue_is_bounded() PASS");
 }
 
+fn test_tcp_listener_close_wakes_accept_and_rebinds() {
+    use std::os::fd::AsRawFd;
+    use std::sync::Barrier;
+
+    let listeners_before = read_sys_io_metric("net.tcp_listening_sockets");
+
+    // 1. Closing the last listener FD while another thread is blocked inside
+    // `accept()` (holding `Arc<RtTcpListener>`) must wake `accept()` with an
+    // error AND synchronously free the port so an immediate re-bind succeeds
+    // even before the blocked thread is joined.
+    let mut woke_parked_accept = false;
+    for attempt in 0..8 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fd = listener.as_raw_fd();
+        let ready = Barrier::new(2);
+
+        let accept_res = std::thread::scope(|scope| {
+            let acceptor = scope.spawn(|| {
+                ready.wait();
+                moto_rt::net::accept(fd)
+            });
+            ready.wait();
+            std::thread::sleep(Duration::from_millis(5 * (attempt + 1)));
+            drop(listener);
+            // Must succeed immediately without waiting for `acceptor` to exit.
+            let rebound = std::net::TcpListener::bind(addr).unwrap_or_else(|err| {
+                panic!("attempt {attempt}: immediate rebind({addr}) failed: {err:?}")
+            });
+            let res = acceptor.join().unwrap();
+            drop(rebound);
+            res
+        });
+
+        match accept_res {
+            Err(moto_rt::Error::NotConnected) => {
+                woke_parked_accept = true;
+                break;
+            }
+            Err(moto_rt::Error::BadHandle) => continue,
+            Err(err) => panic!("unexpected accept() error after close: {err:?}"),
+            Ok((accepted_fd, _)) => {
+                let _ = moto_rt::fs::close(accepted_fd);
+                panic!("accept() unexpectedly succeeded after close");
+            }
+        }
+    }
+    assert!(
+        woke_parked_accept,
+        "never observed close() waking an active accept() waiter"
+    );
+
+    // 2. Tight 32-iteration close + immediate rebind on the exact same address,
+    // including with nonblocking `AcceptPump` active and unaccepted peers.
+    let mut listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    for idx in 0..32 {
+        let unaccepted = if idx % 2 == 0 {
+            listener.set_nonblocking(true).unwrap();
+            if idx % 4 == 0 {
+                let client = std::net::TcpStream::connect(addr).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                Some(client)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        drop(listener);
+        listener = std::net::TcpListener::bind(addr)
+            .unwrap_or_else(|err| panic!("iteration {idx}: immediate rebind({addr}): {err:?}"));
+
+        if let Some(mut client) = unaccepted {
+            let err = client.read(&mut [0u8; 1]).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset,
+                "iteration {idx}: unaccepted peer was not aborted on listener close: {err:?}"
+            );
+        }
+    }
+    drop(listener);
+    wait_for_sys_io_metric("net.tcp_listening_sockets", |v| v == listeners_before);
+    println!("test_tcp_listener_close_wakes_accept_and_rebinds() PASS");
+}
+
+fn test_tcp_stream_close_wakes_blocked_io() {
+    use std::os::fd::AsRawFd;
+    use std::sync::Barrier;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Cases 1 & 2: closing the last FD while another thread is blocked in
+    // `read()` wakes the reader immediately and sends FIN (default) or RST
+    // (`SO_LINGER(0)`) to the peer without waiting for the reader's `Arc`.
+    let run_blocked_read_close =
+        |linger: Option<Duration>, label: &str, check_peer: &dyn Fn(&mut std::net::TcpStream)| {
+            let mut woke_reader = false;
+            for attempt in 0..8 {
+                let local = std::net::TcpStream::connect(addr).unwrap();
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                if linger.is_some() {
+                    moto_rt::net::set_linger(local.as_raw_fd(), linger).unwrap();
+                }
+                let fd = local.as_raw_fd();
+                let ready = Barrier::new(2);
+
+                let read_res = std::thread::scope(|scope| {
+                    let reader = scope.spawn(|| {
+                        let mut buf = [0u8; 16];
+                        ready.wait();
+                        moto_rt::fs::read(fd, &mut buf)
+                    });
+                    ready.wait();
+                    std::thread::sleep(Duration::from_millis(5 * (attempt + 1)));
+                    drop(local);
+                    check_peer(&mut peer);
+                    reader.join().unwrap()
+                });
+
+                match read_res {
+                    Err(moto_rt::Error::NotConnected) => {
+                        woke_reader = true;
+                        break;
+                    }
+                    Err(moto_rt::Error::BadHandle) => continue,
+                    other => panic!("unexpected read() result after {label} close: {other:?}"),
+                }
+            }
+            assert!(
+                woke_reader,
+                "never observed {label} close() waking a blocked read()"
+            );
+        };
+
+    run_blocked_read_close(None, "FIN", &|peer| {
+        assert_eq!(
+            peer.read(&mut [0u8; 16]).unwrap(),
+            0,
+            "peer did not observe clean FIN on last close"
+        );
+        moto_rt::net::set_linger(peer.as_raw_fd(), Some(Duration::ZERO)).unwrap();
+    });
+    run_blocked_read_close(Some(Duration::ZERO), "SO_LINGER(0)", &|peer| {
+        assert_eq!(
+            peer.read(&mut [0u8; 16]).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "peer did not observe RST on SO_LINGER(0) last close"
+        );
+    });
+
+    // 3. Closing while another thread is blocked in `write()` on a full /
+    // zero-window stream wakes the writer immediately with NotConnected.
+    let local = std::net::TcpStream::connect(addr).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    moto_rt::net::set_linger(local.as_raw_fd(), Some(Duration::ZERO)).unwrap();
+    let fd = local.as_raw_fd();
+    let writes = AtomicU64::new(0);
+    let writer_done = AtomicBool::new(false);
+
+    let write_res = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let chunk = [0x5au8; 4096];
+            loop {
+                match moto_rt::fs::write(fd, &chunk) {
+                    Ok(n) => {
+                        assert!(n > 0);
+                        writes.fetch_add(1, Ordering::Release);
+                    }
+                    Err(err) => {
+                        writer_done.store(true, Ordering::Release);
+                        return err;
+                    }
+                }
+            }
+        });
+
+        // Wait until the peer's receive window and TX buffers saturate and the
+        // writer blocks inside `write()`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut last = 0u64;
+        let mut stable_ms = 0u32;
+        while std::time::Instant::now() < deadline {
+            assert!(
+                !writer_done.load(Ordering::Acquire),
+                "writer exited before close()"
+            );
+            let cur = writes.load(Ordering::Acquire);
+            if cur > 0 && cur == last {
+                stable_ms += 5;
+                if stable_ms >= 25 {
+                    break;
+                }
+            } else {
+                last = cur;
+                stable_ms = 0;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            last > 0 && stable_ms >= 25,
+            "writer did not reach backpressure block"
+        );
+
+        drop(local);
+        writer.join().unwrap()
+    });
+    assert_eq!(write_res, moto_rt::Error::NotConnected);
+
+    // Drain any already-buffered bytes until the peer sees the abortive RST.
+    let mut drain = [0u8; 4096];
+    loop {
+        match peer.read(&mut drain) {
+            Ok(0) => panic!("expected ConnectionReset after SO_LINGER(0) close, got EOF"),
+            Ok(_) => continue,
+            Err(err) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+                break;
+            }
+        }
+    }
+
+    drop((peer, listener));
+    wait_for_sockets_released(addr);
+    println!("test_tcp_stream_close_wakes_blocked_io() PASS");
+}
+
+fn test_tcp_dup_last_close_semantics() {
+    use std::os::fd::AsRawFd;
+    use std::sync::Barrier;
+
+    // 1. Duplicated TcpListener: closing the first FD keeps the listener live;
+    // closing the second (last) FD synchronously releases the port.
+    let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l1.local_addr().unwrap();
+    let l2 = l1.try_clone().unwrap();
+    drop(l1);
+
+    assert_eq!(
+        moto_rt::net::bind(moto_rt::net::PROTO_TCP, &addr.into()),
+        Err(moto_rt::Error::AlreadyInUse),
+        "closing non-last listener FD released the bound port"
+    );
+    let mut client = std::net::TcpStream::connect(addr).unwrap();
+    let (mut server, _) = l2.accept().unwrap();
+    client.write_all(b"dup-ok").unwrap();
+    let mut buf = [0u8; 6];
+    server.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"dup-ok");
+    moto_rt::net::set_linger(client.as_raw_fd(), Some(Duration::ZERO)).unwrap();
+    drop((client, server));
+
+    drop(l2);
+    drop(std::net::TcpListener::bind(addr).unwrap());
+
+    // 2. Concurrent `duplicate(fd)` vs `close(fd)` on a TcpListener.
+    for _ in 0..16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fd = listener.as_raw_fd();
+        let start = Barrier::new(2);
+        let duplicate = std::thread::scope(|scope| {
+            let dup = scope.spawn(|| {
+                start.wait();
+                moto_rt::fs::duplicate(fd)
+            });
+            start.wait();
+            drop(listener);
+            dup.join().unwrap()
+        });
+        match duplicate {
+            Ok(alias) => {
+                assert_eq!(
+                    moto_rt::net::bind(moto_rt::net::PROTO_TCP, &addr.into()),
+                    Err(moto_rt::Error::AlreadyInUse),
+                    "a live listener duplicate lost its port"
+                );
+                moto_rt::fs::close(alias).unwrap();
+            }
+            Err(moto_rt::Error::BadHandle) => {}
+            Err(err) => panic!("TCP listener duplicate failed: {err:?}"),
+        }
+        drop(std::net::TcpListener::bind(addr).unwrap());
+    }
+
+    // 3. Duplicated TcpStream: closing the first FD keeps the stream live and
+    // does not send FIN; closing the last FD triggers immediate FIN.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream_addr = listener.local_addr().unwrap();
+    let s1 = std::net::TcpStream::connect(stream_addr).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let mut s2 = s1.try_clone().unwrap();
+    drop(s1);
+
+    assert_eq!(
+        peer.read(&mut [0u8; 8]).unwrap_err().kind(),
+        std::io::ErrorKind::TimedOut,
+        "closing non-last stream FD closed the connection"
+    );
+    s2.write_all(b"via-dup").unwrap();
+    let mut msg = [0u8; 7];
+    peer.read_exact(&mut msg).unwrap();
+    assert_eq!(&msg, b"via-dup");
+    peer.write_all(b"ack").unwrap();
+    let mut ack = [0u8; 3];
+    s2.read_exact(&mut ack).unwrap();
+    assert_eq!(&ack, b"ack");
+
+    drop(s2);
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert_eq!(peer.read(&mut [0u8; 8]).unwrap(), 0);
+
+    moto_rt::net::set_linger(peer.as_raw_fd(), Some(Duration::ZERO)).unwrap();
+    drop((peer, listener));
+    wait_for_sockets_released(stream_addr);
+    println!("test_tcp_dup_last_close_semantics() PASS");
+}
+
 pub fn run_all_tests() {
     test_device_rx_validation();
     test_neighbor_admission();
@@ -3751,6 +4077,9 @@ pub fn run_all_tests() {
     test_tcp_loopback();
     test_tcp_dup_shares_posix_flags();
     test_tcp_listener_dup_shares_posix_flags();
+    test_tcp_listener_close_wakes_accept_and_rebinds();
+    test_tcp_stream_close_wakes_blocked_io();
+    test_tcp_dup_last_close_semantics();
     test_blocking_accept_is_not_starved();
     test_write_to_dropped_peer_fails_fast();
     test_write_after_peer_graceful_close_resets();

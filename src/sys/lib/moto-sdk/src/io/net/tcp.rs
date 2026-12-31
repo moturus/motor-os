@@ -126,7 +126,10 @@ struct AcceptDispatch {
 
 pub struct TcpListener {
     socket_addr: SocketAddr,
-    channel_reservation: Option<ChannelReservation>,
+    channel: Arc<NetChannel>,
+    // Taken by close()/close_async(); `channel` above keeps the channel alive
+    // for any concurrent waiters or RPCs until all `Arc<TcpListener>` drop.
+    channel_reservation: Mutex<Option<ChannelReservation>>,
     handle: u64,
     // Where state-machine edges are emitted (raise_readiness), if a host
     // asked for push delivery. None for a native owner, which reads the
@@ -143,28 +146,14 @@ pub struct TcpListener {
     accept_dispatch: Mutex<AcceptDispatch>,
 
     error: AtomicU16,
+    closed: AtomicBool,
 
     me: Weak<TcpListener>,
 }
 
 impl Drop for TcpListener {
     fn drop(&mut self) {
-        let mut msg = io_channel::Msg::new();
-        msg.command = api_net::NetCmd::TcpListenerDrop as u16;
-        msg.handle = self.handle;
-
-        let reservation = self.channel_reservation.take().unwrap();
-        let channel = reservation.channel().clone();
-        channel.unregister_socket(reservation.slot_idx(), self.handle);
-
-        // Transfer both the close and the reservation to the driver. Drop
-        // never waits for staging/ring room, and the reservation keeps this
-        // channel alive until sys-io accepts the close.
-        if channel.is_failed() {
-            drop(reservation);
-        } else {
-            channel.enqueue_teardown(reservation, msg);
-        }
+        self.close();
     }
 }
 
@@ -222,6 +211,11 @@ impl TcpListener {
         loop {
             let waiter = {
                 let mut dispatch = self.accept_dispatch.lock();
+                if self.error.load(Ordering::Acquire) != moto_rt::E_OK {
+                    drop(dispatch);
+                    drop(result);
+                    return false;
+                }
                 let Some(waiter) = dispatch.waiters.pop_front() else {
                     if reclaimed {
                         dispatch.ready.push_front(result);
@@ -249,11 +243,19 @@ impl TcpListener {
         }
     }
 
-    pub(super) fn on_channel_failed(&self) {
-        self.error
-            .store(moto_rt::E_NOT_CONNECTED, Ordering::Release);
+    fn close_local_state(&self, remote_closed: bool) -> Option<ChannelReservation> {
+        {
+            // Serialize with `post_accept_reservation` so no accept RPC can be
+            // inserted or queued after `closed` becomes true.
+            let _requests = self.accept_requests.lock();
+            if self.closed.swap(true, Ordering::AcqRel) {
+                return None;
+            }
+        }
         let (ready, waiters) = {
             let mut dispatch = self.accept_dispatch.lock();
+            self.error
+                .store(moto_rt::E_NOT_CONNECTED, Ordering::Release);
             (
                 core::mem::take(&mut dispatch.ready),
                 core::mem::take(&mut dispatch.waiters),
@@ -263,13 +265,59 @@ impl TcpListener {
         for waiter in waiters {
             let _ = waiter.send(Err(moto_rt::E_NOT_CONNECTED));
         }
-        self.raise_readiness(
-            Readiness::READABLE
-                | Readiness::WRITABLE
-                | Readiness::READ_CLOSED
-                | Readiness::WRITE_CLOSED
-                | Readiness::ERROR,
-        );
+        if remote_closed {
+            self.raise_readiness(
+                Readiness::READABLE
+                    | Readiness::WRITABLE
+                    | Readiness::READ_CLOSED
+                    | Readiness::WRITE_CLOSED
+                    | Readiness::ERROR,
+            );
+        }
+        let reservation = self.channel_reservation.lock().take().unwrap();
+        self.channel
+            .unregister_socket(reservation.slot_idx(), self.handle);
+        Some(reservation)
+    }
+
+    /// Close the listener immediately without waiting for `sys-io` to confirm
+    /// port release. Wakes parked `accept()` callers and drops unclaimed ready
+    /// connections. Idempotent so both callers and [`Drop`] can invoke it.
+    pub fn close(&self) {
+        let Some(reservation) = self.close_local_state(false) else {
+            return;
+        };
+        if self.channel.is_failed() {
+            drop(reservation);
+            return;
+        }
+        let mut msg = io_channel::Msg::new();
+        msg.command = api_net::NetCmd::TcpListenerDrop as u16;
+        msg.handle = self.handle;
+        self.channel.enqueue_teardown(reservation, msg);
+    }
+
+    /// Close the listener and wait for `sys-io` to release its bound port and
+    /// cancel pending accepts. Cancel-safe: once polled, the channel owns the
+    /// teardown RPC and keeps the slot reserved until `sys-io` replies.
+    pub async fn close_async(&self) {
+        let Some(reservation) = self.close_local_state(false) else {
+            return;
+        };
+        let mut req = io_channel::Msg::new();
+        req.command = api_net::NetCmd::TcpListenerDrop as u16;
+        req.handle = self.handle;
+        if let Some(rx) = self.channel.start_teardown_rpc(reservation, req) {
+            let _ = rx.await;
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn on_channel_failed(&self) {
+        let _ = self.close_local_state(true);
     }
 
     fn raise_readiness(&self, edges: Readiness) {
@@ -303,7 +351,7 @@ impl TcpListener {
     }
 
     fn channel(&self) -> &super::channel::NetChannel {
-        self.channel_reservation.as_ref().unwrap().channel()
+        &self.channel
     }
 
     /// Bind on a host-owned channel: the reservation is the listener's own
@@ -358,12 +406,14 @@ impl TcpListener {
         let slot_idx = channel_reservation.slot_idx();
         let tcp_listener = Arc::new_cyclic(|me| TcpListener {
             socket_addr,
-            channel_reservation: Some(channel_reservation),
+            channel: channel_reservation.channel().clone(),
+            channel_reservation: Mutex::new(Some(channel_reservation)),
             handle: resp.handle,
             event_listener,
             accept_requests: Mutex::new(BTreeMap::new()),
             accept_dispatch: Mutex::new(AcceptDispatch::default()),
             error: AtomicU16::new(moto_rt::E_OK),
+            closed: AtomicBool::new(false),
             me: me.clone(),
         });
         tcp_listener
@@ -526,9 +576,12 @@ impl TcpListener {
         new_stream
             .channel()
             .register_tcp_stream(slot_idx, &new_stream);
+        if new_stream.channel().is_failed() {
+            new_stream.on_channel_failed();
+        }
 
         new_stream.on_accepted();
-        new_stream.ack_rx();
+        new_stream.channel().request_rx_ack(slot_idx);
 
         #[cfg(debug_assertions)]
         log::debug!(
@@ -563,18 +616,36 @@ impl TcpListener {
         let mut req = api_net::accept_tcp_listener_request(self.handle, subchannel_mask);
         req.id = channel.new_req_id();
 
-        assert!(
-            self.accept_requests
-                .lock()
-                .insert(req.id, channel_reservation)
-                .is_none()
-        );
+        let failed_reservation = {
+            let mut requests = self.accept_requests.lock();
+            if self.is_closed() {
+                drop(requests);
+                drop(channel_reservation);
+                return;
+            }
+            assert!(requests.insert(req.id, channel_reservation).is_none());
+            if channel.enqueue_accept_rpc(req, self.me.clone()) {
+                None
+            } else {
+                requests.remove(&req.id)
+            }
+        };
 
-        channel.enqueue_accept_rpc(req, self.me.clone());
+        if let Some(reservation) = failed_reservation {
+            drop(reservation);
+            if self.error.load(Ordering::Acquire) == moto_rt::E_OK
+                && self.dispatch_accept(Err(moto_rt::E_NOT_CONNECTED), false)
+            {
+                self.raise_readiness(Readiness::READABLE | Readiness::ERROR);
+            }
+        }
     }
 
     /// Set the listener TTL without blocking the polling thread.
     pub async fn set_ttl_async(&self, ttl: u32) -> Result<(), ErrorCode> {
+        if self.is_closed() {
+            return Err(moto_rt::E_NOT_CONNECTED);
+        }
         if ttl > u8::MAX as u32 {
             return Err(moto_rt::E_INVALID_ARGUMENT);
         }
@@ -593,6 +664,9 @@ impl TcpListener {
 
     /// Read the listener TTL without blocking the polling thread.
     pub async fn ttl_async(&self) -> Result<u32, ErrorCode> {
+        if self.is_closed() {
+            return Err(moto_rt::E_NOT_CONNECTED);
+        }
         let mut req = io_channel::Msg::new();
         req.command = api_net::NetCmd::TcpListenerGetOption as u16;
         req.handle = self.handle;
@@ -609,6 +683,9 @@ impl TcpListener {
     /// atomically, so an IPv6 listener is always created IPv6-only; asking
     /// for dual-stack service is unsupported rather than silently ignored.
     pub async fn set_only_v6_async(&self, only_v6: bool) -> Result<(), ErrorCode> {
+        if self.is_closed() {
+            return Err(moto_rt::E_NOT_CONNECTED);
+        }
         let mut req = io_channel::Msg::new();
         req.command = api_net::NetCmd::TcpListenerSetOption as u16;
         req.handle = self.handle;
@@ -624,6 +701,9 @@ impl TcpListener {
 
     /// Read whether this listener accepts only IPv6 connections.
     pub async fn only_v6_async(&self) -> Result<bool, ErrorCode> {
+        if self.is_closed() {
+            return Err(moto_rt::E_NOT_CONNECTED);
+        }
         let mut req = io_channel::Msg::new();
         req.command = api_net::NetCmd::TcpListenerGetOption as u16;
         req.handle = self.handle;
@@ -639,6 +719,9 @@ impl TcpListener {
     /// Configure the buffer size accepted sockets are built with; applies
     /// to accepts served by sockets constructed after the change.
     pub async fn set_buffer_size_async(&self, rcv: bool, bytes: u64) -> Result<(), ErrorCode> {
+        if self.is_closed() {
+            return Err(moto_rt::E_NOT_CONNECTED);
+        }
         buffer_size_rpc(
             self.channel(),
             api_net::NetCmd::TcpListenerSetOption,
@@ -652,6 +735,9 @@ impl TcpListener {
 
     /// Read the configured accepted-socket buffer size.
     pub async fn buffer_size_async(&self, rcv: bool) -> Result<u64, ErrorCode> {
+        if self.is_closed() {
+            return Err(moto_rt::E_NOT_CONNECTED);
+        }
         buffer_size_rpc(
             self.channel(),
             api_net::NetCmd::TcpListenerGetOption,
@@ -722,6 +808,13 @@ pub struct TcpStream {
 }
 
 impl TcpStream {
+    /// Close the stream immediately, waking parked readers/writers and
+    /// starting peer teardown without waiting for all `Arc` clones to drop.
+    /// Idempotent so both closing descriptors and [`Drop`] can invoke it.
+    pub fn close(&self) {
+        self.core.close();
+    }
+
     pub fn handle(&self) -> u64 {
         let handle = self.core.handle_value();
         assert_ne!(0, handle);
@@ -729,7 +822,7 @@ impl TcpStream {
     }
 
     fn option_handle(&self) -> Result<u64, ErrorCode> {
-        if self.tcp_state() == api_net::TcpState::Connecting {
+        if self.core.is_local_closed() || self.tcp_state() == api_net::TcpState::Connecting {
             return Err(moto_rt::E_NOT_CONNECTED);
         }
         let handle = self.core.handle_value();
@@ -752,14 +845,6 @@ impl TcpStream {
     /// on interest registration only when it does).
     pub fn has_rx_bytes(&self) -> bool {
         self.core.has_rx_bytes()
-    }
-
-    /// Tell sys-io this stream is ready to receive: sys-io's RX pump does
-    /// not send anything until the first TcpStreamRxAck arrives, so this is
-    /// sent once per stream, on connect/accept.
-    fn ack_rx(&self) {
-        self.channel()
-            .request_rx_ack(self.core.reservation().slot_idx());
     }
 
     pub fn tcp_state(&self) -> api_net::TcpState {
@@ -1039,22 +1124,39 @@ impl TcpStream {
     }
 
     // Called inline from rx dispatch: the stream-map registration must
-    // exist before the next message for the stream is dispatched.
-    pub(super) fn on_connect_response(&self, resp: io_channel::Msg) -> Result<(), ErrorCode> {
+    // exist before the next message for the stream is dispatched. Returns an
+    // orphan close when the stream was closed before the connect reply arrived.
+    pub(super) fn on_connect_response(&self, resp: io_channel::Msg) -> Option<io_channel::Msg> {
+        let guard = self.core.reservation().lock();
+        let Some(reservation) = guard.as_ref() else {
+            return resp
+                .status()
+                .is_ok()
+                .then(|| super::channel::tcp_stream_close_msg(resp.handle, 0));
+        };
+
         if resp.status().is_err() {
             log::debug!("TcpStream::connect {:?} failed", self.remote_addr);
-            self.core.finish_tcp_connect_err(resp.status);
-            return Err(resp.status);
+            self.core.record_tcp_connect_err(resp.status);
+            drop(guard);
+            self.core.notify_tcp_connect_err();
+            return None;
         }
 
         assert_ne!(0, resp.handle);
+        let slot_idx = reservation.slot_idx();
         *self.local_addr.lock() = Some(api_net::get_socket_addr(&resp.payload));
         self.core.finish_tcp_connect_ok(resp.handle);
-        self.channel()
-            .register_tcp_stream(self.core.reservation().slot_idx(), self);
+        self.channel().register_tcp_stream(slot_idx, self);
+        self.channel().request_rx_ack(slot_idx);
+        drop(guard);
+
+        if self.channel().is_failed() {
+            self.on_channel_failed();
+            return None;
+        }
 
         self.core.raise_readiness(Readiness::WRITABLE);
-        self.ack_rx();
 
         log::debug!(
             "new outgoing TcpStream {:?} -> {:?} 0x{:x}, mask: 0x{:x}",
@@ -1064,7 +1166,7 @@ impl TcpStream {
             self.core.subchannel_mask()
         );
 
-        Ok(())
+        None
     }
 
     pub(super) fn on_channel_failed(&self) {
@@ -1124,27 +1226,8 @@ impl TcpStream {
     }
 
     pub fn maybe_can_write(&self) {
-        if self.have_write_buffer_space() {
+        if self.core.probe_write_buffer_space(true) {
             self.core.raise_readiness(Readiness::WRITABLE);
-            return;
-        }
-        self.channel()
-            .add_write_waiter(self.core.reservation().slot_idx());
-        if self.have_write_buffer_space() {
-            self.core.raise_readiness(Readiness::WRITABLE);
-            return;
-        }
-        // A failed alloc arms the subchannel's page-wait bits that sys-io watches.
-        match self.channel().alloc_page(self.core.subchannel_mask()) {
-            Ok(page) => {
-                drop(page);
-                self.core.raise_readiness(Readiness::WRITABLE);
-            }
-            Err(_) => {
-                if self.have_write_buffer_space() {
-                    self.core.raise_readiness(Readiness::WRITABLE);
-                }
-            }
         }
     }
 
@@ -1212,9 +1295,12 @@ impl TcpStream {
                 req,
                 |msg| {
                     // No writer may stage bytes after SHUT_WR commits.
-                    let _admission = self.core.write_admission().lock();
+                    let guard = self.core.reservation().lock();
+                    let Some(reservation) = guard.as_ref() else {
+                        return Err(moto_rt::E_NOT_CONNECTED);
+                    };
                     if !target.can_write() {
-                        self.core.reservation().stage_shut_wr(msg)?;
+                        reservation.stage_shut_wr(msg)?;
                         self.core.mark_local_tx_shutdown();
                     } else {
                         channel.stage_msg(msg)?;
