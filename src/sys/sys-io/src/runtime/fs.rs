@@ -368,6 +368,7 @@ pub(crate) struct FsRuntime {
     pub(crate) channel_budget: Rc<channel_budget::ChannelBudget>,
     pub(crate) exec_locks: Rc<RefCell<spawn::ExecLocks>>,
     pub(crate) spawn_stats: Rc<spawn::SpawnStats>,
+    pub(crate) spawn_limiter: Rc<spawn::SpawnLimiter>,
     pub(crate) pager: Rc<spawn::pager::Pager>,
 }
 
@@ -479,6 +480,7 @@ pub(super) async fn init(
         channel_budget,
         exec_locks: exec_locks.clone(),
         spawn_stats: Default::default(),
+        spawn_limiter: Default::default(),
         pager: Rc::new(spawn::pager::Pager::new(exec_locks)),
     };
     moto_sdk::async_runtime::LocalRuntime::spawn(spawn::pager::run(runtime.clone(), pager_notify));
@@ -540,21 +542,16 @@ async fn serve_fs_client(
     sender: io_channel::Sender,
     mut receiver: io_channel::Receiver,
 ) {
-    let (role, can_write, can_spawn) =
-        match moto_sys::SysObj::get_capabilities(sender.remote_handle()) {
-            Ok(capabilities) => (
-                fs_role(capabilities),
-                capabilities & moto_sys::caps::CAP_FS_WRITE != 0,
-                capabilities & moto_sys::caps::CAP_SPAWN != 0,
-            ),
-            Err(err) => {
-                log::warn!(
-                    "FS: dropping client 0x{:x}: cannot query peer capabilities: {err:?}",
-                    sender.remote_handle().as_u64()
-                );
-                return;
-            }
-        };
+    let capabilities = match moto_sys::SysObj::get_capabilities(sender.remote_handle()) {
+        Ok(capabilities) => capabilities,
+        Err(err) => {
+            log::warn!(
+                "FS: dropping client 0x{:x}: cannot query peer capabilities: {err:?}",
+                sender.remote_handle().as_u64()
+            );
+            return;
+        }
+    };
 
     // The wait-handle budget (see channel_budget): a channel past it would
     // eventually make the runtime thread's SysCpu::wait exceed the kernel's
@@ -593,9 +590,7 @@ async fn serve_fs_client(
                     msg,
                     sender.clone(),
                     runtime.clone(),
-                    role,
-                    can_write,
-                    can_spawn,
+                    capabilities,
                     ticket_tx.clone(),
                 ));
                 requests_since_io += 1;
@@ -625,12 +620,10 @@ pub(crate) async fn request_task(
     msg: moto_sdk::ipc::io_channel::Msg,
     sender: channel_budget::ClientSender,
     runtime: FsRuntime,
-    role: Role,
-    can_write: bool,
-    can_spawn: bool,
+    capabilities: u64,
     ticket_tx: moto_sdk::async_runtime::channel::Sender<()>,
 ) {
-    on_msg(msg, sender, runtime, role, can_write, can_spawn).await;
+    on_msg(msg, sender, runtime, capabilities).await;
     let _ = ticket_tx.send(()).await;
 }
 
@@ -638,10 +631,11 @@ pub(crate) async fn on_msg(
     msg: moto_sdk::ipc::io_channel::Msg,
     sender: channel_budget::ClientSender,
     runtime: FsRuntime,
-    role: Role,
-    can_write: bool,
-    can_spawn: bool,
+    capabilities: u64,
 ) {
+    let role = fs_role(capabilities);
+    let can_write = capabilities & moto_sys::caps::CAP_FS_WRITE != 0;
+    let can_spawn = capabilities & moto_sys::caps::CAP_SPAWN != 0;
     // The capability gate covers every lock operation and flush. Refused
     // requests must release donated pages, which no handler will decode.
     // Building a child takes the requester's spawn capability, which the
@@ -714,7 +708,7 @@ pub(crate) async fn on_msg(
         }
         moto_sdk::sys_io::api_fs::CMD_FILE_LOCK => on_cmd_file_lock(msg, &sender, runtime).await,
         moto_sdk::sys_io::api_fs::CMD_SPAWN => {
-            spawn::on_cmd_spawn(msg, &sender, runtime, role).await
+            spawn::on_cmd_spawn(msg, &sender, runtime, capabilities).await
         }
         api_fs::CMD_GET_MOUNTS => on_cmd_get_mounts(msg, &sender, runtime).await,
 

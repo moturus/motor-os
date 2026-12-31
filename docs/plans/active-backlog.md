@@ -402,14 +402,22 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 - **Fix**: Enforce a per-connection granted-lock limit and verify entry existence + caller access
   permissions in `on_cmd_file_lock`.
 
-#### IO-13. [CRITICAL] `CMD_SPAWN` Maps Eager `PT_LOAD` Under `System` Class Before Cap Checks
-- **Locations**: `src/sys/sys-io/src/runtime/fs/spawn.rs:210-246, 324-370`.
-- **Mechanism**: `CMD_SPAWN` maps eager `PT_LOAD` `memsz` segments via `SysMem::map2` under
-  `sys-io`'s `System` allocation class *before* checking `req.capabilities` or charging the target
-  child process's memory class, allowing an unprivileged caller to exhaust `System` RAM with a
-  crafted ELF header.
-- **Fix**: Validate spawn capabilities and admission upfront and avoid charging large eager child
-  BSS tails to `sys-io`'s `System` memory class.
+#### IO-13. [FIXED] [CRITICAL] `CMD_SPAWN` Maps Eager `PT_LOAD` Under `System` Before Cap Checks
+- **Locations**: `src/sys/lib/moto-sys/src/caps.rs`; `src/sys/kernel/src/uspace/process.rs`;
+  `src/sys/sys-io/src/runtime/fs.rs`; `src/sys/sys-io/src/runtime/fs/spawn.rs`;
+  `src/sys/sys-io/src/runtime/fs/spawn/{elf.rs, pager.rs}`.
+- **Mechanism**: `CMD_SPAWN` mapped eager `PT_LOAD` `memsz` segments via `SysMem::map2` (growing
+  `sys-io`'s `System`-class alias metadata and page tables and allocating full zero BSS tails)
+  *before* checking `req.capabilities`, `req.detached`, or `req.debug_name`, allowing an
+  unprivileged caller to exhaust RAM with a crafted ELF header.
+- **Fix**: Unified spawn capability validation in `moto_sys::caps::can_spawn` (enforced upfront in
+  `sys-io`'s `on_cmd_spawn` alongside non-empty `debug_name` and `address_space:` URL length <= 256,
+  and authoritatively in kernel `Process::new_child`), validated `PT_LOAD` user regions in
+  `spawn/elf.rs`, deferred pure-zero BSS tails of eager `normal_memory` `PT_LOAD` segments to
+  demand-zero `pager_reserve` + `pager_zero_from` (with bounded `pager_fill` for BSS relocations),
+  bounded multi-phdr eager file amplification, custom-region BSS tails, and concurrent `build()`s
+  (`MAX_CONCURRENT_SPAWNS = 8`). Covered by `moto-sys/tests/caps.rs` and `systest::cold_spawn`
+  (`test_upfront_spawn_admission`, `test_small_elf_large_bss`).
 
 #### IO-14. [HIGH] Unbounded Synchronous `DT_RELASZ` Relocation Scan in `CMD_SPAWN` Freezes `sys-io`
 - **Locations**: `src/sys/sys-io/src/runtime/fs/spawn/elf.rs:175-260`.

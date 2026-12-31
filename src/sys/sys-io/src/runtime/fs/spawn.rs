@@ -173,39 +173,139 @@ async fn read_vec(
     Ok(bytes)
 }
 
-/// The local R+W aliases of the child's eagerly loaded segments, in address
-/// order, and the segments left to the pager.
+/// Bounds concurrent `build()` executions so active spawns cannot hold
+/// unbounded eager aliases across awaits.
+const MAX_CONCURRENT_SPAWNS: usize = 8;
+
+/// Lightweight cooperative concurrency limit on active child builds.
+#[derive(Default)]
+pub(crate) struct SpawnLimiter {
+    active: Cell<usize>,
+    notify: moto_sdk::async_runtime::LocalNotify,
+}
+
+struct SpawnSlot<'a>(&'a SpawnLimiter);
+
+impl Drop for SpawnSlot<'_> {
+    fn drop(&mut self) {
+        self.0.active.set(self.0.active.get() - 1);
+        self.0.notify.notify_one();
+    }
+}
+
+impl SpawnLimiter {
+    async fn acquire(&self) -> SpawnSlot<'_> {
+        loop {
+            let active = self.active.get();
+            if active < MAX_CONCURRENT_SPAWNS {
+                self.active.set(active + 1);
+                return SpawnSlot(self);
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
+/// One eagerly loaded segment: an optional eagerly mapped prefix
+/// `[segment.page_start(), eager_end)` aliased at `local`, plus an optional
+/// deferred pure-zero BSS tail `[eager_end, segment.page_end())` in normal
+/// userspace (with any relocated tail pages held in `reloc_pages`).
+struct EagerSegment {
+    segment: elf::Segment,
+    eager_end: u64,
+    local: Option<u64>,
+    reloc_pages: BTreeMap<u64, pager::PageBuf>,
+}
+
+/// Bounds temporary scratch pages for relocations targeting eager BSS tails.
+const MAX_BSS_RELOC_PAGES: usize = 256;
+/// Bounds eager zero tails in `CUSTOM_USERSPACE_REGION` (no demand paging).
+const MAX_CUSTOM_ZERO_BYTES: u64 = PAGED_MIN_FILE;
+/// Absolute safety cap on eagerly aliased bytes per image (above the 256 MiB
+/// `MAX_INDEXED_PAGES` fallback threshold).
+const MAX_EAGER_BYTES: u64 = 512 << 20;
+/// Matches kernel `config::MAX_URL_SIZE`.
+const MAX_ADDRESS_SPACE_URL: usize = 256;
+
+/// The child's eagerly loaded segments (in ascending page order) and the
+/// read-only segments left to the pager.
 struct Aliases {
-    regions: Vec<(elf::Segment, u64)>,
+    segments: Vec<EagerSegment>,
     paged: Vec<elf::Segment>,
+    bss_reloc_pages: usize,
+    custom_zero_bytes: u64,
+    eager_file_bytes: u64,
+    max_file_bytes: u64,
 }
 
 impl Aliases {
-    /// The local address of child bytes `[vaddr, vaddr + len)` if one
-    /// segment holds them.
-    fn local(&self, vaddr: u64, len: u64) -> Option<u64> {
+    /// Applies an 8-byte `R_X86_64_RELATIVE` relocation into an eagerly loaded
+    /// segment (its mapped prefix, its deferred zero tail, or straddling both).
+    fn apply_reloc(&mut self, dst: u64, addend: u64) -> Result<bool> {
+        let Some(dst_end) = dst.checked_add(8) else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
         let idx = self
-            .regions
-            .partition_point(|(segment, _)| segment.page_end() <= vaddr);
-        let (segment, alias) = self.regions.get(idx)?;
-        (vaddr >= segment.page_start()
-            && vaddr
-                .checked_add(len)
-                .is_some_and(|end| end <= segment.page_end()))
-        .then(|| alias + (vaddr - segment.page_start()))
+            .segments
+            .partition_point(|s| s.segment.page_end() <= dst);
+        let Some(seg) = self.segments.get_mut(idx) else {
+            return Ok(false);
+        };
+        if dst < seg.segment.page_start() || dst_end > seg.segment.page_end() {
+            return Ok(false);
+        }
+        if dst_end <= seg.eager_end {
+            let local =
+                seg.local.ok_or(ErrorKind::InvalidInput)? + (dst - seg.segment.page_start());
+            unsafe { (local as usize as *mut u64).write_unaligned(addend) };
+            return Ok(true);
+        }
+        let bytes = addend.to_le_bytes();
+        if dst < seg.eager_end {
+            let len = (seg.eager_end - dst) as usize;
+            let local =
+                seg.local.ok_or(ErrorKind::InvalidInput)? + (dst - seg.segment.page_start());
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), local as usize as *mut u8, len);
+            }
+        }
+        let mut pos = dst.max(seg.eager_end);
+        while pos < dst_end {
+            let page = pos & !(PAGE - 1);
+            let to = dst_end.min(page + PAGE);
+            let buf = match seg.reloc_pages.entry(page) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    if self.bss_reloc_pages == MAX_BSS_RELOC_PAGES {
+                        return Err(ErrorKind::OutOfMemory.into());
+                    }
+                    let page_buf = pager::PageBuf::new(1).ok_or(ErrorKind::OutOfMemory)?;
+                    self.bss_reloc_pages += 1;
+                    entry.insert(page_buf)
+                }
+            };
+            let dst_off = (pos - page) as usize;
+            let src_off = (pos - dst) as usize;
+            let len = (to - pos) as usize;
+            buf.bytes()[dst_off..dst_off + len].copy_from_slice(&bytes[src_off..src_off + len]);
+            pos = to;
+        }
+        Ok(true)
     }
 }
 
 impl Drop for Aliases {
     fn drop(&mut self) {
-        for (_, alias) in &self.regions {
-            SysMem::unmap(SysHandle::SELF, 0, u64::MAX, *alias).unwrap();
+        for seg in &self.segments {
+            if let Some(local) = seg.local {
+                SysMem::unmap(SysHandle::SELF, 0, u64::MAX, local).unwrap();
+            }
         }
     }
 }
 
-/// Maps a segment's pages into the child with its own protection and fills
-/// them with its file bytes through a local alias; the rest stays zero.
+/// Maps a segment's file-backed pages into the child through a local alias and
+/// defers pure-zero BSS tails in normal userspace to demand-zero paging.
 async fn load_segment(
     runtime: &FsRuntime,
     role: Role,
@@ -221,26 +321,67 @@ async fn load_segment(
     if segment.executable {
         flags |= SysMem::F_EXECUTABLE;
     }
-    let (remote, local) = SysMem::map2(
-        space,
-        flags,
-        u64::MAX,
-        segment.page_start(),
-        PAGE,
-        segment.num_pages(),
-    )
-    .map_err(native)?;
-    aliases.regions.push((*segment, local));
-    if remote != segment.page_start() {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    let dst = unsafe {
-        core::slice::from_raw_parts_mut(
-            (local + (segment.vaddr - segment.page_start())) as usize as *mut u8,
-            segment.filesz as usize,
-        )
+    let file_page_end = segment.file_page_end();
+    let eager_end = if segment.page_end() <= moto_sys::USERSPACE_REGION_END {
+        file_page_end
+    } else {
+        let zero_bytes = segment.page_end() - file_page_end;
+        aliases.custom_zero_bytes = aliases.custom_zero_bytes.saturating_add(zero_bytes);
+        if aliases.custom_zero_bytes > MAX_CUSTOM_ZERO_BYTES {
+            return Err(ErrorKind::OutOfMemory.into());
+        }
+        segment.page_end()
     };
-    read_range(runtime, role, entry, segment.offset, dst).await
+    let file_bytes = file_page_end - segment.page_start();
+    aliases.eager_file_bytes = aliases.eager_file_bytes.saturating_add(file_bytes);
+    if aliases.eager_file_bytes > aliases.max_file_bytes
+        || aliases
+            .eager_file_bytes
+            .saturating_add(aliases.custom_zero_bytes)
+            > MAX_EAGER_BYTES
+    {
+        return Err(ErrorKind::OutOfMemory.into());
+    }
+    let eager_pages = (eager_end - segment.page_start()) / PAGE;
+    let local = if eager_pages > 0 {
+        let (remote, local) = SysMem::map2(
+            space,
+            flags,
+            u64::MAX,
+            segment.page_start(),
+            PAGE,
+            eager_pages,
+        )
+        .map_err(native)?;
+        aliases.segments.push(EagerSegment {
+            segment: *segment,
+            eager_end,
+            local: Some(local),
+            reloc_pages: BTreeMap::new(),
+        });
+        if remote != segment.page_start() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Some(local)
+    } else {
+        aliases.segments.push(EagerSegment {
+            segment: *segment,
+            eager_end,
+            local: None,
+            reloc_pages: BTreeMap::new(),
+        });
+        None
+    };
+    if let Some(local) = local.filter(|_| segment.filesz > 0) {
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(
+                (local + (segment.vaddr - segment.page_start())) as usize as *mut u8,
+                segment.filesz as usize,
+            )
+        };
+        read_range(runtime, role, entry, segment.offset, dst).await?;
+    }
+    Ok(())
 }
 
 /// How the pager finds a lazily relocated page's records, built by one
@@ -313,7 +454,7 @@ async fn scan_relocations(
     role: Role,
     entry: EntryId,
     relocations: &elf::Relocations,
-    aliases: &Aliases,
+    aliases: &mut Aliases,
     lazy: &mut [LazyData],
 ) -> Result<Option<Plan>> {
     const CHUNK: u64 = 2730 * elf::RELA_ENTRY_SIZE;
@@ -338,8 +479,8 @@ async fn scan_relocations(
             match kind {
                 elf::R_X86_64_NONE => {}
                 elf::R_X86_64_RELATIVE => {
-                    if let Some(local) = aliases.local(dst, 8) {
-                        unsafe { (local as usize as *mut u64).write_unaligned(addend) };
+                    if aliases.apply_reloc(dst, addend)? {
+                        // Applied to an eagerly loaded prefix or deferred zero tail.
                     } else if let Some(data) = lazy.iter_mut().find(|d| {
                         dst >= d.segment.page_start()
                             && dst
@@ -396,7 +537,11 @@ async fn build(
     role: Role,
     connection: SysHandle,
     req: &api_fs::SpawnRequest,
+    space_url: &str,
 ) -> Result<(RaiiHandle, u64)> {
+    // Hold the concurrency slot strictly across `build()`, never across the
+    // caller's response-ring send, so stalled clients cannot starve spawns.
+    let _slot = runtime.spawn_limiter.acquire().await;
     let entry = req.entry_id;
     // Authorize as the requester before reading a byte or locking the file.
     let file_size = executable_size(runtime, role, entry).await?;
@@ -417,7 +562,10 @@ async fn build(
         None => elf::Relocations::default(),
     };
 
-    let mut plan = if file_size < PAGED_MIN_FILE {
+    let eager_bytes = image.segments.iter().fold(0_u64, |acc, segment| {
+        acc.saturating_add(segment.file_pages().saturating_mul(PAGE))
+    });
+    let mut plan = if file_size < PAGED_MIN_FILE && eager_bytes < PAGED_MIN_FILE {
         Plan::Eager
     } else {
         Plan::PagedAll
@@ -426,7 +574,18 @@ async fn build(
     // unsorted relocations need eager data, relocated read-only pages an
     // eager image.
     let space = loop {
-        match load_image(runtime, role, req, &image, &relocations, plan).await? {
+        match load_image(
+            runtime,
+            role,
+            entry,
+            file_size,
+            space_url,
+            &image,
+            &relocations,
+            plan,
+        )
+        .await?
+        {
             Load::Ready(space) => break space,
             Load::Fallback(next) => plan = next,
         }
@@ -463,30 +622,26 @@ enum Load {
 }
 
 /// Creates the child's address space and loads the image into it.
+#[allow(clippy::too_many_arguments)]
 async fn load_image(
     runtime: &FsRuntime,
     role: Role,
-    req: &api_fs::SpawnRequest,
+    entry: EntryId,
+    file_size: u64,
+    space_url: &str,
     image: &elf::Image,
     relocations: &elf::Relocations,
     plan: Plan,
 ) -> Result<Load> {
-    let entry = req.entry_id;
-    let space = RaiiHandle::from(
-        SysObj::create(
-            SysHandle::NONE,
-            0,
-            &format!(
-                "address_space:debug_name={}",
-                moto_sys::url_encode(&req.debug_name)
-            ),
-        )
-        .map_err(native)?,
-    );
+    let space = RaiiHandle::from(SysObj::create(SysHandle::NONE, 0, space_url).map_err(native)?);
 
     let mut aliases = Aliases {
-        regions: Vec::with_capacity(image.segments.len()),
+        segments: Vec::with_capacity(image.segments.len()),
         paged: Vec::new(),
+        bss_reloc_pages: 0,
+        custom_zero_bytes: 0,
+        eager_file_bytes: 0,
+        max_file_bytes: file_size.saturating_add((image.segments.len() as u64) * 2 * PAGE),
     };
     let mut lazy = Vec::new();
     for segment in &image.segments {
@@ -514,10 +669,32 @@ async fn load_image(
         .await?;
     }
     let scan_started = moto_rt::time::Instant::now();
-    let fallback = scan_relocations(runtime, role, entry, relocations, &aliases, &mut lazy).await?;
+    let fallback =
+        scan_relocations(runtime, role, entry, relocations, &mut aliases, &mut lazy).await?;
     SpawnStats::add_us(&runtime.spawn_stats.scan_us, scan_started);
     if let Some(plan) = fallback {
         return Ok(Load::Fallback(plan));
+    }
+
+    // Reserve pure-zero BSS tails lazily and pre-fill any relocated tail pages.
+    // All remaining pages zero-fill in the kernel without waking sys-io or
+    // holding an executable lock after construction finishes.
+    for seg in &mut aliases.segments {
+        if seg.eager_end < seg.segment.page_end() {
+            let pages = (seg.segment.page_end() - seg.eager_end) / PAGE;
+            let id = SysMem::pager_reserve(
+                space.syshandle(),
+                seg.eager_end,
+                pages,
+                seg.segment.writable,
+                seg.segment.executable,
+            )
+            .map_err(native)?;
+            SysMem::pager_zero_from(id, seg.eager_end).map_err(native)?;
+            for (page, buf) in core::mem::take(&mut seg.reloc_pages) {
+                SysMem::pager_fill(id, page, buf.ptr as u64, 1).map_err(native)?;
+            }
+        }
     }
 
     // Reserve paged segments only now that the image is known to be
@@ -555,8 +732,9 @@ async fn load_image(
             .pager
             .add(id, pager::Mapping::new(entry, role, segment, Some(index)));
         // Pages past both the file bytes and every relocation are zeros.
-        let file_end = (segment.vaddr + segment.filesz).next_multiple_of(PAGE);
-        let zero_from = file_end.max(data.reloc_end.next_multiple_of(PAGE));
+        let zero_from = segment
+            .file_page_end()
+            .max(data.reloc_end.next_multiple_of(PAGE));
         if zero_from < segment.page_end() {
             SysMem::pager_zero_from(id, zero_from).map_err(native)?;
         }
@@ -568,14 +746,28 @@ pub(super) async fn on_cmd_spawn(
     msg: moto_sdk::ipc::io_channel::Msg,
     sender: &moto_sdk::ipc::io_channel::Sender,
     runtime: FsRuntime,
-    role: Role,
+    capabilities: u64,
 ) -> Result<()> {
     let mut req = api_fs::spawn_msg_decode(msg, sender).map_err(crate::util::map_native_error)?;
+    if !moto_sys::caps::can_spawn(capabilities, req.capabilities, req.detached) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    if req.debug_name.trim().is_empty() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let space_url = format!(
+        "address_space:debug_name={}",
+        moto_sys::url_encode(&req.debug_name)
+    );
+    if space_url.len() > MAX_ADDRESS_SPACE_URL {
+        return Err(ErrorKind::InvalidInput.into());
+    }
     req.entry_id = runtime.decode(req.entry_id)?.id;
     let stats = &runtime.spawn_stats;
     stats.requests.set(stats.requests.get() + 1);
     let started = moto_rt::time::Instant::now();
-    let (own, theirs) = build(&runtime, role, sender.remote_handle(), &req).await?;
+    let role = super::fs_role(capabilities);
+    let (own, theirs) = build(&runtime, role, sender.remote_handle(), &req, &space_url).await?;
     SpawnStats::add_us(&stats.build_us, started);
 
     // A send into the ring succeeds even when the requester has already

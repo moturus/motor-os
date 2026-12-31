@@ -354,44 +354,14 @@ impl Process {
                     .ok_or(moto_rt::E_BAD_HANDLE)?;
                 let requester = super::shared::peer_owner(builder.pid(), &connection.sys_object)
                     .ok_or(moto_rt::E_NOT_ALLOWED)?;
-                // The requester did not create the address space itself.
-                if requester.capabilities() & moto_sys::caps::CAP_SPAWN == 0
-                    || !requester.status().is_alive()
-                {
+                if !requester.status().is_alive() {
                     return Err(moto_rt::E_NOT_ALLOWED);
                 }
                 Some(requester)
             }
         };
         let parent = requester.clone().unwrap_or_else(|| builder.clone());
-        let parent_caps = parent.capabilities();
-        // Every parent, System included, must hold these bits to grant them.
-        if capabilities & !parent_caps & moto_sys::caps::PARENT_OWNED_CAPS != 0 {
-            return Err(moto_rt::E_NOT_ALLOWED);
-        }
-        // This subset rule also makes ProcessRole monotone below CAP_SYS; see
-        // docs/process-roles.md.
-        if parent_caps & moto_sys::caps::CAP_SYS == 0 {
-            if capabilities & (moto_sys::caps::CAP_IO_MANAGER | moto_sys::caps::CAP_SYS) != 0 {
-                return Err(moto_rt::E_NOT_ALLOWED);
-            }
-
-            if matches!(
-                moto_sys::caps::ProcessRole::from_caps(parent_caps),
-                moto_sys::caps::ProcessRole::None
-            ) && capabilities & moto_sys::caps::CAP_LOG != 0
-            {
-                return Err(moto_rt::E_NOT_ALLOWED);
-            }
-
-            if (capabilities & !parent_caps) != 0 {
-                // Non-system processes cannot grant themseves caps they don't have.
-                return Err(moto_rt::E_NOT_ALLOWED);
-            }
-        }
-
-        if detached && (parent_caps & moto_sys::caps::CAP_SPAWN_DETACHED == 0) {
-            log::debug!("detached spawn denied: spawner lacks CAP_SPAWN_DETACHED");
+        if !moto_sys::caps::can_spawn(parent.capabilities(), capabilities, detached) {
             return Err(moto_rt::E_NOT_ALLOWED);
         }
 

@@ -233,6 +233,48 @@ pub fn run_child(args: &[String]) -> ! {
             std::thread::yield_now();
             std::process::exit(7)
         }
+        Some("admission-check") => {
+            use moto_sys::caps::{CAP_IO_MANAGER, CAP_LOG, CAP_NET, CAP_SPAWN, CAP_SYS};
+            let (not_elf, unexec) = (Path::new(&args[3]), Path::new(&args[4]));
+            let mut requester = Requester::new();
+            if our_capabilities() & CAP_SPAWN == 0 {
+                assert_eq!(
+                    requester.request_with(not_elf, 0, false, "no-spawn"),
+                    Err(moto_rt::Error::NotAllowed)
+                );
+            } else {
+                for (caps, detached) in [
+                    (CAP_SPAWN | CAP_SYS, false),
+                    (CAP_SPAWN | CAP_IO_MANAGER, false),
+                    (CAP_SPAWN | CAP_NET, false),
+                    (CAP_SPAWN | CAP_LOG, false),
+                    (0, true),
+                ] {
+                    assert_eq!(
+                        requester.request_with(not_elf, caps, detached, "denied"),
+                        Err(moto_rt::Error::NotAllowed),
+                        "caps={caps:#x} detached={detached}"
+                    );
+                }
+                // Invalid debug_name fails upfront (InvalidArgument), before
+                // executable_size would reject `unexec` with NotAllowed.
+                for bad_name in ["   ".to_owned(), "a".repeat(232), "=".repeat(60)] {
+                    assert_eq!(
+                        requester.request_with(unexec, 0, false, &bad_name),
+                        Err(moto_rt::Error::InvalidArgument)
+                    );
+                }
+                assert_eq!(
+                    requester.request_with(unexec, 0, false, "ok-name"),
+                    Err(moto_rt::Error::NotAllowed)
+                );
+                assert_eq!(
+                    requester.request_with(not_elf, 0, false, "ok-caps"),
+                    Err(moto_rt::Error::InvalidArgument)
+                );
+            }
+            println!("admission-ok");
+        }
         other => panic!("unknown {CHILD} mode {other:?}"),
     }
     std::process::exit(0)
@@ -315,6 +357,16 @@ impl Requester {
     /// Requests a child built from `program` with `capabilities`, as this
     /// process; the response is the child's handle in our table.
     fn request(&mut self, program: &Path, capabilities: u64, name: &str) -> moto_rt::Result<u64> {
+        self.request_with(program, capabilities, false, name)
+    }
+
+    fn request_with(
+        &mut self,
+        program: &Path,
+        capabilities: u64,
+        detached: bool,
+        name: &str,
+    ) -> moto_rt::Result<u64> {
         let path = program.to_str().unwrap().to_owned();
         let client = &self.client;
         self.runtime.block_on(async {
@@ -323,7 +375,7 @@ impl Requester {
                 .spawn(&SpawnRequest {
                     entry_id,
                     capabilities,
-                    detached: false,
+                    detached,
                     debug_name: name.to_owned(),
                 })
                 .await
@@ -931,22 +983,28 @@ fn test_abandoned_request(dir: &Path, requester: &mut Requester) {
     use moto_sdk::sys_io::api_fs;
     use std::time::{Duration, Instant};
 
+    // Match sys-io's MAX_CONCURRENT_SPAWNS so parking all of them on a full
+    // response ring also proves SpawnSlot is released before response delivery.
+    const STALLED: usize = 8;
     let program = copy(dir, "abandoned", EXEC, |_| {});
     let path = program.to_str().unwrap().to_owned();
     let our_pid = moto_sys::current_pid();
     let name = "cold-spawn-abandoned";
-    let child_listed = || {
+    let listed_count = || {
         let mut processes = vec![ProcessInfoV1::default(); 1024];
         let count = ProcessInfoV1::list(moto_sys::stats::PID_SYSTEM, &mut processes).unwrap();
-        processes[..count].iter().any(|process| {
-            process.parent_pid == our_pid
-                && process.active != 0
-                && process.debug_name().contains(name)
-        })
+        processes[..count]
+            .iter()
+            .filter(|process| {
+                process.parent_pid == our_pid
+                    && process.active != 0
+                    && process.debug_name().contains(name)
+            })
+            .count()
     };
-    let wait_listed = |listed: bool, what: &str| {
+    let wait_listed = |expected: usize, what: &str| {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while child_listed() != listed {
+        while listed_count() != expected {
             assert!(Instant::now() < deadline, "{what}");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -970,30 +1028,299 @@ fn test_abandoned_request(dir: &Path, requester: &mut Requester) {
             msg.id = id;
             sender.send(msg).await.unwrap();
         }
-        let page = sender.alloc_page(u64::MAX).await.unwrap();
-        let mut msg = api_fs::spawn_msg_encode(
-            &SpawnRequest {
-                entry_id,
-                capabilities: our_capabilities(),
-                detached: false,
-                debug_name: name.to_owned(),
-            },
-            page,
-        );
-        msg.id = 2 + QUEUE_SIZE;
-        sender.send(msg).await.unwrap();
+        for idx in 0..STALLED as u64 {
+            let page = sender.alloc_page(u64::MAX).await.unwrap();
+            let mut msg = api_fs::spawn_msg_encode(
+                &SpawnRequest {
+                    entry_id,
+                    capabilities: our_capabilities(),
+                    detached: false,
+                    debug_name: name.to_owned(),
+                },
+                page,
+            );
+            msg.id = 2 + QUEUE_SIZE + idx;
+            sender.send(msg).await.unwrap();
+        }
         (sender, receiver)
     });
-    wait_listed(true, "sys-io did not build the abandoned child");
-    assert!(crate::tcp::read_sys_io_metric("spawn.requests") > requests_before);
-    // Gone before the response can be delivered.
+    wait_listed(STALLED, "sys-io did not build all stalled children");
+    assert!(crate::tcp::read_sys_io_metric("spawn.requests") >= requests_before + STALLED as u64);
+    // An independent requester must still spawn while STALLED sends are parked.
+    let unblocked = SysHandle::from_u64(
+        requester
+            .request(&program, our_capabilities(), "cold-spawn-unblocked")
+            .unwrap(),
+    );
+    kill_unstarted(unblocked, "cold-spawn-unblocked");
+    // Gone before any response can be delivered.
     drop(channel);
     wait_listed(
-        false,
-        "the abandoned child remains, held by a handle its requester never learned",
+        0,
+        "an abandoned child remains, held by a handle its requester never learned",
     );
     std::fs::remove_file(&program).unwrap();
     println!("cold_spawn::test_abandoned_request PASS");
+}
+
+/// Capabilities, detached permission, and debug_name/URL bounds are validated
+/// before sys-io checks file permissions, parses ELF headers, or maps memory.
+fn test_upfront_spawn_admission(requester: &mut Requester) {
+    use moto_sdk::io::fs::AccessPermissions;
+    use moto_sys::caps::{CAP_LOG, CAP_SPAWN, MOTOR_OS_CAPS_ENV_KEY};
+
+    let pid = moto_sys::current_pid();
+    let not_elf = crate::none_temp_path(&format!("systest-spawn-not-elf-{pid}"));
+    let unexec = crate::none_temp_path(&format!("systest-spawn-unexec-{pid}"));
+
+    // Transition the caller's role Rw -> Rx first so granting Rx to None
+    // preserves None <= Interactive <= System under System, Interactive, and None.
+    std::fs::write(&not_elf, b"not-an-elf-image").unwrap();
+    moto_rt::fs::set_perm(not_elf.to_str().unwrap(), EXEC).unwrap();
+    let s = not_elf.to_str().unwrap().to_owned();
+    let client = &requester.client;
+    requester.runtime.block_on(async {
+        let (id, _) = client.stat(&s).await.unwrap();
+        let mut perms = client.metadata(id).await.unwrap().permissions().unwrap();
+        if perms.none != AccessPermissions::Rx {
+            if !perms.interactive.can_narrow_to(AccessPermissions::Rx) {
+                perms.interactive = AccessPermissions::Rx;
+            }
+            perms.none = AccessPermissions::Rx;
+            client.set_all_permissions(id, perms).await.unwrap();
+        }
+    });
+
+    // Narrowing the caller's role to R cascades to lower roles, so None sees R.
+    std::fs::write(&unexec, b"not-an-elf-image").unwrap();
+    moto_rt::fs::set_perm(unexec.to_str().unwrap(), moto_rt::fs::PERM_READ).unwrap();
+
+    let mut masks = vec![0_u64, CAP_SPAWN];
+    if crate::has_interactive() && crate::has_cap_log() {
+        masks.push(CAP_SPAWN | CAP_LOG);
+    }
+    let program = std::env::current_exe().unwrap();
+    for child_caps in masks {
+        let output = child(&program, "admission-check")
+            .args([&not_elf, &unexec])
+            .env(MOTOR_OS_CAPS_ENV_KEY, format!("0x{child_caps:x}"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "caps={child_caps:#x}: {output:?}");
+        assert_eq!(output.stdout, b"admission-ok\n");
+    }
+
+    std::fs::remove_file(&not_elf).unwrap();
+    std::fs::remove_file(&unexec).unwrap();
+    println!("cold_spawn::test_upfront_spawn_admission PASS");
+}
+
+/// Emits x86-64 code verifying each `(addr, expected)` u64 plus zero-init and
+/// writability of `probe_addr`, exiting 0 on pass or the 1-based failing step.
+fn emit_bss_check_code(checks: &[(u64, u64)], probe_addr: u64) -> Vec<u8> {
+    let (mut code, mut jnes) = (vec![0xbf, 1, 0, 0, 0], Vec::new()); // mov edi, 1
+    let mut cmp_or_fail = |code: &mut Vec<u8>, addr: u64, val: u64, write_first: bool| {
+        code.extend_from_slice(&[0x48, 0xb9]); // mov rcx, addr
+        code.extend_from_slice(&addr.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0xba]); // mov rdx, val
+        code.extend_from_slice(&val.to_le_bytes());
+        if write_first {
+            code.extend_from_slice(&[0x48, 0x89, 0x11]); // mov [rcx], rdx
+        }
+        code.extend_from_slice(&[0x48, 0x39, 0x11, 0x0f, 0x85, 0, 0, 0, 0]); // cmp [rcx], rdx; jne
+        jnes.push(code.len() - 4);
+        code.extend_from_slice(&[0xff, 0xc7]); // inc edi
+    };
+    for &(addr, expected) in checks {
+        cmp_or_fail(&mut code, addr, expected, false);
+    }
+    cmp_or_fail(&mut code, probe_addr, 0, false);
+    cmp_or_fail(&mut code, probe_addr, 0x5a5a_a5a5_1234_5678, true);
+    code.extend_from_slice(&[0x31, 0xff]); // xor edi, edi
+    let exit_off = code.len();
+    for patch in jnes {
+        let rel = (exit_off as i32) - ((patch + 4) as i32);
+        code[patch..patch + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    let exit_nr =
+        ((moto_sys::syscalls::SYS_CPU as u64) << 56) | ((SysCpu::OP_EXIT_PROCESS as u64) << 48);
+    code.extend_from_slice(&[0x48, 0xb8]);
+    code.extend_from_slice(&exit_nr.to_le_bytes());
+    code.extend_from_slice(&[0x0f, 0x05, 0x0f, 0x0b]); // syscall; ud2
+    code
+}
+
+/// Builds a tiny (< 1 MiB) ELF64 x86-64 PIE with a code segment, `extra_loads`
+/// `(offset, vaddr, filesz, memsz)` R+W segments, and optional relocations.
+fn build_tiny_elf(
+    code: &[u8],
+    extra_loads: &[(u64, u64, u64, u64)],
+    relocs: &[(u64, u64)],
+) -> Vec<u8> {
+    const CODE_VADDR: u64 = 0x1000;
+    let phnum = 1 + extra_loads.len() + usize::from(!relocs.is_empty());
+    let code_off = 64 + phnum * 56;
+    let rela_off = (code_off + code.len()).next_multiple_of(8);
+    let rela_size = (relocs.len() * 24) as u64;
+    let dyn_off = rela_off + rela_size as usize;
+    let dyn_size: u64 = if relocs.is_empty() { 0 } else { 4 * 16 };
+    let seg0_filesz = dyn_off as u64 + dyn_size;
+    assert!(seg0_filesz < 4096);
+
+    let file_len = extra_loads
+        .iter()
+        .fold(seg0_filesz, |acc, &(off, _, fsz, _)| acc.max(off + fsz)) as usize;
+    let mut elf = vec![0_u8; file_len];
+    elf[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+    elf[16..24].copy_from_slice(&[3, 0, 62, 0, 1, 0, 0, 0]); // ET_DYN, EM_X86_64, v1
+    elf[24..32].copy_from_slice(&(CODE_VADDR + code_off as u64).to_le_bytes());
+    elf[32..40].copy_from_slice(&64_u64.to_le_bytes());
+    elf[54..56].copy_from_slice(&56_u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+
+    let put_phdr =
+        |buf: &mut [u8], idx: usize, ty: u32, fl: u32, off: u64, va: u64, f: u64, m: u64| {
+            let at = 64 + idx * 56;
+            buf[at..at + 4].copy_from_slice(&ty.to_le_bytes());
+            buf[at + 4..at + 8].copy_from_slice(&fl.to_le_bytes());
+            for (o, v) in [(8, off), (16, va), (32, f), (40, m), (48, 4096)] {
+                buf[at + o..at + o + 8].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+    put_phdr(
+        &mut elf,
+        0,
+        PT_LOAD,
+        5,
+        0,
+        CODE_VADDR,
+        seg0_filesz,
+        seg0_filesz,
+    );
+    for (i, &(off, va, fsz, msz)) in extra_loads.iter().enumerate() {
+        put_phdr(&mut elf, 1 + i, PT_LOAD, 6, off, va, fsz, msz);
+    }
+    if !relocs.is_empty() {
+        put_phdr(
+            &mut elf,
+            1 + extra_loads.len(),
+            PT_DYNAMIC,
+            6,
+            dyn_off as u64,
+            CODE_VADDR + dyn_off as u64,
+            dyn_size,
+            dyn_size,
+        );
+        for (i, &(dst, addend)) in relocs.iter().enumerate() {
+            let at = rela_off + i * 24;
+            elf[at..at + 8].copy_from_slice(&dst.to_le_bytes());
+            elf[at + 8..at + 16].copy_from_slice(&8_u64.to_le_bytes());
+            elf[at + 16..at + 24].copy_from_slice(&addend.to_le_bytes());
+        }
+        for (i, (tag, val)) in [
+            (7_u64, CODE_VADDR + rela_off as u64),
+            (8, rela_size),
+            (9, 24),
+            (0, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = dyn_off + i * 16;
+            elf[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+            elf[at + 8..at + 16].copy_from_slice(&val.to_le_bytes());
+        }
+    }
+    elf[code_off..code_off + code.len()].copy_from_slice(code);
+    elf
+}
+
+fn write_executable(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    moto_rt::fs::set_perm(path.to_str().unwrap(), EXEC).unwrap();
+    path
+}
+
+/// Verifies < 1 MiB ELFs with 2 GiB BSS tails keep resident memory small,
+/// release executable locks immediately, execute relocations + demand-zero BSS
+/// after unlink, and reject custom-region, out-of-region, and overlapping-phdr
+/// eager amplification payloads.
+fn test_small_elf_large_bss(dir: &Path, requester: &mut Requester) {
+    const DATA_VADDR: u64 = 0x10000;
+    const TWO_GIB: u64 = 2 << 30;
+    let probe = DATA_VADDR + (512 << 20);
+    let relocs = [
+        (DATA_VADDR + 0xffc, 0x1122_3344_5566_7788),
+        (DATA_VADDR + 0x2ffc, 0x8877_6655_4433_2211),
+        (DATA_VADDR + (1 << 30) + 16, 0xabcd_ef01_2345_6789),
+    ];
+
+    for (name, load, relocs) in [
+        (
+            "small-2gib-bss-reloc",
+            (4096, DATA_VADDR, 4096, TWO_GIB),
+            &relocs[..],
+        ),
+        (
+            "small-2gib-bss-noncongruent",
+            (0x100, DATA_VADDR, 0, TWO_GIB),
+            &[][..],
+        ),
+    ] {
+        let path = write_executable(
+            dir,
+            name,
+            &build_tiny_elf(&emit_bss_check_code(relocs, probe), &[load], relocs),
+        );
+        let handle = SysHandle::from_u64(requester.request(&path, 0, name).unwrap());
+        let resident = crate::memory::kernel_metric_at(
+            "memory_resident",
+            SysRay::process_pid(handle).unwrap(),
+        );
+        // Debug rt.vdso (~2 MiB, mapped both raw and loaded) puts baseline
+        // child resident memory around ~4 MiB; an eager 2 GiB BSS would blow past 16 MiB.
+        assert!(resident < 16 << 20, "{name}: {resident} resident bytes");
+        // Unlinking before wake proves zero ExecLocks retention and in-kernel zero-fill.
+        std::fs::remove_file(&path).unwrap();
+        let main = SysObj::get(handle, SysObj::F_WAKE_PEER, "main_thread").unwrap();
+        crate::raw_spawn::wait_exit(handle, name);
+        assert_eq!(SysRay::process_status(handle).unwrap(), Some(0));
+        SysObj::put(main).unwrap();
+        SysObj::put(handle).unwrap();
+    }
+
+    // Reject huge custom-region BSS, out-of-region PT_LOAD, and 63x overlapping non-congruent loads.
+    let overlap: Vec<_> = (0..63_u64)
+        .map(|i| (1, DATA_VADDR + i * 0x20000, 65535, 65535))
+        .collect();
+    for (name, loads, expected) in [
+        (
+            "custom-2gib-bss",
+            vec![(
+                0,
+                moto_sys::CUSTOM_USERSPACE_REGION_START + (1 << 30),
+                0,
+                TWO_GIB,
+            )],
+            moto_rt::Error::OutOfMemory,
+        ),
+        (
+            "out-of-region",
+            vec![(0, moto_sys::USERSPACE_REGION_END, 0, 4096)],
+            moto_rt::Error::InvalidArgument,
+        ),
+        (
+            "overlapping-noncongruent",
+            overlap,
+            moto_rt::Error::OutOfMemory,
+        ),
+    ] {
+        let path = write_executable(dir, name, &build_tiny_elf(&[0xc3], &loads, &[]));
+        assert_eq!(requester.request(&path, 0, name), Err(expected), "{name}");
+        std::fs::remove_file(&path).unwrap();
+    }
+    println!("cold_spawn::test_small_elf_large_bss PASS");
 }
 
 pub fn run_all_tests() {
@@ -1030,6 +1357,8 @@ fn run_tests() {
     test_malformed_images(&dir, &mut requester);
     test_direct_request(&dir, &mut requester);
     test_unauthorized_entries(&dir, &mut requester);
+    test_upfront_spawn_admission(&mut requester);
+    test_small_elf_large_bss(&dir, &mut requester);
     test_abandoned_request(&dir, &mut requester);
     drop(requester);
 

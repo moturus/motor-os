@@ -16,7 +16,6 @@ const PF_R: u32 = 4;
 const MAX_PHDRS: u64 = 64;
 /// Bounds parsing work requested by a hostile dynamic header.
 const MAX_DYNAMIC_BYTES: u64 = 64 * 1024;
-pub const USER_LIMIT: u64 = 1 << 46;
 
 pub const DT_NULL: u64 = 0;
 pub const DT_RELA: u64 = 7;
@@ -57,6 +56,20 @@ impl Segment {
     /// Exclusive; computed from validated, non-overflowing fields.
     pub fn page_end(&self) -> u64 {
         (self.vaddr + self.memsz + PAGE - 1) & !(PAGE - 1)
+    }
+
+    /// Exclusive page end of the segment's file-backed bytes, or `page_start`
+    /// when `filesz == 0`.
+    pub fn file_page_end(&self) -> u64 {
+        if self.filesz == 0 {
+            self.page_start()
+        } else {
+            (self.vaddr + self.filesz).next_multiple_of(PAGE)
+        }
+    }
+
+    pub fn file_pages(&self) -> u64 {
+        (self.file_page_end() - self.page_start()) / PAGE
     }
 
     pub fn num_pages(&self) -> u64 {
@@ -188,8 +201,14 @@ pub fn parse_program_headers(
                     || offset.checked_add(filesz).is_none_or(|end| end > file_size)
                     || vaddr
                         .checked_add(memsz)
-                        .is_none_or(|end| end > USER_LIMIT - PAGE)
+                        .is_none_or(|end| end > moto_sys::CUSTOM_USERSPACE_REGION_END)
                 {
+                    return Err(ElfError::Invalid);
+                }
+                let in_normal = segment.page_end() <= moto_sys::USERSPACE_REGION_END;
+                let in_custom = segment.page_start() >= moto_sys::CUSTOM_USERSPACE_REGION_START
+                    && segment.page_end() <= moto_sys::CUSTOM_USERSPACE_REGION_END;
+                if !in_normal && !in_custom {
                     return Err(ElfError::Invalid);
                 }
                 // Page ranges must ascend without sharing a page in memory.

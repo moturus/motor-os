@@ -51,6 +51,7 @@ pub(super) fn runtime() -> Result<FsRuntime> {
         channel_budget: Default::default(),
         exec_locks: exec_locks.clone(),
         spawn_stats: Default::default(),
+        spawn_limiter: Default::default(),
         pager: Rc::new(spawn::pager::Pager::new_isolated(exec_locks)),
     })
 }
@@ -384,7 +385,13 @@ async fn requests() -> Result<()> {
         mut msg: io_channel::Msg,
     ) -> Result<io_channel::Msg> {
         msg.id = 1;
-        on_msg(msg, server.clone(), runtime.clone(), Role::None, true, true).await;
+        on_msg(
+            msg,
+            server.clone(),
+            runtime.clone(),
+            moto_sys::caps::CAP_FS_WRITE | moto_sys::caps::CAP_SPAWN,
+        )
+        .await;
         responses.recv().await.map_err(map_native_error)
     }
 
@@ -394,9 +401,7 @@ async fn requests() -> Result<()> {
         api_fs::flush_msg_encode(),
         server.clone(),
         runtime.clone(),
-        Role::None,
-        true,
-        true,
+        moto_sys::caps::CAP_FS_WRITE | moto_sys::caps::CAP_SPAWN,
         tickets,
     );
     ensure(
@@ -775,7 +780,12 @@ async fn unlock_after_quarantine() -> Result<()> {
     let lock = |id, open_id, operation| {
         let mut msg = api_fs::file_lock_msg_encode(wire, open_id, operation);
         msg.id = id;
-        on_msg(msg, server.clone(), runtime.clone(), Role::None, true, true)
+        on_msg(
+            msg,
+            server.clone(),
+            runtime.clone(),
+            moto_sys::caps::CAP_FS_WRITE | moto_sys::caps::CAP_SPAWN,
+        )
     };
 
     lock(1, 1, moto_rt::fs::LOCK_EXCLUSIVE).await;
@@ -898,6 +908,15 @@ fn remote_page_pool_isolation() -> std::result::Result<(), String> {
 
         let mut next_id = 0_u64;
         for (can_write, can_spawn) in [(true, true), (false, false)] {
+            let caps = if can_write {
+                moto_sys::caps::CAP_FS_WRITE
+            } else {
+                0
+            } | if can_spawn {
+                moto_sys::caps::CAP_SPAWN
+            } else {
+                0
+            };
             for cmd in [
                 api_fs::CMD_STAT,
                 api_fs::CMD_STAT_PATH,
@@ -915,15 +934,7 @@ fn remote_page_pool_isolation() -> std::result::Result<(), String> {
                 msg.command = cmd;
                 msg.payload.args_8_mut()[16] = EntryKind::File as u8;
                 msg.payload.shared_pages_mut()[api_fs::SINGLE_PAGE_SLOT] = forged_server_idx;
-                on_msg(
-                    msg,
-                    server.clone(),
-                    runtime.clone(),
-                    Role::None,
-                    can_write,
-                    can_spawn,
-                )
-                .await;
+                on_msg(msg, server.clone(), runtime.clone(), caps).await;
                 let expected = if (!can_write && !api_fs::is_read_command(cmd))
                     || (!can_spawn && cmd == api_fs::CMD_SPAWN)
                 {
@@ -945,15 +956,7 @@ fn remote_page_pool_isolation() -> std::result::Result<(), String> {
             multi.flags = (io_channel::PAGE_SIZE + 16) as u32;
             multi.payload.shared_pages_mut()[0] = IoPage::into_u16(donated);
             multi.payload.shared_pages_mut()[1] = forged_server_idx;
-            on_msg(
-                multi,
-                server.clone(),
-                runtime.clone(),
-                Role::None,
-                can_write,
-                can_spawn,
-            )
-            .await;
+            on_msg(multi, server.clone(), runtime.clone(), caps).await;
             let expected = if can_write {
                 moto_rt::Error::InvalidArgument
             } else {
@@ -980,9 +983,7 @@ fn remote_page_pool_isolation() -> std::result::Result<(), String> {
             bad_kind,
             server.clone(),
             runtime.clone(),
-            Role::None,
-            true,
-            true,
+            moto_sys::caps::CAP_FS_WRITE | moto_sys::caps::CAP_SPAWN,
         )
         .await;
         st_assert_eq!(

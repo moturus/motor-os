@@ -211,9 +211,7 @@ async fn check_mutations(runtime: &FsRuntime, dir: EntryId) -> Result<(), String
             msg,
             server.clone(),
             runtime.clone(),
-            Role::System,
-            true,
-            true,
+            moto_sys::caps::CAP_SYS | moto_sys::caps::CAP_FS_WRITE | moto_sys::caps::CAP_SPAWN,
         ));
         let waiting =
             core::future::poll_fn(|cx| Poll::Ready(mutation.as_mut().poll(cx).is_pending())).await;

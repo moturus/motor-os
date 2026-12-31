@@ -176,7 +176,7 @@ impl PageBuf {
         }
     }
 
-    fn bytes(&mut self) -> &mut [u8] {
+    pub(crate) fn bytes(&mut self) -> &mut [u8] {
         unsafe { core::slice::from_raw_parts_mut(self.ptr, self.pages * PAGE as usize) }
     }
 }

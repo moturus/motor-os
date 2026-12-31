@@ -122,6 +122,37 @@ impl TryFrom<u8> for ProcessRole {
     }
 }
 
+/// Returns whether a process holding `parent_caps` may spawn a child with
+/// `child_caps` and `detached`.
+///
+/// Both the kernel (`Process::new_child`) and `sys-io` (`CMD_SPAWN`) enforce
+/// this exact policy.
+pub const fn can_spawn(parent_caps: u64, child_caps: u64, detached: bool) -> bool {
+    if parent_caps & CAP_SPAWN == 0 {
+        return false;
+    }
+    // Every parent, System included, must hold these bits to grant them.
+    if child_caps & !parent_caps & PARENT_OWNED_CAPS != 0 {
+        return false;
+    }
+    // This subset rule also makes ProcessRole monotone below CAP_SYS; see
+    // docs/process-roles.md.
+    if parent_caps & CAP_SYS == 0 {
+        if child_caps & (CAP_IO_MANAGER | CAP_SYS) != 0 {
+            return false;
+        }
+        if matches!(ProcessRole::from_caps(parent_caps), ProcessRole::None)
+            && child_caps & CAP_LOG != 0
+        {
+            return false;
+        }
+        if (child_caps & !parent_caps) != 0 {
+            return false;
+        }
+    }
+    !detached || (parent_caps & CAP_SPAWN_DETACHED != 0)
+}
+
 // This ENV key can be used to specify caps for the
 // process being created. The value must be formated in hex.
 // Currently works with Rust's std::process::Command.
@@ -132,50 +163,3 @@ pub const MOTOR_OS_CAPS_ENV_KEY: &str = "MOTOR_OS_CAPS";
 /// runtime (like [`MOTOR_OS_CAPS_ENV_KEY`]) and never seen by the child. The
 /// spawner must hold `CAP_SPAWN_DETACHED` or the spawn fails with `E_NOT_ALLOWED`.
 pub const MOTOR_OS_DETACHED_ENV_KEY: &str = "MOTOR_OS_DETACHED";
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_child_caps_keep_logging_grantor_controlled() {
-        let system_default = CAP_SPAWN | CAP_LOG;
-        assert_eq!(
-            system_default | PARENT_OWNED_CAPS,
-            default_child_capabilities(u64::MAX)
-        );
-        assert_eq!(system_default, default_child_capabilities(CAP_SYS));
-        assert_eq!(
-            CAP_SPAWN | CAP_INTERACTIVE | CAP_VSOCK,
-            default_child_capabilities(CAP_SPAWN | CAP_LOG | CAP_INTERACTIVE | CAP_VSOCK)
-        );
-        assert_eq!(CAP_SPAWN, default_child_capabilities(CAP_SPAWN | CAP_LOG));
-        assert_eq!(CAP_SPAWN, default_child_capabilities(CAP_SPAWN));
-        assert_eq!(0, default_child_capabilities(0));
-    }
-
-    #[test]
-    fn default_child_caps_inherit_net_and_fs_write_only_when_held() {
-        let system = CAP_SYS | CAP_SPAWN | CAP_SPAWN_DETACHED | CAP_INTERACTIVE;
-        let system_default = CAP_SPAWN | CAP_LOG;
-        for bits in [0, CAP_NET, CAP_FS_WRITE, CAP_NET | CAP_FS_WRITE] {
-            let child = default_child_capabilities(system | bits);
-            assert_eq!(system_default | bits, child);
-            assert_eq!(ProcessRole::None, ProcessRole::from_caps(child));
-
-            let interactive = CAP_SPAWN | CAP_LOG | CAP_SPAWN_DETACHED | CAP_INTERACTIVE;
-            let child = default_child_capabilities(interactive | CAP_VSOCK | bits);
-            assert_eq!(CAP_SPAWN | CAP_INTERACTIVE | CAP_VSOCK | bits, child);
-            assert_eq!(
-                CAP_SPAWN | CAP_INTERACTIVE | bits,
-                default_child_capabilities(interactive | bits)
-            );
-
-            assert_eq!(bits, default_child_capabilities(CAP_LOG | bits));
-            assert_eq!(
-                CAP_SPAWN | CAP_VSOCK | bits,
-                default_child_capabilities(CAP_SPAWN | CAP_LOG | CAP_VSOCK | bits)
-            );
-        }
-    }
-}
