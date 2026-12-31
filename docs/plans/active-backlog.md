@@ -436,13 +436,20 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   (`MAX_CONCURRENT_SPAWNS = 8`). Covered by `moto-sys/tests/caps.rs` and `systest::cold_spawn`
   (`test_upfront_spawn_admission`, `test_small_elf_large_bss`).
 
-#### IO-14. [HIGH] Unbounded Synchronous `DT_RELASZ` Relocation Scan in `CMD_SPAWN` Freezes `sys-io`
-- **Locations**: `src/sys/sys-io/src/runtime/fs/spawn/elf.rs:175-260`.
-- **Mechanism**: `scan_relocations` loops synchronously without `yield_to_io()` or an entry cap over
-  untrusted `DT_RELASZ`, allowing a malformed sparse ELF in `/none/tmp` to stall `sys-io`'s runtime
-  thread indefinitely.
-- **Fix**: Bound `DT_RELASZ` against valid ELF segment bounds/limits and yield periodically during
-  large relocation scans.
+#### IO-14. [FIXED] [HIGH] Unbounded Synchronous `DT_RELASZ` Scan in `CMD_SPAWN` Freezes `sys-io`
+- **Locations**: `src/sys/sys-io/src/runtime/fs/spawn/elf.rs`;
+  `src/sys/sys-io/src/runtime/fs/spawn.rs`; `src/sys/sys-io/src/runtime/fs/spawn/pager.rs`;
+  `src/sys/sys-io/src/self_tests/fs/mod.rs`; `src/sys/tests/systest/src/cold_spawn.rs`.
+- **Mechanism**: `scan_relocations` loops synchronously without `yield_to_io()` or a `DT_RELASZ`
+  cap, allowing a crafted sparse ELF in `MemFs` (e.g. `/none/tmp` with a 1 TiB hole decoding to
+  `R_X86_64_NONE`) to monopolize `sys-io`'s single-threaded runtime indefinitely; large synchronous
+  `read_range` eager loads likewise never yielded across 256 KiB batches.
+- **Fix**: Bounded `DT_RELASZ <= MAX_RELA_BYTES` (`64 MiB`) in `elf::parse_dynamic`, added
+  periodic `yield_to_io().await` in `spawn::scan_relocations` (every 4 chunks / ~256 KiB, zero
+  yields on smaller tables) and `spawn::read_range` (between 256 KiB batches, zero yields on
+  single-batch reads), and tightened `pager::relocate` to reuse its chunk buffer and return early
+  once a segment's non-decreasing relocation stream passes the faulted window. Covered by `sys-io`
+  self-test `fs::spawn_cooperative_yield` and `systest::cold_spawn::test_sparse_rela_bounds`.
 
 #### IO-16. [MEDIUM] Infallible Large Loopback Buffer Allocations in `icmp::echo`
 - **Locations**: `src/sys/sys-io/src/runtime/net/icmp.rs:34-39, 126-203`.

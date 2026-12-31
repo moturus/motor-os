@@ -16,6 +16,8 @@ const PF_R: u32 = 4;
 const MAX_PHDRS: u64 = 64;
 /// Bounds parsing work requested by a hostile dynamic header.
 const MAX_DYNAMIC_BYTES: u64 = 64 * 1024;
+/// Bounds relocation scanning and index work requested by a hostile image.
+const MAX_RELA_BYTES: u64 = 64 << 20;
 
 pub const DT_NULL: u64 = 0;
 pub const DT_RELA: u64 = 7;
@@ -260,7 +262,10 @@ pub fn parse_dynamic(image: &Image, bytes: &[u8], file_size: u64) -> Result<Relo
     let Some(rela) = rela else {
         return Ok(Relocations::default());
     };
-    if relaent != RELA_ENTRY_SIZE || relasz % RELA_ENTRY_SIZE != 0 {
+    if relaent != RELA_ENTRY_SIZE
+        || !relasz.is_multiple_of(RELA_ENTRY_SIZE)
+        || relasz > MAX_RELA_BYTES
+    {
         return Err(ElfError::Unsupported);
     }
     // The table must lie in one segment's file bytes.

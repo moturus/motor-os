@@ -139,6 +139,11 @@ pub(crate) async fn read_range(
     let entry = runtime.resolve(entry)?;
     let mut done = 0;
     while done < dst.len() {
+        if done != 0 {
+            // Synchronous MemFs reads and hot cache hits never suspend; yield
+            // between 256 KiB batches so large eager loads stay cooperative.
+            moto_sdk::async_runtime::yield_to_io().await;
+        }
         let len = (dst.len() - done).min(BATCH);
         let first_key = (offset + done as u64) / block;
         let last_key = (offset + (done + len) as u64 - 1) / block;
@@ -458,10 +463,16 @@ async fn scan_relocations(
     lazy: &mut [LazyData],
 ) -> Result<Option<Plan>> {
     const CHUNK: u64 = 2730 * elf::RELA_ENTRY_SIZE;
+    const YIELD_CHUNKS: u64 = 4;
     let mut buf = try_zeroed(relocations.size.min(CHUNK) as usize)?;
     let mut done = 0;
     let mut idx = 0_u64;
     while done < relocations.size {
+        if done != 0 && (done / CHUNK).is_multiple_of(YIELD_CHUNKS) {
+            // Small tables (<= ~256 KiB) scan without yielding; larger tables
+            // yield periodically so synchronous MemFs/cache hits cannot stall sys-io.
+            moto_sdk::async_runtime::yield_to_io().await;
+        }
         let len = (relocations.size - done).min(CHUNK);
         read_range(
             runtime,

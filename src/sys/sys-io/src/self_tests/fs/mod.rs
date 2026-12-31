@@ -29,6 +29,7 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
         ("fs::flush_after_error", flush_after_error),
         ("fs::dhcp_snapshot", dhcp_snapshot),
         ("fs::remote_page_pool_isolation", remote_page_pool_isolation),
+        ("fs::spawn_cooperative_yield", spawn_cooperative_yield),
     ],
 ];
 
@@ -1049,4 +1050,132 @@ fn remote_page_pool_isolation() -> std::result::Result<(), String> {
         st_assert!(server.may_alloc_page(1));
         Ok(())
     })
+}
+
+fn spawn_cooperative_yield() -> std::result::Result<(), String> {
+    moto_sdk::async_runtime::LocalRuntime::new()
+        .block_on(check_spawn_yield())
+        .map_err(|err| err.to_string())
+}
+
+async fn check_spawn_yield() -> Result<()> {
+    async fn ran_sibling_during<T>(fut: impl std::future::Future<Output = T>) -> (T, bool) {
+        let done = Rc::new(std::cell::Cell::new(false));
+        let interleaved = Rc::new(std::cell::Cell::new(false));
+        let (d, i) = (done.clone(), interleaved.clone());
+        let probe = moto_sdk::async_runtime::LocalRuntime::spawn(async move { i.set(!d.get()) });
+        let out = fut.await;
+        done.set(true);
+        probe.await;
+        (out, interleaved.get())
+    }
+
+    fn sparse_rela_header(relasz: u64) -> [u8; 4096] {
+        let mut p = [0_u8; 4096];
+        p[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+        p[16..24].copy_from_slice(&[3, 0, 62, 0, 1, 0, 0, 0]);
+        p[24..32].copy_from_slice(&0x1240_u64.to_le_bytes());
+        p[32..40].copy_from_slice(&64_u64.to_le_bytes());
+        p[54..58].copy_from_slice(&[56, 0, 3, 0]);
+        for (i, (ty, fl, off, va, sz)) in [
+            (1_u32, 5_u32, 0_u64, 0x1000_u64, 0x1000_u64),
+            (1, 4, 0x1000, 0x2000, 1 << 20),
+            (2, 6, 0x200, 0x1200, 64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let a = 64 + i * 56;
+            p[a..a + 4].copy_from_slice(&ty.to_le_bytes());
+            p[a + 4..a + 8].copy_from_slice(&fl.to_le_bytes());
+            for (o, v) in [(8, off), (16, va), (32, sz), (40, sz), (48, 4096)] {
+                p[a + o..a + o + 8].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        for (i, (tag, val)) in [(7_u64, 0x2000_u64), (8, relasz), (9, 24), (0, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            p[0x200 + i * 16..0x208 + i * 16].copy_from_slice(&tag.to_le_bytes());
+            p[0x208 + i * 16..0x210 + i * 16].copy_from_slice(&val.to_le_bytes());
+        }
+        p
+    }
+
+    let runtime = runtime()?;
+    let root = runtime.root()?;
+    let all = RolePermissions::all(AccessPermissions::Rwx);
+    let file = root
+        .write()
+        .await?
+        .create_entry(Role::System, 0, EntryKind::File, "sparse", all)
+        .await?;
+    root.write()
+        .await?
+        .resize(Role::System, file, 512 * 1024)
+        .await?;
+
+    // `read_range` stays synchronous for <= 256 KiB and yields on larger reads.
+    let mut buf = vec![0_u8; 512 * 1024];
+    for (len, expect_yield) in [(256 * 1024, false), (512 * 1024, true)] {
+        let (res, yielded) = ran_sibling_during(spawn::read_range(
+            &runtime,
+            Role::System,
+            file,
+            0,
+            &mut buf[..len],
+        ))
+        .await;
+        res?;
+        ensure(yielded == expect_yield, "unexpected read_range yield")?;
+    }
+
+    let listener = io_channel::listen("sys-io-spawn-yield-test");
+    let (client, mut responses) =
+        io_channel::connect("sys-io-spawn-yield-test").map_err(map_native_error)?;
+    let (server, _requests) = listener.await.map_err(map_native_error)?;
+    let server = runtime
+        .channel_budget
+        .admit_fs(server)
+        .map_err(|_| std::io::Error::other("self-test channel budget"))?;
+    let wire = runtime.entry_ids.encode(file);
+
+    const CHUNK: u64 = 2730 * spawn::elf::RELA_ENTRY_SIZE;
+    for (idx, (relasz, expect_yield)) in [(4 * CHUNK, false), (5 * CHUNK, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut fs = root.write().await?;
+        fs.resize(Role::System, file, 0).await?;
+        fs.write(Role::System, file, 0, &sparse_rela_header(relasz))
+            .await?;
+        fs.resize(Role::System, file, 0x1000 + (1 << 20)).await?;
+        // Low byte of `r_info` in the final record: invalid relocation type 99.
+        fs.write(Role::System, file, 0x1000 + relasz - 16, &[99])
+            .await?;
+        drop(fs);
+
+        let page = client
+            .alloc_page(u64::MAX)
+            .await
+            .map_err(map_native_error)?;
+        let req = api_fs::SpawnRequest {
+            entry_id: wire,
+            capabilities: 0,
+            detached: false,
+            debug_name: "yield-test".to_owned(),
+        };
+        let mut msg = api_fs::spawn_msg_encode(&req, page);
+        msg.id = idx as u64 + 1;
+        let caps = moto_sys::caps::CAP_SPAWN;
+        let ((), yielded) =
+            ran_sibling_during(on_msg(msg, server.clone(), runtime.clone(), caps)).await;
+        let resp = responses.recv().await.map_err(map_native_error)?;
+        ensure(
+            resp.status() == Err(moto_rt::Error::InvalidArgument),
+            "unexpected CMD_SPAWN status",
+        )?;
+        ensure(yielded == expect_yield, "unexpected scan_relocations yield")?;
+    }
+    Ok(())
 }

@@ -230,7 +230,12 @@ async fn relocate(
     let at = |page: usize| index.first.get(page).copied().unwrap_or(index.count) as u64;
     let first = at(((start - base) / PAGE) as usize);
     let last = at(((end - base) / PAGE) as usize + 1);
+    if first >= last {
+        return Ok(());
+    }
     const CHUNK: u64 = 512;
+    let mut records =
+        super::try_zeroed(((last - first).min(CHUNK) * elf::RELA_ENTRY_SIZE) as usize)?;
     let mut idx = first;
     while idx < last {
         let n = (last - idx).min(CHUNK);
@@ -241,26 +246,34 @@ async fn relocate(
                 return Ok(());
             }
         }
-        let mut records = super::try_zeroed((n * elf::RELA_ENTRY_SIZE) as usize)?;
+        let chunk = &mut records[..(n * elf::RELA_ENTRY_SIZE) as usize];
         let read = read_range(
             runtime,
             mapping.role,
             mapping.entry,
             index.table_offset + idx * elf::RELA_ENTRY_SIZE,
-            &mut records,
+            chunk,
         )
         .await;
         if !runtime.pager.is_live(id) {
             return Ok(());
         }
         read?;
-        for record in records.as_chunks::<{ elf::RELA_ENTRY_SIZE as usize }>().0 {
+        for record in chunk.as_chunks::<{ elf::RELA_ENTRY_SIZE as usize }>().0 {
             let (dst, kind, addend) = elf::rela_at(record);
             if kind != elf::R_X86_64_RELATIVE {
                 continue;
             }
             let dst_end = dst.checked_add(8).ok_or(std::io::ErrorKind::InvalidData)?;
-            if dst_end <= start || dst >= end {
+            if dst_end <= start {
+                continue;
+            }
+            if dst >= end {
+                // This segment's relocations are non-decreasing, so no later
+                // record in the segment can overlap `[start, end)`.
+                if dst_end <= mapping.segment.page_end() {
+                    return Ok(());
+                }
                 continue;
             }
             let value = addend.to_le_bytes();

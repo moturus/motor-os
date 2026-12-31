@@ -1150,6 +1150,40 @@ fn emit_bss_check_code(checks: &[(u64, u64)], probe_addr: u64) -> Vec<u8> {
     code
 }
 
+/// Writes an ELF64 x86-64 PIE header, program headers, and optional RELA
+/// `PT_DYNAMIC` table into `buf`.
+fn write_elf_headers(
+    buf: &mut [u8],
+    entry: u64,
+    phdrs: &[(u32, u32, u64, u64, u64, u64)],
+    rela_dyn: Option<(usize, u64, u64)>,
+) {
+    buf[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
+    buf[16..24].copy_from_slice(&[3, 0, 62, 0, 1, 0, 0, 0]); // ET_DYN, EM_X86_64, v1
+    buf[24..32].copy_from_slice(&entry.to_le_bytes());
+    buf[32..40].copy_from_slice(&64_u64.to_le_bytes());
+    buf[54..56].copy_from_slice(&56_u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&(phdrs.len() as u16).to_le_bytes());
+    for (idx, &(ty, fl, off, va, f, m)) in phdrs.iter().enumerate() {
+        let at = 64 + idx * 56;
+        buf[at..at + 4].copy_from_slice(&ty.to_le_bytes());
+        buf[at + 4..at + 8].copy_from_slice(&fl.to_le_bytes());
+        for (o, v) in [(8, off), (16, va), (32, f), (40, m), (48, 4096)] {
+            buf[at + o..at + o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    if let Some((dyn_off, rela_va, relasz)) = rela_dyn {
+        for (i, (tag, val)) in [(7_u64, rela_va), (8, relasz), (9, 24), (0, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let at = dyn_off + i * 16;
+            buf[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+            buf[at + 8..at + 16].copy_from_slice(&val.to_le_bytes());
+        }
+    }
+}
+
 /// Builds a tiny (< 1 MiB) ELF64 x86-64 PIE with a code segment, `extra_loads`
 /// `(offset, vaddr, filesz, memsz)` R+W segments, and optional relocations.
 fn build_tiny_elf(
@@ -1170,66 +1204,24 @@ fn build_tiny_elf(
     let file_len = extra_loads
         .iter()
         .fold(seg0_filesz, |acc, &(off, _, fsz, _)| acc.max(off + fsz)) as usize;
-    let mut elf = vec![0_u8; file_len];
-    elf[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
-    elf[16..24].copy_from_slice(&[3, 0, 62, 0, 1, 0, 0, 0]); // ET_DYN, EM_X86_64, v1
-    elf[24..32].copy_from_slice(&(CODE_VADDR + code_off as u64).to_le_bytes());
-    elf[32..40].copy_from_slice(&64_u64.to_le_bytes());
-    elf[54..56].copy_from_slice(&56_u16.to_le_bytes());
-    elf[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
-
-    let put_phdr =
-        |buf: &mut [u8], idx: usize, ty: u32, fl: u32, off: u64, va: u64, f: u64, m: u64| {
-            let at = 64 + idx * 56;
-            buf[at..at + 4].copy_from_slice(&ty.to_le_bytes());
-            buf[at + 4..at + 8].copy_from_slice(&fl.to_le_bytes());
-            for (o, v) in [(8, off), (16, va), (32, f), (40, m), (48, 4096)] {
-                buf[at + o..at + o + 8].copy_from_slice(&v.to_le_bytes());
-            }
-        };
-    put_phdr(
-        &mut elf,
-        0,
-        PT_LOAD,
-        5,
-        0,
-        CODE_VADDR,
-        seg0_filesz,
-        seg0_filesz,
+    let mut phdrs = vec![(PT_LOAD, 5, 0, CODE_VADDR, seg0_filesz, seg0_filesz)];
+    phdrs.extend(
+        extra_loads
+            .iter()
+            .map(|&(off, va, fsz, msz)| (PT_LOAD, 6, off, va, fsz, msz)),
     );
-    for (i, &(off, va, fsz, msz)) in extra_loads.iter().enumerate() {
-        put_phdr(&mut elf, 1 + i, PT_LOAD, 6, off, va, fsz, msz);
-    }
-    if !relocs.is_empty() {
-        put_phdr(
-            &mut elf,
-            1 + extra_loads.len(),
-            PT_DYNAMIC,
-            6,
-            dyn_off as u64,
-            CODE_VADDR + dyn_off as u64,
-            dyn_size,
-            dyn_size,
-        );
-        for (i, &(dst, addend)) in relocs.iter().enumerate() {
-            let at = rela_off + i * 24;
-            elf[at..at + 8].copy_from_slice(&dst.to_le_bytes());
-            elf[at + 8..at + 16].copy_from_slice(&8_u64.to_le_bytes());
-            elf[at + 16..at + 24].copy_from_slice(&addend.to_le_bytes());
-        }
-        for (i, (tag, val)) in [
-            (7_u64, CODE_VADDR + rela_off as u64),
-            (8, rela_size),
-            (9, 24),
-            (0, 0),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let at = dyn_off + i * 16;
-            elf[at..at + 8].copy_from_slice(&tag.to_le_bytes());
-            elf[at + 8..at + 16].copy_from_slice(&val.to_le_bytes());
-        }
+    let rela_dyn = (!relocs.is_empty()).then(|| {
+        let off = dyn_off as u64;
+        phdrs.push((PT_DYNAMIC, 6, off, CODE_VADDR + off, dyn_size, dyn_size));
+        (dyn_off, CODE_VADDR + rela_off as u64, rela_size)
+    });
+    let mut elf = vec![0_u8; file_len];
+    write_elf_headers(&mut elf, CODE_VADDR + code_off as u64, &phdrs, rela_dyn);
+    for (i, &(dst, addend)) in relocs.iter().enumerate() {
+        let at = rela_off + i * 24;
+        elf[at..at + 8].copy_from_slice(&dst.to_le_bytes());
+        elf[at + 8..at + 16].copy_from_slice(&8_u64.to_le_bytes());
+        elf[at + 16..at + 24].copy_from_slice(&addend.to_le_bytes());
     }
     elf[code_off..code_off + code.len()].copy_from_slice(code);
     elf
@@ -1323,6 +1315,139 @@ fn test_small_elf_large_bss(dir: &Path, requester: &mut Requester) {
     println!("cold_spawn::test_small_elf_large_bss PASS");
 }
 
+/// Writes a sparse ELF64 PIE whose RELA table occupies a congruent read-only
+/// segment at offset 0x1000 (vaddr 0x2000), leaving unpopulated records as
+/// MemFs zero holes (`R_X86_64_NONE`).
+fn write_sparse_rela_elf(
+    dir: &Path,
+    name: &str,
+    code: &[u8],
+    rela_seg_size: u64,
+    relasz: u64,
+    data_segs: &[(u64, u64, u64, u64)],
+    sparse_relocs: &[(u64, u64, u64)],
+) -> PathBuf {
+    let dyn_off = 64 + (3 + data_segs.len()) * 56;
+    let code_off = dyn_off + 64;
+    assert!(code_off + code.len() <= 4096);
+
+    let mut phdrs = vec![
+        (PT_LOAD, 5, 0, 0x1000, 4096, 4096),
+        (PT_LOAD, 4, 0x1000, 0x2000, rela_seg_size, rela_seg_size),
+    ];
+    phdrs.extend(
+        data_segs
+            .iter()
+            .map(|&(o, v, f, m)| (PT_LOAD, 6, o, v, f, m)),
+    );
+    phdrs.push((
+        PT_DYNAMIC,
+        6,
+        dyn_off as u64,
+        0x1000 + dyn_off as u64,
+        64,
+        64,
+    ));
+
+    let mut page0 = [0_u8; 4096];
+    write_elf_headers(
+        &mut page0,
+        0x1000 + code_off as u64,
+        &phdrs,
+        Some((dyn_off, 0x2000, relasz)),
+    );
+    page0[code_off..code_off + code.len()].copy_from_slice(code);
+
+    let file_size = data_segs
+        .iter()
+        .fold(0x1000 + rela_seg_size, |acc, &(o, _, f, _)| acc.max(o + f));
+    let path = dir.join(name);
+    let mut file = std::fs::File::create(&path).unwrap();
+    file.write_all(&page0).unwrap();
+    file.set_len(file_size).unwrap();
+    for &(idx, dst, addend) in sparse_relocs {
+        let mut rec = [0_u8; 24];
+        rec[0..8].copy_from_slice(&dst.to_le_bytes());
+        rec[8..16].copy_from_slice(&8_u64.to_le_bytes()); // R_X86_64_RELATIVE.
+        rec[16..24].copy_from_slice(&addend.to_le_bytes());
+        file.seek(SeekFrom::Start(0x1000 + idx * 24)).unwrap();
+        file.write_all(&rec).unwrap();
+    }
+    file.flush().unwrap();
+    drop(file);
+    moto_rt::fs::set_perm(path.to_str().unwrap(), EXEC).unwrap();
+    path
+}
+
+/// Verifies oversized sparse `DT_RELASZ` tables are rejected upfront and that
+/// multi-megabyte sparse `R_X86_64_NONE` + interleaved multi-segment
+/// `R_X86_64_RELATIVE` tables scan and demand-page cleanly.
+fn test_sparse_rela_bounds(dir: &Path, requester: &mut Requester) {
+    for (name, seg_size, relasz) in [
+        (
+            "rela-over-cap",
+            (64 << 20) + 4096,
+            ((64 << 20) / 24 + 1) * 24,
+        ),
+        (
+            "rela-1tib-sparse",
+            (1_u64 << 40) - 0x2000,
+            ((1_u64 << 40) - 0x2000) / 24 * 24,
+        ),
+    ] {
+        let path = write_sparse_rela_elf(dir, name, &[0xc3], seg_size, relasz, &[], &[]);
+        assert_eq!(
+            requester.request(&path, 0, name),
+            Err(moto_rt::Error::InvalidArgument),
+            "{name}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    // 6 MiB RELA table = 262,144 records (mostly MemFs holes). Interleave a
+    // higher writable segment at idx 1 between two DATA_VADDR page-0 relocs to
+    // exercise `pager::relocate`'s segment-bound early-exit guard, then fault
+    // page 0 -> page 2 -> page 1 -> HIGH_VADDR -> BSS (each with window = 1).
+    const RELA_BYTES: u64 = 6 << 20;
+    const RECORDS: u64 = RELA_BYTES / 24;
+    const DATA_VADDR: u64 = 0x70_0000;
+    const HIGH_VADDR: u64 = 0x80_0000;
+    let relocs = [
+        (0, DATA_VADDR + 0x10, 0x1122_3344_5566_7788),
+        (1, HIGH_VADDR + 0x10, 0x4455_6677_8899_aabb),
+        (2, DATA_VADDR + 0x20, 0x5566_7788_99aa_bbcc),
+        (3, DATA_VADDR + 0x1000, 0x2233_4455_6677_8899),
+        (RECORDS - 1, DATA_VADDR + 0x2010, 0x3344_5566_7788_99aa),
+    ];
+    let checks = [
+        (DATA_VADDR + 0x10, 0x1122_3344_5566_7788),
+        (DATA_VADDR + 0x20, 0x5566_7788_99aa_bbcc),
+        (DATA_VADDR + 0x2010, 0x3344_5566_7788_99aa),
+        (DATA_VADDR + 0x1000, 0x2233_4455_6677_8899),
+        (HIGH_VADDR + 0x10, 0x4455_6677_8899_aabb),
+    ];
+    let valid = write_sparse_rela_elf(
+        dir,
+        "sparse-6mib-rela",
+        &emit_bss_check_code(&checks, DATA_VADDR + 0x3010),
+        RELA_BYTES,
+        RELA_BYTES,
+        &[
+            (0x1000 + RELA_BYTES, DATA_VADDR, 0x3000, 0x4000),
+            (0, HIGH_VADDR, 0, 0x1000),
+        ],
+        &relocs,
+    );
+    let handle = SysHandle::from_u64(requester.request(&valid, 0, "sparse-6mib-rela").unwrap());
+    let main = SysObj::get(handle, SysObj::F_WAKE_PEER, "main_thread").unwrap();
+    crate::raw_spawn::wait_exit(handle, "sparse-6mib-rela");
+    assert_eq!(SysRay::process_status(handle).unwrap(), Some(0));
+    SysObj::put(main).unwrap();
+    SysObj::put(handle).unwrap();
+    std::fs::remove_file(&valid).unwrap();
+    println!("cold_spawn::test_sparse_rela_bounds PASS");
+}
+
 pub fn run_all_tests() {
     run_tests();
     println!("cold_spawn::run_all_tests PASS");
@@ -1359,6 +1484,7 @@ fn run_tests() {
     test_unauthorized_entries(&dir, &mut requester);
     test_upfront_spawn_admission(&mut requester);
     test_small_elf_large_bss(&dir, &mut requester);
+    test_sparse_rela_bounds(&dir, &mut requester);
     test_abandoned_request(&dir, &mut requester);
     drop(requester);
 
