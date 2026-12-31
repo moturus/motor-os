@@ -3,6 +3,8 @@ extern crate self as virtio_async;
 mod block_io;
 #[path = "../../../sys-io/src/runtime/vsock/connection.rs"]
 mod connection;
+#[path = "../../../sys-io/src/runtime/vsock/control.rs"]
+mod control;
 #[path = "../../../sys-io/src/runtime/vsock/credit.rs"]
 mod credit;
 mod device;
@@ -363,6 +365,7 @@ pub fn run_tests() {
     test_vsock_connection();
     test_vsock_shutdown_state();
     test_vsock_output_state();
+    test_vsock_control_queue();
     test_vsock_admission();
     test_vsock_listener();
     concurrent_requests();
@@ -657,6 +660,23 @@ fn test_vsock_stream_buffer() {
     );
     assert_eq!(zero.copy_into_reserved(&mut one), 0);
     assert_eq!(zero.credit().local_advertisement().fwd_cnt, 0);
+
+    let mut discarded = StreamBuffer::new(8).unwrap();
+    discarded.try_append_packet(b"abc").unwrap();
+    discarded.clear();
+    assert!(discarded.is_empty());
+    assert_eq!(discarded.credit().rx_allowance(), 5);
+    assert_eq!(discarded.credit().local_advertisement().fwd_cnt, 0);
+    discarded.record_discarded_packet(4).unwrap();
+    assert!(discarded.is_empty());
+    assert_eq!(discarded.credit().rx_allowance(), 1);
+    assert_eq!(discarded.credit().local_advertisement().fwd_cnt, 0);
+    assert_eq!(
+        discarded.record_discarded_packet(2),
+        Err(CreditError::ReceiveCapacityExceeded)
+    );
+    assert_eq!(discarded.credit().rx_allowance(), 1);
+    assert_eq!(discarded.copy_into_reserved(&mut page_prefix), 0);
 
     if usize::BITS > u32::BITS {
         let too_large = usize::try_from(u32::MAX).unwrap().checked_add(1).unwrap();
@@ -965,12 +985,27 @@ fn test_vsock_shutdown_state() {
         Phase::Terminal(TerminalCause::ConnectionReset)
     );
 
+    let mut send_only = Connection::new_incoming(&request).unwrap();
+    assert_eq!(
+        send_only.receive(&packet(Operation::ReadWrite, 4, 0), b"kept"),
+        Rx::None
+    );
+    send_only.request_shutdown(SHUTDOWN_SEND);
+    assert!(send_only.has_buffered_rx());
+    let mut bytes = [0; 8];
+    assert_eq!(
+        send_only.read_into_reserved(&mut bytes),
+        ReadOutcome::Copied(4)
+    );
+    assert_eq!(&bytes[..4], b"kept");
+
     let mut published = Connection::new_incoming(&request).unwrap();
     assert_eq!(
-        published.receive(&packet(Operation::ReadWrite, 4, 0), b"kept"),
+        published.receive(&packet(Operation::ReadWrite, 4, 0), b"drop"),
         Rx::None
     );
     published.request_shutdown(BOTH);
+    assert!(!published.has_buffered_rx());
     let ready = published.shutdown_ready(true);
     published.record_shutdown_queued(ready);
     published.record_shutdown_published(BOTH);
@@ -980,13 +1015,116 @@ fn test_vsock_shutdown_state() {
         published.phase(),
         Phase::Terminal(TerminalCause::OrderlyClosed)
     );
-    let mut bytes = [0; 8];
-    assert_eq!(
-        published.read_into_reserved(&mut bytes),
-        ReadOutcome::Copied(4)
-    );
-    assert_eq!(&bytes[..4], b"kept");
     assert_eq!(published.read_into_reserved(&mut bytes), ReadOutcome::Eof);
+
+    // Local RECEIVE clears buffered RX, discards valid in-flight RX without
+    // advancing fwd_cnt or reopening rx_allowance, still updates peer TX
+    // credit, rejects credit/protocol violations, and allows immediate orderly
+    // reset on peer SHUTDOWN_BOTH.
+    let mut rx_shutdown = Connection::new_incoming(&request).unwrap();
+    rx_shutdown.charge_tx_after_publish(10).unwrap();
+    assert_eq!(rx_shutdown.credit().tx_allowance(), 22);
+    assert_eq!(
+        rx_shutdown.receive(&packet(Operation::ReadWrite, 4, 0), b"old!"),
+        Rx::None
+    );
+    let capacity = rx_shutdown.credit().local_advertisement().buf_alloc as usize;
+    assert_eq!(rx_shutdown.credit().rx_allowance(), capacity - 4);
+    rx_shutdown.request_shutdown(SHUTDOWN_RECEIVE);
+    assert!(!rx_shutdown.has_buffered_rx());
+    assert_eq!(rx_shutdown.read_into_reserved(&mut bytes), ReadOutcome::Eof);
+    assert_eq!(rx_shutdown.credit().local_advertisement().fwd_cnt, 0);
+    assert_eq!(rx_shutdown.credit().rx_allowance(), capacity - 4);
+    let mut in_flight = packet(Operation::ReadWrite, 6, 0);
+    in_flight.fwd_cnt = 4;
+    assert_eq!(rx_shutdown.receive(&in_flight, b"mid123"), Rx::None);
+    assert!(!rx_shutdown.has_buffered_rx());
+    assert_eq!(rx_shutdown.credit().local_advertisement().fwd_cnt, 0);
+    assert_eq!(rx_shutdown.credit().rx_allowance(), capacity - 10);
+    assert_eq!(rx_shutdown.credit().tx_allowance(), 26);
+    assert_eq!(
+        rx_shutdown.receive(
+            &PacketHeader {
+                fwd_cnt: 4,
+                ..packet(Operation::Shutdown, 0, BOTH)
+            },
+            b""
+        ),
+        Rx::None
+    );
+    assert!(rx_shutdown.take_orderly_reset_if_ready());
+    assert_eq!(
+        rx_shutdown.phase(),
+        Phase::Terminal(TerminalCause::OrderlyClosed)
+    );
+
+    // Local RECEIVE after peer SHUTDOWN_BOTH with unread RX also enables
+    // immediate orderly reset instead of waiting for cleanup expiry.
+    let mut peer_first = Connection::new_incoming(&request).unwrap();
+    assert_eq!(
+        peer_first.receive(&packet(Operation::ReadWrite, 4, 0), b"wait"),
+        Rx::None
+    );
+    assert_eq!(
+        peer_first.receive(&packet(Operation::Shutdown, 0, BOTH), b""),
+        Rx::None
+    );
+    assert!(!peer_first.take_orderly_reset_if_ready());
+    peer_first.request_shutdown(SHUTDOWN_RECEIVE);
+    assert!(!peer_first.has_buffered_rx());
+    assert!(peer_first.take_orderly_reset_if_ready());
+    assert_eq!(
+        peer_first.phase(),
+        Phase::Terminal(TerminalCause::OrderlyClosed)
+    );
+
+    // Credit overrun, peer SEND violation, and bad peer fwd_cnt after local
+    // RECEIVE reject atomically without mutating accepted credit state.
+    let mut overrun = Connection::new_incoming(&request).unwrap();
+    assert_eq!(
+        overrun.receive(&packet(Operation::ReadWrite, 4, 0), b"init"),
+        Rx::None
+    );
+    overrun.request_shutdown(SHUTDOWN_RECEIVE);
+    let oversized = vec![0xaa; capacity - 3];
+    let bad = PacketHeader {
+        buf_alloc: 99,
+        ..packet(Operation::ReadWrite, oversized.len() as u32, 0)
+    };
+    assert_eq!(overrun.receive(&bad, &oversized), Rx::SendReset);
+    assert_eq!(
+        overrun.phase(),
+        Phase::Terminal(TerminalCause::ConnectionReset)
+    );
+    assert_eq!(overrun.credit().tx_allowance(), 32);
+    assert_eq!(overrun.credit().rx_allowance(), capacity - 4);
+
+    for (pre_shutdown, hdr, data) in [
+        (true, packet(Operation::ReadWrite, 1, 0), b"x".as_slice()),
+        (
+            false,
+            PacketHeader {
+                fwd_cnt: 1,
+                ..packet(Operation::ReadWrite, 2, 0)
+            },
+            b"ok".as_slice(),
+        ),
+    ] {
+        let mut conn = Connection::new_incoming(&request).unwrap();
+        conn.request_shutdown(SHUTDOWN_RECEIVE);
+        if pre_shutdown {
+            assert_eq!(
+                conn.receive(&packet(Operation::Shutdown, 0, SHUTDOWN_SEND), b""),
+                Rx::None
+            );
+        }
+        assert_eq!(conn.receive(&hdr, data), Rx::SendReset);
+        assert_eq!(
+            conn.phase(),
+            Phase::Terminal(TerminalCause::ConnectionReset)
+        );
+        assert_eq!(conn.credit().rx_allowance(), capacity);
+    }
 
     let mut peer = Connection::new_incoming(&request).unwrap();
     assert_eq!(
@@ -1113,8 +1251,6 @@ fn test_vsock_output_state() {
     assert_eq!(peer_reset.receive(&packet, b""), Rx::None);
     assert!(peer_reset.has_buffered_rx());
     assert!(!peer_reset.local_receive_shutdown());
-    assert!(!peer_reset.abandon_unread_rx());
-    assert!(peer_reset.local_receive_shutdown());
     assert_eq!(
         peer_reset.read_into_reserved(&mut []),
         ReadOutcome::Copied(0)
@@ -1134,16 +1270,35 @@ fn test_vsock_output_state() {
         ReadOutcome::Copied(0)
     );
 
+    let mut reset_abandoned = Connection::new_incoming(&request).unwrap();
+    packet.operation = Operation::ReadWrite;
+    packet.len = 4;
+    assert_eq!(reset_abandoned.receive(&packet, b"peer"), Rx::None);
+    packet.operation = Operation::Reset;
+    packet.len = 0;
+    assert_eq!(reset_abandoned.receive(&packet, b""), Rx::None);
+    assert!(!reset_abandoned.abandon_unread_rx());
+    assert!(reset_abandoned.local_receive_shutdown());
+    assert!(!reset_abandoned.has_buffered_rx());
+    assert_eq!(
+        reset_abandoned.read_into_reserved(&mut bytes),
+        ReadOutcome::ConnectionReset
+    );
+
     let mut abandoned = Connection::new_incoming(&request).unwrap();
     packet.operation = Operation::ReadWrite;
     packet.len = 4;
     assert_eq!(abandoned.receive(&packet, b"gone"), Rx::None);
     assert!(abandoned.abandon_unread_rx());
-    assert!(abandoned.has_buffered_rx());
+    assert!(!abandoned.has_buffered_rx());
     assert!(abandoned.local_receive_shutdown());
     assert_eq!(
         abandoned.terminal_cause(),
         Some(TerminalCause::ConnectionReset)
+    );
+    assert_eq!(
+        abandoned.read_into_reserved(&mut bytes),
+        ReadOutcome::ConnectionReset
     );
 
     let mut failed = Connection::new_incoming(&request).unwrap();
@@ -1211,9 +1366,161 @@ fn test_vsock_output_state() {
     assert!(local.local_receive_shutdown());
     assert!(local.local_read_closed());
     assert!(!local.local_write_closed());
+    assert_eq!(local.read_into_reserved(&mut bytes), ReadOutcome::Eof);
     local.request_shutdown(SHUTDOWN_SEND);
     assert!(local.local_write_closed());
     assert_eq!(local.terminal_cause(), None);
+}
+
+fn test_vsock_control_queue() {
+    use control::{ControlQueue, ControlQueueError, PendingControl};
+    use vsock_wire::{
+        Operation, PacketHeader, RawHeader, SHUTDOWN_RECEIVE, SHUTDOWN_SEND, SocketType,
+    };
+
+    const MAX_CONTROLS: usize = 64;
+    let stream = |socket_id, operation, flags| PendingControl::Stream {
+        socket_id,
+        operation,
+        flags,
+    };
+    let refusal = PendingControl::Refusal(RawHeader::from(PacketHeader {
+        src_cid: 3,
+        dst_cid: 2,
+        src_port: 80_000,
+        dst_port: 70_000,
+        len: 0,
+        socket_type: SocketType::Stream,
+        operation: Operation::Reset,
+        flags: 0,
+        buf_alloc: 0,
+        fwd_cnt: 0,
+    }));
+
+    // CreditUpdate coalesces with any stream control; CreditRequest is rejected
+    // against Request/Response/Shutdown; Reset upgrades any control in place.
+    for (op, flags, credit_req) in [
+        (Operation::CreditUpdate, 0, None),
+        (Operation::CreditRequest, 0, Some(Ok(false))),
+        (
+            Operation::Shutdown,
+            SHUTDOWN_SEND,
+            Some(Err(ControlQueueError::InvalidTransition)),
+        ),
+        (
+            Operation::Request,
+            0,
+            Some(Err(ControlQueueError::InvalidTransition)),
+        ),
+        (
+            Operation::Response,
+            0,
+            Some(Err(ControlQueueError::InvalidTransition)),
+        ),
+    ] {
+        let mut queue = ControlQueue::new();
+        queue.reserve().unwrap();
+        assert_eq!(queue.queue(stream(7, op, flags)), Ok(true));
+        assert_eq!(
+            queue.queue(stream(7, Operation::CreditUpdate, 0)),
+            Ok(false)
+        );
+        if let Some(expected) = credit_req {
+            assert_eq!(
+                queue.queue(stream(7, Operation::CreditRequest, 0)),
+                expected
+            );
+        }
+        assert_eq!(queue.queue(stream(7, Operation::Reset, 0)), Ok(true));
+        assert_eq!(
+            queue.queue(stream(7, Operation::CreditUpdate, 0)),
+            Ok(false)
+        );
+        assert_eq!(
+            queue.queue(stream(7, Operation::CreditRequest, 0)),
+            Ok(false)
+        );
+        assert_eq!(
+            queue.queue(stream(7, Operation::Shutdown, SHUTDOWN_RECEIVE)),
+            Err(ControlQueueError::InvalidTransition)
+        );
+        assert_eq!(queue.pop_front(), Some(stream(7, Operation::Reset, 0)));
+        assert_eq!(queue.pop_front(), None);
+    }
+
+    // In-place Reset upgrades succeed at full 64-slot capacity and after
+    // WouldBlock push_front, while unqueued sockets return Full.
+    let mut full = ControlQueue::new();
+    full.reserve().unwrap();
+    for id in 0..MAX_CONTROLS as u64 {
+        let ctrl = if id == 10 {
+            stream(id, Operation::Shutdown, SHUTDOWN_RECEIVE | SHUTDOWN_SEND)
+        } else {
+            stream(id, Operation::CreditUpdate, 0)
+        };
+        assert_eq!(full.queue(ctrl), Ok(true));
+    }
+    assert!(!full.has_space());
+    assert_eq!(
+        full.queue(stream(999, Operation::Reset, 0)),
+        Err(ControlQueueError::Full)
+    );
+    assert_eq!(full.queue(stream(10, Operation::Reset, 0)), Ok(true));
+    assert_eq!(full.queue(stream(42, Operation::Reset, 0)), Ok(true));
+    let front = full.pop_front().unwrap();
+    full.push_front(front);
+    assert_eq!(full.queue(stream(0, Operation::Reset, 0)), Ok(true));
+    let drained: Vec<_> = std::iter::from_fn(|| full.pop_front()).collect();
+    assert_eq!(drained.len(), MAX_CONTROLS);
+    assert_eq!(drained[0], stream(0, Operation::Reset, 0));
+    assert_eq!(drained[10], stream(10, Operation::Reset, 0));
+    assert_eq!(drained[42], stream(42, Operation::Reset, 0));
+    assert_eq!(drained[1], stream(1, Operation::CreditUpdate, 0));
+
+    // Coalescing, peer-Reset cleanup, and device-failure clear.
+    let mut queue = ControlQueue::new();
+    assert_eq!(queue.queue(stream(1, Operation::CreditUpdate, 0)), Ok(true));
+    assert_eq!(
+        queue.queue(stream(1, Operation::CreditRequest, 0)),
+        Ok(true)
+    );
+    assert_eq!(
+        queue.pop_front(),
+        Some(stream(1, Operation::CreditRequest, 0))
+    );
+    assert_eq!(queue.queue(stream(1, Operation::CreditUpdate, 0)), Ok(true));
+    assert_eq!(
+        queue.queue(stream(1, Operation::Shutdown, SHUTDOWN_SEND)),
+        Ok(true)
+    );
+    assert_eq!(
+        queue.queue(stream(1, Operation::Shutdown, SHUTDOWN_RECEIVE)),
+        Ok(true)
+    );
+    assert_eq!(
+        queue.pop_front(),
+        Some(stream(
+            1,
+            Operation::Shutdown,
+            SHUTDOWN_SEND | SHUTDOWN_RECEIVE
+        ))
+    );
+    assert_eq!(
+        queue.queue(stream(1, Operation::Shutdown, SHUTDOWN_SEND)),
+        Ok(true)
+    );
+    assert_eq!(queue.queue(refusal), Ok(true));
+    assert_eq!(queue.queue(stream(2, Operation::Reset, 0)), Ok(true));
+    assert!(queue.drop_non_reset(1));
+    assert!(!queue.drop_non_reset(1));
+    assert!(!queue.drop_non_reset(2));
+    assert_eq!(queue.pop_front(), Some(refusal));
+    assert_eq!(queue.pop_front(), Some(stream(2, Operation::Reset, 0)));
+    assert_eq!(queue.pop_front(), None);
+    assert_eq!(queue.queue(stream(3, Operation::CreditUpdate, 0)), Ok(true));
+    queue.clear();
+    assert!(queue.has_space());
+    assert_eq!(queue.pop_front(), None);
 }
 
 fn test_vsock_admission() {

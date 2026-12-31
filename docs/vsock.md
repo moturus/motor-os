@@ -203,7 +203,7 @@ cleanup. The limit bounds server work, not client-side rollback.
   TX submission.
 - [sys-io/runtime/vsock/](../src/sys/sys-io/src/runtime/vsock/): `Connection`
   owns protocol phase, RX storage/credit, and shutdown flags; helpers manage
-  buffers, tuple admission, and listener backlog.
+  buffers, control queuing, tuple admission, and listener backlog.
 - [sys-io/runtime/net/stream_io.rs](../src/sys/sys-io/src/runtime/net/stream_io.rs):
   Shared TCP and vsock IPC page validation, framing, and subchannel TX/RX
   helpers.

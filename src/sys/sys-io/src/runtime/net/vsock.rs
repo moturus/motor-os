@@ -23,9 +23,9 @@ use crate::runtime::vsock::admission::{
     AdmissionError, ConnectionTuple, MAX_LISTENERS, TupleIndex, VsockAddr,
 };
 use crate::runtime::vsock::connection::{Connection, ReadOutcome, ReceiveOutcome, TerminalCause};
+use crate::runtime::vsock::control::{ControlQueue, ControlQueueError, PendingControl};
 use crate::runtime::vsock::listener::ListenerState;
 
-const MAX_PENDING_CONTROLS: usize = 64;
 const MAX_PENDING_SHUTDOWNS: usize = 8;
 const MAX_STREAMS: usize = 64;
 const PUMP_QUANTUM: usize = 32;
@@ -48,20 +48,10 @@ enum DeviceState {
     },
 }
 
-#[derive(Clone, Copy)]
-enum PendingControl {
-    Stream {
-        socket_id: u64,
-        operation: Operation,
-        flags: u32,
-    },
-    Refusal(RawHeader),
-}
-
 pub(crate) struct VsockRuntime {
     device: DeviceState,
     pub(super) tuples: TupleIndex,
-    controls: VecDeque<PendingControl>,
+    controls: ControlQueue,
     submit_notify: Option<Rc<moto_sdk::async_runtime::LocalNotify>>,
     control_space: Option<Rc<moto_sdk::async_runtime::LocalNotify>>,
     failure_notify: Option<Rc<moto_sdk::async_runtime::LocalNotify>>,
@@ -74,7 +64,7 @@ impl VsockRuntime {
         Self {
             device: DeviceState::Dormant(device),
             tuples: TupleIndex::new(),
-            controls: VecDeque::new(),
+            controls: ControlQueue::new(),
             submit_notify: None,
             control_space: None,
             failure_notify: None,
@@ -113,7 +103,7 @@ impl VsockRuntime {
     }
 
     fn has_control_space(&self) -> bool {
-        self.controls.len() < MAX_PENDING_CONTROLS
+        self.controls.has_space()
     }
 
     fn submit_notify(&self) -> Rc<moto_sdk::async_runtime::LocalNotify> {
@@ -151,66 +141,13 @@ impl VsockRuntime {
     }
 
     fn queue_control(&mut self, control: PendingControl) -> Result<(), moto_rt::Error> {
-        if let PendingControl::Stream {
-            socket_id,
-            operation,
-            flags,
-        } = control
-            && let Some(existing) = self.controls.iter_mut().find(|pending| {
-                matches!(pending, PendingControl::Stream { socket_id: id, .. } if *id == socket_id)
-            })
-        {
-            match existing {
-                    PendingControl::Stream {
-                        operation: old_operation,
-                        flags: old_flags,
-                        ..
-                    } if operation == Operation::Reset => {
-                        *old_operation = operation;
-                        *old_flags = 0;
-                        self.notify_submit();
-                        return Ok(());
-                    }
-                    PendingControl::Stream {
-                        operation: Operation::CreditUpdate,
-                        ..
-                    } if operation == Operation::Shutdown => {
-                        *existing = control;
-                        self.notify_submit();
-                        return Ok(());
-                    }
-                    PendingControl::Stream {
-                        operation: Operation::Shutdown,
-                        flags: old_flags,
-                        ..
-                    } if operation == Operation::Shutdown => {
-                        *old_flags |= flags;
-                        self.notify_submit();
-                        return Ok(());
-                    }
-                    PendingControl::Stream {
-                        operation: Operation::CreditUpdate,
-                        ..
-                    } if operation == Operation::CreditRequest => {
-                        *existing = control;
-                        self.notify_submit();
-                        return Ok(());
-                    }
-                    PendingControl::Stream {
-                        operation: Operation::CreditRequest,
-                        ..
-                    } if operation == Operation::CreditUpdate => return Ok(()),
-                    _ if matches!(operation, Operation::CreditUpdate | Operation::CreditRequest) => {
-                        return Ok(());
-                    }
-                    _ => return Err(moto_rt::Error::InternalError),
-            }
+        let notify = self.controls.queue(control).map_err(|err| match err {
+            ControlQueueError::Full => moto_rt::Error::OutOfMemory,
+            ControlQueueError::InvalidTransition => moto_rt::Error::InternalError,
+        })?;
+        if notify {
+            self.notify_submit();
         }
-        if !self.has_control_space() {
-            return Err(moto_rt::Error::OutOfMemory);
-        }
-        self.controls.push_back(control);
-        self.notify_submit();
         Ok(())
     }
 }
@@ -309,7 +246,7 @@ impl VsockSocketState {
 
     fn terminal_ready_to_drop(&self) -> bool {
         self.connection.terminal_cause().is_some()
-            && (!self.connection.has_buffered_rx() || self.connection.local_receive_shutdown())
+            && !self.connection.has_buffered_rx()
             && !self.pending_reset
             && !self.accept_pending
             && self.pending_shutdowns == 0
@@ -407,12 +344,7 @@ impl NetRuntime {
 
         let raw = {
             let mut inner = self.inner.borrow_mut();
-            if inner
-                .vsock
-                .controls
-                .try_reserve_exact(MAX_PENDING_CONTROLS)
-                .is_err()
-            {
+            if inner.vsock.controls.reserve().is_err() {
                 drop(inner);
                 return Err(self.fail_vsock_activation());
             }
@@ -789,8 +721,9 @@ impl NetRuntime {
     ) -> Result<(), moto_rt::Error> {
         let flags = api_vsock::decode_shutdown_request(&request)?;
         let socket = self.owned_vsock_socket(request.handle, sender.remote_handle())?;
-        {
+        let (socket_id, orderly_reset) = {
             let mut socket = socket.borrow_mut();
+            let socket_id = socket.socket_id();
             let state = socket.unwrap_vsock_mut();
             if state.connection.terminal_cause().is_some() {
                 return Err(connection_write_error(&state.connection));
@@ -800,9 +733,18 @@ impl NetRuntime {
             }
             state.pending_shutdowns += 1;
             state.connection.request_shutdown(flags);
+            if flags & SHUTDOWN_RECEIVE != 0 {
+                state.rx_notify.notify_one();
+            }
+            let orderly_reset = state.connection.take_orderly_reset_if_ready();
             state.state_notify.notify_one();
+            (socket_id, orderly_reset)
+        };
+        if orderly_reset {
+            self.queue_vsock_reset(socket_id);
+        } else {
+            self.inner.borrow().vsock.notify_submit();
         }
-        self.inner.borrow().vsock.notify_submit();
         let runtime = self.clone();
         let sender = sender.clone();
         moto_sdk::async_runtime::LocalRuntime::spawn(async move {
@@ -1012,7 +954,13 @@ impl NetRuntime {
                     .sockets
                     .get(&socket_id)
                     .cloned()
-                    .map(|socket| stream_header(&socket.borrow(), operation, flags, 0)),
+                    .and_then(|socket| {
+                        let socket = socket.borrow();
+                        let state = socket.unwrap_vsock();
+                        (operation == Operation::Reset
+                            || state.connection.terminal_cause().is_none())
+                        .then(|| stream_header(&socket, operation, flags, 0))
+                    }),
             };
             let Some(packet) = packet else {
                 self.vsock_control_released();
@@ -1448,6 +1396,16 @@ impl NetRuntime {
         if orderly_reset {
             self.queue_vsock_reset(socket_id);
         }
+        if header.operation == Operation::Reset
+            && self
+                .inner
+                .borrow_mut()
+                .vsock
+                .controls
+                .drop_non_reset(socket_id)
+        {
+            self.vsock_control_released();
+        }
         let remove_unaccepted = {
             let socket = socket.borrow();
             let state = socket.unwrap_vsock();
@@ -1577,7 +1535,13 @@ impl NetRuntime {
     }
 
     fn queue_vsock_reset(&self, socket_id: u64) {
-        if let Some(socket) = self.inner.borrow().sockets.get(&socket_id).cloned() {
+        if !self.inner.borrow().vsock.accepts_protocol_effects() {
+            return;
+        }
+        let Some(socket) = self.inner.borrow().sockets.get(&socket_id).cloned() else {
+            return;
+        };
+        let needs_queue = {
             let mut socket = socket.borrow_mut();
             let state = socket.unwrap_vsock_mut();
             if !state.pending_reset {
@@ -1588,8 +1552,24 @@ impl NetRuntime {
                 state.rx_notify.notify_one();
                 state.state_notify.notify_one();
             }
+            !state.reset_queued
+        };
+        if needs_queue
+            && self
+                .inner
+                .borrow_mut()
+                .vsock
+                .queue_control(PendingControl::Stream {
+                    socket_id,
+                    operation: Operation::Reset,
+                    flags: 0,
+                })
+                .is_ok()
+        {
+            socket.borrow_mut().unwrap_vsock_mut().reset_queued = true;
+        } else {
+            self.inner.borrow().vsock.notify_submit();
         }
-        self.inner.borrow().vsock.notify_submit();
     }
 
     fn reset_unaccepted(&self, socket_id: u64) {
@@ -1608,7 +1588,7 @@ impl NetRuntime {
             state.state_notify.notify_one();
             needs_reset
         };
-        if matches!(self.inner.borrow().vsock.device, DeviceState::Ready(_)) && needs_reset {
+        if self.inner.borrow().vsock.accepts_protocol_effects() && needs_reset {
             self.queue_vsock_reset(socket_id);
         } else if socket.borrow().unwrap_vsock().terminal_ready_to_drop() {
             self.remove_vsock_socket(socket_id);
@@ -2037,9 +2017,7 @@ impl NetRuntime {
                 (
                     socket.sender().clone(),
                     state.subchannel_mask,
-                    state.connection.local_read_closed()
-                        && (!state.connection.has_buffered_rx()
-                            || state.connection.local_receive_shutdown()),
+                    state.connection.local_read_closed(),
                 )
             };
             if read_closed {
@@ -2049,9 +2027,7 @@ impl NetRuntime {
                 let should_read = {
                     let socket = socket.borrow();
                     let state = socket.unwrap_vsock();
-                    state.client_ready
-                        && !state.connection.local_receive_shutdown()
-                        && state.connection.has_buffered_rx()
+                    state.client_ready && state.connection.has_buffered_rx()
                 };
                 if !should_read {
                     break;
@@ -2075,9 +2051,7 @@ impl NetRuntime {
                 let (rx_page, orderly_reset) = {
                     let mut socket = socket.borrow_mut();
                     let state = socket.unwrap_vsock_mut();
-                    if state.connection.local_receive_shutdown()
-                        || !state.connection.has_buffered_rx()
-                    {
+                    if !state.connection.has_buffered_rx() {
                         drop(page);
                         continue;
                     }
@@ -2108,14 +2082,12 @@ impl NetRuntime {
                 socket.borrow().unwrap_vsock().state_notify.notify_one();
                 self.queue_vsock_credit_update(socket_id).await;
             }
-            let read_closed = {
-                let socket = socket.borrow();
-                let state = socket.unwrap_vsock();
-                state.connection.local_read_closed()
-                    && (!state.connection.has_buffered_rx()
-                        || state.connection.local_receive_shutdown())
-            };
-            if read_closed {
+            if socket
+                .borrow()
+                .unwrap_vsock()
+                .connection
+                .local_read_closed()
+            {
                 return;
             }
         }
@@ -2131,13 +2103,9 @@ impl NetRuntime {
                 let Some(socket) = inner.sockets.get(&socket_id) else {
                     return;
                 };
-                if socket
-                    .borrow()
-                    .unwrap_vsock()
-                    .connection
-                    .terminal_cause()
-                    .is_some()
-                {
+                let socket = socket.borrow();
+                let connection = &socket.unwrap_vsock().connection;
+                if connection.terminal_cause().is_some() || connection.local_receive_shutdown() {
                     return;
                 }
                 inner.vsock.control_space()
@@ -2171,18 +2139,28 @@ impl NetRuntime {
     }
 
     pub(super) fn start_vsock_cleanup(&self, socket: &Rc<RefCell<MotoSocket>>) {
-        let start_timer = {
+        let (socket_id, orderly_reset, start_timer) = {
             let mut socket = socket.borrow_mut();
+            let socket_id = socket.socket_id();
             let state = socket.unwrap_vsock_mut();
             state
                 .connection
                 .request_shutdown(SHUTDOWN_RECEIVE | SHUTDOWN_SEND);
+            let orderly_reset = state.connection.take_orderly_reset_if_ready();
+            if orderly_reset {
+                state.tx_pages.clear();
+            }
             state.connect_notify.notify_all();
             state.rx_notify.notify_one();
             state.state_notify.notify_one();
-            state.connection.begin_cleanup()
+            let start_timer = state.connection.begin_cleanup();
+            (socket_id, orderly_reset, start_timer)
         };
-        self.inner.borrow().vsock.notify_submit();
+        if orderly_reset {
+            self.queue_vsock_reset(socket_id);
+        } else {
+            self.inner.borrow().vsock.notify_submit();
+        }
         if !start_timer {
             return;
         }

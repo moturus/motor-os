@@ -142,16 +142,22 @@ impl Connection {
         match self.phase {
             ConnectionPhase::Terminal(TerminalCause::OrderlyClosed) => ReadOutcome::Eof,
             ConnectionPhase::Terminal(_) => ReadOutcome::ConnectionReset,
-            _ if self.peer_shutdown & SHUTDOWN_SEND != 0 => ReadOutcome::Eof,
+            _ if self.local_receive_shutdown() || self.peer_shutdown & SHUTDOWN_SEND != 0 => {
+                ReadOutcome::Eof
+            }
             _ => ReadOutcome::Pending,
         }
     }
 
     /// Request permanent local shutdown flags. SEND immediately closes new
     /// application-write admission, but is not ready until accepted TX drains.
+    /// RECEIVE immediately discards buffered RX without advancing `fwd_cnt`.
     pub(crate) fn request_shutdown(&mut self, flags: u32) {
         assert_eq!(flags & !SHUTDOWN_BOTH, 0);
         self.shutdown_requested |= flags;
+        if flags & SHUTDOWN_RECEIVE != 0 {
+            self.receive.clear();
+        }
     }
 
     pub(crate) fn shutdown_ready(&self, tx_drained: bool) -> u32 {
@@ -260,9 +266,15 @@ impl Connection {
                 {
                     return self.reject();
                 }
-                if self.receive.update_peer(advertisement(header)).is_ok()
-                    && self.receive.try_append_packet(payload).is_ok()
-                {
+                if self.receive.update_peer(advertisement(header)).is_err() {
+                    return self.reject();
+                }
+                let accepted = if self.local_receive_shutdown() {
+                    self.receive.record_discarded_packet(payload.len())
+                } else {
+                    self.receive.try_append_packet(payload)
+                };
+                if accepted.is_ok() {
                     ReceiveOutcome::None
                 } else {
                     self.reject()

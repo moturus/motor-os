@@ -480,17 +480,29 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   `FreeCaches::reclaim()` with dead-weak pruning. Covered by `moto-sdk/tests/block_cache.rs`,
   `motor-fs/tests/oom_rollback.rs`, and `sys-io` self-tests `fs::memfs_memory` / live root reclaim.
 
-#### IO-19. [HIGH] Vsock `SHUTDOWN_RECEIVE` Buffers RX Data & `RST` Misses Queued Control Frames
-- **Locations**: `src/sys/sys-io/src/runtime/vsock/connection.rs:150-195, 257-269`;
-  `src/sys/sys-io/src/runtime/net/vsock.rs:154-174, 996-1070, 1580-1594`; `docs/vsock.md:79`.
-- **Mechanism**: `request_shutdown(SHUTDOWN_RECEIVE)` fails to clear `self.receive` and
-  `Connection::receive` keeps buffering incoming bytes after `vsock_client_rx_task` exits (violating
+#### IO-19. [FIXED] [HIGH] Vsock `SHUTDOWN_RECEIVE` Buffers RX & `RST` Misses Queued Controls
+- **Locations**: `src/sys/sys-io/src/runtime/vsock/{connection.rs, control.rs, rx_buffer.rs}`;
+  `src/sys/sys-io/src/runtime/vsock.rs`; `src/sys/sys-io/src/runtime/net/vsock.rs`;
+  `src/sys/tests/virtio-task-tests/src/lib.rs`; `docs/vsock.md`.
+- **Mechanism**: `request_shutdown(SHUTDOWN_RECEIVE)` failed to clear `self.receive` and
+  `Connection::receive` kept buffering incoming bytes after `vsock_client_rx_task` exited (violating
   `docs/vsock.md:79`), causing `take_orderly_reset_if_ready()` to stay `false` forever and pinning
-  one of 64 global vsock slots for the 8 s forced-reset timeout on drop; when that `RST` is queued,
-  `queue_vsock_reset` sets `pending_reset` without upgrading queued `PendingControl::Stream` entries
+  one of 64 global vsock slots for the 8 s forced-reset timeout on drop; when that `RST` was queued,
+  `queue_vsock_reset` set `pending_reset` without upgrading queued `PendingControl::Stream` entries
   to `RST`.
-- **Fix**: Clear `self.receive` and discard incoming stream data after `SHUTDOWN_RECEIVE`, and
-  upgrade queued control entries to `RST` in `queue_vsock_reset`.
+- **Fix**: Cleared `self.receive` in `Connection::request_shutdown(SHUTDOWN_RECEIVE)` without
+  advancing `fwd_cnt` or reopening `rx_allowance()`, added `StreamBuffer::record_discarded_packet`
+  so post-`SHUTDOWN_RECEIVE` `ReadWrite` packets still validate protocol/credit limits and apply
+  peer TX credit updates while discarding payload, returned `ReadOutcome::Eof` on
+  `local_receive_shutdown()`, and checked `take_orderly_reset_if_ready()` in `vsock_shutdown` and
+  `start_vsock_cleanup` (plus waking `rx_notify` on `SHUTDOWN_RECEIVE` and skipping credit updates
+  after receive shutdown). Extracted bounded coalescing `ControlQueue` into
+  `runtime/vsock/control.rs`, upgraded/queued `Operation::Reset` directly in `queue_vsock_reset`
+  (syncing `reset_queued` and guarding `accepts_protocol_effects()`), dropped obsolete non-`RST`
+  stream controls on incoming peer `RST`, and prevented `vsock_submit_one` from transmitting
+  non-`RST` controls for terminal streams. Covered by `virtio-task-tests`
+  (`test_vsock_stream_buffer`, `test_vsock_shutdown_state`, `test_vsock_output_state`,
+  `test_vsock_control_queue`).
 
 #### IO-20. [MEDIUM-HIGH] Missing `subchannel_mask` Validation in `TcpListener::accept`
 - **Locations**: `src/sys/sys-io/src/runtime/net/tcp_listener.rs:522-542, 841-926`.

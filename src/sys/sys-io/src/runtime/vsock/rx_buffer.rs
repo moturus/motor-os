@@ -46,6 +46,12 @@ impl StreamBuffer {
         Ok(())
     }
 
+    /// Charge receive credit for a packet discarded after local RECEIVE
+    /// shutdown without buffering bytes or advancing `fwd_cnt`.
+    pub(crate) fn record_discarded_packet(&mut self, len: usize) -> Result<(), CreditError> {
+        self.credit.record_received(len)
+    }
+
     /// Copy an ordered prefix into storage the caller has already reserved.
     /// Client reads and later release of that storage do not affect credit.
     pub(crate) fn copy_into_reserved(&mut self, dst: &mut [u8]) -> usize {
