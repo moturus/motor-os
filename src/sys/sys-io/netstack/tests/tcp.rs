@@ -1170,6 +1170,51 @@ fn syn_sent_timeout_close_and_abort_do_not_emit_rst() {
     assert_eq!(sockets.get::<tcp::Socket>(s2).remote_endpoint(), None);
     assert_eq!(iface.poll_at(timeout_at, &sockets), None);
 
+    // 2b. Simultaneous-open timeout in SYN-RECEIVED also records connect_timed_out().
+    let s2b = sockets.add(20, tcp_sock(1024, 1024));
+    sockets
+        .tcp_connect(s2b, iface.context(), (PEER_V4, 8089), 40009)
+        .unwrap();
+    sockets
+        .get_mut::<tcp::Socket>(s2b)
+        .set_timeout(Some(Duration::from_millis(500)));
+    iface.poll(secs(120), &mut dev, &mut sockets);
+    assert_eq!(dev.drain_tx().len(), 1);
+    dev.push_rx(build_tcp_ip(
+        PEER_V4.into(),
+        LOCAL_V4.into(),
+        TcpRepr {
+            src_port: 8089,
+            dst_port: 40009,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(500),
+            ack_number: None,
+            window_len: 1024,
+            window_scale: None,
+            max_seg_size: Some(1460),
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &[],
+        },
+    ));
+    iface.poll(millis(120_010), &mut dev, &mut sockets);
+    assert_eq!(
+        sockets.get::<tcp::Socket>(s2b).state(),
+        tcp::State::SynReceived
+    );
+    let _ = dev.drain_tx();
+    let syn_rcvd_timeout_at = iface.poll_at(millis(120_010), &sockets).unwrap();
+    assert_eq!(
+        iface.poll(syn_rcvd_timeout_at, &mut dev, &mut sockets),
+        PollResult::SocketStateChanged
+    );
+    assert_eq!(sockets.get::<tcp::Socket>(s2b).state(), tcp::State::Closed);
+    assert!(sockets.get::<tcp::Socket>(s2b).connect_timed_out());
+    let tx = dev.drain_tx();
+    assert_eq!(tx.len(), 1);
+    assert_eq!(parse_tcp_ip(&tx[0]).1.control, TcpControl::Rst);
+
     // 3. On Ethernet with an unresolved neighbor, SYN-SENT timeout must not
     //    keep neighbor discovery alive or emit an RST.
     #[cfg(feature = "medium-ethernet")]

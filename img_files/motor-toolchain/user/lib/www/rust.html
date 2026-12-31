@@ -539,7 +539,8 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   <code>moto-sdk 0.3.1</code> requires <code>moto-rt 0.17.11</code> and
   <code>moto-sys 0.5.0</code>. It updates the <code>sys-io</code> TCP/UDP IPC
   wire protocol (consumed RX byte count on <code>TcpStreamClose</code> for
-  unread-close <code>RST</code> handling, millisecond
+  unread-close <code>RST</code> handling, full 64-bit monotonic connect
+  deadlines on <code>TcpStreamConnect</code>, millisecond
   <code>TCP_OPTION_LINGER</code> precision with <code>0</code> reserved for
   abortive close, concrete accepted local endpoints on
   <code>TcpListenerAccept</code>, and <code>UDP_OPTION_LOCAL_ADDR</code>

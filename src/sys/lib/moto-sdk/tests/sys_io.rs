@@ -259,3 +259,67 @@ fn test_bind_udp_socket_for_remote_request() {
     assert_eq!(msg.payload.args_8()[23], 3);
     assert!(api_net::NetCmd::UdpSocketBindForRemote.is_udp());
 }
+
+#[test]
+fn test_tcp_stream_connect_timeout_codec() {
+    use moto_rt::time::Instant;
+
+    assert_eq!(api_net::tcp_stream_connect_timeout(&Msg::new()), None);
+
+    let addrs: [SocketAddr; 2] = [
+        "192.0.2.7:443".parse().unwrap(),
+        "[2001:db8:feed:face::7]:8443".parse().unwrap(),
+    ];
+    let ticks: [u64; 9] = [
+        1,
+        (1_u64 << 27) - 1,
+        1_u64 << 27,
+        (1_u64 << 27) + 1,
+        0x0123_4567_89ab_cdef,
+        (u64::from(u32::MAX) << 27) | ((1_u64 << 27) - 1),
+        (1_u64 << 63) | 1,
+        u64::MAX - 1,
+        Instant::infinite_future().as_u64(),
+    ];
+
+    for (subchannel, addr) in addrs.iter().enumerate() {
+        let subchannel = subchannel as u8;
+        let no_deadline = api_net::tcp_stream_connect_request(addr, subchannel);
+        assert_eq!(
+            no_deadline.command,
+            api_net::NetCmd::TcpStreamConnect as u16
+        );
+        assert_eq!(no_deadline.handle, 0);
+        assert_eq!(no_deadline.flags, 0);
+        assert_eq!(api_net::get_socket_addr(&no_deadline.payload), *addr);
+        assert_eq!(no_deadline.payload.args_8()[23], subchannel);
+        assert_eq!(api_net::tcp_stream_connect_timeout(&no_deadline), None);
+
+        let nan_deadline =
+            api_net::tcp_stream_connect_timeout_request(addr, subchannel, Instant::nan());
+        assert_eq!(api_net::tcp_stream_connect_timeout(&nan_deadline), None);
+
+        for raw in ticks {
+            let deadline = Instant::from_u64(raw);
+            let mut msg = api_net::tcp_stream_connect_timeout_request(addr, subchannel, deadline);
+            assert_eq!(msg.command, api_net::NetCmd::TcpStreamConnect as u16);
+            assert_eq!(msg.handle, 0);
+            assert_eq!(msg.flags, 0);
+            assert_eq!(api_net::get_socket_addr(&msg.payload), *addr);
+            assert_eq!(msg.payload.args_8()[23], subchannel);
+            assert_eq!(api_net::tcp_stream_connect_timeout(&msg), Some(deadline));
+
+            // Setting buffer-size codes, request id, or response socket handle must
+            // not disturb the encoded deadline.
+            msg.id = 0x1122_3344_5566_7788;
+            msg.handle = 0xdead_beef_cafe_babe;
+            msg.payload.args_8_mut()[api_net::TCP_BUF_SIZE_POS_RX] =
+                api_net::tcp_buf_size_to_code(64 * 1024);
+            msg.payload.args_8_mut()[api_net::TCP_BUF_SIZE_POS_TX] =
+                api_net::tcp_buf_size_to_code(128 * 1024);
+            assert_eq!(api_net::tcp_stream_connect_timeout(&msg), Some(deadline));
+            assert_eq!(api_net::get_socket_addr(&msg.payload), *addr);
+            assert_eq!(msg.payload.args_8()[23], subchannel);
+        }
+    }
+}

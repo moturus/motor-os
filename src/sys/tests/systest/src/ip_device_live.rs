@@ -521,3 +521,49 @@ fn wildcard_exchange(listener: &std::net::TcpListener, peer: IpAddr) {
     stream.read_exact(&mut buffer).unwrap();
     assert_eq!(&buffer, b"device");
 }
+
+pub fn test_short_connect_timeout_waits_full_duration() {
+    let baseline = crate::tcp::read_sys_io_metric("net.num_devices");
+    let provider = Provider::start_mode(11, false);
+    let local = config(11).addresses[0].address;
+    let destination = SocketAddr::new(remote(local), 9999);
+
+    // Repeat 25 ms connects against a silent peer across > 2^27 TSC ticks:
+    // every attempt must wait the full requested duration rather than expiring
+    // immediately from >> 27 truncation.
+    let start_tsc = moto_rt::time::Instant::now().as_u64();
+    let mut attempts = 0;
+    while attempts < 4
+        || (attempts < 8
+            && moto_rt::time::Instant::now()
+                .as_u64()
+                .wrapping_sub(start_tsc)
+                < (1 << 27))
+    {
+        let began = std::time::Instant::now();
+        let err = std::net::TcpStream::connect_timeout(&destination, Duration::from_millis(25))
+            .unwrap_err();
+        let elapsed = began.elapsed();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed >= Duration::from_millis(24),
+            "short connect_timeout expired early after {elapsed:?} on attempt {attempts}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "short connect_timeout stalled for {elapsed:?}"
+        );
+        attempts += 1;
+    }
+    assert_eq!(
+        provider
+            .observed
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap(),
+        6
+    );
+
+    provider.stop(true);
+    crate::tcp::wait_for_sys_io_metric("net.num_devices", |n| n == baseline);
+    println!("ip_device::test_short_connect_timeout_waits_full_duration PASS");
+}

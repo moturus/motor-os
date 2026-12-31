@@ -109,6 +109,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             "net::wildcard_listener_recovers_after_transient_add_failure",
             wildcard_listener_recovers_after_transient_add_failure,
         ),
+        (
+            "net::tcp_connect_deadline_precision",
+            tcp_connect_deadline_precision,
+        ),
     ],
 ];
 
@@ -4424,6 +4428,135 @@ fn tcp_late_error_watched_after_dual_half_close() -> Result<(), String> {
         st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
         st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
         st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn tcp_connect_deadline_precision() -> Result<(), String> {
+    use moto_netstack::socket::tcp::{Socket as TcpSock, State as TcpProtoState};
+    use moto_netstack::time::Duration as NsDur;
+    use moto_netstack::wire::{Ipv4Address, TcpControl, TcpSeqNumber};
+    use moto_rt::time::Instant;
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now};
+    use moto_sdk::sys_io::api_ip_device::{Cidr, Registration};
+    use std::time::Duration;
+
+    const LOCAL: Ipv4Address = Ipv4Address::new(10, 57, 0, 1);
+    const PEER: Ipv4Address = Ipv4Address::new(10, 57, 0, 2);
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let (dev, pkt) = runtime
+            .register_packet_device(Registration {
+                name: "wg-deadline".into(),
+                mtu: 1420,
+                addresses: vec![Cidr {
+                    address: "10.57.0.1".parse().unwrap(),
+                    prefix_len: 24,
+                }],
+                routes: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let (sender, _client, mut replies, _requests) = channel(&runtime).await;
+        let target: SocketAddr = "10.57.0.2:8080".parse().unwrap();
+
+        // 1. Expired deadline fails upfront before allocating a socket or emitting SYN.
+        let expired = api_net::tcp_stream_connect_timeout_request(&target, 0, Instant::from_u64(1));
+        let err = MotoSocket::tcp_connect(&runtime, expired, &sender)
+            .await
+            .unwrap_err();
+        st_assert_eq!(err.kind(), ErrorKind::TimedOut);
+        st_assert!(runtime.inner.borrow().sockets.is_empty() && pkt.take_outbound().is_none());
+
+        // 2. No deadline and infinite_future cap at DEFAULT_CONNECT_TIMEOUT (123 s).
+        for req in [
+            api_net::tcp_stream_connect_request(&target, 0),
+            api_net::tcp_stream_connect_timeout_request(&target, 0, Instant::infinite_future()),
+        ] {
+            MotoSocket::tcp_connect(&runtime, req, &sender)
+                .await
+                .unwrap();
+            let (sock, timeout) = {
+                let inner = runtime.inner.borrow();
+                let (&id, s) = inner.sockets.iter().next().ok_or("missing socket")?;
+                (
+                    s.clone(),
+                    inner.devices[dev]
+                        .sockets
+                        .get::<TcpSock>(id.into())
+                        .timeout(),
+                )
+            };
+            st_assert_eq!(timeout, Some(NsDur::from_secs(123)));
+            MotoSocket::drop_tcp_socket(sock);
+            yield_now().await;
+            while pkt.take_outbound().is_some() {}
+        }
+
+        // 3. Short 20 ms deadline is preserved; a pre-deadline peer RST still reports
+        //    E_NOT_CONNECTED when on_connect_failed runs after deadline.
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let mut short = api_net::tcp_stream_connect_timeout_request(&target, 0, deadline);
+        short.id = 1;
+        MotoSocket::tcp_connect(&runtime, short, &sender)
+            .await
+            .unwrap();
+        let (handle, short_timeout) = {
+            let inner = runtime.inner.borrow();
+            let (&id, _) = inner.sockets.iter().next().ok_or("missing socket")?;
+            (
+                id,
+                inner.devices[dev]
+                    .sockets
+                    .get::<TcpSock>(id.into())
+                    .timeout(),
+            )
+        };
+        let short_timeout = short_timeout.ok_or("missing short connect timeout")?;
+        st_assert!(
+            short_timeout >= NsDur::from_millis(5) && short_timeout <= NsDur::from_millis(21)
+        );
+        let (src_port, syn_seq) = loop {
+            match pkt.take_outbound().map(|out| parse_tcp_v4(out.bytes())) {
+                Some((_, src, 8080, TcpControl::Syn, seq, _)) => break (src, seq),
+                _ => yield_now().await,
+            }
+        };
+        pkt.submit(&tcp_v4_packet(
+            (PEER, LOCAL),
+            8080,
+            src_port,
+            TcpControl::Rst,
+            TcpSeqNumber(0),
+            Some(syn_seq + 1),
+            &[],
+        ));
+        {
+            let mut inner = runtime.inner.borrow_mut();
+            inner.devices[dev].poll(&runtime.stats);
+            let s = inner.devices[dev].sockets.get::<TcpSock>(handle.into());
+            st_assert!(
+                s.state() == TcpProtoState::Closed
+                    && s.closed_with_error()
+                    && !s.connect_timed_out()
+            );
+        }
+        while Instant::now() <= deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let reply = replies.recv().await.unwrap();
+        st_assert_eq!(
+            (reply.id, reply.handle, reply.status),
+            (1, handle, moto_rt::E_NOT_CONNECTED)
+        );
+
+        runtime.on_connection_done(sender.remote_handle()).await;
+        drop((_client, replies, sender));
+        runtime.remove_device(dev).await;
+        st_assert!(
+            runtime.stats.tcp_sockets.get() == 0 && runtime.inner.borrow().sockets.is_empty()
+        );
         Ok(())
     })
 }

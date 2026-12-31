@@ -108,9 +108,10 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
   values, or `thread_name()` on a `SysRay::dbg_get_thread_data_v1` snapshot.
 - `moto-sdk 0.3.1` requires `moto-rt 0.17.11` and `moto-sys 0.5.0`. It updates
   the `sys-io` TCP/UDP IPC wire protocol (consumed RX byte count on
-  `TcpStreamClose` for unread-close `RST` handling, millisecond
-  `TCP_OPTION_LINGER` precision with `0` reserved for abortive close, concrete
-  accepted local endpoints on `TcpListenerAccept`, and `UDP_OPTION_LOCAL_ADDR`
+  `TcpStreamClose` for unread-close `RST` handling, full 64-bit monotonic
+  connect deadlines on `TcpStreamConnect`, millisecond `TCP_OPTION_LINGER`
+  precision with `0` reserved for abortive close, concrete accepted local
+  endpoints on `TcpListenerAccept`, and `UDP_OPTION_LOCAL_ADDR`
   wildcard/connected endpoint resolution), so direct `moto-sdk` networking
   clients must upgrade to `0.3.1` with the matching `sys-io` service
   (image-matched `std::net` and `rt.vdso` programs use it automatically). It

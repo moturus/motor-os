@@ -923,14 +923,15 @@ impl TcpStream {
         event_listener: Option<Arc<dyn NetEventListener>>,
         options: Option<&TcpSocketOptions>,
     ) -> (Arc<TcpStream>, io_channel::Msg) {
-        let mut req = if let Some(timo) = timeout {
-            api_net::tcp_stream_connect_timeout_request(
+        let mut req = match timeout.and_then(|timo| Instant::now().checked_add_duration(&timo)) {
+            Some(deadline) => api_net::tcp_stream_connect_timeout_request(
                 socket_addr,
                 channel_reservation.slot_idx(),
-                Instant::now() + timo,
-            )
-        } else {
-            api_net::tcp_stream_connect_request(socket_addr, channel_reservation.slot_idx())
+                deadline,
+            ),
+            None => {
+                api_net::tcp_stream_connect_request(socket_addr, channel_reservation.slot_idx())
+            }
         };
         TcpSocketOptions::encode(options, &mut req);
 

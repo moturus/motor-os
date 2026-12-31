@@ -276,12 +276,11 @@ This review covers Motor OS's core subsystems under `src/sys/`:
    scan (**IO-14**), unbounded granted file locks & missing access check (**IO-12**), `None`-role
    writes in system trees (**IO-30**), infallible `BlockHolder::new` / unreclaimed `free_blocks`
    (**IO-17**), and `rmux` service-name squatting (**K-23**).
-2. **Networking Correctness, Timeout, & Port-Lifecycle Bugs**: Immediate expiry of short TCP connect
-   deadlines from `>> 27` tick truncation (**IO-37**), TCP port-reservation split allowing
+2. **Networking Correctness, Timeout, & Port-Lifecycle Bugs**: TCP port-reservation split allowing
    listener/ephemeral collisions with active connections (**IO-43**), missing `on_last_close` on
    `RtTcpListener`/`RtTcpStream` (**RT-12**), `AcceptPump` 1,023-RPC storm & late-poll hang on
    device removal (**RT-47**), `NetPool` slot-free wakeup gap (**RT-25**), and vsock
-   `SHUTDOWN_RECEIVE` / `RST` defects (**IO-19**). (**IO-36** `[FIXED]`.)
+   `SHUTDOWN_RECEIVE` / `RST` defects (**IO-19**). (**IO-36**, **IO-37** `[FIXED]`.)
 3. **Userspace Runtime & IPC Soundness / DoS Vectors**: Unchecked arithmetic & POD/aliasing UB
    across `ipc::sync`, `io_channel`, and `TcpSocketStatsV1` (**RT-4**, **RT-22**, **RT-23**,
    **RT-24**, **RT-28**), untrusted `StdioPipe` counter panics in `sys-tty`/`russhd` (**RT-5**),
@@ -764,19 +763,32 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   `Closed+RESET` after dual shutdown in `moto-sdk/tests/net_channel.rs`, and
   `test_late_reset_after_half_close_reports_so_error_and_poll_error` in `systest`.
 
-#### IO-37. [HIGH] Truncated `>> 27` IPC Connect Deadlines Expire Short TCP Timeouts Immediately
-- **Locations**: `src/sys/lib/moto-sdk/src/sys_io/api_net.rs:251-279`;
-  `src/sys/lib/moto-rt/src/time.rs:6-35`; `src/sys/sys-io/src/runtime/net/socket/tcp.rs:1525-1545`;
-  `src/sys/lib/moto-sdk/README.md:11-21`.
-- **Mechanism**: `tcp_stream_connect_timeout_request` encodes absolute `moto_rt::time::Instant` raw
+#### IO-37. [FIXED] [HIGH] Truncated `>> 27` IPC Connect Deadlines Expire Short Timeouts Immediately
+- **Locations**: `src/sys/lib/moto-sdk/src/sys_io/api_net.rs:241-266`;
+  `src/sys/lib/moto-sdk/src/io/net/tcp.rs:926-935`;
+  `src/sys/sys-io/src/runtime/net/socket/tcp.rs:766-775, 1621-1645`;
+  `src/sys/sys-io/netstack/src/socket/tcp.rs:3833-3839`;
+  `src/sys/lib/moto-sdk/README.md:11-22`.
+- **Mechanism**: `tcp_stream_connect_timeout_request` encoded absolute `moto_rt::time::Instant` raw
   TSC ticks into 32-bit `msg.flags` via `timeout.as_u64() >> 27`, truncating the deadline downward
   by up to `2^27 - 1` ticks (`67.1 ms` at 2 GHz, `134.2 ms` at 1 GHz). Short connect timeouts (e.g.,
-  `20 ms`) frequently arrive in `sys-io` with `deadline <= now`, which `MotoSocket::tcp_connect`
-  (`:1532-1535`) clamps to a `10 µs` timeout, failing the connect immediately.
-- **Fix**: Pass the full untruncated 64-bit monotonic `Instant::as_u64()` across `TcpStreamConnect`
-  IPC (e.g., in an unused 64-bit `io_channel::Msg` field such as `wake_handle` or `handle` with `0`
-  / `u64::MAX` sentinel for no deadline), keeping `moto-sdk/README.md` wire compatibility notes in
-  sync.
+  `20 ms`) frequently arrived in `sys-io` with `deadline <= now`, clamping the timeout to `10 µs`
+  and failing the connect (or misclassifying an immediate peer `RST` as `E_TIMED_OUT`).
+- **Landed fix**: Carried the full untruncated 64-bit monotonic `Instant::as_u64()` in
+  `msg.wake_handle` (`0` = `Instant::nan()` meaning no caller deadline); used `checked_add_duration`
+  in `TcpStream::connect_setup` so overflowing durations fall back to the default connect lifetime;
+  rejected already-expired deadlines (`deadline <= now`) upfront in `MotoSocket::tcp_connect` with
+  `ErrorKind::TimedOut` (`E_TIMED_OUT`) before allocating a port or rings and rounded positive
+  remaining durations up to whole microseconds capped at `DEFAULT_CONNECT_TIMEOUT`; widened
+  `moto-netstack`'s `connect_timed_out` latch to `SynSent | SynReceived` so
+  `MotoSocket::on_connect_failed` classifies timeouts solely via `connect_timed_out()` without
+  clobbering a pre-deadline peer `RST`; and updated `moto-sdk` wire protocol documentation
+  (`README.md`, `docs/crates.md`, `www/rust.html`).
+- **Regression tests**: `test_tcp_stream_connect_timeout_codec` in `moto-sdk/tests/sys_io.rs`,
+  `SYN-RECEIVED` simultaneous-open timeout check in `moto-netstack/tests/tcp.rs`,
+  `net::tcp_connect_deadline_precision` in `sys-io` self-tests, `test_short_connect_timeout` in
+  `systest/src/tcp.rs`, and `test_short_connect_timeout_waits_full_duration` in
+  `systest/src/ip_device_live.rs`.
 
 #### IO-38. [MEDIUM] DHCPv4 Rebind Ack Retains Stale Primary Server Address and Identifier
 - **Locations**: `src/sys/sys-io/netstack/src/socket/dhcpv4.rs:301-310, 355-370, 612-619`;

@@ -239,15 +239,12 @@ pub fn accept_tcp_listener_request(handle: u64, subchannel_mask: u64) -> io_chan
 }
 
 pub fn tcp_stream_connect_request(addr: &SocketAddr, subchannel_idx: u8) -> io_channel::Msg {
-    let mut msg = io_channel::Msg::new();
-    msg.command = NetCmd::TcpStreamConnect as u16;
-    msg.payload.args_8_mut()[23] = subchannel_idx;
-    put_socket_addr(&mut msg.payload, addr);
-    msg.flags = u32::MAX; // Timeout.
-
-    msg
+    tcp_stream_connect_timeout_request(addr, subchannel_idx, moto_rt::time::Instant::nan())
 }
 
+/// Build a `TcpStreamConnect` request carrying the full 64-bit monotonic
+/// deadline in `msg.wake_handle` (`0` = [`moto_rt::time::Instant::nan`] means
+/// no caller deadline).
 pub fn tcp_stream_connect_timeout_request(
     addr: &SocketAddr,
     subchannel_idx: u8,
@@ -255,27 +252,16 @@ pub fn tcp_stream_connect_timeout_request(
 ) -> io_channel::Msg {
     let mut msg = io_channel::Msg::new();
     msg.command = NetCmd::TcpStreamConnect as u16;
+    msg.wake_handle = timeout.as_u64();
     msg.payload.args_8_mut()[23] = subchannel_idx;
     put_socket_addr(&mut msg.payload, addr);
-
-    // We have only 32 bits for timeout. ~10ms granularity is fine.
-    let timeout_64: u64 = timeout.as_u64() >> 27;
-    msg.flags = if timeout_64 > (u32::MAX as u64) {
-        u32::MAX
-    } else {
-        timeout_64 as u32
-    };
 
     msg
 }
 
 pub fn tcp_stream_connect_timeout(msg: &io_channel::Msg) -> Option<moto_rt::time::Instant> {
-    let timeout = msg.flags;
-    if timeout == u32::MAX {
-        return None;
-    }
-    let timeout = (timeout as u64) << 27;
-    Some(moto_rt::time::Instant::from_u64(timeout))
+    let timeout = moto_rt::time::Instant::from_u64(msg.wake_handle);
+    (!timeout.is_nan()).then_some(timeout)
 }
 
 pub fn tcp_stream_tx_msg(

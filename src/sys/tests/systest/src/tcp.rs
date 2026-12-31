@@ -908,6 +908,83 @@ fn test_connect_reset_is_not_a_timeout() {
     println!("test_connect_reset_is_not_a_timeout() PASS");
 }
 
+fn test_short_connect_timeout() {
+    use std::os::fd::AsRawFd;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = stop.clone();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !server_stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = moto_rt::net::set_linger(stream.as_raw_fd(), Some(Duration::ZERO));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(err) => panic!("accept failed: {err:?}"),
+            }
+        }
+    });
+
+    // Span at least one 2^27-tick bucket across 32 connects so >> 27 deadline
+    // truncation would expire most short timeouts immediately.
+    let tsc_in_sec = u128::from(moto_sys::KernelStaticPage::get().tsc_in_sec.max(1));
+    let step_ns =
+        (((1_u128 << 27) * 1_000_000_000) / tsc_in_sec / 32).clamp(1_000_000, 8_000_000) as u64;
+    let step = Duration::from_nanos(step_ns);
+    let closed: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+    for i in 0..32 {
+        let stream =
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(15)).unwrap();
+        moto_rt::net::set_linger(stream.as_raw_fd(), Some(Duration::ZERO)).unwrap();
+        drop(stream);
+        if i % 4 == 0 {
+            let err = std::net::TcpStream::connect_timeout(&closed, Duration::from_millis(15))
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
+        }
+        std::thread::sleep(step);
+    }
+
+    // Already-expired deadlines must fail with TimedOut even against a live
+    // loopback listener, without creating a socket.
+    assert_eq!(
+        moto_rt::net::tcp_connect(&addr.into(), Duration::ZERO, false),
+        Err(moto_rt::Error::TimedOut)
+    );
+    let raw_conn = moto_sdk::ipc::io_channel::ClientConnection::connect("sys-io").unwrap();
+    let mut expired = moto_sdk::sys_io::api_net::tcp_stream_connect_timeout_request(
+        &addr,
+        0,
+        moto_rt::time::Instant::from_u64(1),
+    );
+    expired.id = 1;
+    raw_conn.send(expired).unwrap();
+    let resp = recv_raw_net_response(&raw_conn);
+    assert_eq!(
+        (resp.id, resp.handle, resp.status),
+        (1, 0, moto_rt::E_TIMED_OUT)
+    );
+    drop(raw_conn);
+
+    // An overflowing Instant + Duration (u64::MAX - 1 ns avoids moto-rt's
+    // u64::MAX no-timeout sentinel) falls back cleanly to the default lifetime.
+    let stream =
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_nanos(u64::MAX - 1)).unwrap();
+    moto_rt::net::set_linger(stream.as_raw_fd(), Some(Duration::ZERO)).unwrap();
+    drop(stream);
+
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    wait_for_sockets_released(addr);
+    println!("test_short_connect_timeout() PASS");
+}
+
 /// Wait until sys-io holds no socket bound to `addr`, which for an ephemeral
 /// `addr` is also when its port is released: the port reservation is dropped
 /// with the last socket holding it.
@@ -3665,6 +3742,7 @@ pub fn run_all_tests() {
     test_outgoing_ports_exclude_listeners();
     test_native_net_cancellation();
     test_connect_reset_is_not_a_timeout();
+    test_short_connect_timeout();
     test_loopback_peer_time_wait();
     test_time_wait_releases_client_channel();
     test_tcp_socket_state_transitions();

@@ -765,10 +765,7 @@ impl MotoSocket {
             let tcp_state = state.unwrap_tcp_mut();
             tcp_state.connect_req.take().map(|mut msg| {
                 msg.handle = base.socket_id;
-                msg.status = if connect_timed_out
-                    || api_net::tcp_stream_connect_timeout(&msg)
-                        .is_some_and(|deadline| deadline <= moto_rt::time::Instant::now())
-                {
+                msg.status = if connect_timed_out {
                     moto_rt::E_TIMED_OUT
                 } else {
                     moto_rt::E_NOT_CONNECTED
@@ -1619,6 +1616,30 @@ impl MotoSocket {
             return Err(ErrorKind::NetworkUnreachable.into());
         };
 
+        // A caller deadline may shorten, but never extend, the protocol's
+        // bounded active-open lifetime; reject already-expired deadlines
+        // before allocating a port or socket rings.
+        let default_timeout =
+            moto_netstack::time::Duration::from_micros(DEFAULT_CONNECT_TIMEOUT.as_micros() as u64);
+        let timeout = match api_net::tcp_stream_connect_timeout(&msg) {
+            None => default_timeout,
+            Some(deadline) => {
+                let now = moto_rt::time::Instant::now();
+                if deadline <= now {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                let micros = deadline
+                    .duration_since(now)
+                    .as_nanos()
+                    .div_ceil(1_000)
+                    .max(1);
+                moto_netstack::time::Duration::from_micros(
+                    u64::try_from(micros).unwrap_or(u64::MAX),
+                )
+                .min(default_timeout)
+            }
+        };
+
         let local_port = runtime
             .get_ephemeral_tcp_port(device_idx, local_ip_addr, remote_addr)
             .ok_or_else(|| {
@@ -1639,20 +1660,6 @@ impl MotoSocket {
                 TcpBufferSizes::from_payload(&msg.payload),
             )?;
 
-            // A caller deadline may shorten, but never extend, the protocol's
-            // bounded active-open lifetime.
-            let now = moto_rt::time::Instant::now();
-            let default_deadline = now + DEFAULT_CONNECT_TIMEOUT;
-            let deadline = api_net::tcp_stream_connect_timeout(&msg)
-                .map_or(default_deadline, |deadline| deadline.min(default_deadline));
-            let timeout = if deadline <= now {
-                // The request can arrive after its caller-provided deadline.
-                moto_netstack::time::Duration::from_micros(10)
-            } else {
-                moto_netstack::time::Duration::from_micros(
-                    deadline.duration_since(now).as_micros() as u64
-                )
-            };
             Self::with_tcp_netstack_socket(&moto_socket, |_socket_id, netstack_socket, _state| {
                 netstack_socket.set_timeout(Some(timeout));
             });

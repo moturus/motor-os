@@ -3831,9 +3831,9 @@ impl Socket {
         }
 
         net_debug!("timeout exceeded");
-        let was_syn_sent = self.state == State::SynSent;
+        let was_connecting = matches!(self.state, State::SynSent | State::SynReceived);
         self.abort();
-        if was_syn_sent {
+        if was_connecting {
             // RFC 9293 §3.10.3: record active-open timeout after deleting the TCB.
             self.connect_timed_out = true;
         }

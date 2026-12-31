@@ -10,7 +10,8 @@ APIs is also available on Unix for host tools and tests.
 
 Version 0.3.1 requires `moto-sys 0.5.0`, `moto-rt 0.17.11`, and the matching
 `sys-io` service: it updates the `sys-io` TCP/UDP IPC wire protocol (consumed
-RX byte count on `TcpStreamClose` for unread-close `RST` handling, millisecond
+RX byte count on `TcpStreamClose` for unread-close `RST` handling, full 64-bit
+monotonic connect deadlines on `TcpStreamConnect`, millisecond
 `TCP_OPTION_LINGER` precision with `0` reserved for abortive close, concrete
 accepted local endpoints on `TcpListenerAccept`, and `UDP_OPTION_LOCAL_ADDR`
 wildcard/connected endpoint resolution), so direct `moto-sdk` networking
