@@ -232,7 +232,7 @@ fn staged_edit_validates_image_before_creating_temporary() {
     let raw = dir.path("bad.img");
     fs::write(&raw, [0_u8; 4096]).unwrap();
     let qcow2 = dir.path("bad.qcow2");
-    qcow2::Qcow2File::create(&qcow2, 1 << 20).unwrap();
+    moto_qcow2::Qcow2File::create(&qcow2, 1 << 20).unwrap();
 
     fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o555)).unwrap();
     for image in [&raw, &qcow2] {

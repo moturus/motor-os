@@ -1,4 +1,4 @@
-use qcow2::{
+use moto_qcow2::{
     CreateOptions, DEFAULT_CLUSTER_BITS, DEFAULT_REFCOUNT_ORDER, MAGIC, MAX_REFCOUNT_ORDER,
     MIN_CLUSTER_BITS, Qcow2File, SECTOR_SIZE, has_magic, is_qcow2,
 };

@@ -1,9 +1,13 @@
 [package]
-name = "qcow2"
+name = "moto-qcow2"
 version = "0.1.0"
 edition = "2024"
 authors = ["The Motor OS Project Developers"]
 license = "MIT OR Apache-2.0"
 description = "Minimal zero-dependency pure-Rust QCOW2 disk image library."
+keywords = ["qcow2", "qemu", "disk-image", "virtual-disk"]
+categories = ["filesystem", "virtualization"]
+readme = "README.md"
+repository = "https://github.com/moturus/motor-os"
 
 [dependencies]

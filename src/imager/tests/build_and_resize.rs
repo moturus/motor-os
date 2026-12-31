@@ -408,9 +408,9 @@ fn mark_qcow2_with_internal_snapshot(path: &Path) {
     }
     fs::write(path, &bytes).unwrap();
 
-    assert!(qcow2::Qcow2File::open(path).is_ok());
+    assert!(moto_qcow2::Qcow2File::open(path).is_ok());
     assert_eq!(
-        qcow2::Qcow2File::open_rw(path).err().unwrap().kind(),
+        moto_qcow2::Qcow2File::open_rw(path).err().unwrap().kind(),
         io::ErrorKind::Unsupported
     );
 }
@@ -419,7 +419,7 @@ fn assert_clean_writable_qcow2(path: &Path) {
     let bytes = fs::read(path).unwrap();
     assert_eq!(&bytes[..4], b"QFI\xfb");
     assert_eq!(u32::from_be_bytes(bytes[60..64].try_into().unwrap()), 0);
-    assert!(qcow2::Qcow2File::open_rw(path).is_ok());
+    assert!(moto_qcow2::Qcow2File::open_rw(path).is_ok());
 }
 
 #[test]
@@ -452,13 +452,14 @@ fn qcow2_operations_run_without_path_or_tmp_intermediates() {
     for cluster_bits in [12, 21] {
         let image = dir.path(&format!("clusters-{cluster_bits}.qcow2"));
         {
-            let mut src = qcow2::Qcow2File::open(&bare).unwrap();
-            let options = qcow2::CreateOptions {
+            let mut src = moto_qcow2::Qcow2File::open(&bare).unwrap();
+            let options = moto_qcow2::CreateOptions {
                 cluster_bits,
                 refcount_order: 4,
             };
             let mut dst =
-                qcow2::Qcow2File::create_with_options(&image, src.virtual_size(), options).unwrap();
+                moto_qcow2::Qcow2File::create_with_options(&image, src.virtual_size(), options)
+                    .unwrap();
             io::copy(&mut src, &mut dst).unwrap();
             dst.flush().unwrap();
         }
@@ -605,7 +606,7 @@ fn resize_rejects_bad_mbr_on_huge_sparse_qcow2_and_copies_prefix_sparsely() {
         let input = dir.path(&format!("{label}.qcow2"));
         let output = dir.path(&format!("{label}-out.qcow2"));
         {
-            let mut img = qcow2::Qcow2File::create(&input, HUGE_BYTES).unwrap();
+            let mut img = moto_qcow2::Qcow2File::create(&input, HUGE_BYTES).unwrap();
             let mut mbr = mbrman::MBR::new_from(&mut img, 512, [1, 2, 3, 4]).unwrap();
             match label {
                 "overlap" => {
@@ -660,7 +661,7 @@ fn resize_rejects_bad_mbr_on_huge_sparse_qcow2_and_copies_prefix_sparsely() {
     let sparse_in = dir.path("sparse-prefix.qcow2");
     {
         let mut img =
-            qcow2::Qcow2File::create(&sparse_in, prefix_bytes + motor_fs_bytes.len() as u64)
+            moto_qcow2::Qcow2File::create(&sparse_in, prefix_bytes + motor_fs_bytes.len() as u64)
                 .unwrap();
         let mut mbr = mbrman::MBR::new_from(&mut img, 512, [9, 8, 7, 6]).unwrap();
         mbr[1] = mbrman::MBRPartitionEntry {
@@ -702,7 +703,7 @@ fn resize_rejects_bad_mbr_on_huge_sparse_qcow2_and_copies_prefix_sparsely() {
     assert!(fs::metadata(&out_qcow2).unwrap().len() < 4 << 20);
     assert!(fs::metadata(&out_raw).unwrap().blocks() * 512 < 4 << 20);
     let mut marker = [0_u8; 10];
-    qcow2::Qcow2File::open(&out_qcow2)
+    moto_qcow2::Qcow2File::open(&out_qcow2)
         .unwrap()
         .read_at(512, &mut marker)
         .unwrap();

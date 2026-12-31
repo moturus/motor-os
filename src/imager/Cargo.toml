@@ -6,9 +6,9 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-moto-sdk = { path = "../sys/lib/moto-sdk" }
-motor-fs = { path = "../sys/lib/motor-fs", features = ["image-admin"] }
-qcow2    = { path = "../qcow2" }
+moto-qcow2 = { path = "../qcow2" }
+moto-sdk   = { path = "../sys/lib/moto-sdk" }
+motor-fs   = { path = "../sys/lib/motor-fs", features = ["image-admin"] }
 
 async-trait = "0.1.88"
 env_logger = "0.11"

@@ -1,10 +1,10 @@
 //! Unified raw and QCOW2 disk image I/O and `AsyncBlockDevice` adapters.
 
 use async_trait::async_trait;
+use moto_qcow2::Qcow2File;
 use moto_sdk::async_fs::block_cache::CheckpointedBlock;
 use moto_sdk::async_fs::{AsyncBlockDevice, BLOCK_SIZE};
 use moto_sdk::iobuf::IoBuf;
-use qcow2::Qcow2File;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -32,7 +32,7 @@ pub(crate) enum DiskImage {
 pub(crate) fn is_qcow2_file(file: &File) -> io::Result<bool> {
     let mut magic = [0_u8; 4];
     match file.read_exact_at(&mut magic, 0) {
-        Ok(()) => Ok(qcow2::has_magic(&magic)),
+        Ok(()) => Ok(moto_qcow2::has_magic(&magic)),
         Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(false),
         Err(err) => Err(err),
     }

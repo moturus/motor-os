@@ -312,12 +312,12 @@ fn convert(input: &Path, output: &Path, from: &str, to: &str) {
         ("raw", "qcow2") => {
             let mut src = File::open(input).unwrap();
             let len = src.metadata().unwrap().len();
-            let mut dst = qcow2::Qcow2File::create(output, len).unwrap();
+            let mut dst = moto_qcow2::Qcow2File::create(output, len).unwrap();
             io::copy(&mut src, &mut dst).unwrap();
             dst.flush().unwrap();
         }
         ("qcow2", "raw") => {
-            let mut src = qcow2::Qcow2File::open(input).unwrap();
+            let mut src = moto_qcow2::Qcow2File::open(input).unwrap();
             let mut dst = File::create(output).unwrap();
             io::copy(&mut src, &mut dst).unwrap();
         }

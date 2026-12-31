@@ -559,9 +559,9 @@ dependencies = [
  "env_logger",
  "libc",
  "mbrman",
+ "moto-qcow2",
  "moto-sdk",
  "motor-fs",
- "qcow2",
  "serde",
  "serde_yaml",
  "sha2 0.10.8",
@@ -678,6 +678,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "moto-qcow2"
+version = "0.1.0"
+
+[[package]]
 name = "moto-rt"
 version = "0.17.10"
 
@@ -778,10 +782,6 @@ checksum = "02b3e5e68a3a1a02aad3ec490a98007cbc13c37cbe84a3cd7b8e406d76e7f778"
 dependencies = [
  "unicode-ident",
 ]
-
-[[package]]
-name = "qcow2"
-version = "0.1.0"
 
 [[package]]
 name = "quote"
