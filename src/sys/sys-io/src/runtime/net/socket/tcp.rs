@@ -242,6 +242,14 @@ pub struct TcpState {
     // The underlying moto-netstack socket may still have bytes to send.
     tx_closed: bool,
 
+    // Live per-socket I/O tasks (tcp_read_task + tcp_write_task). Whichever
+    // finishes second watches netstack_socket until !is_open() so late errors
+    // in FinWait1/FinWait2/Closing/LastAck still reach the open client FD.
+    io_tasks_alive: u8,
+    // Set once any EvtTcpStreamStateChanged with TCP_STATE_CHANGE_CAUSE_RESET
+    // has been queued, preventing a redundant Closed(RESET).
+    reset_notified: bool,
+
     // See SO_LINGER in Linux and TcpStream::set_linger() in Rust.
     linger_ms: Option<u32>,
 }
@@ -462,6 +470,8 @@ impl MotoSocket {
                 rx_closed: false,
                 rx_watching: false,
                 tx_closed: false,
+                io_tasks_alive: 0,
+                reset_notified: false,
                 linger_ms: None,
             }),
         )?;
@@ -569,6 +579,8 @@ impl MotoSocket {
                 rx_closed: false,
                 rx_watching: false,
                 tx_closed: false,
+                io_tasks_alive: 0,
+                reset_notified: false,
                 linger_ms: None,
             }),
         ) else {
@@ -839,7 +851,9 @@ impl MotoSocket {
             {
                 return;
             }
-            assert!(socket.unwrap_tcp_mut().cancel_rx.replace(cancel).is_none());
+            let state = socket.unwrap_tcp_mut();
+            assert!(state.cancel_rx.replace(cancel).is_none());
+            state.io_tasks_alive = 2;
         }
         let (runtime, device_idx) = {
             let socket = moto_socket.borrow();
@@ -1033,7 +1047,9 @@ impl MotoSocket {
             tcp_state.tx_queue_notify.notify_one();
         }
 
-        Self::tcp_state_change_notify(weak_socket, api_net::TcpState::WriteOnly).await;
+        let sent =
+            Self::tcp_state_change_notify(weak_socket.clone(), api_net::TcpState::WriteOnly).await;
+        Self::finish_io_task(weak_socket, sent).await;
     }
 
     /// Await an RX IPC step (`alloc_page` or `send_with_owned_page`), handing
@@ -1177,38 +1193,112 @@ impl MotoSocket {
                 device_notify.notify_one();
             }
         }
-        Self::tcp_state_change_notify(weak_socket, api_net::TcpState::ReadOnly).await;
+        let sent =
+            Self::tcp_state_change_notify(weak_socket.clone(), api_net::TcpState::ReadOnly).await;
+        Self::finish_io_task(weak_socket, sent).await;
+    }
+
+    async fn finish_io_task(weak_socket: Weak<RefCell<Self>>, sent_ok: bool) {
+        let should_watch = {
+            let Some(moto_socket) = weak_socket.upgrade() else {
+                return;
+            };
+            let mut socket = moto_socket.borrow_mut();
+            if socket.base.lingering {
+                return;
+            }
+            let state = socket.unwrap_tcp_mut();
+            debug_assert!(state.io_tasks_alive > 0);
+            state.io_tasks_alive = state.io_tasks_alive.saturating_sub(1);
+            sent_ok && state.io_tasks_alive == 0 && !state.reset_notified
+        };
+        if should_watch {
+            Self::watch_tcp_close(weak_socket).await;
+        }
+    }
+
+    async fn watch_tcp_close(weak_socket: Weak<RefCell<Self>>) {
+        let tx_queue_notify = {
+            let Some(socket) = weak_socket.upgrade() else {
+                return;
+            };
+            let socket_ref = socket.borrow();
+            if socket_ref.base.lingering {
+                return;
+            }
+            socket_ref.unwrap_tcp().tx_queue_notify.clone()
+        };
+
+        let mut notified = std::pin::pin!(tx_queue_notify.notified());
+        let closed_with_error = std::future::poll_fn(|cx| {
+            loop {
+                let Some(socket) = weak_socket.upgrade() else {
+                    return Poll::Ready(false);
+                };
+                if socket.borrow().base.lingering {
+                    return Poll::Ready(false);
+                }
+                let done = Self::with_tcp_netstack_socket(&socket, |_, tcp, _| {
+                    if !tcp.is_open() {
+                        Some(tcp.closed_with_error())
+                    } else {
+                        tcp.register_recv_waker(cx.waker());
+                        None
+                    }
+                });
+                if let Some(err) = done {
+                    return Poll::Ready(err);
+                }
+                if notified.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                // Consume any pre-existing permit (e.g. from SHUT_WR or RX
+                // handoff) and re-arm so close/detach cancels immediately.
+                notified.set(tx_queue_notify.notified());
+            }
+        })
+        .await;
+
+        if closed_with_error {
+            Self::tcp_state_change_notify(weak_socket, api_net::TcpState::Closed).await;
+        }
     }
 
     async fn tcp_state_change_notify(
         weak_socket: Weak<RefCell<Self>>,
         new_state: api_net::TcpState,
-    ) {
+    ) -> bool {
         let Some(moto_socket) = weak_socket.upgrade() else {
-            return;
+            return false;
         };
 
         // The cause rides with the state so the client can report
         // ECONNRESET faithfully; every non-reset death leaves it zero.
-        let cause_reset = Self::with_tcp_netstack_socket(&moto_socket, |_, netstack_socket, _| {
-            netstack_socket.closed_with_error()
-        });
-
-        let (socket_id, sender) = {
-            let socket_ref = moto_socket.borrow();
+        let (socket_id, sender, cause_reset) = {
+            let mut socket_ref = moto_socket.borrow_mut();
             if socket_ref.base.lingering
                 || !matches!(
                     socket_ref.base.ip_backend().publication,
                     super::IpSocketPublication::Published
                 )
             {
-                return;
+                return false;
             }
             // A socket retired to TIME-WAIT has no client to tell.
             let Some(sender) = socket_ref.base.client_sender.clone() else {
-                return;
+                return false;
             };
-            (socket_ref.base.socket_id, sender)
+            let socket_id = socket_ref.base.socket_id;
+            let device_idx = socket_ref.base.ip_backend().device_idx;
+            let handle = socket_ref.base.ip_backend().handle(socket_id);
+            let cause_reset = socket_ref.base.runtime.inner.borrow().devices[device_idx]
+                .sockets
+                .get::<moto_netstack::socket::tcp::Socket>(handle)
+                .closed_with_error();
+            if cause_reset {
+                socket_ref.unwrap_tcp_mut().reset_notified = true;
+            }
+            (socket_id, sender, cause_reset)
         };
 
         let mut msg = moto_sdk::ipc::io_channel::Msg::new();
@@ -1221,7 +1311,7 @@ impl MotoSocket {
 
         msg.status = moto_rt::E_OK;
         drop(moto_socket);
-        let _ = sender.send(msg).await;
+        sender.send(msg).await.is_ok()
     }
 
     pub(super) fn on_tcp_socket_drop(base: &mut super::SocketBase, state: &mut TcpState) {
@@ -1938,6 +2028,7 @@ impl MotoSocket {
                         // RCV_SHUTDOWN semantics); before the FIN the
                         // netstack keeps absorbing, as Linux does.
                         netstack_socket.set_rx_shutdown();
+                        state.rx_ready.notify_one();
                     }
 
                     if shut_wr {

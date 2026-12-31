@@ -86,6 +86,10 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
             tcp_idle_writer_notified_on_reset_after_rx_exit,
         ),
         (
+            "net::tcp_late_error_watched_after_dual_half_close",
+            tcp_late_error_watched_after_dual_half_close,
+        ),
+        (
             "net::waiting_accept_stays_local_and_revokes_on_disconnect",
             waiting_accept_stays_local_and_revokes_on_disconnect,
         ),
@@ -4136,6 +4140,287 @@ fn tcp_accept_skips_empty_failed_connections() -> Result<(), String> {
         drop((client, replies, sender));
         runtime.remove_device(device).await;
         st_assert_eq!(runtime.stats.tcp_accept_backlog.get(), 0);
+        st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
+        st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
+        st_assert!(runtime.inner.borrow().sockets.is_empty());
+        Ok(())
+    })
+}
+
+fn tcp_late_error_watched_after_dual_half_close() -> Result<(), String> {
+    use moto_netstack::socket::tcp::{Socket as NetstackTcpSocket, State as TcpProtoState};
+    use moto_netstack::wire::{Ipv4Address, TcpControl, TcpSeqNumber};
+    use moto_sdk::async_runtime::{LocalRuntime, yield_now};
+    use moto_sdk::sys_io::api_ip_device::{Cidr, Registration};
+
+    const LOCAL_IP: Ipv4Address = Ipv4Address::new(10, 56, 0, 1);
+    const PEER_IP: Ipv4Address = Ipv4Address::new(10, 56, 0, 2);
+    const LISTEN_PORT: u16 = 8080;
+
+    let tcp_pkt = |port, ctrl, seq, ack| {
+        tcp_v4_packet((PEER_IP, LOCAL_IP), port, LISTEN_PORT, ctrl, seq, ack, &[])
+    };
+    let expect_state = |msg: &Msg, handle: u64, state: api_net::TcpState, cause: u32| {
+        st_assert_eq!(msg.command, NetCmd::EvtTcpStreamStateChanged as u16);
+        st_assert_eq!(msg.handle, handle);
+        st_assert_eq!(msg.payload.args_32()[0], state as u32);
+        st_assert_eq!(msg.payload.args_32()[1], cause);
+        Ok::<(), String>(())
+    };
+
+    LocalRuntime::new().block_on(async {
+        let runtime = runtime()?;
+        let (device, packet) = runtime
+            .register_packet_device(Registration {
+                name: "wg-half".into(),
+                mtu: 1420,
+                addresses: vec![Cidr {
+                    address: "10.56.0.1".parse().unwrap(),
+                    prefix_len: 24,
+                }],
+                routes: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let (sender, _client, mut replies, _requests) = channel(&runtime).await;
+
+        let mut bind_req =
+            api_net::bind_tcp_listener_request(&"10.56.0.1:8080".parse().unwrap(), Some(1));
+        bind_req.id = 1;
+        tcp_listener::TcpListener::bind(&runtime, bind_req, &sender)
+            .await
+            .unwrap();
+        let bound = replies.recv().await.unwrap();
+        st_assert_eq!(bound.status, moto_rt::E_OK);
+        let listener_id = bound.handle;
+        let base_tasks = runtime.inner.borrow().devices[device].pending_tasks;
+
+        let next_id = Cell::new(10u64);
+        let open = async |replies: &mut io_channel::Receiver,
+                          port: u16,
+                          isn: i32,
+                          ack_rx: bool|
+               -> Result<(u64, TcpSeqNumber, TcpSeqNumber), String> {
+            let mut acc =
+                api_net::accept_tcp_listener_request(listener_id, api_net::io_subchannel_mask(0));
+            let id = next_id.get();
+            next_id.set(id + 1);
+            acc.id = id;
+            tcp_listener::TcpListener::accept(&runtime, acc, &sender)
+                .await
+                .unwrap();
+            packet.submit(&tcp_pkt(port, TcpControl::Syn, TcpSeqNumber(isn), None));
+            let (p_seq, s_seq) = loop {
+                if let Some(out) = packet.take_outbound() {
+                    let (_, src, dst, ctrl, seq, ack) = parse_tcp_v4(out.bytes());
+                    if src == LISTEN_PORT && dst == port && ctrl == TcpControl::Syn {
+                        break (ack.unwrap(), seq + 1);
+                    }
+                } else {
+                    yield_now().await;
+                }
+            };
+            packet.submit(&tcp_pkt(port, TcpControl::None, p_seq, Some(s_seq)));
+            let accepted = replies.recv().await.unwrap();
+            st_assert_eq!(accepted.status, moto_rt::E_OK);
+            if ack_rx {
+                let mut rx_ack = Msg::new();
+                rx_ack.command = NetCmd::TcpStreamRxAck as u16;
+                rx_ack.handle = accepted.handle;
+                MotoSocket::tcp_rx_ack_received(&runtime, &rx_ack, &sender);
+            }
+            yield_now().await;
+            yield_now().await;
+            Ok((accepted.handle, p_seq, s_seq))
+        };
+        let shut = |handle: u64, opt: u64| {
+            let mut msg = Msg::new();
+            msg.command = NetCmd::TcpStreamSetOption as u16;
+            msg.handle = handle;
+            msg.payload.args_64_mut()[0] = opt;
+            MotoSocket::tcp_setsockopt(&runtime, &mut msg, &sender).unwrap();
+        };
+        let close = |handle: u64, flags: u32| {
+            let mut msg = Msg::new();
+            msg.command = NetCmd::TcpStreamClose as u16;
+            msg.handle = handle;
+            msg.flags = flags;
+            MotoSocket::tcp_close(&runtime, &msg, &sender);
+        };
+        let proto_state = |handle: u64| {
+            let inner = runtime.inner.borrow();
+            let s = inner.devices[device]
+                .sockets
+                .get::<NetstackTcpSocket>(handle.into());
+            (s.state(), s.closed_with_error())
+        };
+        let wait_tasks = async |want: usize| {
+            while runtime.inner.borrow().devices[device].pending_tasks != want {
+                yield_now().await;
+            }
+        };
+        let wait_fin = async |port: u16| {
+            loop {
+                if let Some(out) = packet.take_outbound() {
+                    let (_, src, dst, ctrl, _, _) = parse_tcp_v4(out.bytes());
+                    if src == LISTEN_PORT && dst == port && ctrl == TcpControl::Fin {
+                        return;
+                    }
+                } else {
+                    yield_now().await;
+                }
+            }
+        };
+        let enter_last_ack = async |replies: &mut io_channel::Receiver,
+                                    port: u16,
+                                    isn: i32|
+               -> Result<(u64, TcpSeqNumber, TcpSeqNumber), String> {
+            let (h, p, s) = open(replies, port, isn, true).await?;
+            packet.submit(&tcp_pkt(port, TcpControl::Fin, p, Some(s)));
+            expect_state(
+                &replies.recv().await.unwrap(),
+                h,
+                api_net::TcpState::WriteOnly,
+                0,
+            )?;
+            shut(h, api_net::TCP_OPTION_SHUT_WR);
+            expect_state(
+                &replies.recv().await.unwrap(),
+                h,
+                api_net::TcpState::ReadOnly,
+                0,
+            )?;
+            wait_fin(port).await;
+            wait_tasks(base_tasks + 1).await;
+            st_assert_eq!(proto_state(h), (TcpProtoState::LastAck, false));
+            Ok((h, p, s))
+        };
+        let enter_closing = async |replies: &mut io_channel::Receiver,
+                                   port: u16,
+                                   isn: i32|
+               -> Result<(u64, TcpSeqNumber, TcpSeqNumber), String> {
+            let (h, p, s) = open(replies, port, isn, true).await?;
+            shut(h, api_net::TCP_OPTION_SHUT_WR);
+            expect_state(
+                &replies.recv().await.unwrap(),
+                h,
+                api_net::TcpState::ReadOnly,
+                0,
+            )?;
+            wait_fin(port).await;
+            packet.submit(&tcp_pkt(port, TcpControl::Fin, p, Some(s)));
+            expect_state(
+                &replies.recv().await.unwrap(),
+                h,
+                api_net::TcpState::WriteOnly,
+                0,
+            )?;
+            wait_tasks(base_tasks + 1).await;
+            st_assert_eq!(proto_state(h), (TcpProtoState::Closing, false));
+            Ok((h, p, s))
+        };
+
+        // 1. SHUT_RD wakes tcp_read_loop immediately both before and after TcpStreamRxAck.
+        for (port, isn, ack_rx) in [(53_001, 1_000, false), (53_002, 2_000, true)] {
+            let (h, _, _) = open(&mut replies, port, isn, ack_rx).await?;
+            shut(h, api_net::TCP_OPTION_SHUT_RD);
+            expect_state(
+                &replies.recv().await.unwrap(),
+                h,
+                api_net::TcpState::WriteOnly,
+                0,
+            )?;
+            close(h, api_net::TCP_CLOSE_ABORT);
+            wait_tasks(base_tasks).await;
+        }
+
+        // 2. LastAck timeout expiry surfaces Closed(RESET) and exits watcher.
+        let (h3, _, _) = enter_last_ack(&mut replies, 53_003, 3_000).await?;
+        {
+            let mut inner = runtime.inner.borrow_mut();
+            let dev = &mut inner.devices[device];
+            dev.sockets
+                .get_mut::<NetstackTcpSocket>(h3.into())
+                .set_timeout(Some(moto_netstack::time::Duration::ZERO));
+            dev.device_runtime_notify.notify_one();
+        }
+        expect_state(
+            &replies.recv().await.unwrap(),
+            h3,
+            api_net::TcpState::Closed,
+            api_net::TCP_STATE_CHANGE_CAUSE_RESET,
+        )?;
+        wait_tasks(base_tasks).await;
+        close(h3, 0);
+
+        // 3. Orderly final ACK in Closing -> TimeWait exits watcher with zero extra IPC.
+        let (h4, p4, s4) = enter_closing(&mut replies, 53_004, 4_000).await?;
+        packet.submit(&tcp_pkt(53_004, TcpControl::None, p4 + 1, Some(s4 + 1)));
+        wait_tasks(base_tasks).await;
+        st_assert_eq!(proto_state(h4), (TcpProtoState::TimeWait, false));
+        st_assert!(replies.recv().now_or_never().is_none());
+        close(h4, 0);
+
+        // 4. Local close() detaching an orphan cancels watcher immediately for both
+        //    tcp_write_task (LastAck, tx_queue_notify) and tcp_read_task (FinWait1, cancel_rx).
+        let (h5, _, _) = enter_last_ack(&mut replies, 53_005, 5_000).await?;
+        close(h5, 0);
+        wait_tasks(base_tasks).await;
+        st_assert!(runtime.inner.borrow().sockets.contains_key(&h5));
+
+        let (h6, _, _) = open(&mut replies, 53_006, 6_000, true).await?;
+        shut(h6, api_net::TCP_OPTION_SHUT_WR);
+        expect_state(
+            &replies.recv().await.unwrap(),
+            h6,
+            api_net::TcpState::ReadOnly,
+            0,
+        )?;
+        wait_fin(53_006).await;
+        wait_tasks(base_tasks + 1).await;
+        shut(h6, api_net::TCP_OPTION_SHUT_RD);
+        expect_state(
+            &replies.recv().await.unwrap(),
+            h6,
+            api_net::TcpState::WriteOnly,
+            0,
+        )?;
+        yield_now().await;
+        st_assert_eq!(proto_state(h6), (TcpProtoState::FinWait1, false));
+        st_assert_eq!(
+            runtime.inner.borrow().devices[device].pending_tasks,
+            base_tasks + 1
+        );
+        close(h6, 0);
+        wait_tasks(base_tasks).await;
+        st_assert!(runtime.inner.borrow().sockets.contains_key(&h6));
+
+        // 5. Closing + local IP withdrawal aborts without RST and reports Closed(RESET).
+        let (h7, _, _) = enter_closing(&mut replies, 53_007, 7_000).await?;
+        while packet.take_outbound().is_some() {}
+        {
+            let mut inner = runtime.inner.borrow_mut();
+            let dev = &mut inner.devices[device];
+            dev.sockets
+                .get_mut::<NetstackTcpSocket>(h7.into())
+                .set_timeout(Some(moto_netstack::time::Duration::ZERO));
+            dev.iface.update_ip_addrs(|addrs| addrs.clear());
+            dev.device_runtime_notify.notify_one();
+        }
+        runtime.rebuild_ip_addresses();
+        expect_state(
+            &replies.recv().await.unwrap(),
+            h7,
+            api_net::TcpState::Closed,
+            api_net::TCP_STATE_CHANGE_CAUSE_RESET,
+        )?;
+        wait_tasks(base_tasks).await;
+        st_assert!(packet.take_outbound().is_none());
+        close(h7, 0);
+
+        runtime.on_connection_done(sender.remote_handle()).await;
+        drop((_client, replies, sender));
+        runtime.remove_device(device).await;
         st_assert_eq!(runtime.stats.tcp_sockets.get(), 0);
         st_assert_eq!(runtime.stats.tcp_listening_sockets.get(), 0);
         st_assert!(runtime.inner.borrow().sockets.is_empty());

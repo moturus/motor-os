@@ -5455,6 +5455,53 @@ fn rx_shutdown_half_close_accounts_for_payload_and_fin_and_preserves_unread_clos
 }
 
 #[test]
+fn rx_shutdown_wakes_recv_waker() {
+    let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
+        IpCidr::new(LOCAL_V4.into(), 24),
+        IpCidr::new(PEER_V4.into(), 24),
+    );
+    ib.tcp_listen(1, 8080, TcpListenConfig::new(4096, 4096))
+        .unwrap();
+
+    let (rx_hits, rx_waker) = CountWaker::pair();
+    let client = sa.add(1, tcp_sock(4096, 4096));
+    sa.tcp_connect(client, ia.context(), (PEER_V4, 8080), 41_100)
+        .unwrap();
+    let _server = accept_one(
+        secs(0),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+
+    sa.get_mut::<tcp::Socket>(client)
+        .register_recv_waker(&rx_waker);
+    assert_eq!(rx_hits.count(), 0);
+    sa.get_mut::<tcp::Socket>(client).set_rx_shutdown();
+    assert_eq!(rx_hits.count(), 1);
+
+    sa.tcp_close(client);
+    settle(
+        millis(10),
+        &mut ia,
+        &mut sa,
+        &mut da,
+        &mut ib,
+        &mut sb,
+        &mut db,
+    );
+    assert_eq!(sa.get::<tcp::Socket>(client).state(), tcp::State::FinWait2);
+    sa.get_mut::<tcp::Socket>(client)
+        .register_recv_waker(&rx_waker);
+    let before = rx_hits.count();
+    sa.get_mut::<tcp::Socket>(client).set_rx_shutdown();
+    assert_eq!(rx_hits.count(), before + 1);
+}
+
+#[test]
 fn time_wait_final_ack_survives_tx_buffer_oom_on_entry_and_duplicate_fin() {
     let (mut ia, mut sa, mut da, mut ib, mut sb, mut db) = ip_pair(
         IpCidr::new(LOCAL_V4.into(), 24),

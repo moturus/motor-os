@@ -276,13 +276,12 @@ This review covers Motor OS's core subsystems under `src/sys/`:
    scan (**IO-14**), unbounded granted file locks & missing access check (**IO-12**), `None`-role
    writes in system trees (**IO-30**), infallible `BlockHolder::new` / unreclaimed `free_blocks`
    (**IO-17**), and `rmux` service-name squatting (**K-23**).
-2. **Networking Correctness, Timeout, & Port-Lifecycle Bugs**: Disappearing late TCP errors after
-   half-close when both I/O tasks exit (**IO-36**), immediate expiry of short TCP connect deadlines
-   from `>> 27` tick truncation (**IO-37**), TCP port-reservation split allowing listener/ephemeral
-   collisions with active connections (**IO-43**), missing `on_last_close` on
+2. **Networking Correctness, Timeout, & Port-Lifecycle Bugs**: Immediate expiry of short TCP connect
+   deadlines from `>> 27` tick truncation (**IO-37**), TCP port-reservation split allowing
+   listener/ephemeral collisions with active connections (**IO-43**), missing `on_last_close` on
    `RtTcpListener`/`RtTcpStream` (**RT-12**), `AcceptPump` 1,023-RPC storm & late-poll hang on
    device removal (**RT-47**), `NetPool` slot-free wakeup gap (**RT-25**), and vsock
-   `SHUTDOWN_RECEIVE` / `RST` defects (**IO-19**).
+   `SHUTDOWN_RECEIVE` / `RST` defects (**IO-19**). (**IO-36** `[FIXED]`.)
 3. **Userspace Runtime & IPC Soundness / DoS Vectors**: Unchecked arithmetic & POD/aliasing UB
    across `ipc::sync`, `io_channel`, and `TcpSocketStatsV1` (**RT-4**, **RT-22**, **RT-23**,
    **RT-24**, **RT-28**), untrusted `StdioPipe` counter panics in `sys-tty`/`russhd` (**RT-5**),
@@ -740,25 +739,30 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   (`LeaseRole::Active`, or `RetiringOwner` while no `Active` lease is assigned), clamping only
   superseded `Draining` / retired leases to `Some(now)`.
 
-#### IO-36. [HIGH] Late TCP Failure Lost After Half-Close When Both I/O Tasks Exit
-- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:902-907, 1004-1015, 1078-1080,
-  1138-1198, 1877-1909`; `src/sys/sys-io/netstack/src/socket/tcp.rs:1474-1492, 1551-1585,
-  2965-2971`; `docs/networking.md:276-283`.
-- **Mechanism**: After peer `FIN` (`CloseWait`), `tcp_read_loop` emits `WriteOnly` and exits
-  (`:1004-1014`). Once local writes drain into netstack's `tx_buffer` and the client calls
-  `shutdown(Write)` (`CloseWait -> LastAck` at `:1885-1909`), `tcp_write_task` sees
-  `!tcp.may_send()`, emits `ReadOnly`, and also exits (`:1078, 1138-1173`) while bytes + `FIN` are
-  still unacknowledged in `LastAck` (and symmetrically in `FinWait1`/`FinWait2`/`Closing` after
-  `SHUT_WR` + peer `FIN` or `SHUT_RD`, noting `SHUT_RD` at `:1877-1883` also omits waking
-  `rx_waker`). If a peer `RST`, RTO timeout, or local IP withdrawal then aborts the socket before
-  the client closes its FD, no task remains watching `netstack_socket`, so
-  `EvtTcpStreamStateChanged(Closed, TCP_STATE_CHANGE_CAUSE_RESET)` is never sent and both `SO_ERROR`
-  and `POLL_ERROR` are silently lost.
-- **Fix**: Keep `TcpStreamSetOption(SHUT_WR)` acknowledgement immediate, wake `rx_waker` on
-  `SHUT_RD`, and have whichever per-socket task (`tcp_read_task` or `tcp_write_task`) finishes
-  second continue awaiting `netstack_socket` state transitions (cancelled immediately on `lingering`
-  / detach) until `!netstack_socket.is_open()` (`Closed | TimeWait`), emitting
-  `EvtTcpStreamStateChanged(Closed, cause)` if `closed_with_error()` is set.
+#### IO-36. [FIXED] [HIGH] Late TCP Failure Lost After Half-Close When Both I/O Tasks Exit
+- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:230-250, 825-865, 1025-1045,
+  1155-1285, 1995-2025`; `src/sys/sys-io/netstack/src/socket/tcp.rs:1505-1515`;
+  `docs/networking.md:276-283`.
+- **Mechanism**: After peer `FIN` (`CloseWait`), `tcp_read_loop` emitted `WriteOnly` and exited.
+  Once local writes drained into netstack's `tx_buffer` and the client called `shutdown(Write)`
+  (`CloseWait -> LastAck`), `tcp_write_task` saw `!tcp.may_send()`, emitted `ReadOnly`, and also
+  exited while bytes + `FIN` were still unacknowledged in `LastAck` (and symmetrically in
+  `FinWait1`/`FinWait2`/`Closing` after `SHUT_WR` + peer `FIN` or `SHUT_RD`, where `SHUT_RD` also
+  omitted waking `rx_waker`). Any subsequent peer `RST`, timeout, or local IP withdrawal aborted the
+  socket with no task watching `netstack_socket`, silently dropping `SO_ERROR` and `POLL_ERROR`.
+- **Landed fix**: Woke `rx_waker` inside `moto_netstack::socket::tcp::Socket::set_rx_shutdown` (and
+  `rx_ready` on `TCP_OPTION_SHUT_RD`), tracked live per-socket I/O tasks and prior reset
+  notification on `TcpState`, and had whichever task finishes second stay in `watch_tcp_close`
+  (cancelled immediately on `lingering` / detach via `tx_queue_notify` and `cancel_rx`) until
+  `!netstack_socket.is_open()`, emitting `EvtTcpStreamStateChanged(Closed,
+  TCP_STATE_CHANGE_CAUSE_RESET)` when `closed_with_error()` latches.
+- **Regression tests**: `rx_shutdown_wakes_recv_waker` in `moto-netstack`,
+  `net::tcp_late_error_watched_after_dual_half_close` in `sys-io` self-tests (pre- and
+  post-`TcpStreamRxAck` `SHUT_RD` wake, `LastAck` timeout expiry, `Closing -> TimeWait` orderly
+  final `ACK`, `Closing` local IP withdrawal without wire `RST`, and immediate orphan-detach
+  cancellation for both `tcp_write_task`/`tx_queue_notify` and `tcp_read_task`/`cancel_rx`), late
+  `Closed+RESET` after dual shutdown in `moto-sdk/tests/net_channel.rs`, and
+  `test_late_reset_after_half_close_reports_so_error_and_poll_error` in `systest`.
 
 #### IO-37. [HIGH] Truncated `>> 27` IPC Connect Deadlines Expire Short TCP Timeouts Immediately
 - **Locations**: `src/sys/lib/moto-sdk/src/sys_io/api_net.rs:251-279`;
@@ -2248,7 +2252,7 @@ Each item below is a single cohesive simplification scoped for an incremental 10
   removal of `tcp_linger_task`/`tcp_listen_task` are in place. Only per-open-socket
   `tcp_read_task`/`tcp_write_task` and `vsock_client_rx_task` remain separate tasks.
 - **Simplification**: Evaluate whether merging per-open-socket `tcp_read_task`/`tcp_write_task` and
-  `vsock_client_rx_task` simplifies lifecycle state (including **IO-36**).
+  `vsock_client_rx_task` simplifies lifecycle state (**IO-36** is now `[FIXED]`).
 
 #### S-3. [LOW] Shared `io_channel` Listener Supervisor With OOM Backoff (~200 LOC Removed)
 - **Locations**: `src/sys/sys-io/src/runtime/fs.rs:491-536, 554-565`;
@@ -2830,8 +2834,8 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
   loopback close: `linger_ms == Some(0)`, unread RX (including prefetched SDK bytes),
   `dead_client && is_passive_unadmitted()`, `OrphanQueue` cap/OOM eviction (reachable under eager
   `1 -> 0` channel teardown / **P-11** and duplicate sweeps / **IO-41**), `DEFAULT_LINGER_MS` 30 s
-  expiry, and `RxClosure` post-close payload RST. **RT-12**, **P-11**, **IO-36**, and **IO-41**
-  remain open intersections.
+  expiry, and `RxClosure` post-close payload RST. **RT-12**, **P-11**, and **IO-41**
+  remain open intersections (**IO-36** is `[FIXED]`).
 - **Fix**: Add a `ResetReason` enum + diagnostic log/counters across `close_tcp_socket_sync`,
   `reclaim_tcp_socket`, `OrphanQueue` eviction/expiry, and netstack `RxClosure` RSTs recording
   `(socket_id, reason, recv_queue, send_queue, tx_queue_len, dead_client_orphans, protocol_state)`.

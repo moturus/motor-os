@@ -1507,6 +1507,8 @@ impl Socket {
             self.rx_closure = RxClosure::Shutdown;
         }
         self.release_orphan_rings();
+        #[cfg(feature = "async")]
+        self.rx_waker.wake();
     }
 
     /// Mark the socket orphaned (owner closed and detached it).

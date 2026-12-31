@@ -3150,6 +3150,129 @@ fn test_unread_prefetched_rx_resets_on_close() {
     println!("test_unread_prefetched_rx_resets_on_close() PASS");
 }
 
+fn test_late_reset_after_half_close_reports_so_error_and_poll_error() {
+    use moto_rt::poll;
+    use moto_sdk::sys_io::api_net::TcpState;
+    use moto_sdk::sys_io::stats::TcpProtocolState;
+    use std::os::fd::AsRawFd;
+
+    const PAYLOAD_LEN: usize = 112 * 1024;
+    let payload = vec![0x5a_u8; PAYLOAD_LEN];
+
+    let open_pinned = |peer_fin: bool| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        moto_rt::net::set_recv_buffer_size(listener.as_raw_fd(), 16 * 1024).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        moto_rt::net::set_send_buffer_size(client.as_raw_fd(), 128 * 1024).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        if peer_fin {
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(client.read(&mut [0_u8; 1]).unwrap(), 0);
+        }
+        client.write_all(&payload).unwrap();
+        (listener, client, peer)
+    };
+
+    let arm_poll = |client: &std::net::TcpStream| {
+        let reg = poll::new().unwrap();
+        poll::add(
+            reg,
+            client.as_raw_fd(),
+            1,
+            poll::POLL_READABLE | poll::POLL_WRITABLE,
+        )
+        .unwrap();
+        let mut ev = poll::Event::default();
+        let deadline = moto_rt::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(poll::wait(reg, &mut ev, 1, Some(deadline)).unwrap(), 1);
+        assert_eq!(ev.events & poll::POLL_ERROR, 0);
+        assert!(client.take_error().unwrap().is_none());
+        reg
+    };
+
+    // 1. CloseWait -> shutdown(Write) (LastAck) -> peer RST surfaces SO_ERROR + POLL_ERROR.
+    // 2. shutdown(Write) + shutdown(Read) (FinWait1) -> peer RST surfaces SO_ERROR + POLL_ERROR.
+    for (peer_fin, expected_proto) in [
+        (true, TcpProtocolState::LastAck),
+        (false, TcpProtocolState::FinWait1),
+    ] {
+        let (listener, mut client, peer) = open_pinned(peer_fin);
+        let client_addr = client.local_addr().unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        if !peer_fin {
+            client.shutdown(std::net::Shutdown::Read).unwrap();
+        }
+        wait_for_tcp_socket_state(
+            client_addr,
+            Some(peer_addr),
+            TcpState::Closed,
+            expected_proto,
+        );
+        let reg = arm_poll(&client);
+
+        moto_rt::net::set_linger(peer.as_raw_fd(), Some(Duration::ZERO)).unwrap();
+        drop(peer);
+
+        let mut ev = poll::Event::default();
+        let deadline = moto_rt::time::Instant::now() + Duration::from_secs(5);
+        assert_eq!(poll::wait(reg, &mut ev, 1, Some(deadline)).unwrap(), 1);
+        assert_ne!(ev.events & poll::POLL_ERROR, 0);
+
+        let err = client.take_error().unwrap().expect("expected SO_ERROR");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(client.take_error().unwrap().is_none());
+        if !peer_fin {
+            assert_eq!(client.read(&mut [0_u8; 1]).unwrap(), 0);
+        }
+
+        poll::del(reg, client.as_raw_fd()).unwrap();
+        moto_rt::fs::close(reg).unwrap();
+        drop((client, listener));
+        wait_for_sockets_released(client_addr);
+        wait_for_sockets_released(peer_addr);
+    }
+
+    // 3. Orderly drain in LastAck -> Closed leaves SO_ERROR clear and raises no POLL_ERROR.
+    let (listener, client, mut peer) = open_pinned(true);
+    let client_addr = client.local_addr().unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    wait_for_tcp_socket_state(
+        client_addr,
+        Some(peer_addr),
+        TcpState::Closed,
+        TcpProtocolState::LastAck,
+    );
+    let reg = arm_poll(&client);
+
+    let mut received = Vec::with_capacity(PAYLOAD_LEN);
+    peer.read_to_end(&mut received).unwrap();
+    assert_eq!(received.len(), PAYLOAD_LEN);
+
+    wait_for_tcp_socket_state(
+        client_addr,
+        Some(peer_addr),
+        TcpState::Closed,
+        TcpProtocolState::Closed,
+    );
+    let mut ev = poll::Event::default();
+    let now = moto_rt::time::Instant::now();
+    assert_eq!(poll::wait(reg, &mut ev, 1, Some(now)).unwrap(), 0);
+    assert!(client.take_error().unwrap().is_none());
+
+    poll::del(reg, client.as_raw_fd()).unwrap();
+    moto_rt::fs::close(reg).unwrap();
+    // Peer initiated active close and is in TIME-WAIT; evict explicitly on
+    // teardown so TIME-WAIT retention does not linger into later gauge tests.
+    moto_rt::net::set_linger(peer.as_raw_fd(), Some(Duration::ZERO)).unwrap();
+    drop((peer, client, listener));
+    wait_for_sockets_released(client_addr);
+    wait_for_sockets_released(peer_addr);
+    println!("test_late_reset_after_half_close_reports_so_error_and_poll_error() PASS");
+}
+
 /// Backlog saturation, staying within the API's guarantees: fill the ready
 /// queue exactly to the backlog (the pump stops donating), drain part of
 /// it, and prove donations resume -- later connects complete and every
@@ -3555,6 +3678,7 @@ pub fn run_all_tests() {
     test_write_after_peer_graceful_close_resets();
     test_read_after_peer_reset_reports_error();
     test_unread_prefetched_rx_resets_on_close();
+    test_late_reset_after_half_close_reports_so_error_and_poll_error();
     test_tcp_listener_ttl();
     test_tcp_wildcards_are_family_scoped();
     test_unsupported_tcp_options_return_errors();

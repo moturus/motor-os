@@ -504,6 +504,38 @@ fn tcp_stream_established_reset_records_and_signals_error_once() {
         assert_eq!(reader.try_write(&[b"x"]), Err(moto_rt::E_CONNECTION_RESET));
         drop((writer, reader));
 
+        // 4. Late Closed+RESET after both halves already closed cleanly
+        // (CloseWait + SHUT_WR or SHUT_BOTH) still latches SO_ERROR and ERROR once.
+        let (writer, reader, edges) = connect_pair().await;
+        reader.process_incoming_msg(state_msg(reader.handle(), TcpState::WriteOnly, false));
+        reader.shutdown_async(Shutdown::Write).await.unwrap();
+        reader.process_incoming_msg(state_msg(reader.handle(), TcpState::ReadOnly, false));
+        assert_eq!(reader.tcp_state(), TcpState::Closed);
+        assert_eq!(reader.pending_error(), moto_rt::E_OK);
+        edges.take();
+
+        reader.process_incoming_msg(state_msg(reader.handle(), TcpState::Closed, true));
+        assert_eq!(edges.take(), vec![Readiness::ERROR]);
+        assert!(reader.peer_reset());
+        assert_eq!(reader.take_error(), moto_rt::E_CONNECTION_RESET);
+        assert_eq!(reader.take_error(), moto_rt::E_OK);
+        drop((writer, reader));
+
+        let (writer, reader, edges) = connect_pair().await;
+        reader.shutdown_async(Shutdown::Both).await.unwrap();
+        reader.process_incoming_msg(state_msg(reader.handle(), TcpState::ReadOnly, false));
+        reader.process_incoming_msg(state_msg(reader.handle(), TcpState::WriteOnly, false));
+        assert_eq!(reader.pending_error(), moto_rt::E_OK);
+        edges.take();
+
+        reader.process_incoming_msg(state_msg(reader.handle(), TcpState::Closed, true));
+        assert_eq!(edges.take(), vec![Readiness::ERROR]);
+        assert_eq!(reader.take_error(), moto_rt::E_CONNECTION_RESET);
+        assert_eq!(reader.take_error(), moto_rt::E_OK);
+        assert_eq!(reader.try_read(&mut [&mut buf], false), Ok(0));
+        assert_eq!(reader.try_write(&[b"x"]), Err(moto_rt::E_CONNECTION_RESET));
+        drop((writer, reader));
+
         drop(listener);
         driver_task.await;
     });
