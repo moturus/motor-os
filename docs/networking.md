@@ -71,23 +71,29 @@ routes and `L=1` on-link / `A=1` SLAAC prefixes, and drives an RFC 9915 DHCPv6
 client following the RA `M`/`O` flags (`M=1` runs stateful `/128` `IA_NA` plus
 DNS option 23; `M=0, O=1` runs stateless `Information-Request` for DNS option
 23). Stateless DNS refreshes on its RFC 9915 information-refresh timer while
-`O=1` and is withdrawn when RA clears both `M` and `O`, whereas an unexpired
-stateful `IA_NA` address on `M=1` to `M=0` stops renewing and remains valid
-until its own lease expires. On stateful address cutover, valid previous
-`IA_NA` leases stay assigned as deprecated until expiry or server withdrawal
-while the replacement becomes preferred after DAD; `Solicit` retains a
-fallback `Advertise` offer across `Request` failures and resets conflicting
-`SOL_MAX_RT`/`INF_MAX_RT` options to the RFC default. Every autoconfigured
-IPv6 address undergoes
-RFC 4862 Duplicate Address Detection (DAD) while tentative, never enters use if
-a duplicate is detected (sending DHCPv6 `Decline` for a duplicate lease), and
-withdraws automatically when its address or router lifetime expires; SLAAC
-prefix updates apply RFC 4862 §5.5.3(e)'s two-hour valid-lifetime rule on
-already-assigned addresses independently of preferred lifetime, on-link
-prefixes, and default routers. Static IPv6 addresses install immediately with
-zero DAD delay while still answering peer DAD probes. IPv6 source selection
-applies destination-scoped RFC 6724 rules across link-local RA gateways and
-avoids tentative and deprecated addresses.
+`O=1` and is withdrawn when RA clears both `M` and `O`. On `M=1` to `M=0, O=0`,
+unexpired active stateful `IA_NA` leases pause renewal and remain valid until
+expiry (resuming `Renew`/`Rebind` if RA restores `M=1` before expiry); on `M=1`
+to `M=0, O=1`, active `IA_NA` leases retire from renewal while staying valid
+until expiry (starting a fresh `Solicit` if `M=1` returns). Stateful `IA_NA`
+admits a bounded set of addresses per reply (up to three tracked leases,
+retaining valid previous leases as deprecated across cutover until expiry or
+server withdrawal): all admitted leases undergo DAD, assigned active leases
+appear in `Renew`/`Rebind` and expire individually while `Rebind` continues
+until the last valid active lease expires, and among active leases, preferred
+ones outrank deprecated ones as configuration owner and RFC 6724 source.
+`Solicit` retains a fallback `Advertise` offer across `Request` failures and
+resets conflicting `SOL_MAX_RT`/`INF_MAX_RT` options to the RFC default. Every
+autoconfigured IPv6 address undergoes RFC 4862 Duplicate Address Detection
+(DAD) while tentative, never enters use if a duplicate is detected (sending
+DHCPv6 `Decline` for a duplicate lease), and withdraws automatically when its
+address or router lifetime expires; SLAAC prefix updates apply RFC 4862
+§5.5.3(e)'s two-hour valid-lifetime rule on already-assigned addresses
+independently of preferred lifetime, on-link prefixes, and default routers.
+Static IPv6 addresses install immediately with zero DAD delay while still
+answering peer DAD probes. IPv6 source selection applies destination-scoped
+RFC 6724 rules across link-local RA gateways and avoids tentative and
+deprecated addresses.
 
 On acquisition, renewal, replacement, or lease loss, `sys-io` updates the
 device's addresses and routes and atomically replaces
@@ -121,13 +127,17 @@ expires_at_unix_ms = 1794003601000
 
 Before acquisition and after loss, the corresponding `lease` or `ipv6_lease`
 table is absent (stateless DHCPv6 replies omit `address` and renewal/expiry
-timestamps; retiring non-renewing stateful leases omit `renew_at_unix_ms`
-and `rebind_at_unix_ms` while keeping `expires_at_unix_ms`). Renewal and
-retained-lease updates republish deadlines even when the address and DNS
-list are unchanged. The [DNS service](dns.md) reads this snapshot with
-`sys-net.toml`, filters IPv4 and IPv6 leases independently by expiry, and
-deduplicates servers in device-name order. It serves native IPC and loopback
-port 53; `sys-io` does not create `resolv.conf`.
+timestamps; non-renewing stateful leases omit `renew_at_unix_ms` and
+`rebind_at_unix_ms` while keeping `expires_at_unix_ms`). Renewal,
+retained-lease updates, and RA `M`/`O`-flag transitions that pause, retire, or
+resume stateful renewal republish deadlines immediately even when the address
+and DNS list are unchanged; `acquired_at_unix_ms` records when the published
+lease was granted or last renewed by a server reply and stays unchanged across
+omitted-lease updates, retained-lease handoffs, and RA timer-only republishes.
+The [DNS service](dns.md) reads this snapshot with `sys-net.toml`, filters IPv4
+and IPv6 leases independently by expiry, and deduplicates servers in
+device-name order. It serves native IPC and loopback port 53; `sys-io` does
+not create `resolv.conf`.
 
 Wildcard TCP listeners begin accepting on an address when a lease or
 post-DAD autoconfigured address installs it, report the accepted connection's
@@ -154,9 +164,9 @@ works even when IP networking is disabled.
 
 ## Admission and response limits
 
-Two configurable limits, `max_backlog_global` (default `128`) and
-`max_backlog_per_listener` (default `32`, quartered below 256 MiB of RAM; zero
-rejected), independently bound two server-side stages of passive open:
+Two configurable limits, `max_backlog_global` and `max_backlog_per_listener`
+(defaults `128` and `32`, quartered below 256 MiB of RAM; zero rejected),
+independently bound two server-side stages of passive open:
 
 - per-interface `ListenTable` half-open `SYN-RECEIVED` request slots, before
   stateless client-ISN-bound, monotonic-`TSval` SYN cookies engage (full TCP
@@ -166,6 +176,11 @@ rejected), independently bound two server-side stages of passive open:
   to a client `accept` request (pre-posted waiting accepts credit only their own
   listener before charging shared backlog).
 
+Before matching a client `accept` request, passive connections that fail
+abnormally (such as peer reset or timeout) with zero buffered receive bytes are
+discarded and release their backlog charge without waking or consuming a
+pending `accept`, while half-closes and connections with buffered receive bytes
+are preserved.
 Passive sockets matched into a client process's pre-fetched listener ready queue
 leave `CompletedBacklog`, retain their `16 KiB` RX / `0 B` TX floor rings, and
 grow to the configured TCP buffer sizes upon application `accept()` or first
@@ -176,11 +191,15 @@ compact `TimeWaitTable` (default `512` entries, or `128` below 256 MiB of RAM,
 with a fixed 10 s monotonic expiry, freeing full TCP sockets immediately upon
 `TIME-WAIT` entry), and `sys-io` holds a global `OrphanQueue` for pre-`TIME-WAIT`
 detached connections (`256` entries, or `64` below 256 MiB of RAM, with an
-8-socket sub-cap for disconnected client channels). Reaching either cap evicts
-its oldest entry (dropping `TIME-WAIT` silently and aborting pre-`TIME-WAIT`
-with RST), and low memory evicts oldest detached orphans synchronously. Lower
-the backlog caps on a small VM, or raise them for a server facing large
-connection bursts or many slow, distant clients.
+8-socket sub-cap for disconnected client channels). Reaching `TimeWaitTable`'s
+cap silently drops its oldest entry. `OrphanQueue` admission and eviction (at
+the 8-socket disconnected-channel sub-cap, at the global `256`/`64` cap, and
+under low-memory pressure) retain connections with unfinished writes ahead of
+empty or ACKed graceful closes: empty closes never evict pending-TX orphans,
+and eviction drops the oldest empty or ACKed close first, aborting evicted or
+unadmitted pre-`TIME-WAIT` orphans synchronously with RST. Lower the backlog
+caps on a small VM, or raise them for a server facing large connection bursts
+or many slow, distant clients.
 
 `max_icmp_error_rate`, `max_rst_rate`, and `max_syn_cookie_rate` (defaults 200,
 200, and 1000 per second, with a one-second burst) are per-external-device
@@ -210,8 +229,10 @@ rejected; omit a key to use its compiled default.
   route and RFC 6724 source selection on send, and report the connected peer's
   selected source (or the interface's current representative address when
   unconnected) when `local_addr()` is queried. Queued datagrams whose source
-  address has been withdrawn are dropped at dispatch and local delivery.
-  Multicast and broadcast are not supported yet.
+  address has expired or been withdrawn are dropped at dispatch and local
+  delivery (due IPv6 address withdrawals apply before ready socket egress, and
+  withdrawn sources are purged from queued VirtIO TX frames). Multicast and
+  broadcast are not supported yet.
 - **ICMP:** Echo request and reply (`ping`), with configurable automatic
   replies; incoming errors are validated before affecting a flow. Raw sockets
   are not supported.

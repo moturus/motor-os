@@ -450,11 +450,13 @@ lease servers on a dual-stack device). Unspecified addresses (<code>0.0.0.0</cod
 IPv4-mapped <code>::ffff:127.0.0.1</code>) are excluded so the loopback listener cannot
 forward to itself.</p>
 <p>sys-io atomically replaces the snapshot at boot and on DHCPv4 or DHCPv6 acquisition,
-renewal or retained-lease update (including unchanged addresses), and loss. It includes
-active interface names and independent IPv4/IPv6 lease tables with addresses, routers
-(DHCPv4), DNS servers, server identifiers, and lease deadlines (retiring non-renewing
-DHCPv6 leases omit renewal and rebinding timestamps; see
-<a href="networking.html">Networking</a>). System may
+renewal, retained-lease or RA <code>M</code>/<code>O</code>-flag timer update (including
+unchanged addresses, leaving <code>acquired_at_unix_ms</code> at the published lease's
+grant or last server renewal across timer-only republishes and retained-lease handoffs),
+and loss. It includes active interface names and independent IPv4/IPv6 lease tables with
+addresses, routers (DHCPv4), DNS servers, server identifiers, and lease deadlines
+(non-renewing DHCPv6 leases omit renewal and rebinding timestamps while retaining expiry;
+see <a href="networking.html">Networking</a>). System may
 write it, Interactive may read it, and None has no access (<code>rw-r-----</code>);
 <code>/system/tmp</code> and <code>/system/tmp/sys-io</code> permit Interactive traversal.
 Because the resolver runs in the Interactive role with <code>CAP_LOG</code>,
