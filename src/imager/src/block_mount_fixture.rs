@@ -1,54 +1,64 @@
 //! Builds and edits test disk images; fixture creation preserves its input image.
-use camino::Utf8Path;
-use moto_sdk::async_fs::file_block_device::AsyncFileBlockDevice;
-use moto_sdk::async_fs::{AccessPermissions, EntryKind, FileSystem, Role, RolePermissions};
+use crate::disk::{DiskBlockDevice, DiskImage};
+use crate::image::Fs;
+use moto_sdk::async_fs::{
+    AccessPermissions, EntryKind, FileSystem, Role, RolePermissions, BLOCK_SIZE,
+};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-type Fs = motor_fs::MotorFs<AsyncFileBlockDevice>;
 const DATA_BLOCKS: u64 = 16384;
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message)
 }
 
-fn utf8(path: &Path) -> io::Result<&Utf8Path> {
-    Utf8Path::from_path(path).ok_or_else(|| invalid("fixture path is not UTF-8"))
-}
-
-fn mbr(file: &mut File) -> io::Result<mbrman::MBR> {
-    file.seek(SeekFrom::Start(0))?;
-    mbrman::MBR::read_from(file, 512).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
-}
-
-fn root_region(path: &Path) -> io::Result<(u64, u64)> {
-    let mut file = File::open(path)?;
-    let mut header = [0; 8];
-    file.read_exact(&mut header)?;
-    if motor_fs::has_superblock_magic(&header) {
-        Ok((0, file.metadata()?.len()))
-    } else {
-        let mbr = mbr(&mut file)?;
-        let (_, entry) = mbr
-            .iter()
-            .find(|(_, entry)| entry.sys == motor_fs::PARTITION_ID)
-            .ok_or_else(|| invalid("no root filesystem"))?;
-        Ok((
-            u64::from(entry.starting_lba) * 512,
-            u64::from(entry.sectors) * 512,
-        ))
+// These fixture operations use guest offsets directly in the host file.
+fn require_raw(file: &File) -> io::Result<()> {
+    if crate::disk::is_qcow2_file(file)? {
+        return Err(invalid("fixture operation requires a raw image"));
     }
+    Ok(())
+}
+
+fn mbr<R: Read + Seek>(disk: &mut R) -> io::Result<mbrman::MBR> {
+    disk.seek(SeekFrom::Start(0))?;
+    mbrman::MBR::read_from(disk, crate::SECTOR_SIZE)
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+}
+
+/// Like `DiskImage::fs_region`, except `root.img` gains a second Motor FS
+/// partition in slot 4 during `create`, so we pick the first one.
+fn root_region(disk: &mut DiskImage) -> io::Result<(u64, u64)> {
+    let mut header = [0; 8];
+    disk.read_at(0, &mut header)?;
+    if motor_fs::has_superblock_magic(&header) {
+        return Ok((0, disk.len()?));
+    }
+    let mbr = mbr(disk)?;
+    let (_, entry) = mbr
+        .iter()
+        .find(|(_, entry)| entry.sys == motor_fs::PARTITION_ID)
+        .ok_or_else(|| invalid("no root filesystem"))?;
+    Ok((
+        u64::from(entry.starting_lba) * u64::from(crate::SECTOR_SIZE),
+        u64::from(entry.sectors) * u64::from(crate::SECTOR_SIZE),
+    ))
 }
 
 async fn open_root(path: &Path) -> io::Result<Fs> {
-    let (offset, length) = root_region(path)?;
-    let device = AsyncFileBlockDevice::open_region(utf8(path)?, offset, length).await?;
+    let mut disk = DiskImage::open_rw(path)?;
+    let (offset, length) = root_region(&mut disk)?;
+    let device = DiskBlockDevice::new(disk, offset, length)?;
     Fs::open(Box::new(device)).await
 }
 
 async fn data_fs(path: &Path, label: &[u8]) -> io::Result<()> {
-    let device = AsyncFileBlockDevice::create(utf8(path)?, DATA_BLOCKS).await?;
+    let bytes = DATA_BLOCKS * BLOCK_SIZE as u64;
+    let disk = DiskImage::create(path, bytes, false)?;
+    let device = DiskBlockDevice::new(disk, 0, bytes)?;
     let mut fs = Fs::format(Box::new(device)).await?;
     // The mounted root keeps this mode, irrespective of its shadowed directory.
     let mode = RolePermissions::new(
@@ -134,8 +144,8 @@ fn partitioned(data: &Path, output: &Path) -> io::Result<()> {
 }
 
 fn extract_root(image: &Path, output: &Path) -> io::Result<()> {
-    let (offset, length) = root_region(image)?;
-    let mut input = File::open(image)?;
+    let mut input = DiskImage::open_ro(image)?;
+    let (offset, length) = root_region(&mut input)?;
     input.seek(SeekFrom::Start(offset))?;
     let mut output = OpenOptions::new()
         .create_new(true)
@@ -148,13 +158,14 @@ fn extract_root(image: &Path, output: &Path) -> io::Result<()> {
 }
 
 async fn dirty(image: &Path) -> io::Result<()> {
-    use std::io::Write;
-    let (offset, _) = root_region(image)?;
-    let mut disk = OpenOptions::new().read(true).write(true).open(image)?;
-    disk.seek(SeekFrom::Start(offset))?;
-    let mut previous = [0; 8192];
-    disk.read_exact(&mut previous)?;
-    let mut fs = open_root(image).await?;
+    let file = OpenOptions::new().read(true).write(true).open(image)?;
+    require_raw(&file)?;
+    let mut disk = DiskImage::Raw(file.try_clone()?);
+    let (offset, length) = root_region(&mut disk)?;
+    let mut previous = [0; 2 * BLOCK_SIZE];
+    file.read_exact_at(&mut previous, offset)?;
+    let device = DiskBlockDevice::new(disk, offset, length)?;
+    let mut fs = Fs::open(Box::new(device)).await?;
     fs.create_entry(
         Role::System,
         0,
@@ -167,14 +178,14 @@ async fn dirty(image: &Path) -> io::Result<()> {
     drop(fs);
     // A committed journal with an old main superblock/root models an interrupted
     // checkpoint. Never touch the journal itself or fabricate its contents.
-    disk.seek(SeekFrom::Start(offset))?;
-    disk.write_all(&previous)?;
-    disk.sync_all()
+    file.write_all_at(&previous, offset)?;
+    file.sync_all()
 }
 
 async fn check_recovery(image: &Path) -> io::Result<()> {
-    let (offset, length) = root_region(image)?;
-    let device = AsyncFileBlockDevice::open_region(utf8(image)?, offset, length).await?;
+    let mut disk = DiskImage::open_ro(image)?;
+    let (offset, length) = root_region(&mut disk)?;
+    let device = DiskBlockDevice::new(disk, offset, length)?;
     let fs = Fs::open_with_recovery_policy(
         Box::new(device),
         256,
@@ -188,16 +199,13 @@ async fn check_recovery(image: &Path) -> io::Result<()> {
 }
 
 fn corrupt(image: &Path, kind: &str) -> io::Result<()> {
-    use std::io::Write;
-    let mut file = OpenOptions::new().read(true).write(true).open(image)?;
+    let file = OpenOptions::new().read(true).write(true).open(image)?;
+    require_raw(&file)?;
     let length = file.metadata()?.len();
-    let mut put = |offset, bytes: &[u8]| -> io::Result<()> {
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(bytes)
-    };
+    let put = |offset, bytes: &[u8]| file.write_all_at(bytes, offset);
     match kind {
         "magic" | "version" | "count" => {
-            let (offset, size) = root_region(image)?;
+            let (offset, size) = root_region(&mut DiskImage::Raw(file.try_clone()?))?;
             let (field, value) = match kind {
                 "magic" => (0, 0),
                 "version" => (8, 1),
@@ -229,6 +237,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     let runtime = tokio::runtime::LocalRuntime::new()?;
     match args {
         [operation, source, directory] if operation == "create" => {
+            require_raw(&File::open(source)?)?;
             let directory = Path::new(directory);
             fs::create_dir(directory)?;
             let root = directory.join("root.img");
@@ -268,7 +277,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
             runtime.block_on(check_recovery(Path::new(image)))
         }
         _ => Err(invalid(
-            "usage: block-mount-fixture create ROOT_RAW NEW_DIR | config IMAGE TOML | net-config IMAGE TOML | extract-root IMAGE OUTPUT | corrupt IMAGE KIND | dirty IMAGE | check-recovery IMAGE",
+            "usage: block-mount-fixture create ROOT_RAW NEW_DIR | config IMAGE TOML | net-config IMAGE TOML | extract-root IMAGE OUTPUT | corrupt RAW_IMAGE KIND | dirty RAW_IMAGE | check-recovery IMAGE",
         )),
     }
 }

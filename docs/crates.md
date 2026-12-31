@@ -37,8 +37,8 @@ The other libraries in `src/sys/lib` are internal and not published:
   not add the SDK where it is not needed, and never to the toolchain.
 - Two in-tree crates are exceptions that use path dependencies without mixing
   crates.io copies:
-  - `src/imager` takes `moto-sdk` and `motor-fs` by path because it is in-tree
-    build tooling and `motor-fs` is not published.
+  - `src/imager` takes `moto-sdk`, `motor-fs`, and `qcow2` by path because it is
+    in-tree build tooling and `motor-fs` and `qcow2` are not published.
   - `src/bin/packager` takes `moto-sdk` by path and patches `moto-rt` and
     `moto-sys` to `../../sys/lib/` in `[patch.crates-io]`, keeping its entire
     Motor OS dependency graph on in-tree copies.

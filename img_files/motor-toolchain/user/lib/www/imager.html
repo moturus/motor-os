@@ -440,9 +440,11 @@ Motor OS.</p>
 
 <p>Host paths are relative to the current working directory unless absolute; quote arguments
 containing spaces. Guest paths name entries inside the image. Editing commands detect raw versus
-qcow2 input by its contents, not its suffix. <code>qemu-img</code> must be on <code>PATH</code> for
-operations involving qcow2. No VM, mount, or guest service needs to run. Stop the VM and prevent
-concurrent image writers before using these commands.</p>
+qcow2 input by its contents, not its suffix. No VM, mount, guest service, or external tool needs to
+run. Stop the VM and prevent concurrent image writers before using these commands.
+<code>mkdir</code>, <code>put</code>, <code>chmod</code>, <code>resize</code>, <code>set</code>,
+and <code>publish-www</code> refuse an image that another process has locked, as QEMU and Cloud
+Hypervisor do while a VM runs; Firecracker does not lock its disks.</p>
 
 <p>Image creation and the <code>mkdir</code>, <code>put</code>, and <code>chmod</code> commands
 reject modes that grant None write access under <code>/system</code> or <code>/user</code>. Use
@@ -587,9 +589,10 @@ Octal modes and expressions such as <code>u+x</code> are not accepted. For direc
 means traversal.</p>
 
 <p>This offline command can change sealed entries through the image administration API. Raw images
-are edited directly. Qcow2 images are converted to a temporary raw image, edited, converted back,
-and replaced at the original path. The qcow2 result retains the host file's permission mode.
-<code>IMAGE</code> holds an MBR with one Motor OS filesystem partition, or a bare filesystem made by
+are edited directly. Qcow2 images are copied to a temporary qcow2 image beside the original,
+edited, and replaced at the original path; container snapshots are not preserved. The qcow2 result
+retains the host file's permission mode. <code>IMAGE</code> must be a regular file, not a symlink,
+holding an MBR with one Motor OS filesystem partition or a bare filesystem made by
 <code>mkfs</code>. See <a href="filesystem.html#permissions">filesystem permissions</a> for runtime
 permission rules.</p>
 
@@ -613,8 +616,8 @@ script, or ELF executable. A replaced file does not keep its old mode. <code>--m
 grants System execute and denies write to every role.</p>
 
 <p>Both commands accept the images <code>chmod</code> accepts, raw or qcow2, and update them as
-<code>set</code> does: they edit a raw copy next to the image and rename the result over the
-original. Raw copies stay sparse.</p>
+<code>set</code> does: they edit a staged copy in the same format next to the image and rename the
+result over the original. Both raw and qcow2 copies stay sparse.</p>
 
 <h2 id="list-directories-and-extract-files">List directories and extract files</h2>
 
@@ -636,8 +639,8 @@ succeeds; overwriting the input image itself is refused.</p>
 
 <p>Both commands are read-only and never modify <code>IMAGE</code>, including when replaying an
 unapplied journal or reading sealed entries. They accept raw and qcow2 images, either
-MBR-partitioned or bare filesystems made by <code>mkfs</code>. Qcow2 inputs use a private raw
-scratch file in the host temporary directory.</p>
+MBR-partitioned or bare filesystems made by <code>mkfs</code>, reading qcow2 directly without
+temporary files.</p>
 
 <h2 id="create-a-data-filesystem">Create a data filesystem</h2>
 
@@ -649,9 +652,9 @@ imager mkfs --size 512M --mode rwxr-xr-x data.img</code></pre>
 mount that omits <code>partition</code> (see <a href="filesystem.html#mounts">Mounts</a>). The
 output suffix chooses qcow2 or raw, as for <code>resize</code>, and an existing file is never
 replaced. The filesystem root gets <code>--mode</code>, or <code>rwxrwxr-x</code>, which lets
-Interactive users write; a mount keeps that mode. The image is sparse and readable only by its
-owner; a qcow2 output's raw scratch uses the host temporary directory. <code>mkdir</code>,
-<code>put</code>, and <code>chmod</code> can populate it.</p>
+Interactive users write; a mount keeps that mode. The image is built directly beside the output, is
+sparse, and is readable only by its owner. <code>mkdir</code>, <code>put</code>, and
+<code>chmod</code> can populate it.</p>
 
 <p>To mount a new 10 GiB disk at <code>/user/data</code> in a copy of the standard image
 (<code>tools/imager</code> in <code>vm_images/PROFILE/</code> is the installed copy; run
@@ -696,16 +699,17 @@ fit. Guest files and their metadata are copied to a newly formatted filesystem. 
 contents are preserved, and the MBR data-partition size is updated. The input is only read; the
 output inherits the input file's host permission mode.</p>
 
-<p>Raw intermediates use the host temporary directory; the final staged image is created beside the
-output. Allow space in both locations. Qcow2 conversion does not preserve container snapshots.</p>
+<p>The staged output image is created directly beside the output in its target format, without raw
+intermediates. Container snapshots in a qcow2 input are not preserved.</p>
 
 <h2 id="replace-credentials">Replace credentials</h2>
 
 <p>All <code>set</code> commands replace the supplied image at the same path, preserving its
-raw/qcow2 format, virtual disk size, unrelated guest permissions, and host permission mode. They edit a
-private staged copy and publish it only after the update and content checks succeed. A failure
-before publication leaves the original image unchanged, including a failure during the second TLS
-file write. Allow space beside the image for a copy and, with qcow2, its raw intermediate.</p>
+raw/qcow2 format, virtual disk size, unrelated guest permissions, and host permission mode. They edit
+a private staged copy in the same format and publish it only after the update and content checks
+succeed. A failure before publication leaves the original image unchanged, including a failure during
+the second TLS file write. Allow space beside the image for the staged copy; qcow2 snapshots are not
+preserved.</p>
 
 <p>The image must be a regular file, not a symlink. Destination files other than a login name's key
 file must already exist, and their contents and each input artifact are limited to 1 MiB. Artifact

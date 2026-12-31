@@ -2,13 +2,11 @@
 
 use std::path::Path;
 
-use moto_sdk::async_fs::file_block_device::AsyncFileBlockDevice;
-use moto_sdk::async_fs::EntryId;
-use moto_sdk::async_fs::FileSystem;
-use motor_fs::MotorFs;
+use crate::image::Fs;
+use moto_sdk::async_fs::{EntryId, FileSystem};
 
 pub async fn motor_fs_create_dir_all(
-    fs: &mut MotorFs<AsyncFileBlockDevice>,
+    fs: &mut Fs,
     path: &Path,
     policy: &crate::permissions::PermissionPolicy,
 ) -> std::io::Result<EntryId> {

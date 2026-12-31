@@ -40,7 +40,7 @@ MOTORH="$(readlink -f "${MOTORH:-$MOTOR/..}")"
 export MOTORH
 
 # Build deps from docs/build-motor-os.md, plus qemu-system so the host is ready
-# to run the VM and qemu-utils so the complete build can create qcow2 images
+# to run the VM and qemu-utils, whose qemu-img the src/qcow2 tests check against
 # (this script still stops short of actually running a VM).
 #
 # zlib1g-dev, not the virtual package libz-dev: libz-dev is a pure virtual

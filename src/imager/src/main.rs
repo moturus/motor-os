@@ -16,7 +16,6 @@ use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, PathBuf};
-use std::process::Command;
 use std::{collections::BTreeMap, collections::BTreeSet, fs, path::Path};
 
 use mbrman::BOOT_ACTIVE;
@@ -24,7 +23,9 @@ use std::io::{self, Seek, SeekFrom};
 
 mod block_mount_fixture;
 mod chmod;
+mod disk;
 mod edit;
+mod image;
 mod inspect;
 mod permissions;
 mod publish_www;
@@ -84,10 +85,11 @@ struct ImageFile {
 }
 
 /// Creates the filesystem in place, in the partition at `offset` of `disk`.
-/// Blocks that it does not write stay holes of the disk file: copying a
-/// separately built partition would write out all of its unused space.
+/// Blocks that it does not write stay unallocated (holes in raw, absent
+/// clusters in qcow2).
 async fn create_motorfs_partition_async(
-    disk: &Path,
+    disk: disk::DiskImage,
+    disk_path: &Path,
     offset: u64,
     directories: &[String],
     files: &[ImageFile],
@@ -96,14 +98,9 @@ async fn create_motorfs_partition_async(
 ) -> io::Result<()> {
     use moto_sdk::async_fs::FileSystem;
 
-    let bd = moto_sdk::async_fs::file_block_device::AsyncFileBlockDevice::open_region(
-        disk.to_str().unwrap().into(),
-        offset,
-        data_partition_size_mb * 1024 * 1024,
-    )
-    .await?;
+    let bd = disk::DiskBlockDevice::new(disk, offset, data_partition_size_mb * 1024 * 1024)?;
     let mut fs = motor_fs::MotorFs::format(Box::new(bd)).await?;
-    println!("creating Motor FS in {:?}", disk);
+    println!("creating Motor FS in {:?}", disk_path);
 
     fs.set_all_permissions_image_admin(
         moto_sdk::async_fs::Role::System,
@@ -186,7 +183,8 @@ async fn create_motorfs_partition_async(
 }
 
 fn create_motorfs_partition(
-    disk: &Path,
+    disk: disk::DiskImage,
+    disk_path: &Path,
     offset: u64,
     directories: &[String],
     files: &[ImageFile],
@@ -197,6 +195,7 @@ fn create_motorfs_partition(
 
     rt.block_on(create_motorfs_partition_async(
         disk,
+        disk_path,
         offset,
         directories,
         files,
@@ -324,23 +323,26 @@ fn set_partition(
     sectors
 }
 
-fn write_partition(mbr: &mbrman::MBR, idx: usize, partition: &Path, disk: &mut File) {
+fn write_partition(mbr: &mbrman::MBR, idx: usize, partition: &Path, disk: &mut disk::DiskImage) {
     disk.seek(SeekFrom::Start(
-        (mbr[idx].starting_lba * SECTOR_SIZE).into(),
+        u64::from(mbr[idx].starting_lba) * u64::from(SECTOR_SIZE),
     ))
     .unwrap();
     let mut data = File::open(partition).unwrap();
-    let written = io::copy(&mut data, disk).unwrap() as u32;
+    let written = io::copy(&mut data, disk).unwrap();
 
     // We need to pad to SECTOR_SIZE.
-    let tail = (SECTOR_SIZE - (written % SECTOR_SIZE)) % SECTOR_SIZE;
-    for _ in 0..tail {
-        assert_eq!(1, disk.write(&[0]).unwrap());
+    let sector = u64::from(SECTOR_SIZE);
+    let tail = ((sector - (written % sector)) % sector) as usize;
+    if tail > 0 {
+        disk.write_all(&[0_u8; SECTOR_SIZE as usize][..tail])
+            .unwrap();
     }
 }
 
-/// Writes the boot sector and the two boot partitions, and leaves the last
-/// partition, of `part3_len` bytes, as a hole. Returns that partition's offset.
+/// Writes the boot sector and the two boot partitions, leaving the last
+/// partition of `part3_len` bytes unallocated. Returns the open image and that
+/// partition's byte offset.
 fn create_mbr_disk(
     mbr: &Path,
     part1: &Path,
@@ -348,7 +350,8 @@ fn create_mbr_disk(
     part3_len: u64,
     part3_fs: Option<&str>,
     result: &Path,
-) -> u64 {
+    qcow2: bool,
+) -> (disk::DiskImage, u64) {
     let mut boot_sector = File::open(mbr).unwrap();
     let mut mbr = mbrman::MBR::read_from(&mut boot_sector, SECTOR_SIZE).unwrap();
 
@@ -364,55 +367,15 @@ fn create_mbr_disk(
     current_sector += set_partition(&mut mbr, 2, file_len(part2), current_sector, None);
     let part3_sectors = set_partition(&mut mbr, 3, part3_len, current_sector, part3_fs);
     let part3_offset = u64::from(current_sector) * u64::from(SECTOR_SIZE);
+    let total_len = part3_offset + u64::from(part3_sectors) * u64::from(SECTOR_SIZE);
 
-    let mut disk = fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .open(result)
-        .unwrap();
+    let mut disk = disk::DiskImage::create(result, total_len, qcow2).unwrap();
 
     mbr.write_into(&mut disk).unwrap();
 
     write_partition(&mbr, 1, part1, &mut disk);
     write_partition(&mbr, 2, part2, &mut disk);
-    disk.set_len(part3_offset + u64::from(part3_sectors) * u64::from(SECTOR_SIZE))
-        .unwrap();
-    part3_offset
-}
-
-fn convert_image(
-    source_format: &str,
-    destination_format: &str,
-    source: &Path,
-    destination: &Path,
-) -> io::Result<()> {
-    let output = Command::new("qemu-img")
-        .args(["convert", "-f", source_format, "-O", destination_format])
-        .arg("--")
-        .arg(source)
-        .arg(destination)
-        .output()
-        .map_err(|err| io::Error::new(err.kind(), format!("failed to run qemu-img: {err}")))?;
-    if output.status.success() {
-        return Ok(());
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(io::Error::other(format!(
-        "qemu-img failed with {}: {}",
-        output.status,
-        stderr.trim()
-    )))
-}
-
-fn convert_raw_to_qcow2(raw: &Path, qcow2: &Path) -> io::Result<()> {
-    convert_image("raw", "qcow2", raw, qcow2)
-}
-
-fn convert_qcow2_to_raw(qcow2: &Path, raw: &Path) -> io::Result<()> {
-    convert_image("qcow2", "raw", qcow2, raw)
+    (disk, part3_offset)
 }
 
 fn add_dir(
@@ -692,7 +655,8 @@ replaces an existing file.
 mkdir creates one directory whose parent exists. put creates or replaces
 FILE_PATH with the contents of HOST_FILE. Both edit a stopped VM's raw or
 qcow2 image, partitioned or made by mkfs, using a staged copy; chmod also
-accepts both kinds of image.
+accepts both kinds of image. These commands, resize, set, and publish-www
+refuse an image that another process, such as a running VM, has locked.
 MODE has three triplets in System, Interactive, None order (e.g. rwxrwxr-x);
 without --mode, entries get the mode the image permission policy gives their
 path and, for put, HOST_FILE's kind (regular, script or ELF).
@@ -704,7 +668,7 @@ inside FILE_PATH_ON_HOST when it is an existing directory). Both read raw or
 qcow2 images, partitioned or bare, without modifying the image.
 
 set updates a stopped VM's raw or qcow2 image using a staged copy. Allow space
-for the image copy and a raw intermediate; qcow2 snapshots are not preserved.
+for the image copy; qcow2 snapshots are not preserved.
 No other process may modify the image while set runs. Guest permissions and
 the host image's permission mode are preserved. This is not secure erasure
 of old credentials from filesystem blocks, snapshots, or backups.
@@ -935,20 +899,24 @@ fn main() {
     }
 
     let result = img_dir.join(&config.img_name);
-    let raw = match config.image_format {
-        ImageFormat::Raw => result.clone(),
-        ImageFormat::Qcow2 => tmp_img_dir.join("disk.raw"),
+    let qcow2 = config.image_format == ImageFormat::Qcow2;
+    let target = if qcow2 {
+        tmp_img_dir.join("disk.qcow2")
+    } else {
+        result.clone()
     };
-    let fs_offset = create_mbr_disk(
+    let (disk, fs_offset) = create_mbr_disk(
         &bin_dir.join("mbr.bin"),
         &bin_dir.join("boot.bin"),
         &initrd,
         config.data_partition_size_mb * 1024 * 1024,
         Some(&config.filesystem),
-        &raw,
+        &target,
+        qcow2,
     );
     create_motorfs_partition(
-        &raw,
+        disk,
+        &target,
         fs_offset,
         &config.directories,
         &files,
@@ -957,14 +925,11 @@ fn main() {
     )
     .unwrap_or_else(|error| {
         // Do not leave a disk without its filesystem where an image belongs.
-        let _ = fs::remove_file(&raw);
+        let _ = fs::remove_file(&target);
         panic!("failed to create Motor FS partition: {error}")
     });
-    if config.image_format == ImageFormat::Qcow2 {
-        let qcow2 = tmp_img_dir.join("disk.qcow2");
-        convert_raw_to_qcow2(&raw, &qcow2)
-            .unwrap_or_else(|err| panic!("failed to create qcow2 image {result:?}: {err}"));
-        fs::rename(qcow2, &result)
+    if qcow2 {
+        fs::rename(&target, &result)
             .unwrap_or_else(|err| panic!("failed to publish qcow2 image {result:?}: {err}"));
     }
 
