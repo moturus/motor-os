@@ -67,6 +67,10 @@ impl super::runtime::UnmanagedEventSourceHolder for ChildFd {
     fn on_handle_error(&self) {
         self.event_source.on_closed_remotely(true);
     }
+
+    fn is_wait_handle_done(&self, wait_handle: SysHandle) -> bool {
+        matches!(moto_sys::SysRay::process_status(wait_handle), Ok(Some(_)))
+    }
 }
 
 impl PosixFile for ChildFd {

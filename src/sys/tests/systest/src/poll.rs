@@ -1146,6 +1146,262 @@ fn test_no_duplicate_registration_in_single_poll() {
     println!("-- test_no_duplicate_registration_in_single_poll PASS");
 }
 
+const CHILD_FD_PREFIX: &str = "poll-child-fd-";
+const CHILD_FD_PIPE_PAYLOAD: &[u8] = b"relayed-after-exit";
+const CHILD_FD_FILE_BYTES: usize = 256 * 1024;
+
+pub fn is_child_fd_helper(args: &[String]) -> bool {
+    args.get(1)
+        .is_some_and(|arg| arg.starts_with(CHILD_FD_PREFIX))
+}
+
+pub fn run_child_fd_helper(args: &[String]) -> ! {
+    use moto_rt::{fs, process};
+
+    match args[1].as_str() {
+        "poll-child-fd-pipe-parent" => run_child_fd_pipe_parent(),
+        "poll-child-fd-pipe-writer" => {
+            let n = fs::write(moto_rt::FD_STDOUT, CHILD_FD_PIPE_PAYLOAD).unwrap();
+            assert_eq!(n, CHILD_FD_PIPE_PAYLOAD.len());
+            std::process::exit(42)
+        }
+        "poll-child-fd-file-writer" => {
+            let chunk = [b'R'; 4096];
+            let mut written = 0;
+            while written < CHILD_FD_FILE_BYTES {
+                written += fs::write(moto_rt::FD_STDOUT, &chunk).unwrap();
+            }
+            std::process::exit(7)
+        }
+        "poll-child-fd-file-parent" => {
+            let child = spawn_child_fd_helper(
+                "poll-child-fd-file-writer",
+                process::STDIO_INHERIT,
+                process::STDIO_NULL,
+            );
+            let (r1, child_fd) = watch_child_fd(child.handle, 30);
+            wait_readable_tokens(r1, &[30], Duration::from_secs(5), "file-relay");
+            assert_eq!(
+                fs::seek(moto_rt::FD_STDOUT, 0, fs::SEEK_CUR).unwrap(),
+                CHILD_FD_FILE_BYTES as u64
+            );
+            verify_exited_child_fd(child_fd, 7, 40, "file-relay");
+            close_fds(&[r1, child_fd]);
+            moto_rt::alloc::release_handle(child.handle).unwrap();
+            std::process::exit(0)
+        }
+        other => panic!("unknown poll child-fd helper: {other}"),
+    }
+}
+
+fn spawn_child_fd_helper(
+    mode: &str,
+    stdout: moto_rt::RtFd,
+    stderr: moto_rt::RtFd,
+) -> moto_rt::process::SpawnResult {
+    use moto_rt::process;
+
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push((process::STDIO_NO_TERMINAL_ENV_KEY.to_owned(), "true".into()));
+    let program = std::env::current_exe().unwrap();
+    process::spawn(process::SpawnArgs {
+        program: program.to_str().unwrap().to_owned(),
+        args: vec![mode.to_owned()],
+        env,
+        cwd: None,
+        stdin: process::STDIO_NULL,
+        stdout,
+        stderr,
+    })
+    .unwrap()
+}
+
+fn open_child_fd(handle: u64) -> moto_rt::RtFd {
+    moto_rt::fs::open(&format!("handle://{handle}"), moto_rt::fs::O_HANDLE_CHILD).unwrap()
+}
+
+fn watch_child_fd(handle: u64, token: u64) -> (moto_rt::RtFd, moto_rt::RtFd) {
+    let child_fd = open_child_fd(handle);
+    let registry = poll::new().unwrap();
+    poll::add(registry, child_fd, token, poll::POLL_READABLE).unwrap();
+    (registry, child_fd)
+}
+
+fn read_child_fd_status(fd: moto_rt::RtFd) -> Result<u64, moto_rt::Error> {
+    let mut buf = [0_u8; 8];
+    assert_eq!(moto_rt::fs::read(fd, &mut buf)?, 8);
+    Ok(u64::from_ne_bytes(buf))
+}
+
+fn close_fds(fds: &[moto_rt::RtFd]) {
+    for &fd in fds {
+        moto_rt::fs::close(fd).unwrap();
+    }
+}
+
+fn assert_poll_empty(registry: moto_rt::RtFd, timeout: Duration, what: &str) {
+    let mut events = [poll::Event::default(); 2];
+    let until = moto_rt::time::Instant::now() + timeout;
+    let n = poll::wait(registry, events.as_mut_ptr(), events.len(), Some(until)).unwrap();
+    assert_eq!(n, 0, "{what}");
+}
+
+fn assert_no_spin_during(what: &str, body: impl FnOnce()) {
+    std::thread::sleep(Duration::from_millis(10));
+    let pid = moto_sys::current_pid();
+    let before = crate::kernel_metric("sys_cpu_waits", pid);
+    body();
+    let delta = crate::kernel_metric("sys_cpu_waits", pid) - before;
+    assert!(delta < 64, "{what}: rt::io_runtime spun ({delta} waits)");
+}
+
+fn wait_readable_tokens(registry: moto_rt::RtFd, expected: &[u64], timeout: Duration, what: &str) {
+    let deadline = moto_rt::time::Instant::now() + timeout;
+    let mut seen = Vec::with_capacity(expected.len());
+    let mut events = [poll::Event::default(); 4];
+    while seen.len() < expected.len() {
+        let n = poll::wait(registry, events.as_mut_ptr(), events.len(), Some(deadline)).unwrap();
+        assert!(n > 0, "{what}: expected {expected:?}, got {seen:?}");
+        for event in &events[..n] {
+            assert_ne!(event.events & poll::POLL_READABLE, 0, "{what}");
+            seen.push(event.token);
+        }
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, expected, "{what}: wrong tokens");
+}
+
+fn verify_exited_child_fd(fd: moto_rt::RtFd, status: u64, late_token: u64, what: &str) {
+    assert_eq!(read_child_fd_status(fd), Ok(status));
+    let r2 = poll::new().unwrap();
+    poll::add(r2, fd, late_token, poll::POLL_READABLE).unwrap();
+    wait_readable_tokens(r2, &[late_token], Duration::ZERO, what);
+    assert_no_spin_during(what, || std::thread::sleep(Duration::from_millis(80)));
+    moto_rt::fs::close(r2).unwrap();
+}
+
+fn run_child_fd_pipe_parent() -> ! {
+    use moto_rt::{fs, process};
+
+    // Fill stdout so the grandchild's inherited relay blocks after exit,
+    // deterministically holding [t0, t1] open.
+    moto_rt::net::set_nonblocking(moto_rt::FD_STDOUT, true).unwrap();
+    let mut filled = 0_usize;
+    loop {
+        match fs::write(moto_rt::FD_STDOUT, &[b'F'; 256]) {
+            Ok(n) => filled += n,
+            Err(moto_rt::Error::NotReady) => break,
+            Err(err) => panic!("stdout fill: {err:?}"),
+        }
+    }
+    assert!(filled > 0);
+
+    let child = spawn_child_fd_helper(
+        "poll-child-fd-pipe-writer",
+        process::STDIO_INHERIT,
+        process::STDIO_NULL,
+    );
+    let (r1, child_fd) = watch_child_fd(child.handle, 10);
+
+    let deadline = moto_rt::time::Instant::now() + Duration::from_secs(5);
+    while moto_sys::SysRay::process_status(child.handle.into()).unwrap() != Some(42) {
+        assert!(moto_rt::time::Instant::now() < deadline, "child hung");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Open and register a second ChildFd during [t0, t1] to exercise the
+    // add_interests skip-spawn path while CompletionGroup is still pending.
+    let child_fd_late = open_child_fd(child.handle);
+    poll::add(r1, child_fd_late, 11, poll::POLL_READABLE).unwrap();
+
+    assert_no_spin_during("pipe-relay [t0, t1]", || {
+        assert_poll_empty(r1, Duration::from_millis(80), "fired before relay finished");
+    });
+    for fd in [child_fd, child_fd_late] {
+        assert_eq!(read_child_fd_status(fd), Err(moto_rt::Error::NotReady));
+    }
+
+    // Signal the test parent to drain stdout, completing the relay (t1).
+    assert_eq!(fs::write(moto_rt::FD_STDERR, b"G").unwrap(), 1);
+    wait_readable_tokens(r1, &[10, 11], Duration::from_secs(5), "pipe-relay t1");
+    assert_eq!(read_child_fd_status(child_fd_late), Ok(42));
+    verify_exited_child_fd(child_fd, 42, 20, "pipe-relay after t1");
+
+    close_fds(&[r1, child_fd_late, child_fd]);
+    moto_rt::alloc::release_handle(child.handle).unwrap();
+    std::process::exit(0)
+}
+
+/// Regression for RT-9: once a polled `ChildFd`'s process exits, kernel
+/// `SysObject::done()` stays permanently true, so `unmanaged_readiness_task`
+/// must release its handle and exit instead of spinning `rt::io_runtime`.
+fn test_child_fd_exit_does_not_spin() {
+    use std::os::motor::process::ChildExt;
+
+    let mut child = crate::subcommand::spawn();
+    let handle = child.std_child().sys_handle();
+    let (r1, child_fd) = watch_child_fd(handle, 1);
+
+    child.do_exit(42);
+    wait_readable_tokens(r1, &[1], Duration::from_secs(5), "plain ChildFd");
+    verify_exited_child_fd(child_fd, 42, 3, "plain ChildFd");
+
+    assert_poll_empty(r1, Duration::ZERO, "spurious re-delivery");
+    poll::set(r1, child_fd, 2, poll::POLL_READABLE).unwrap();
+    wait_readable_tokens(r1, &[2], Duration::ZERO, "plain ChildFd poll::set");
+
+    let child_fd2 = open_child_fd(handle);
+    verify_exited_child_fd(child_fd2, 42, 4, "already-exited ChildFd");
+
+    close_fds(&[child_fd2, r1, child_fd]);
+    assert_eq!(child.wait().unwrap().code(), Some(42));
+    println!("-- test_child_fd_exit_does_not_spin PASS");
+}
+
+/// Regression for RT-9 with `CompletionGroup`: exiting `unmanaged_readiness_task`
+/// at kernel exit (t0) must neither spin while stdio relays are still draining
+/// ([t0, t1]) nor miss the final readiness edge when relays finish (t1).
+fn test_child_fd_completion_group_exit_and_no_spin() {
+    use moto_rt::{fs, process};
+
+    let helper = spawn_child_fd_helper(
+        "poll-child-fd-pipe-parent",
+        process::STDIO_MAKE_PIPE,
+        process::STDIO_MAKE_PIPE,
+    );
+    let mut signal = [0_u8; 1];
+    assert_eq!(fs::read(helper.stderr, &mut signal).unwrap(), 1);
+    assert_eq!(signal[0], b'G');
+
+    let mut received = Vec::new();
+    let mut buf = [0_u8; 512];
+    while !received.ends_with(CHILD_FD_PIPE_PAYLOAD) {
+        let n = fs::read(helper.stdout, &mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        received.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(process::wait(helper.handle).unwrap(), 0);
+    assert!(received.ends_with(CHILD_FD_PIPE_PAYLOAD));
+    close_fds(&[helper.stdout, helper.stderr]);
+    moto_rt::alloc::release_handle(helper.handle).unwrap();
+
+    let path = crate::temp_path("poll-child-fd-file-relay");
+    let opts = fs::O_CREATE | fs::O_TRUNCATE | fs::O_READ | fs::O_WRITE;
+    let output = fs::open(path.to_str().unwrap(), opts).unwrap();
+    let helper = spawn_child_fd_helper("poll-child-fd-file-parent", output, process::STDIO_INHERIT);
+    assert_eq!(process::wait(helper.handle).unwrap(), 0);
+    fs::close(output).unwrap();
+    moto_rt::alloc::release_handle(helper.handle).unwrap();
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.len(), CHILD_FD_FILE_BYTES);
+    assert!(bytes.iter().all(|&b| b == b'R'));
+    std::fs::remove_file(&path).unwrap();
+    println!("-- test_child_fd_completion_group_exit_and_no_spin PASS");
+}
+
 pub fn run_all_tests() {
     test_multi_poller();
     test_no_duplicate_registration_in_single_poll();
@@ -1167,4 +1423,6 @@ pub fn run_all_tests() {
     test_close_registry_during_wait();
     test_close_registry_during_dup_and_add();
     test_registry_close_releases_registrations();
+    test_child_fd_exit_does_not_spin();
+    test_child_fd_completion_group_exit_and_no_spin();
 }

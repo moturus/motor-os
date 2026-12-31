@@ -371,6 +371,13 @@ impl moto_sdk::io::net::readiness::NetEventListener for EventSourceManaged {
 pub trait UnmanagedEventSourceHolder: Send + Sync {
     fn check_interests(&self, interests: Interests) -> EventBits;
     fn on_handle_error(&self);
+
+    /// Whether `wait_handle` has reached a permanent terminal state where
+    /// kernel waits return `Ok(())` immediately and no further handle edges
+    /// can occur (e.g. an exited child process).
+    fn is_wait_handle_done(&self, _wait_handle: SysHandle) -> bool {
+        false
+    }
 }
 
 // An event source that exposes a wait handle, watched by a readiness
@@ -390,7 +397,8 @@ pub struct EventSourceUnmanaged {
 
 /// Watches one source's wait handle and converts its level state into
 /// edges pushed at every registered registry (design section 4). Holds
-/// no strong ref: exits when the source dies or its handle goes bad.
+/// no strong ref: exits when the source dies, its handle goes bad, or
+/// the handle reaches a permanent done state.
 async fn unmanaged_readiness_task(source: Weak<EventSourceUnmanaged>, wait_handle: SysHandle) {
     use moto_sdk::async_runtime::AsFuture;
 
@@ -401,7 +409,14 @@ async fn unmanaged_readiness_task(source: Weak<EventSourceUnmanaged>, wait_handl
         };
 
         if result.is_ok() {
+            // Check completion before check_interests_all() so a transition
+            // racing between the two cannot exit without reporting it.
+            let done = source.is_wait_handle_done(wait_handle);
             source.check_interests_all();
+            if done {
+                source.release_task_handle();
+                return;
+            }
         } else {
             // The handle died: the remote end is gone, or the owner
             // closed it locally.
@@ -436,6 +451,14 @@ impl EventSourceUnmanaged {
         }
     }
 
+    fn is_wait_handle_done(&self, wait_handle: SysHandle) -> bool {
+        wait_handle.is_none()
+            || self
+                .owner
+                .upgrade()
+                .is_none_or(|owner| owner.is_wait_handle_done(wait_handle))
+    }
+
     pub fn add_interests(
         self: &Arc<Self>,
         registration: &Arc<Registration>,
@@ -444,18 +467,22 @@ impl EventSourceUnmanaged {
 
         // Spawned on first registration, not in new(): sources are
         // built inside Arc::new_cyclic, and the task upgrades weak refs.
-        if !self.task_spawned.swap(true, Ordering::AcqRel) {
-            // If the dup fails (the handle is already dead), fall back to
-            // sharing wait_handle: the task exits on its first wait error.
-            let task_handle = match moto_sys::SysObj::dup(self.wait_handle) {
-                Ok(handle) => {
-                    self.task_handle.store(handle.as_u64(), Ordering::Release);
-                    handle
-                }
-                Err(_) => self.wait_handle,
-            };
-            let source = Arc::downgrade(self);
-            crate::io_runtime::spawn(move || unmanaged_readiness_task(source, task_handle));
+        if !self.task_spawned.load(Ordering::Acquire) {
+            if self.is_wait_handle_done(self.wait_handle) {
+                self.task_spawned.store(true, Ordering::Release);
+            } else if !self.task_spawned.swap(true, Ordering::AcqRel) {
+                // If the dup fails (the handle is already dead), fall back to
+                // sharing wait_handle: the task exits on its first wait error.
+                let task_handle = match moto_sys::SysObj::dup(self.wait_handle) {
+                    Ok(handle) => {
+                        self.task_handle.store(handle.as_u64(), Ordering::Release);
+                        handle
+                    }
+                    Err(_) => self.wait_handle,
+                };
+                let source = Arc::downgrade(self);
+                crate::io_runtime::spawn(move || unmanaged_readiness_task(source, task_handle));
+            }
         }
 
         // The task only sees handle edges; the level state at

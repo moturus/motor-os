@@ -283,10 +283,9 @@ This review covers Motor OS's core subsystems under `src/sys/`:
    `SHUTDOWN_RECEIVE` / `RST` defects (**IO-19**). (**IO-36**, **IO-37** `[FIXED]`.)
 3. **Userspace Runtime & IPC Soundness / DoS Vectors**: Unchecked arithmetic & POD/aliasing UB
    across `ipc::sync`, `io_channel`, and `TcpSocketStatsV1` (**RT-22**, **RT-23**, **RT-24**,
-   **RT-28**), `u32` arg/env encoding overflow (**RT-8**), 100% CPU spin after polled `ChildFd`
-   exit (**RT-9**), `FsClient` cancelled-RPC `IoPage` leak (**RT-13**), `oneshot` send/drop race
-   (**RT-40**), and Motor OS `std::net` empty/multi-address connect handling (**RT-45**). (**RT-4**,
-   **RT-5** `[FIXED]`.)
+   **RT-28**), `u32` arg/env encoding overflow (**RT-8**), `FsClient` cancelled-RPC `IoPage` leak
+   (**RT-13**), `oneshot` send/drop race (**RT-40**), and Motor OS `std::net` empty/multi-address
+   connect handling (**RT-45**). (**RT-4**, **RT-5**, **RT-9** `[FIXED]`.)
 4. **High-Leverage Simplifications & Boot/I/O Performance**: Eliminating kernel `StaticPerCpu` and
    `{Process, Thread}::get_mut` `&mut`-from-`&` UB (**S-11**, **S-12**), deleting boot-time
    `BlockCache::pinned_blocks` reads (**P-1** / **S-19**) and redundant spawn/stat RPCs (**P-4**,
@@ -1029,14 +1028,23 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 - **Fix**: Compute arg/env buffer lengths with checked `usize` arithmetic and reject payloads
   exceeding an explicit `ARG_MAX` bound (*vet any `moto-rt` change per `AGENTS.md` Note 4*).
 
-#### RT-9. [HIGH] 100% CPU Spin in `rt::io_runtime` After Polled `ChildFd` Process Exits
-- **Locations**: `src/sys/lib/rt.vdso/src/runtime.rs:397-417`.
+#### RT-9. [FIXED] [HIGH] 100% CPU Spin in `rt::io_runtime` After Polled `ChildFd` Process Exits
+- **Locations**: `src/sys/lib/rt.vdso/src/{runtime.rs, proc_fd.rs}`;
+  `src/sys/tests/systest/src/{poll.rs, lib.rs}`.
 - **Mechanism**: Once a polled `ChildFd` process exits, kernel `SysObject::done()` is permanently
   `true`, so `wait_handle.as_future().await` returns `Ok(())` immediately forever;
   `unmanaged_readiness_task` only terminates on `Err` or `Weak` drop, pegging `rt::io_runtime` at
-  100% CPU until the `ChildFd` is closed.
-- **Fix**: Exit `unmanaged_readiness_task` (after latching readable/exit readiness) once the
-  underlying child process has exited.
+  100% CPU until the `ChildFd` is closed (and spinning between kernel exit and `CompletionGroup`
+  stdio-relay completion).
+- **Fix**: Added `UnmanagedEventSourceHolder::is_wait_handle_done(wait_handle)` (implemented on
+  `ChildFd` via `SysRay::process_status(wait_handle) == Ok(Some(_))`, plus `wait_handle.is_none()`
+  and dropped-owner short-circuits in `EventSourceUnmanaged`). `unmanaged_readiness_task` checks
+  `is_wait_handle_done` before `check_interests_all()` and releases `task_handle` and exits once
+  done, while `CompletionGroup::complete_one` still delivers final readiness once stdio relays
+  finish; `EventSourceUnmanaged::add_interests` skips spawning a task when the handle is already
+  done while still reporting readiness to late registrations and `poll::set`. Covered by
+  `systest::poll::{test_child_fd_exit_does_not_spin,
+  test_child_fd_completion_group_exit_and_no_spin}`.
 
 #### RT-11. [MEDIUM-HIGH] `YieldToIo` Wakes Outer Task Header Instead of `cx.waker()`
 - **Locations**: `src/sys/lib/moto-sdk/src/async_runtime/local_runtime.rs:640-650, 1355-1376`.
@@ -2883,19 +2891,19 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 #### INV-2. [HIGH] Native Lorry Self-Build Stall
 - **Locations**: Lorry: `src/bin/lorry/src/{executor.rs:447-520, 1147, process.rs:117-170,
   motor_child.rs:200-245}`; harness: `src/tests/cross-test.sh:336-358`; open shared-stall vectors:
-  **IO-14** (`elf.rs:175-260`), **IO-17** (`block_cache.rs:55-59`), **RT-9** (`runtime.rs:397-417`),
-  **RT-25** (`pool.rs:77-176`); diagnostic limit:
+  **IO-14** (`elf.rs:175-260`), **IO-17** (`block_cache.rs:55-59`, fixed), **RT-9**
+  (`runtime.rs`, fixed), **RT-25** (`pool.rs:77-176`); diagnostic limit:
   `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165` (`has_ancestor` at `:152`).
 - **Mechanism**: A blocked `rustc` or pipe EOF issue in `process.rs:135-168` alone cannot freeze a
   separate SSH status query. A shared stall implies a `sys-io`/VirtIO single-thread stall
-  (**IO-14**, **IO-17**), a `russhd` runtime stall (**RT-9**, **RT-25**), or an undetected
+  (**IO-14**), a `russhd` runtime stall (**RT-25**; **RT-9** is fixed), or an undetected
   kernel/OOM wait stall. Note that `sys_ray_dbg.rs:152` blocks `mdbg print-stacks 2` (`sys-io`)
   from shells descended from `sys-io`.
-- **Fix**: Fix open whole-runtime stall bugs (**RT-9**, **RT-25**) first. On recurrence, capture
-  from the serial console: `ps`, `top`, `free`, `ss`, `stats`, and `mdbg print-stacks` for `lorry`,
-  its worker, `rustc`, and `russhd`, plus `sys-io` (PID 2) stacks via VMM/GDB; add opt-in tracing in
-  `lorry` (`executor.rs`, `process.rs`) for unit ID, child PID, pipe EOF timestamps, and
-  `child.wait()`.
+- **Fix**: Fix remaining open whole-runtime stall bugs (**RT-25**) first (**RT-9** is fixed). On
+  recurrence, capture from the serial console: `ps`, `top`, `free`, `ss`, `stats`, and `mdbg
+  print-stacks` for `lorry`, its worker, `rustc`, and `russhd`, plus `sys-io` (PID 2) stacks via
+  VMM/GDB; add opt-in tracing in `lorry` (`executor.rs`, `process.rs`) for unit ID, child PID, pipe
+  EOF timestamps, and `child.wait()`.
 
 #### INV-3. [MEDIUM-HIGH] `strobe` Logging Rotation RPC Stall
 - **Locations**: `src/sys/strobe/src/logging.rs:163-199, 251-345` (`sync_channel(64)` at `:328`,
@@ -2950,20 +2958,20 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 
 #### INV-6. [HIGH] Network Loss After SSH Disconnect
 - **Locations**: `sys-io` teardown/stall vectors: `src/sys/sys-io/src/runtime/net.rs`,
-  `src/sys/sys-io/src/runtime/net/socket/tcp.rs` (**IO-11**). `russhd`/`rt.vdso` vectors:
+  `src/sys/sys-io/src/runtime/net/socket/tcp.rs` (**IO-11**, fixed). `russhd`/`rt.vdso` vectors:
   `src/bin/russhd/src/main.rs:265-277, 667-675`,
-  `src/sys/lib/rt.vdso/src/runtime.rs:397-417` (**RT-9**),
+  `src/sys/lib/rt.vdso/src/runtime.rs` (**RT-9**, fixed),
   `src/sys/lib/rt.vdso/src/net/{rt_tcp.rs, pool.rs}` (**RT-12**, **RT-25**). Stack capture limit:
   `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165`.
-- **Mechanism**: Symptom matches either a system-wide `sys-io`/VirtIO-net stall (**IO-11**, or
-  teardown deadlock in `on_connection_done`) or a `russhd`-local hang on child exit/disconnect
-  (**RT-9** 100% CPU spin on exited `ChildFd`, **RT-25** unnotified `NetPool` waiter, or **RT-12**
-  delayed socket close).
-- **Fix**: Fix the implicated open bugs (**RT-9**, **RT-12**, **RT-25**). On recurrence from the
-  serial console, run `top`, `ss` (tests `sys-io:runtime` liveness), `stats` (`net.poll_runs`,
-  RX/TX packet counts, `net_listeners_armed`, `clients_refused`, `tcp_sockets`), `ping` (loopback
-  + gateway), `mdbg print-stacks` on `russhd` and busy user PIDs, and capture `sys-io` (PID 2)
-  stacks via VMM/GDB (since `mdbg` rejects ancestor PID 2 at `sys_ray_dbg.rs:152`).
+- **Mechanism**: Symptom matches either a system-wide `sys-io`/VirtIO-net stall (teardown deadlock
+  in `on_connection_done`; **IO-11** is fixed) or a `russhd`-local hang on child exit/disconnect
+  (**RT-25** unnotified `NetPool` waiter or **RT-12** delayed socket close; **RT-9** is fixed).
+- **Fix**: Fix the remaining implicated open bugs (**RT-12**, **RT-25**; **RT-9** is fixed). On
+  recurrence from the serial console, run `top`, `ss` (tests `sys-io:runtime` liveness), `stats`
+  (`net.poll_runs`, RX/TX packet counts, `net_listeners_armed`, `clients_refused`, `tcp_sockets`),
+  `ping` (loopback + gateway), `mdbg print-stacks` on `russhd` and busy user PIDs, and capture
+  `sys-io` (PID 2) stacks via VMM/GDB (since `mdbg` rejects ancestor PID 2 at
+  `sys_ray_dbg.rs:152`).
 
 #### INV-7. [HIGH] Unresolved `sys-io` Abort During Listener Exhaustion (2026-09-10)
 - **Locations**: Panic/abort config & hook: `src/sys/Cargo.toml:54, 57` (`panic = "abort"`),

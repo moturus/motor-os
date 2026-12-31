@@ -2291,6 +2291,9 @@ pub fn run() {
         poll::run_mio_ping_pong_peer(&args[2], args.get(3).map(String::as_str));
         return;
     }
+    if poll::is_child_fd_helper(&args) {
+        poll::run_child_fd_helper(&args);
+    }
     if args.len() == 2 && args[1] == "test-moto-async" {
         moto_async::run_all_tests();
         return;
