@@ -38,22 +38,12 @@ pub(super) fn classify(
     role: ProcessRole,
     status: ProcessStatus,
     paused: bool,
-    threads_empty: bool,
 ) -> Disposition {
-    if matches!(status, ProcessStatus::Exiting(_))
-        || (matches!(
-            status,
-            ProcessStatus::Running | ProcessStatus::PausedDebuggee
-        ) && threads_empty)
-    {
+    if status.is_exiting() {
         return Disposition::Exiting;
     }
     let is_paused = paused || status == ProcessStatus::PausedDebuggee;
-    if !matches!(
-        status,
-        ProcessStatus::Created | ProcessStatus::Running | ProcessStatus::PausedDebuggee
-    ) || class == AllocationClass::System
-    {
+    if !status.is_alive() || class == AllocationClass::System {
         return Disposition::Ineligible;
     }
     let tier = if is_paused { 2 } else { 0 };
@@ -382,75 +372,86 @@ pub(crate) fn test() {
     wait::test();
     use Disposition::*;
     use ProcessRole::*;
-    use ProcessStatus::{Created, Exited, Exiting as ProcessExiting, PausedDebuggee, Running};
+    use ProcessStatus::{
+        Created, Error, Exited, Exiting as ProcessExiting, ExitingKilled, Killed, PausedDebuggee,
+        Running,
+    };
     for role in [None, Interactive, System] {
         assert_eq!(allocation_class(role, 2, Some(1)), AllocationClass::System);
         assert_eq!(allocation_class(role, 3, Some(2)), AllocationClass::System);
         assert_eq!(allocation_class(role, 10, Some(3)), role.into());
         assert_eq!(allocation_class(role, 10, Option::None), role.into());
     }
-    let classify = |role, status, paused, empty, parent: Option<u64>, grandparent| {
+    let classify = |role, status, paused, parent: Option<u64>, grandparent| {
         let class = allocation_class(role, parent.unwrap(), grandparent);
-        self::classify(class, role, status, paused, empty)
+        self::classify(class, role, status, paused)
     };
     assert_eq!(
-        classify(None, Running, false, false, Some(10), Some(3)),
+        classify(None, Running, false, Some(10), Some(3)),
         Eligible(0)
     );
     assert_eq!(
-        classify(Interactive, Running, false, false, Some(10), Some(3)),
+        classify(Interactive, Running, false, Some(10), Some(3)),
         Eligible(1)
     );
     assert_eq!(
-        classify(System, Running, false, false, Some(10), Some(3)),
+        classify(System, Running, false, Some(10), Some(3)),
+        Ineligible
+    );
+    assert_eq!(classify(None, Running, false, Some(2), Some(1)), Ineligible);
+    assert_eq!(
+        classify(Interactive, Created, false, Some(3), Some(2)),
         Ineligible
     );
     assert_eq!(
-        classify(None, Running, false, false, Some(2), Some(1)),
-        Ineligible
-    );
-    assert_eq!(
-        classify(Interactive, Created, false, true, Some(3), Some(2)),
-        Ineligible
-    );
-    assert_eq!(
-        classify(None, Created, false, true, Some(10), Some(3)),
+        classify(None, Created, false, Some(10), Some(3)),
         Eligible(0)
     );
     assert_eq!(
-        classify(None, PausedDebuggee, true, false, Some(10), Some(3)),
+        classify(None, PausedDebuggee, true, Some(10), Some(3)),
         Eligible(2)
     );
     assert_eq!(
-        classify(Interactive, PausedDebuggee, true, false, Some(10), Some(3)),
+        classify(Interactive, PausedDebuggee, true, Some(10), Some(3)),
         Eligible(3)
     );
     assert_eq!(
-        classify(Interactive, PausedDebuggee, true, false, Some(2), Some(1)),
+        classify(Interactive, PausedDebuggee, true, Some(2), Some(1)),
         Ineligible
     );
     assert_eq!(
-        classify(None, PausedDebuggee, true, true, Some(10), Some(3)),
+        classify(None, ProcessExiting(0), true, Some(10), Some(3)),
         Exiting
     );
     assert_eq!(
-        classify(None, ProcessExiting(0), true, false, Some(10), Some(3)),
+        classify(System, ProcessExiting(0), false, Some(2), Some(1)),
         Exiting
     );
     assert_eq!(
-        classify(System, ProcessExiting(0), false, false, Some(2), Some(1)),
+        classify(None, ExitingKilled, true, Some(10), Some(3)),
         Exiting
     );
     assert_eq!(
-        classify(None, Running, false, true, Some(10), Some(3)),
+        classify(System, ExitingKilled, false, Some(2), Some(1)),
         Exiting
     );
     assert_eq!(
-        classify(None, Exited(0), false, true, Some(10), Some(3)),
+        classify(None, Exited(0), false, Some(10), Some(3)),
+        Ineligible
+    );
+    assert_eq!(classify(None, Killed, false, Some(10), Some(3)), Ineligible);
+    assert_eq!(
+        classify(
+            None,
+            Error(moto_rt::E_INTERNAL_ERROR),
+            false,
+            Some(10),
+            Some(3)
+        ),
         Ineligible
     );
     assert_eq!(
-        self::classify(AllocationClass::System, None, Running, false, false),
+        self::classify(AllocationClass::System, None, Running, false),
         Ineligible
     );
     assert!(preferred(0, 10, 1, u64::MAX));

@@ -17,7 +17,8 @@ use crate::uspace::oom::wait::Retry;
 use crate::uspace::process::handles::HandleTable;
 use crate::uspace::process::utcb::{self, UtcbPtr, USER_TCB_GUARD};
 use crate::uspace::process::{
-    LiveThreadStatus, Process, Thread, ThreadId, ThreadKilledReason, ThreadStatus, WaitObject,
+    LiveThreadStatus, Process, ProcessStatus, Thread, ThreadId, ThreadKilledReason, ThreadStatus,
+    WaitObject,
 };
 use crate::uspace::{serial_console, shared, sys_obj, SysObject};
 use crate::util::SpinLock;
@@ -25,6 +26,7 @@ use crate::util::SpinLock;
 pub(super) fn run() {
     handles();
     utcb();
+    process_status();
     thread_status();
 }
 
@@ -241,6 +243,101 @@ fn utcb() {
     crate::raw_log!("utcb raw-pointer tests PASS");
 }
 
+fn process_status() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Process>();
+    assert_send_sync::<Thread>();
+
+    for alive in [
+        ProcessStatus::Created,
+        ProcessStatus::Running,
+        ProcessStatus::PausedDebuggee,
+    ] {
+        assert!(alive.is_alive());
+        assert!(!alive.is_exiting());
+    }
+    for exiting in [ProcessStatus::Exiting(0), ProcessStatus::ExitingKilled] {
+        assert!(!exiting.is_alive());
+        assert!(exiting.is_exiting());
+    }
+    for done in [
+        ProcessStatus::Exited(0),
+        ProcessStatus::Error(moto_rt::E_INTERNAL_ERROR),
+        ProcessStatus::Killed,
+    ] {
+        assert!(!done.is_alive());
+        assert!(!done.is_exiting());
+    }
+
+    // Emptying `threads` transitions immediately out of Running/PausedDebuggee
+    // while preserving the Killed vs Exited(code) distinction through completion.
+    let transitions = [
+        (
+            ProcessStatus::Running,
+            ThreadStatus::Finished,
+            ProcessStatus::Exiting(0),
+            ProcessStatus::Exited(0),
+        ),
+        (
+            ProcessStatus::Running,
+            ThreadStatus::Exited(42),
+            ProcessStatus::Exiting(42),
+            ProcessStatus::Exited(42),
+        ),
+        (
+            ProcessStatus::Running,
+            ThreadStatus::Killed(ThreadKilledReason::SegFault),
+            ProcessStatus::ExitingKilled,
+            ProcessStatus::Killed,
+        ),
+        (
+            ProcessStatus::PausedDebuggee,
+            ThreadStatus::Finished,
+            ProcessStatus::Exiting(0),
+            ProcessStatus::Exited(0),
+        ),
+        (
+            ProcessStatus::PausedDebuggee,
+            ThreadStatus::Killed(ThreadKilledReason::PageFault),
+            ProcessStatus::ExitingKilled,
+            ProcessStatus::Killed,
+        ),
+        (
+            ProcessStatus::Exiting(7),
+            ThreadStatus::Killed(ThreadKilledReason::ProcessExited),
+            ProcessStatus::Exiting(7),
+            ProcessStatus::Exited(7),
+        ),
+        (
+            ProcessStatus::Exiting(u64::MAX),
+            ThreadStatus::Killed(ThreadKilledReason::ProcessKilled),
+            ProcessStatus::Exiting(u64::MAX),
+            ProcessStatus::Exited(u64::MAX),
+        ),
+        (
+            ProcessStatus::ExitingKilled,
+            ThreadStatus::Killed(ThreadKilledReason::ProcessKilled),
+            ProcessStatus::ExitingKilled,
+            ProcessStatus::Killed,
+        ),
+        (
+            ProcessStatus::Error(moto_rt::E_INTERNAL_ERROR),
+            ThreadStatus::Killed(ThreadKilledReason::ProcessKilled),
+            ProcessStatus::Error(moto_rt::E_INTERNAL_ERROR),
+            ProcessStatus::Error(moto_rt::E_INTERNAL_ERROR),
+        ),
+    ];
+    for (initial, thread_status, expected_exiting, expected_final) in transitions {
+        let mut status = initial;
+        status.on_last_thread_exited(thread_status);
+        assert_eq!(status, expected_exiting);
+        status.complete_exit();
+        assert_eq!(status, expected_final);
+    }
+
+    crate::raw_log!("process status tests PASS");
+}
+
 fn thread_status() {
     let wake_immediately = AtomicBool::new(false);
     let non_wait_states = [
@@ -309,18 +406,18 @@ fn thread_status() {
     let queued = AtomicU64::new(0);
     {
         let mut locked = status.lock(line!());
-        assert!(!ThreadStatus::queue_wake(&mut locked, &queued));
+        assert!(!locked.queue_wake(&queued));
         assert_eq!(queued.load(Ordering::Relaxed), 1);
         assert!(status.try_lock().is_none());
     }
     let mut locked = status.lock(line!());
     *locked = ThreadStatus::Live(LiveThreadStatus::InWait(3, 7));
-    assert!(ThreadStatus::queue_wake(&mut locked, &queued));
+    assert!(locked.queue_wake(&queued));
     assert_eq!(
         *locked,
         ThreadStatus::Live(LiveThreadStatus::Runnable(3, 7))
     );
-    assert!(!ThreadStatus::queue_wake(&mut locked, &queued));
+    assert!(!locked.queue_wake(&queued));
     assert_eq!(queued.load(Ordering::Relaxed), 3);
     drop(locked);
 
@@ -425,6 +522,10 @@ fn finish_post_sys_io_job(_: Weak<Thread>, arg: u64) {
             post_finish_job(state);
             return;
         }
+        let proc = state.proc_weak.upgrade().unwrap();
+        assert_eq!(proc.status(), ProcessStatus::Exited(u64::MAX));
+        assert!(proc.main_thread().is_none());
+        drop(proc);
         // Release the last external reference to `Process` once exit is done.
         state.proc_obj = None;
     }
@@ -551,8 +652,13 @@ fn process_and_sys_obj(on_done: Box<dyn FnOnce() + Send>) {
     assert!(thread.has_pending_wakes());
     assert_eq!(Arc::strong_count(&wait_target), 2);
 
+    assert_eq!(proc.status(), ProcessStatus::Created);
     let proc_weak = Arc::downgrade(&proc);
     assert!(proc.abandon_if_never_woken());
+    assert!(matches!(
+        proc.status(),
+        ProcessStatus::Exiting(u64::MAX) | ProcessStatus::Exited(u64::MAX)
+    ));
     drop(proc);
 
     post_finish_job(Box::new(PostSysIoState {

@@ -24,7 +24,8 @@ fn sys_query_process_status(thread: &super::process::Thread, args: &SyscallArgs)
             super::process::ProcessStatus::Created
             | super::process::ProcessStatus::Running
             | super::process::ProcessStatus::PausedDebuggee
-            | super::process::ProcessStatus::Exiting(_) => {
+            | super::process::ProcessStatus::Exiting(_)
+            | super::process::ProcessStatus::ExitingKilled => {
                 ResultBuilder::result(moto_rt::E_ALREADY_IN_USE)
             }
             super::process::ProcessStatus::Exited(code) => ResultBuilder::ok_1(code),

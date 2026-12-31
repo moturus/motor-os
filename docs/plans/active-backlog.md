@@ -286,12 +286,11 @@ This review covers Motor OS's core subsystems under `src/sys/`:
    **RT-28**), `u32` arg/env encoding overflow (**RT-8**), `oneshot` send/drop race (**RT-40**),
    and Motor OS `std::net` empty/multi-address connect handling (**RT-45**). (**RT-4**, **RT-5**,
    **RT-9**, **RT-13** `[FIXED]`.)
-4. **High-Leverage Simplifications & Boot/I/O Performance**: Eliminating kernel
-   `{Process, Thread}::get_mut` `&mut`-from-`&` UB (**S-12**), deleting boot-time
+4. **High-Leverage Simplifications & Boot/I/O Performance**: Deleting boot-time
    `BlockCache::pinned_blocks` reads (**P-1** / **S-19**) and redundant spawn/stat RPCs (**P-4**,
    **P-33**, **S-18**), deduplicating `io_channel` (**S-6**), `Send + Sync` `FsClient` (**S-7**),
    `sys-io` shadow net tables (**S-24**), and slimming 8.1k LoC of debug-boot `sys-io` net
-   self-tests (**S-33**). (**S-11** `[FIXED]`.)
+   self-tests (**S-33**). (**S-11**, **S-12** `[FIXED]`.)
 
 ---
 
@@ -2397,13 +2396,22 @@ Each item below is a single cohesive simplification scoped for an incremental 10
   aliasing UB, cross-CPU races, and crash/watchdog deadlocks. Covered by the boot-time kernel
   self-test in `src/sys/kernel/src/self_tests/mod.rs`.
 
-#### S-12. [HIGH] Eliminate Kernel `{Process, Thread}::get_mut` `&mut`-From-`&` UB (~150 LOC)
-- **Current complexity**: `Process::get_mut` and `Thread::get_mut` (`uspace/process.rs`) manufacture
-  `&mut` references from `&self` via `UnsafeCell` casts across concurrent thread/process operations.
-- **Simplification**: Wrap mutable `Process` and `Thread` lifecycle state in
-  `SpinLock<ProcessInner>` / `SpinLock<ThreadInner>` + `UnsafeCell<ThreadControlBlock>`, transition
-  `ProcessStatus` to `Exiting(code)` as soon as `threads.is_empty()`, and tie `DebugSession`
-  (`Weak<Process>`) detach/resume to `Process::release_object`.
+#### S-12. [FIXED] [HIGH] Eliminate Kernel `{Process, Thread}::get_mut` `&mut`-From-`&` UB
+- **Current complexity**: `Process::get_mut`, `Process::spawn_thread`, and `Thread::get_mut`
+  (`src/sys/kernel/src/uspace/process.rs`) manufactured `&mut` references from `&self` while
+  concurrent threads held `&Process` / `&Thread`, and `Thread` stored raw `Cell` fields
+  (`user_tcb_page`, `kill_target`) behind `unsafe impl Sync`.
+- **Fix (landed)**: Deleted `Process::get_mut`, `Thread::get_mut`, and `spawn_thread`'s raw-pointer
+  `&mut Process` cast; moved mutable lifecycle state into `SpinLock<ProcessInner>` and
+  `SpinLock<ThreadInner>` (absorbing `user_tcb_page` and `kill_target`, removing the redundant
+  `unsafe impl Send/Sync for Process`, returning `join_handle` from `Thread::new`, and cloning
+  `main_thread` under `Process::inner` in `Process::start`). Added `ProcessStatus::ExitingKilled`
+  plus `on_last_thread_exited()` / `complete_exit()` so `Process::on_thread_exited()` transitions
+  out of `Running | PausedDebuggee` immediately when `threads.is_empty()` without a nested
+  `main_thread.status()` lock while preserving `Killed` vs `Exited(code)`, and removed the now
+  redundant `threads_empty` parameter from `oom::classify()`. (`ThreadControlBlock` and
+  `DebugSession` were already sound from earlier commits.) Covered by `process_status()` and
+  post-`sys-io` lifecycle assertions in `src/sys/kernel/src/self_tests/process.rs` plus `oom::test`.
 
 #### S-13. [LOW] Replace Dual-Map `sched/timers.rs` With One `BTreeMap` (~100 LOC)
 - **Current complexity**: `src/sys/kernel/src/sched/timers.rs` maintains two synchronized maps
