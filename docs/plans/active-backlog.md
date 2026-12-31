@@ -23,9 +23,9 @@ serving public TCP traffic (such as `httpd-axum`), excluding `vsock` and `WireGu
   - **IO-33** cannot trigger on VirtIO-net because `tx_task` (`device.rs:518-570`, pre-draining at
     `:542-547`) drains completions until `>= MAX_TX_DESCS` (`18`) descriptors are free before
     calling `post_write`, and `rx_task` (`device.rs:404-516`) never cancels `post_read`.
-  - **IO-11** (`TcpState::tx_queue`) is bounded to 16 `IoPage`s (`64 KiB`) per subchannel
-    (`moto-sdk/src/io/net/channel.rs:27-28, 193-250`) for `rt.vdso` servers like `httpd-axum`,
-    while raw IPC clients remain unbounded in `sys-io` (**IO-11**).
+  - **IO-11** (`TcpState::tx_queue`, now `[FIXED]`) is bounded to `MAX_PENDING_TX_PAGES` (`16`
+    `IoPage`s / `64 KiB`) per stream in `sys-io` for both `moto-sdk`/`rt.vdso` servers and raw IPC
+    clients.
 
 ### Protocol Integrity, Source Selection & External Hardening
 
@@ -381,16 +381,23 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 
 ### 1.2 `sys-io`, Netstack, Storage & VirtIO (`sys-io`, `motor-fs`, `virtio-async`, `moto-sdk`)
 
-#### IO-11. [HIGH] Unbounded `TcpState::tx_queue` Client-Page Accumulation Against Zero-Window Peers
-- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:218, 1592-1668` (compare vsock
-  `MAX_PENDING_TX_PAGES = 16` at `src/sys/sys-io/src/runtime/net/vsock.rs:29, 777`);
-  `src/sys/lib/moto-sdk/src/io/net/channel.rs:27-28, 193-250`.
+#### IO-11. [FIXED] [HIGH] Unbounded `TcpState::tx_queue` Accumulation Against Zero-Window Peers
+- **Locations**: `src/sys/sys-io/src/runtime/net/stream_io.rs`;
+  `src/sys/sys-io/src/runtime/net/socket/tcp.rs`; `src/sys/sys-io/src/runtime/net/vsock.rs`;
+  `src/sys/tests/systest/src/tcp.rs`.
 - **Mechanism**: While `moto-sdk` bounds each subchannel to 16 `IoPage`s (`64 KiB`), `sys-io`
-  imposes no depth cap on `TcpState::tx_queue` (unlike vsock's `MAX_PENDING_TX_PAGES = 16`),
-  allowing a raw IPC client writing against a zero-window peer to push unlimited `PendingTxPage`
+  imposed no depth cap on `TcpState::tx_queue` (unlike vsock's `MAX_PENDING_TX_PAGES = 16`),
+  allowing a raw IPC client writing against a zero-window peer to push unlimited `StreamTxPage`
   entries into `sys-io`'s heap.
-- **Fix**: Bound `TcpState::tx_queue` depth per stream in `sys-io` (applying backpressure before
-  draining more client TX messages, unified in **S-2**).
+- **Fix**: Shared `stream_io::MAX_PENDING_TX_PAGES = CHANNEL_PAGE_COUNT / IO_SUBCHANNELS` (`16`)
+  across TCP and vsock, rejected any `TcpStreamTx` batch where
+  `state.tx_queue.len() + batch.page_count() > MAX_PENDING_TX_PAGES` with `E_INVALID_ARGUMENT`
+  (dropping all donated `IoPage`s cleanly without partial fast-path consumption or stats updates),
+  and fallibly reserved `tx_queue` capacity via `try_reserve_exact` on first spill before touching
+  `netstack_socket` (preserving zero heap allocation on fast-path writes, reclaiming caches and
+  detached orphans on OOM, and resetting the stream via `abort_tcp_socket_on_oom` if OOM is
+  unrecoverable so fire-and-forget writes never drop bytes silently mid-stream). Covered by
+  `systest::tcp::test_tcp_tx_queue_is_bounded` alongside `test_write_backpressure_integrity`.
 
 #### IO-12. [HIGH] Unbounded Granted File Locks & Missing Access Check in `on_cmd_file_lock`
 - **Locations**: `src/sys/sys-io/src/runtime/fs/lock_manager.rs:73-121`;
@@ -2189,13 +2196,12 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 Each item below is a single cohesive simplification scoped for an incremental 100–300 LOC patch.
 
 #### S-2. [LOW] Evaluate Merging Remaining Per-Socket TCP/Vsock I/O Tasks
-- **Current complexity**: Shared IPC framing (`StreamIo`), synchronous `tcp_tx` fast-path writes,
-  shared client `StreamCore`, and removal of `tcp_linger_task`/`tcp_listen_task` are in place. Only
-  per-open-socket `tcp_read_task`/`tcp_write_task` and `vsock_client_rx_task` remain separate tasks,
-  alongside unbounded raw-IPC `TcpState::tx_queue` (**IO-11**).
+- **Current complexity**: Shared IPC framing (`StreamIo`), bounded `TcpState::tx_queue`
+  (**IO-11**, `[FIXED]`), synchronous `tcp_tx` fast-path writes, shared client `StreamCore`, and
+  removal of `tcp_linger_task`/`tcp_listen_task` are in place. Only per-open-socket
+  `tcp_read_task`/`tcp_write_task` and `vsock_client_rx_task` remain separate tasks.
 - **Simplification**: Evaluate whether merging per-open-socket `tcp_read_task`/`tcp_write_task` and
-  `vsock_client_rx_task` simplifies lifecycle state (including **IO-36**), alongside bounding
-  `TcpState::tx_queue` for raw IPC clients (**IO-11**).
+  `vsock_client_rx_task` simplifies lifecycle state (including **IO-36**).
 
 #### S-3. [LOW] Shared `io_channel` Listener Supervisor With OOM Backoff (~200 LOC Removed)
 - **Locations**: `src/sys/sys-io/src/runtime/fs.rs:491-536, 554-565`;

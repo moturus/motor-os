@@ -2,12 +2,17 @@
 //! virtio-vsock data paths.
 
 use moto_sdk::{
-    ipc::io_channel::{IoPage, Msg, PAGE_SIZE, Sender},
+    ipc::io_channel::{CHANNEL_PAGE_COUNT, IoPage, Msg, PAGE_SIZE, Sender},
     sys_io::{api_net, api_vsock},
 };
 use std::collections::VecDeque;
 
+/// Maximum client-donated TX pages queued per stream: one full subchannel.
+pub(crate) const MAX_PENDING_TX_PAGES: usize =
+    CHANNEL_PAGE_COUNT / (api_net::IO_SUBCHANNELS as usize);
+
 const _: () = {
+    assert!(MAX_PENDING_TX_PAGES == 16);
     assert!(api_vsock::STREAM_TX_MAX_PAGES == api_net::TCP_TX_MAX_PAGES);
     assert!(api_vsock::STREAM_TX_MAX_BYTES == api_net::TCP_TX_MAX_BYTES);
 };

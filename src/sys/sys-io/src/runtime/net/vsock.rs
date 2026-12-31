@@ -17,7 +17,7 @@ use virtio_async::vsock::{
 
 use super::NetRuntime;
 use super::socket::{MotoSocket, SocketBase};
-use super::stream_io::{StreamRxPage, StreamTxBatch, StreamTxPage};
+use super::stream_io::{MAX_PENDING_TX_PAGES, StreamRxPage, StreamTxBatch, StreamTxPage};
 use crate::runtime::channel_budget::ClientSender;
 use crate::runtime::vsock::admission::{
     AdmissionError, ConnectionTuple, MAX_LISTENERS, TupleIndex, VsockAddr,
@@ -26,7 +26,6 @@ use crate::runtime::vsock::connection::{Connection, ReadOutcome, ReceiveOutcome,
 use crate::runtime::vsock::listener::ListenerState;
 
 const MAX_PENDING_CONTROLS: usize = 64;
-const MAX_PENDING_TX_PAGES: usize = 16;
 const MAX_PENDING_SHUTDOWNS: usize = 8;
 const MAX_STREAMS: usize = 64;
 const PUMP_QUANTUM: usize = 32;

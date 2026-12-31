@@ -3265,10 +3265,276 @@ fn test_completed_accept_backlog_is_bounded() {
     println!("test_completed_accept_backlog_is_bounded() PASS");
 }
 
+/// A raw IPC client writing against a stalled (zero-window) peer must be capped
+/// at one subchannel's worth of queued TX pages in `TcpState::tx_queue`, with
+/// excess single- and multi-page batches rejected cleanly without leaking
+/// `IoPage`s or corrupting queued stream data.
+fn test_tcp_tx_queue_is_bounded() {
+    use moto_sdk::ipc::io_channel::{self, ClientConnection, IoPage, Msg, PAGE_SIZE};
+    use moto_sdk::sys_io::api_net::{self, NetCmd};
+
+    const MAX_PENDING_TX_PAGES: usize =
+        io_channel::CHANNEL_PAGE_COUNT / (api_net::IO_SUBCHANNELS as usize);
+    const RING_CODE: u8 = api_net::tcp_buf_size_to_code(32 * 1024);
+
+    let clients_before = read_sys_io_metric("net.active_clients");
+    let listener_conn = ClientConnection::connect("sys-io").unwrap();
+    let client_conn = ClientConnection::connect("sys-io").unwrap();
+    wait_for_sys_io_metric("net.active_clients", |value| value == clients_before + 2);
+
+    let set_small_rings = |msg: &mut Msg| {
+        msg.payload.args_8_mut()[api_net::TCP_BUF_SIZE_POS_RX] = RING_CODE;
+        msg.payload.args_8_mut()[api_net::TCP_BUF_SIZE_POS_TX] = RING_CODE;
+    };
+
+    let mut bind_req = api_net::bind_tcp_listener_request(&"127.0.0.1:0".parse().unwrap(), Some(1));
+    set_small_rings(&mut bind_req);
+    listener_conn.send(bind_req).unwrap();
+    let bind_resp = recv_raw_net_response(&listener_conn);
+    bind_resp.status().unwrap();
+    let (listener_id, listener_addr) = (
+        bind_resp.handle,
+        api_net::get_socket_addr(&bind_resp.payload),
+    );
+
+    let mut accept_req =
+        api_net::accept_tcp_listener_request(listener_id, api_net::io_subchannel_mask(0));
+    accept_req.id = 1;
+    listener_conn.send(accept_req).unwrap();
+
+    let mut connect_req = api_net::tcp_stream_connect_request(&listener_addr, 0);
+    connect_req.id = 1;
+    set_small_rings(&mut connect_req);
+    client_conn.send(connect_req).unwrap();
+
+    let connect_resp = recv_raw_net_response(&client_conn);
+    connect_resp.status().unwrap();
+    let client_handle = connect_resp.handle;
+
+    let accept_resp = recv_raw_net_response(&listener_conn);
+    accept_resp.status().unwrap();
+    let server_handle = accept_resp.handle;
+
+    let free_pages = || -> usize {
+        let mut held = Vec::new();
+        while let Ok(page) = client_conn.alloc_page(u64::MAX) {
+            held.push(page);
+        }
+        held.len()
+    };
+    assert_eq!(free_pages(), io_channel::CHANNEL_PAGE_COUNT);
+
+    let send_pages =
+        |next_id: &mut u64, count: usize, tag: u8, mut record: Option<&mut Vec<u8>>| -> u64 {
+            let id = *next_id;
+            *next_id += 1;
+            let mut alloc = |byte: u8| {
+                let page = client_conn.alloc_page(u64::MAX).unwrap();
+                page.bytes_mut().fill(byte);
+                if let Some(buf) = record.as_deref_mut() {
+                    buf.extend_from_slice(page.bytes());
+                }
+                page
+            };
+            let mut msg = if count == 1 {
+                api_net::tcp_stream_tx_msg(client_handle, alloc(tag), PAGE_SIZE, 0)
+            } else {
+                let mut ids = [0_u16; api_net::TCP_TX_MAX_PAGES];
+                for (i, slot) in ids[..count].iter_mut().enumerate() {
+                    *slot = IoPage::into_u16(alloc(tag.wrapping_add(i as u8)));
+                }
+                api_net::tcp_stream_tx_multi_msg(
+                    client_handle,
+                    &ids[..count],
+                    (count * PAGE_SIZE) as u32,
+                    0,
+                )
+            };
+            msg.id = id;
+            client_conn.send(msg).unwrap();
+            id
+        };
+
+    // Both TcpStreamTx and TcpStreamSetOption run inline in FIFO order on the
+    // channel, so awaiting a setsockopt reply flushes every preceding TX error.
+    let sync_barrier = |next_id: &mut u64| -> Vec<Msg> {
+        let barrier_id = *next_id;
+        *next_id += 1;
+        let mut opt = Msg::new();
+        opt.id = barrier_id;
+        opt.command = NetCmd::TcpStreamSetOption as u16;
+        opt.handle = client_handle;
+        opt.payload.args_64_mut()[0] = api_net::TCP_OPTION_NODELAY;
+        opt.payload.args_64_mut()[1] = 1;
+        client_conn.send(opt).unwrap();
+
+        let mut replies = Vec::new();
+        loop {
+            let resp = recv_raw_net_response(&client_conn);
+            if resp.id == barrier_id {
+                resp.status().unwrap();
+                return replies;
+            }
+            replies.push(resp);
+        }
+    };
+
+    let assert_tx_rejected = |errs: &[Msg], expected_ids: &[u64]| {
+        assert_eq!(errs.len(), expected_ids.len());
+        for (err, &expected_id) in errs.iter().zip(expected_ids) {
+            assert_eq!(
+                (err.id, err.command, err.handle, err.status),
+                (
+                    expected_id,
+                    NetCmd::TcpStreamTx as u16,
+                    client_handle,
+                    moto_rt::E_INVALID_ARGUMENT
+                )
+            );
+        }
+    };
+
+    // Phase 1: fill the peer's 16 KiB unadmitted RX floor ring (no TcpStreamRxAck
+    // sent yet) plus the client's 32 KiB TX ring (48 KiB = 12 pages total).
+    let mut next_id = 10_u64;
+    let mut expected = Vec::new();
+    send_pages(&mut next_id, 8, 0x10, Some(&mut expected));
+    send_pages(&mut next_id, 4, 0x18, Some(&mut expected));
+    assert!(sync_barrier(&mut next_id).is_empty());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while free_pages() < io_channel::CHANNEL_PAGE_COUNT {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stalled waiting for rings to absorb initial 48 KiB; free={}",
+            free_pages()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Phase 2: queue 12 pages, reject an 8-page batch (12 + 8 > 16) whole
+    // without leaking pages, fill to 16, accept 0-byte TX, and flood 32 over-cap
+    // single- and multi-page batches (144 pages beyond the cap).
+    send_pages(&mut next_id, 8, 0x20, Some(&mut expected));
+    send_pages(&mut next_id, 4, 0x28, Some(&mut expected));
+    assert!(sync_barrier(&mut next_id).is_empty());
+    assert_eq!(free_pages(), io_channel::CHANNEL_PAGE_COUNT - 12);
+
+    let reject_multi = send_pages(&mut next_id, 8, 0xee, None);
+    assert_tx_rejected(&sync_barrier(&mut next_id), &[reject_multi]);
+    assert_eq!(free_pages(), io_channel::CHANNEL_PAGE_COUNT - 12);
+
+    send_pages(&mut next_id, 4, 0x30, Some(&mut expected));
+    let mut empty_msg = api_net::tcp_stream_tx_msg(
+        client_handle,
+        client_conn.alloc_page(u64::MAX).unwrap(),
+        0,
+        0,
+    );
+    empty_msg.id = next_id;
+    next_id += 1;
+    client_conn.send(empty_msg).unwrap();
+    assert!(sync_barrier(&mut next_id).is_empty());
+    let at_cap_free = io_channel::CHANNEL_PAGE_COUNT - MAX_PENDING_TX_PAGES;
+    assert_eq!(free_pages(), at_cap_free);
+
+    for _ in 0..8 {
+        let ids = [
+            send_pages(&mut next_id, 1, 0xdd, None),
+            send_pages(&mut next_id, 8, 0xd0, None),
+            send_pages(&mut next_id, 1, 0xdc, None),
+            send_pages(&mut next_id, 8, 0xc0, None),
+        ];
+        assert_tx_rejected(&sync_barrier(&mut next_id), &ids);
+        assert_eq!(free_pages(), at_cap_free);
+    }
+
+    // Phase 3: unstall peer, verify exact FIFO delivery with zero poison data,
+    // verify all 16 queued IoPages return, then send one final page + SHUT_WR.
+    let mut rx_ack = Msg::new();
+    rx_ack.command = NetCmd::TcpStreamRxAck as u16;
+    rx_ack.handle = server_handle;
+    listener_conn.send(rx_ack).unwrap();
+
+    let mut received = Vec::with_capacity(expected.len() + PAGE_SIZE);
+    let recv_rx_or_eof = |out: &mut Vec<u8>| -> bool {
+        let msg = recv_raw_net_response(&listener_conn);
+        assert_eq!(msg.handle, server_handle);
+        if msg.command == NetCmd::TcpStreamRx as u16 {
+            let page = listener_conn
+                .get_remote_page(msg.payload.shared_pages()[0])
+                .unwrap();
+            out.extend_from_slice(&page.bytes()[..msg.payload.args_64()[1] as usize]);
+            false
+        } else {
+            assert_eq!(
+                (
+                    msg.command,
+                    msg.payload.args_32()[0],
+                    msg.payload.args_32()[1]
+                ),
+                (
+                    NetCmd::EvtTcpStreamStateChanged as u16,
+                    api_net::TcpState::WriteOnly as u32,
+                    0
+                )
+            );
+            true
+        }
+    };
+
+    while received.len() < expected.len() {
+        assert!(!recv_rx_or_eof(&mut received));
+    }
+    assert_eq!(received, expected);
+    assert_eq!(free_pages(), io_channel::CHANNEL_PAGE_COUNT);
+
+    send_pages(&mut next_id, 1, 0x99, Some(&mut expected));
+    let mut shut_wr = Msg::new();
+    shut_wr.id = next_id;
+    shut_wr.command = NetCmd::TcpStreamSetOption as u16;
+    shut_wr.handle = client_handle;
+    shut_wr.payload.args_64_mut()[0] = api_net::TCP_OPTION_SHUT_WR;
+    client_conn.send(shut_wr).unwrap();
+    loop {
+        let resp = recv_raw_net_response(&client_conn);
+        if resp.id == next_id {
+            resp.status().unwrap();
+            break;
+        }
+        assert_eq!(resp.command, NetCmd::EvtTcpStreamStateChanged as u16);
+    }
+
+    while !recv_rx_or_eof(&mut received) {}
+    assert_eq!(received, expected);
+    assert_eq!(free_pages(), io_channel::CHANNEL_PAGE_COUNT);
+
+    for (conn, handle) in [
+        (&client_conn, client_handle),
+        (&listener_conn, server_handle),
+    ] {
+        let mut close = Msg::new();
+        close.command = NetCmd::TcpStreamClose as u16;
+        close.handle = handle;
+        close.flags = api_net::TCP_CLOSE_ABORT;
+        conn.send(close).unwrap();
+    }
+    let mut drop_listener = Msg::new();
+    drop_listener.command = NetCmd::TcpListenerDrop as u16;
+    drop_listener.handle = listener_id;
+    listener_conn.send(drop_listener).unwrap();
+
+    drop((client_conn, listener_conn));
+    wait_for_sys_io_metric("net.active_clients", |value| value == clients_before);
+    wait_for_sockets_released(listener_addr);
+    println!("test_tcp_tx_queue_is_bounded() PASS");
+}
+
 pub fn run_all_tests() {
     test_device_rx_validation();
     test_neighbor_admission();
     test_completed_accept_backlog_is_bounded();
+    test_tcp_tx_queue_is_bounded();
     test_backlog_saturation_liveness();
     // Needs a quiet ephemeral port space: its self-connect relies on being
     // handed the port it just freed.

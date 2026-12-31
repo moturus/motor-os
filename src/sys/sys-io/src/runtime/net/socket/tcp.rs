@@ -91,7 +91,9 @@ use moto_sdk::sys_io::api_net;
 use moto_sdk::sys_io::stats::TcpProtocolState;
 
 use crate::runtime::channel_budget::ClientSender;
-use crate::runtime::net::stream_io::{StreamRxPage, StreamTxBatch, StreamTxPage};
+use crate::runtime::net::stream_io::{
+    MAX_PENDING_TX_PAGES, StreamRxPage, StreamTxBatch, StreamTxPage,
+};
 use crate::runtime::net::tcp_listener::TcpListener;
 
 use super::super::EphemeralTcpPort;
@@ -653,7 +655,27 @@ impl MotoSocket {
         has_tx
     }
 
-    fn abort_unadmitted_tcp_socket(runtime: &NetRuntime, moto_socket: Rc<RefCell<Self>>) {
+    fn reclaim_for_tx_queue(runtime: &NetRuntime, socket: &Rc<RefCell<Self>>) -> bool {
+        let try_reserve = || {
+            let mut socket_ref = socket.borrow_mut();
+            let tx_queue = &mut socket_ref.unwrap_tcp_mut().tx_queue;
+            tx_queue.capacity() >= MAX_PENDING_TX_PAGES
+                || tx_queue
+                    .try_reserve_exact(MAX_PENDING_TX_PAGES - tx_queue.len())
+                    .is_ok()
+        };
+        runtime.free_caches.reclaim();
+        loop {
+            if try_reserve() {
+                return true;
+            }
+            if !runtime.evict_detached_for_pressure() {
+                return false;
+            }
+        }
+    }
+
+    fn abort_tcp_socket_on_oom(runtime: &NetRuntime, moto_socket: Rc<RefCell<Self>>) {
         let device_idx = moto_socket.borrow().base.ip_backend().device_idx;
         if let Some(notice) = Self::invalidate_ip_socket(moto_socket)
             && let Err(notice) = notice.try_send()
@@ -1598,65 +1620,101 @@ impl MotoSocket {
         }
         if !Self::ensure_accepted_tcp_rings(&moto_socket) {
             drop(batch);
-            Self::abort_unadmitted_tcp_socket(runtime, moto_socket);
+            Self::abort_tcp_socket_on_oom(runtime, moto_socket);
             return Err(ErrorKind::OutOfMemory.into());
         }
         let total = batch.total_bytes();
-        let sent_any =
-            Self::with_tcp_netstack_socket(&moto_socket, |socket_id, netstack_socket, state| {
-                if state.tx_closed {
-                    return Err(ErrorKind::NotConnected.into());
-                }
-                runtime
-                    .stats
-                    .tcp_tx_msgs
-                    .set(runtime.stats.tcp_tx_msgs.get() + 1);
-                runtime
-                    .stats
-                    .tcp_tx_bytes
-                    .set(runtime.stats.tcp_tx_bytes.get() + total as u64);
+        let page_count = batch.page_count();
+        let sent_any = loop {
+            let step = Self::with_tcp_netstack_socket(
+                &moto_socket,
+                |socket_id, netstack_socket, state| {
+                    if state.tx_closed {
+                        return Err(ErrorKind::NotConnected.into());
+                    }
+                    if state.tx_queue.len() + page_count > MAX_PENDING_TX_PAGES {
+                        return Err(ErrorKind::InvalidInput.into());
+                    }
+                    let fast_path = state.tx_queue.is_empty() && netstack_socket.can_send();
+                    let may_spill = page_count > 0
+                        && (!fast_path
+                            || netstack_socket
+                                .send_capacity()
+                                .saturating_sub(netstack_socket.send_queue())
+                                < total);
+                    if may_spill
+                        && state.tx_queue.capacity() < MAX_PENDING_TX_PAGES
+                        && state
+                            .tx_queue
+                            .try_reserve_exact(MAX_PENDING_TX_PAGES - state.tx_queue.len())
+                            .is_err()
+                    {
+                        return Ok(None);
+                    }
 
-                let mut sent_any = false;
-                if state.tx_queue.is_empty() && netstack_socket.can_send() {
-                    let page_count = batch.page_count();
-                    for idx in 0..page_count {
-                        let Some(mut page) = batch.take_next(idx) else {
-                            continue;
-                        };
-                        while page.remaining() > 0 && netstack_socket.can_send() {
-                            match netstack_socket.send_slice(page.bytes()) {
-                                Ok(0) => break,
-                                Ok(sent) => {
-                                    sent_any = true;
-                                    if page.advance(sent) {
-                                        break;
+                    runtime
+                        .stats
+                        .tcp_tx_msgs
+                        .set(runtime.stats.tcp_tx_msgs.get() + 1);
+                    runtime
+                        .stats
+                        .tcp_tx_bytes
+                        .set(runtime.stats.tcp_tx_bytes.get() + total as u64);
+
+                    let mut sent_any = false;
+                    if fast_path {
+                        for idx in 0..page_count {
+                            let Some(mut page) = batch.take_next(idx) else {
+                                continue;
+                            };
+                            while page.remaining() > 0 && netstack_socket.can_send() {
+                                match netstack_socket.send_slice(page.bytes()) {
+                                    Ok(0) => break,
+                                    Ok(sent) => {
+                                        sent_any = true;
+                                        if page.advance(sent) {
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        log::error!(
+                                            "TCP TX: socket 0x{socket_id:x} rejected send: {err:?}."
+                                        );
+                                        state.tx_closed = true;
+                                        state.tx_queue_notify.notify_one();
+                                        return Err(ErrorKind::NotConnected.into());
                                     }
                                 }
-                                Err(err) => {
-                                    log::error!(
-                                        "TCP TX: socket 0x{socket_id:x} rejected send: {err:?}."
-                                    );
-                                    state.tx_closed = true;
-                                    state.tx_queue_notify.notify_one();
-                                    return Err(ErrorKind::NotConnected.into());
-                                }
                             }
+                            if page.remaining() > 0 {
+                                state.tx_queue.push_back(page);
+                                batch.drain_into(&mut state.tx_queue);
+                                state.tx_queue_notify.notify_one();
+                                break;
+                            }
+                            // Fully consumed page drops here, freeing its IoPage immediately.
                         }
-                        if page.remaining() > 0 {
-                            state.tx_queue.push_back(page);
-                            batch.drain_into(&mut state.tx_queue);
-                            state.tx_queue_notify.notify_one();
-                            break;
-                        }
-                        // Fully consumed page drops here, freeing its IoPage immediately.
+                    } else if page_count > 0 {
+                        batch.drain_into(&mut state.tx_queue);
+                        state.tx_queue_notify.notify_one();
                     }
-                } else if batch.page_count() > 0 {
-                    batch.drain_into(&mut state.tx_queue);
-                    state.tx_queue_notify.notify_one();
-                }
 
-                Ok::<_, std::io::Error>(sent_any)
-            })?;
+                    debug_assert!(state.tx_queue.len() <= MAX_PENDING_TX_PAGES);
+                    Ok::<_, std::io::Error>(Some(sent_any))
+                },
+            )?;
+            if let Some(sent_any) = step {
+                break sent_any;
+            }
+            // TcpStreamTx is fire-and-forget on moto-sdk, so silently dropping a
+            // batch on OOM would punch a hole in the TCP byte stream; reclaim
+            // caches/orphans first and reset the stream if OOM is unrecoverable.
+            if !Self::reclaim_for_tx_queue(runtime, &moto_socket) {
+                drop(batch);
+                Self::abort_tcp_socket_on_oom(runtime, moto_socket);
+                return Err(ErrorKind::OutOfMemory.into());
+            }
+        };
 
         if sent_any {
             moto_socket
@@ -1680,7 +1738,7 @@ impl MotoSocket {
             .set(runtime.stats.tcp_rx_acks.get() + 1);
         if let Ok(socket) = Self::lookup_client_tcp_socket(runtime, msg, sender) {
             if !Self::ensure_accepted_tcp_rings(&socket) {
-                Self::abort_unadmitted_tcp_socket(runtime, socket);
+                Self::abort_tcp_socket_on_oom(runtime, socket);
                 return;
             }
             socket.borrow().unwrap_tcp().rx_ready.notify_one();
