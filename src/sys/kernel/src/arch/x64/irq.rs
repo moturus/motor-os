@@ -7,6 +7,7 @@ use crate::xray::stats::MetricType;
 use alloc::boxed::Box;
 use core::arch::asm;
 use core::arch::naked_asm;
+use core::cell::UnsafeCell;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
 // Use direct serial writes in IRQ context. raw_log!() takes a lock.
@@ -33,8 +34,14 @@ const IRQ_TLB_SHOOTDOWN: u8 = IRQ_WAKEUP + 1; // 194 = 0xc2.
 // const IRQ_ERROR : u8 = 19;
 // const IRQ_SPURIOUS : u8 = 31;
 
-static IDT: StaticRef<StaticPerCpu<InterruptDescriptorTable>> = StaticRef::default_const();
-static X2APIC: StaticRef<StaticPerCpu<x86::apic::x2apic::X2APIC>> = StaticRef::default_const();
+#[repr(transparent)]
+struct PerCpuIdt(UnsafeCell<InterruptDescriptorTable>);
+
+// SAFETY: Each slot is accessed only on its owning CPU; post-init mutation
+// occurs solely in `assert_unmapped_faults` with local interrupts disabled.
+unsafe impl Sync for PerCpuIdt {}
+
+static IDT: StaticRef<StaticPerCpu<PerCpuIdt>> = StaticRef::default_const();
 
 // Logs a byte to chv's log.
 fn _log_to_cloud_hypervisor(c: u8) {
@@ -186,12 +193,7 @@ pub fn init() {
     let cpu = super::current_cpu();
     log::trace!("amd64::irq::init() for cpu {cpu}");
     if cpu == super::bsp() {
-        IDT.set(Box::leak(Box::new(
-            StaticPerCpu::<InterruptDescriptorTable>::init(),
-        )));
-        X2APIC.set(Box::leak(Box::new(
-            StaticPerCpu::<x86::apic::x2apic::X2APIC>::init(),
-        )));
+        IDT.set(Box::leak(Box::new(StaticPerCpu::<PerCpuIdt>::init())));
 
         // Check that APIC base is at the default address. VirtIO assumes so,
         // and qemu/cloud-hypervisor comply.
@@ -206,7 +208,16 @@ pub fn init() {
     }
     super::gdt::gdt_init();
 
-    let idt = IDT.set_per_cpu(Box::leak(Box::new(InterruptDescriptorTable::new())));
+    // Initialize in place on the heap so debug builds do not stage a 4 KiB
+    // InterruptDescriptorTable temporary on the unguarded 16 KiB AP boot stack.
+    const EMPTY_IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
+    let mut idt_uninit = Box::<PerCpuIdt>::new_uninit();
+    let mut idt_box = unsafe {
+        let cell_ptr = core::ptr::addr_of_mut!((*idt_uninit.as_mut_ptr()).0);
+        core::ptr::copy_nonoverlapping(&EMPTY_IDT, UnsafeCell::raw_get(cell_ptr), 1);
+        idt_uninit.assume_init()
+    };
+    let idt = idt_box.0.get_mut();
     unsafe {
         // If a stack is not set explicitly below, it is the default stack (at index zero).
         idt.divide_error.set_handler_addr(x86_64::VirtAddr::new(
@@ -371,16 +382,18 @@ pub fn init() {
             ))
             .set_stack_index(super::gdt::TIMER_IST_INDEX);
     }
-    idt.load();
+    let idt_entry = IDT.set_per_cpu(Box::leak(idt_box));
+    // SAFETY: `idt_entry` is `'static` and remains at this fixed heap address.
+    unsafe { (*idt_entry.0.get()).load_unsafe() };
 
     // Exercise IRQ accounting before stats::init() on each CPU.
     #[cfg(debug_assertions)]
     test_breakpoint();
 
     use x86::apic::ApicControl;
-    let x2apic = X2APIC.set_per_cpu(Box::leak(Box::new(x86::apic::x2apic::X2APIC::new())));
+    let mut x2apic = x86::apic::x2apic::X2APIC::new();
     x2apic.attach();
-    x2apic.tsc_enable(super::irq::IRQ_APIC_TIMER);
+    x2apic.tsc_enable(IRQ_APIC_TIMER);
 
     unsafe {
         lapic_init();
@@ -396,10 +409,6 @@ pub fn init() {
 #[cfg(debug_assertions)]
 pub(crate) fn test_breakpoint() {
     unsafe { asm!("int3") };
-}
-
-pub fn x2apic() -> &'static mut x86::apic::x2apic::X2APIC {
-    X2APIC.get_per_cpu()
 }
 
 extern "x86-interrupt" fn generic_handler_2(stack_frame: InterruptStackFrame) {
@@ -699,9 +708,9 @@ naked_irq_handler!(irq_handler_193, 193); // IRQ_WAKEUP.
 naked_irq_handler!(irq_handler_194, 194); // IRQ_TLB_SHOOTDOWN.
 
 pub fn set_timer(when: super::time::Instant) {
-    use x86::apic::ApicControl;
     debug_assert!(!x86_64::instructions::interrupts::are_enabled());
-    x2apic().tsc_set(when.raw_tsc());
+    // In x2APIC mode, IA32_TSC_DEADLINE requires no MMIO-to-MSR fence (Intel SDM Vol. 3A 11.5.4.1).
+    super::wrmsr(x86::msr::IA32_TSC_DEADLINE, when.raw_tsc());
 }
 
 /*
@@ -819,19 +828,24 @@ pub fn assert_unmapped_faults(vaddr: u64) {
     let rflags = super::read_rflags();
     unsafe { core::arch::asm!("cli", options(nostack)) };
 
-    let idt = IDT.get_per_cpu();
-    let saved = idt.page_fault;
+    let mut faulted_cr2 = 0_u64;
+    let mut error_code = u64::MAX;
     unsafe {
-        idt.page_fault
+        // SAFETY: Local interrupts are disabled, no other CPU accesses this slot,
+        // and raw volatile accesses avoid `&mut InterruptDescriptorTable` aliasing
+        // with live IDTR/NMI reads as well as dead-store elimination.
+        let idt_ptr = IDT.get_per_cpu().0.get();
+        let pf_slot = core::ptr::addr_of_mut!((*idt_ptr).page_fault);
+        let saved = core::ptr::read_volatile(pf_slot);
+
+        let mut probe_entry = saved;
+        probe_entry
             .set_handler_addr(x86_64::VirtAddr::new(
                 probe_pf_handler_asm as *const () as usize as u64,
             ))
             .set_stack_index(super::gdt::PAGE_FAULT_IST_INDEX);
-    }
+        core::ptr::write_volatile(pf_slot, probe_entry);
 
-    let mut faulted_cr2 = 0_u64;
-    let mut error_code = u64::MAX;
-    unsafe {
         core::arch::asm!(
             // 3-byte `mov rcx, qword ptr [rcx]`; probe_pf_handler_asm skips 3 bytes.
             ".byte 0x48, 0x8b, 0x09",
@@ -839,9 +853,9 @@ pub fn assert_unmapped_faults(vaddr: u64) {
             inout("rax") error_code,
             inout("rdx") faulted_cr2,
         );
-    }
 
-    idt.page_fault = saved;
+        core::ptr::write_volatile(pf_slot, saved);
+    }
     if (rflags & (1 << 9)) != 0 {
         unsafe { core::arch::asm!("sti", options(nostack)) };
     }
@@ -982,42 +996,33 @@ unsafe fn ioapic_enable_irq(irq: u8, cpu: u8) {
 }
 
 fn eoi() {
-    const IA32_X2APIC_EOI: u32 = 0x80b;
-    super::wrmsr(IA32_X2APIC_EOI, 0);
+    super::wrmsr(x86::msr::IA32_X2APIC_EOI, 0);
+}
+
+fn send_ipi(vector: u8, cpu: uCpus) {
+    use x86::apic::*;
+
+    let icr = Icr::for_x2apic(
+        vector,
+        ApicId::X2Apic(cpu as u32),
+        DestinationShorthand::NoShorthand,
+        DeliveryMode::Fixed,
+        DestinationMode::Physical,
+        DeliveryStatus::Idle,
+        Level::Assert,
+        TriggerMode::Edge,
+    );
+    let val = (u64::from(icr.upper()) << 32) | u64::from(icr.lower());
+    // Intel SDM Vol. 3A 11.12.3: x2APIC ICR WRMSR is not serializing;
+    // fence prior memory writes before signaling the remote CPU.
+    unsafe { asm!("mfence", "lfence", options(nostack, preserves_flags)) };
+    super::wrmsr(x86::msr::IA32_X2APIC_ICR, val);
 }
 
 pub fn wake_remote_cpu(cpu: uCpus) {
-    use x86::apic::*;
-
-    let icr = x86::apic::Icr::for_x2apic(
-        IRQ_WAKEUP,
-        ApicId::X2Apic(cpu as u32),
-        DestinationShorthand::NoShorthand,
-        DeliveryMode::Fixed,
-        DestinationMode::Physical,
-        DeliveryStatus::Idle,
-        Level::Assert,
-        TriggerMode::Edge,
-    );
-    unsafe {
-        x2apic().send_ipi(icr);
-    }
+    send_ipi(IRQ_WAKEUP, cpu);
 }
 
 pub fn shoot_remote_tlb(cpu: uCpus) {
-    use x86::apic::*;
-
-    let icr = x86::apic::Icr::for_x2apic(
-        IRQ_TLB_SHOOTDOWN,
-        ApicId::X2Apic(cpu as u32),
-        DestinationShorthand::NoShorthand,
-        DeliveryMode::Fixed,
-        DestinationMode::Physical,
-        DeliveryStatus::Idle,
-        Level::Assert,
-        TriggerMode::Edge,
-    );
-    unsafe {
-        x2apic().send_ipi(icr);
-    }
+    send_ipi(IRQ_TLB_SHOOTDOWN, cpu);
 }

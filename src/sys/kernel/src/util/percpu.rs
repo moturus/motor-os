@@ -1,75 +1,54 @@
 use crate::config::{uCpus, MAX_CPUS};
-use core::{marker::PhantomData, sync::atomic::*};
+use core::{marker::PhantomData, ptr::from_ref, sync::atomic::*};
 
-pub struct StaticPerCpu<T> {
+pub struct StaticPerCpu<T: 'static> {
     data: [AtomicUsize; MAX_CPUS as usize],
-    _unused: PhantomData<T>,
+    // Conceptually holds per-CPU `&'static T` references without moving or
+    // dropping `T`, so `StaticPerCpu<T>` is `Send`/`Sync` iff `T: Sync`.
+    _unused: PhantomData<&'static T>,
 }
 
-impl<T> StaticPerCpu<T> {
-    pub fn init() -> Self {
+impl<T: 'static> StaticPerCpu<T> {
+    pub const fn init() -> Self {
         Self {
-            data: {
-                let arr = [0_usize; MAX_CPUS as usize];
-                unsafe {
-                    core::mem::transmute::<
-                        [usize; MAX_CPUS as usize],
-                        [AtomicUsize; MAX_CPUS as usize],
-                    >(arr)
-                }
-            },
+            data: [const { AtomicUsize::new(0) }; MAX_CPUS as usize],
             _unused: PhantomData,
         }
     }
 
-    pub fn set_per_cpu(&self, val: &'static mut T) -> &'static mut T {
+    pub fn set_per_cpu(&self, val: &'static T) -> &'static T {
         let cpu = crate::arch::current_cpu();
-        assert!(self.is_null());
-
-        let addr = val as *mut T;
-        let addr = addr as usize;
-        self.data[cpu as usize].store(addr, core::sync::atomic::Ordering::Release);
-        val
-    }
-    pub fn set_for_cpu(&self, cpu: uCpus, val: &'static mut T) -> &'static mut T {
-        let addr = val as *mut T;
-        let addr = addr as usize;
-        let prev = self.data[cpu as usize].swap(addr, core::sync::atomic::Ordering::AcqRel);
-        assert_eq!(prev, 0);
+        let addr = from_ref(val) as usize;
+        let res =
+            self.data[cpu as usize].compare_exchange(0, addr, Ordering::Release, Ordering::Relaxed);
+        assert!(res.is_ok(), "StaticPerCpu slot already set for cpu {cpu}");
         val
     }
 
-    pub fn get_per_cpu(&self) -> &'static mut T {
-        let addr: usize = self.data[crate::arch::current_cpu() as usize].load(Ordering::Acquire);
-        debug_assert_ne!(addr, 0usize);
-        unsafe { &mut *(addr as *mut T) }
+    pub fn get_per_cpu(&self) -> &'static T {
+        self.get_for_cpu(crate::arch::current_cpu())
     }
 
-    #[allow(clippy::mut_from_ref)]
-    pub fn get(&self) -> Option<&mut T> {
-        let addr: usize = self.data[crate::arch::current_cpu() as usize].load(Ordering::Relaxed);
-        if addr == 0 {
-            None
-        } else {
-            Some(unsafe { &mut *(addr as *mut T) })
-        }
+    pub fn get(&self) -> Option<&'static T> {
+        let ptr =
+            self.data[crate::arch::current_cpu() as usize].load(Ordering::Acquire) as *const T;
+        // SAFETY: `set_per_cpu` only publishes valid `&'static T` pointers with Release ordering.
+        unsafe { ptr.as_ref() }
     }
 
     pub fn get_for_cpu(&self, cpu: uCpus) -> &'static T {
-        let addr: usize = self.data[cpu as usize].load(Ordering::Acquire);
-        debug_assert_ne!(addr, 0usize);
-        unsafe { &*(addr as *const T) }
+        let ptr = self.data[cpu as usize].load(Ordering::Acquire) as *const T;
+        // SAFETY: `set_per_cpu` only publishes valid `&'static T` pointers with Release ordering.
+        unsafe { ptr.as_ref() }.expect("uninitialized StaticPerCpu slot")
     }
 
-    /// Call `f()` for each cpu. Break the loop if `f()` returns true.
+    /// Call `f()` for each initialized cpu. Break the loop if `f()` returns true.
     pub fn for_each_cpu<F: FnMut(uCpus, &T) -> bool>(&self, f: &mut F) {
-        for cpu in 0..MAX_CPUS {
-            let addr: usize = self.data[cpu as usize].load(Ordering::Acquire);
-            if addr == 0 {
-                break;
-            }
-
-            let val = unsafe { &*(addr as *mut T) as &T };
+        for cpu in 0..crate::arch::num_cpus() {
+            let ptr = self.data[cpu as usize].load(Ordering::Acquire) as *const T;
+            let Some(val) = (unsafe { ptr.as_ref() }) else {
+                continue;
+            };
             if f(cpu, val) {
                 break;
             }
@@ -77,8 +56,7 @@ impl<T> StaticPerCpu<T> {
     }
 
     pub fn is_null(&self) -> bool {
-        self.data[crate::arch::current_cpu() as usize].load(core::sync::atomic::Ordering::Relaxed)
-            == 0
+        self.data[crate::arch::current_cpu() as usize].load(Ordering::Acquire) == 0
     }
 
     pub fn count_set(&self) -> uCpus {

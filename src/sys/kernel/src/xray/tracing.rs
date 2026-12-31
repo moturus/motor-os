@@ -8,11 +8,11 @@ use crate::{
     config::{uCpus, TRACE_BUFFER_SIZE},
 };
 
-use crate::util::{StaticPerCpu, StaticRef};
+use crate::util::{SpinLock, StaticPerCpu, StaticRef};
 
 const _: () = assert!(TRACE_BUFFER_SIZE.is_power_of_two());
 
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone)]
 struct TraceRecord {
     ts: Instant,
     event: &'static str,
@@ -22,6 +22,14 @@ struct TraceRecord {
 }
 
 impl TraceRecord {
+    const EMPTY: Self = Self {
+        ts: Instant::nan(),
+        event: "",
+        arg0: 0,
+        arg1: 0,
+        arg2: 0,
+    };
+
     fn new(event: &'static str, arg0: u64, arg1: u64, arg2: u64) -> Self {
         Self {
             ts: Instant::now(),
@@ -45,37 +53,83 @@ impl TraceRecord {
     }
 }
 
-struct TraceBuffer {
-    next_record: AtomicUsize,
+fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+    // Local non-`nomem` cli/sti act as compiler memory barriers around lock access
+    // (third_party/x86_64 0.14.9 marks interrupts::disable/enable `nomem`).
+    const RFLAGS_IF: u64 = 1 << 9;
+    let rflags = crate::arch::read_rflags();
+    unsafe { core::arch::asm!("cli", options(nostack)) };
+    let res = f();
+    if (rflags & RFLAGS_IF) != 0 {
+        unsafe { core::arch::asm!("sti", options(nostack)) };
+    }
+    res
+}
+
+struct TraceBufferInner {
+    next_record: usize,
     traces: [TraceRecord; TRACE_BUFFER_SIZE],
 }
 
+struct TraceBuffer(SpinLock<Box<TraceBufferInner>>);
+
 impl TraceBuffer {
-    fn new() -> &'static mut Self {
-        Box::leak(Box::new(TraceBuffer {
-            next_record: AtomicUsize::new(0),
-            traces: [TraceRecord::default(); TRACE_BUFFER_SIZE],
-        }))
+    fn new() -> &'static Self {
+        // Initialize in place on the heap so debug builds do not stage a 6 KiB
+        // `TraceBufferInner` temporary on a 20 KiB IST or kernel stack.
+        let mut inner = Box::<TraceBufferInner>::new_uninit();
+        let inner = unsafe {
+            let base = inner.as_mut_ptr();
+            core::ptr::addr_of_mut!((*base).next_record).write(0);
+            let traces = core::ptr::addr_of_mut!((*base).traces).cast::<TraceRecord>();
+            for i in 0..TRACE_BUFFER_SIZE {
+                traces.add(i).write(TraceRecord::EMPTY);
+            }
+            inner.assume_init()
+        };
+        Box::leak(Box::new(TraceBuffer(SpinLock::new(inner))))
     }
 
-    fn add_trace(&mut self, event: &'static str, arg0: u64, arg1: u64, arg2: u64) {
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            let idx = self.next_record.fetch_add(1, Ordering::AcqRel);
-            self.traces[idx & (TRACE_BUFFER_SIZE - 1)] = TraceRecord::new(event, arg0, arg1, arg2)
+    fn add_trace(&self, event: &'static str, arg0: u64, arg1: u64, arg2: u64) {
+        without_interrupts(|| {
+            // Skip if a cross-CPU dump holds the lock (tracing is stopped) or an NMI reentered.
+            let Some(mut inner) = self.0.try_lock() else {
+                return;
+            };
+            let idx = inner.next_record;
+            inner.next_record = idx.wrapping_add(1);
+            inner.traces[idx & (TRACE_BUFFER_SIZE - 1)] = TraceRecord::new(event, arg0, arg1, arg2);
         });
     }
 
     fn dump(cpu: uCpus, buffer: &Self) {
-        x86_64::instructions::interrupts::without_interrupts(|| {
+        without_interrupts(|| {
+            // Never spin on the current CPU (a fault may have interrupted add_trace),
+            // and bound remote waits so a wedged CPU cannot stall watchdog dumps.
+            let mut guard = buffer.0.try_lock();
+            if guard.is_none() && cpu != crate::arch::current_cpu() {
+                for _ in 0..10_000 {
+                    core::hint::spin_loop();
+                    guard = buffer.0.try_lock();
+                    if guard.is_some() {
+                        break;
+                    }
+                }
+            }
+            let Some(inner) = guard else {
+                crate::write_serial!("\nTRACE DUMP for CPU {}: buffer locked\n\n", cpu);
+                return;
+            };
+
             crate::write_serial!("\nTRACE DUMP for CPU {}:\n\n", cpu);
-            let mut next = buffer.next_record.load(Ordering::Acquire);
+            let mut next = inner.next_record;
             if next > TRACE_BUFFER_SIZE {
                 next &= TRACE_BUFFER_SIZE - 1;
-                for trace in &buffer.traces[next..] {
+                for trace in &inner.traces[next..] {
                     trace.dump(cpu);
                 }
             }
-            for trace in &buffer.traces[..next] {
+            for trace in &inner.traces[..next] {
                 trace.dump(cpu);
             }
         });

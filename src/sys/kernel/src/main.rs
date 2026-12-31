@@ -16,6 +16,8 @@ pub mod config;
 pub mod init;
 pub mod mm;
 pub mod sched;
+#[cfg(debug_assertions)]
+mod self_tests;
 pub mod uspace;
 pub mod util;
 pub mod xray;

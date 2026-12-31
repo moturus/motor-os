@@ -349,6 +349,8 @@ extern "C" fn cpu_main(this_cpu: u64, boot_rsp: u64) -> ! {
         #[cfg(debug_assertions)]
         cmdline::self_test();
         #[cfg(debug_assertions)]
+        crate::self_tests::run();
+        #[cfg(debug_assertions)]
         crate::arch::time::self_test();
         crate::xray::stats::init();
         #[cfg(debug_assertions)]

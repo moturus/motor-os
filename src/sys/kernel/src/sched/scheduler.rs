@@ -192,9 +192,7 @@ struct Scheduler {
     timers: Timers,
 
     // Stats.
-    load_tick: Instant,
     load_prev: AtomicU64,
-    load_curr: u64,
 
     /// Set by every timer tick, cleared by the loop: drives the load
     /// accounting and the syscall-exit yield, and ends the slice of a thread
@@ -225,10 +223,7 @@ impl Scheduler {
             local_queue: SpinLock::new(VecDeque::with_capacity(INITIAL_QUEUE_SIZE)),
             timers: Timers::new(),
 
-            load_tick: Instant::now(),
-
             load_prev: AtomicU64::new(0),
-            load_curr: 0,
             timer_irq_tick: AtomicBool::new(false),
 
             #[cfg(debug_assertions)]
@@ -239,73 +234,18 @@ impl Scheduler {
     }
 
     #[inline]
-    fn update_load(&mut self, was_running: bool) {
-        let now = Instant::now();
-        assert!(self.load_tick <= now);
-        if self.load_tick == now {
-            return;
-        }
-
-        if (now.as_u64() - self.load_tick.as_u64()) > 24 * Self::LOAD_PERIOD {
-            // The VM was preempted or sleeping.
-            self.load_tick = now;
-            self.load_prev.store(0, Ordering::Relaxed);
-            self.load_curr = 0;
-            return;
-        }
-        let mut load_prev = self.load_prev.load(Ordering::Relaxed);
-
-        let mut iter = 0_u64;
-        loop {
-            iter += 1;
-            if iter > 1_000 {
-                // panic!("update_load looping");
-                log::error!("update_load looping");
-                return;
-            }
-            let period_end =
-                (self.load_tick.as_u64() + Self::LOAD_PERIOD) & !(Self::LOAD_PERIOD - 1);
-            if period_end > now.as_u64() {
-                if was_running {
-                    self.load_curr += now.as_u64() - self.load_tick.as_u64();
-                }
-                break;
-            }
-
-            let interval = self.load_curr
-                + if was_running {
-                    period_end - self.load_tick.as_u64()
-                } else {
-                    0
-                };
-            self.load_tick = Instant::from_u64(period_end);
-            self.load_curr = 0;
-
-            load_prev += interval;
-
-            if self.load_tick == now {
-                break;
-            }
-            load_prev >>= 1;
-        }
-
-        self.load_prev.store(load_prev, Ordering::Release);
-        self.load_tick = now;
-    }
-
-    #[inline]
-    fn idle_start(&mut self) {
-        self.update_load(true);
+    fn idle_start(&self, load: &mut LoadTracker) {
+        load.update(&self.load_prev, true);
         // Stay visible throughout the poll, including the transition to hlt.
         self.polling.store(true, Ordering::Release);
         GLOBAL_READY_QUEUE_NORMAL.idle.enter(self.cpu);
     }
 
     #[inline]
-    fn idle_stop(&mut self) {
+    fn idle_stop(&self, load: &mut LoadTracker) {
         GLOBAL_READY_QUEUE_NORMAL.idle.leave(self.cpu);
         self.polling.store(false, Ordering::Release);
-        self.update_load(false);
+        load.update(&self.load_prev, false);
     }
 
     fn load(&self) -> u64 {
@@ -532,8 +472,9 @@ impl Scheduler {
         Some(job)
     }
 
-    fn sched_loop(&mut self, mut last_tsc_scale: Option<moto_sys::TscScale>) -> ! {
+    fn sched_loop(&self, mut last_tsc_scale: Option<moto_sys::TscScale>) -> ! {
         let mut idle_iterations = 0_u8;
+        let mut load = LoadTracker::new();
 
         // The I/O manager's thread is pinned to CPU 0 (see sys_affine_cpu).
         // Local work gets two turns per global turn there, so that sys-io
@@ -581,7 +522,7 @@ impl Scheduler {
             idle_iterations = idle_iterations.saturating_add(1);
 
             if self.timer_irq_tick.swap(false, Ordering::Relaxed) {
-                self.update_load(true);
+                load.update(&self.load_prev, true);
             }
 
             // Due timers are popped on every pass, so a sleeper waits for the
@@ -659,7 +600,7 @@ impl Scheduler {
 
             // Let the last process's TLB shootdowns skip this idle CPU.
             crate::arch::install_kernel_page_table();
-            self.idle_start();
+            self.idle_start(&mut load);
 
             if !self.halt_poll() {
                 interrupts::disable();
@@ -682,10 +623,79 @@ impl Scheduler {
                     crate::xray::tracing::trace("scheduler hlt wake", 0, 0, 0);
                 }
             }
-            self.idle_stop();
+            self.idle_stop(&mut load);
             idle_iterations = 0;
             local_turns_left = local_turns; // Work handed to an idle CPU is queued locally.
         }
+    }
+}
+
+struct LoadTracker {
+    tick: Instant,
+    curr: u64,
+}
+
+impl LoadTracker {
+    fn new() -> Self {
+        Self {
+            tick: Instant::now(),
+            curr: 0,
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, load_prev_out: &AtomicU64, was_running: bool) {
+        let now = Instant::now();
+        assert!(self.tick <= now);
+        if self.tick == now {
+            return;
+        }
+
+        if (now.as_u64() - self.tick.as_u64()) > 24 * Scheduler::LOAD_PERIOD {
+            // The VM was preempted or sleeping.
+            self.tick = now;
+            load_prev_out.store(0, Ordering::Relaxed);
+            self.curr = 0;
+            return;
+        }
+        let mut load_prev = load_prev_out.load(Ordering::Relaxed);
+
+        let mut iter = 0_u64;
+        loop {
+            iter += 1;
+            if iter > 1_000 {
+                // panic!("update_load looping");
+                log::error!("update_load looping");
+                return;
+            }
+            let period_end =
+                (self.tick.as_u64() + Scheduler::LOAD_PERIOD) & !(Scheduler::LOAD_PERIOD - 1);
+            if period_end > now.as_u64() {
+                if was_running {
+                    self.curr += now.as_u64() - self.tick.as_u64();
+                }
+                break;
+            }
+
+            let interval = self.curr
+                + if was_running {
+                    period_end - self.tick.as_u64()
+                } else {
+                    0
+                };
+            self.tick = Instant::from_u64(period_end);
+            self.curr = 0;
+
+            load_prev += interval;
+
+            if self.tick == now {
+                break;
+            }
+            load_prev >>= 1;
+        }
+
+        load_prev_out.store(load_prev, Ordering::Release);
+        self.tick = now;
     }
 }
 

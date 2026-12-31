@@ -286,12 +286,12 @@ This review covers Motor OS's core subsystems under `src/sys/`:
    **RT-28**), `u32` arg/env encoding overflow (**RT-8**), `oneshot` send/drop race (**RT-40**),
    and Motor OS `std::net` empty/multi-address connect handling (**RT-45**). (**RT-4**, **RT-5**,
    **RT-9**, **RT-13** `[FIXED]`.)
-4. **High-Leverage Simplifications & Boot/I/O Performance**: Eliminating kernel `StaticPerCpu` and
-   `{Process, Thread}::get_mut` `&mut`-from-`&` UB (**S-11**, **S-12**), deleting boot-time
+4. **High-Leverage Simplifications & Boot/I/O Performance**: Eliminating kernel
+   `{Process, Thread}::get_mut` `&mut`-from-`&` UB (**S-12**), deleting boot-time
    `BlockCache::pinned_blocks` reads (**P-1** / **S-19**) and redundant spawn/stat RPCs (**P-4**,
    **P-33**, **S-18**), deduplicating `io_channel` (**S-6**), `Send + Sync` `FsClient` (**S-7**),
    `sys-io` shadow net tables (**S-24**), and slimming 8.1k LoC of debug-boot `sys-io` net
-   self-tests (**S-33**).
+   self-tests (**S-33**). (**S-11** `[FIXED]`.)
 
 ---
 
@@ -2375,12 +2375,27 @@ Each item below is a single cohesive simplification scoped for an incremental 10
 - **Simplification**: Consolidate stdio relay forwarding onto `rt::io_runtime` async tasks and
   delete `stdio_relay.rs`.
 
-#### S-11. [HIGH] Remove `StaticPerCpu::get_per_cpu() -> &'static mut T` UB (~60 LOC Net Cleanup)
-- **Current complexity**: `StaticPerCpu::get_per_cpu()` hands out `&'static mut T` from `&self` and
-  is called reentrantly from IRQ handlers on `Scheduler` and `X2APIC`, creating concurrent aliasing
-  `&mut` references.
-- **Simplification**: Make `StaticPerCpu` return `&'static T` only, moving `Scheduler`'s two local
-  load counters onto `sched_loop`'s stack and using `&self` / direct MSR accesses on `X2APIC`.
+#### S-11. [FIXED] [HIGH] Remove `StaticPerCpu::get_per_cpu() -> &'static mut T` UB
+- **Current complexity**: `StaticPerCpu::get_per_cpu()` and `StaticPerCpu::get()` handed out
+  `&'static mut T` / `Option<&mut T>` from `&self` and were called reentrantly from IRQ handlers on
+  `Scheduler` and `X2APIC`, creating concurrent aliasing `&mut` references (and `get()` used
+  `Ordering::Relaxed`).
+- **Fix (landed)**: Converted `StaticPerCpu<T>` (`src/sys/kernel/src/util/percpu.rs`) to return
+  shared `&'static T` references only, encoded `T: Sync` via `PhantomData<&'static T>`, replaced
+  the `transmute` in `init()` with a `const fn` atomic array initializer, upgraded `get()` /
+  `is_null()` to `Ordering::Acquire` with atomic `compare_exchange` in `set_per_cpu()` and
+  release-safe null checks in `get_per_cpu()` / `get_for_cpu()`, removed unused `set_for_cpu()`,
+  and fixed `for_each_cpu()` to skip unset slots across `0..num_cpus()`. Moved `Scheduler`'s
+  per-loop load counters (`load_tick`, `load_curr`) into a stack-local `LoadTracker` owned by
+  `sched_loop(&self, ...)`. Deleted `static X2APIC` and `pub fn x2apic()` in `arch/x64/irq.rs` in
+  favor of a local `X2APIC` at init and direct MSR writes (`IA32_TSC_DEADLINE`, inline
+  `mfence; lfence` + `IA32_X2APIC_ICR`), wrapped `IDT` in `PerCpuIdt(UnsafeCell<...>)`
+  initialized in place via `Box::new_uninit()` before publication and updated via raw volatile
+  slot accesses under `cli` in `assert_unmapped_faults`, simplified `GDT` to
+  `StaticPerCpu<GlobalDescriptorTable>`, and synchronized heap-initialized `TraceBuffer` behind a
+  per-CPU `SpinLock` with non-`nomem` `cli`/`sti` and bounded `try_lock()` in `dump()` to prevent
+  aliasing UB, cross-CPU races, and crash/watchdog deadlocks. Covered by the boot-time kernel
+  self-test in `src/sys/kernel/src/self_tests/mod.rs`.
 
 #### S-12. [HIGH] Eliminate Kernel `{Process, Thread}::get_mut` `&mut`-From-`&` UB (~150 LOC)
 - **Current complexity**: `Process::get_mut` and `Thread::get_mut` (`uspace/process.rs`) manufacture

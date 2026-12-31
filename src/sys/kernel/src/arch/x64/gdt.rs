@@ -46,7 +46,7 @@ fn new_tss() -> &'static TaskStateSegment {
     Box::leak(Box::new(tss))
 }
 
-static GDT: crate::util::StaticRef<StaticPerCpu<(GlobalDescriptorTable, Selectors)>> =
+static GDT: crate::util::StaticRef<StaticPerCpu<GlobalDescriptorTable>> =
     crate::util::StaticRef::default_const();
 
 fn new_gdt() -> (GlobalDescriptorTable, Selectors) {
@@ -80,13 +80,13 @@ pub fn gdt_init() {
     use x86_64::instructions::tables::load_tss;
 
     if crate::arch::current_cpu() == crate::arch::bsp() {
-        GDT.set(Box::leak(Box::new(StaticPerCpu::<(
-            GlobalDescriptorTable,
-            Selectors,
-        )>::init())));
+        GDT.set(Box::leak(Box::new(
+            StaticPerCpu::<GlobalDescriptorTable>::init(),
+        )));
     }
 
-    let (gdt, selectors) = GDT.set_per_cpu(Box::leak(Box::new(new_gdt())));
+    let (gdt, selectors) = new_gdt();
+    let gdt = GDT.set_per_cpu(Box::leak(Box::new(gdt)));
     gdt.load();
     unsafe {
         CS::set_reg(selectors.kernel_code_selector);
