@@ -621,6 +621,7 @@ pub fn is_stdio_child(args: &[String]) -> bool {
                 | STDIN_POLL_EOF_CHILD
                 | STDIN_EXIT_PARENT
                 | STDIN_EXIT_CHILD
+                | CORRUPT_STDIO_CHILD
         )
     })
 }
@@ -649,6 +650,7 @@ pub fn run_stdio_child(args: &[String]) -> ! {
         STDIN_POLL_EOF_CHILD => run_stdin_poll_eof_child(),
         STDIN_EXIT_PARENT => run_stdin_exit_parent(args),
         STDIN_EXIT_CHILD => run_stdin_exit_child(args),
+        CORRUPT_STDIO_CHILD => run_corrupt_stdio_child(args),
         INPUT_RECLAIM_IDLE => {
             std::thread::sleep(std::time::Duration::from_millis(50));
             std::process::exit(0)
@@ -1741,21 +1743,140 @@ fn test_stdio_pipe_take_unread() {
     assert_eq!(&prefix, b"ab");
     assert_eq!(writer.take_unread().unwrap(), b"cdef");
 
-    let (d1, d2) = moto_sdk::ipc::stdio_pipe::make_pair(SysHandle::SELF, SysHandle::SELF).unwrap();
-    let writer_addr = d2.buf_addr;
-    let ring_len = d2.buf_size >> 1;
-    let _reader = unsafe { StdioPipe::new_reader(d1) };
-    let writer = unsafe { StdioPipe::new_writer(d2) };
-    let counter = |offset| unsafe { &*((writer_addr + offset) as *const AtomicUsize) };
-
-    counter(0).store(2, Ordering::SeqCst);
-    counter(64).store(1, Ordering::SeqCst);
-    assert_eq!(writer.take_unread(), Err(moto_rt::E_INVALID_ARGUMENT));
-    counter(0).store(0, Ordering::SeqCst);
-    counter(64).store(ring_len + 1, Ordering::SeqCst);
-    assert_eq!(writer.take_unread(), Err(moto_rt::E_INVALID_ARGUMENT));
+    for (bad_reader, bad_writer) in [(2, 1), (0, 2049)] {
+        let (d1, d2) =
+            moto_sdk::ipc::stdio_pipe::make_pair(SysHandle::SELF, SysHandle::SELF).unwrap();
+        let writer_addr = d2.buf_addr;
+        let _reader = unsafe { StdioPipe::new_reader(d1) };
+        let writer = unsafe { StdioPipe::new_writer(d2) };
+        let counter = |offset| unsafe { &*((writer_addr + offset) as *const AtomicUsize) };
+        counter(0).store(bad_reader, Ordering::SeqCst);
+        counter(64).store(bad_writer, Ordering::SeqCst);
+        assert_eq!(writer.take_unread(), Err(moto_rt::E_INVALID_DATA));
+    }
 
     println!("test_stdio_pipe_take_unread PASS");
+}
+
+const CORRUPT_STDIO_CHILD: &str = "corrupt-stdio-child";
+
+#[repr(C)]
+struct RawProcessData {
+    version: u64,
+    stdio: [[u64; 6]; 3], // stdin, stdout, stderr: [tag, addr, size, handle, flags, 0]
+}
+
+fn run_corrupt_stdio_child(args: &[String]) -> ! {
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::io::{Read, Write};
+
+    let pd =
+        unsafe { &*(moto_rt::MOTO_SYS_CUSTOM_USERSPACE_REGION_START as *const RawProcessData) };
+    let atomic_usize = |addr, off| unsafe { &*((addr + off) as *const AtomicUsize) };
+    let atomic_u64 = |addr, off| unsafe { &*((addr + off) as *const AtomicU64) };
+    let (in_addr, out_addr, err_addr) = (
+        pd.stdio[0][1] as usize,
+        pd.stdio[1][1] as usize,
+        pd.stdio[2][1] as usize,
+    );
+    let out_ring = (pd.stdio[1][2] as usize) >> 1;
+
+    atomic_usize(out_addr, 64).store(out_ring + 1, Ordering::SeqCst);
+    if args.get(2).map(String::as_str) == Some("live-poll") {
+        let _ = moto_sys::SysCpu::wake(moto_sys::SysHandle::from_u64(pd.stdio[1][3]));
+        std::io::stderr().write_all(b"R").unwrap();
+        let _ = std::io::stdin().read(&mut [0u8; 1]);
+    } else {
+        atomic_usize(err_addr, 0).store(10, Ordering::SeqCst);
+        atomic_usize(in_addr, 0).store(usize::MAX, Ordering::SeqCst);
+        atomic_u64(in_addr, 40).store(1, Ordering::SeqCst);
+        atomic_u64(in_addr, 48).store(u64::MAX, Ordering::SeqCst);
+    }
+    moto_sys::SysCpu::exit_process(0)
+}
+
+fn test_corrupt_child_stdio_counters() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe().unwrap();
+    let spawn = |mode| {
+        Command::new(&exe)
+            .args([CORRUPT_STDIO_CHILD, mode])
+            .env(moto_rt::process::STDIO_IS_TERMINAL_ENV_KEY, "true")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let poll_until = |fd, mask| {
+        moto_rt::net::set_nonblocking(fd, true).unwrap();
+        let reg = moto_rt::poll::new().unwrap();
+        moto_rt::poll::add(reg, fd, 1, moto_rt::poll::POLL_READABLE).unwrap();
+        let mut ev = [moto_rt::poll::Event::default(); 1];
+        let deadline = moto_rt::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            assert_eq!(
+                moto_rt::poll::wait(reg, ev.as_mut_ptr(), 1, Some(deadline)).unwrap(),
+                1
+            );
+            if ev[0].events & mask != 0 {
+                break;
+            }
+        }
+        moto_rt::fs::close(reg).unwrap();
+    };
+    let mut buf = [0u8; 4096];
+
+    // Fast-exiting child: blocking overflow, stdin/Ctrl+C corruption, and polled
+    // underflow after POLL_READ_CLOSED (event_source.is_closed()).
+    let mut child = spawn("exit");
+    let (mut cin, mut cout, mut cerr) = (
+        child.stdin.take().unwrap(),
+        child.stdout.take().unwrap(),
+        child.stderr.take().unwrap(),
+    );
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        cout.read(&mut buf).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(
+        cin.write(b"\x03").unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(cin.write(b"hi").unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(
+        moto_rt::fs::flush(cin.as_raw_fd()),
+        Err(moto_rt::Error::InvalidData)
+    );
+    poll_until(cerr.as_raw_fd(), moto_rt::poll::POLL_READ_CLOSED);
+    assert_eq!(
+        cerr.read(&mut buf).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+
+    // Live polled child (matching sys-tty / russhd) surfaces InvalidData before exit.
+    let mut child = spawn("live-poll");
+    let (cin, mut cout, mut cerr) = (
+        child.stdin.take().unwrap(),
+        child.stdout.take().unwrap(),
+        child.stderr.take().unwrap(),
+    );
+    let mut ready = [0u8; 1];
+    cerr.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"R");
+    poll_until(cout.as_raw_fd(), moto_rt::poll::POLL_READABLE);
+    assert_eq!(
+        cout.read(&mut buf).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    drop(cin);
+    assert!(child.wait().unwrap().success());
+
+    println!("test_corrupt_child_stdio_counters PASS");
 }
 
 fn test_stdio_reader_wake_on_writer_drop() {
@@ -2046,6 +2167,7 @@ pub fn run_all_tests() {
     child_poll_stress(4000);
     test_stdio_pipe_flush();
     test_stdio_pipe_take_unread();
+    test_corrupt_child_stdio_counters();
     crate::stdio_terminal::run_all_tests();
     crate::stdio_peek::run_all_tests();
     test_stdio_reader_wake_on_writer_drop();

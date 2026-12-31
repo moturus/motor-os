@@ -15,7 +15,9 @@ use moto_sys::*;
 struct PipeBuffer {
     buf_addr: usize,
     work_buf_len: usize,
-    work_buf: &'static mut [u8],
+    is_reader: bool,
+    local_counter: usize,
+    peer_counter: usize,
     error_code: ErrorCode,
     ipc_handle: SysHandle,
 }
@@ -40,33 +42,53 @@ impl PipeBuffer {
     const CTRL_C_STATE_OFFSET: usize = Self::READER_CLOSING_OFFSET + 8;
     const CTRL_C_HANDLER_RAISED_OFFSET: usize = Self::CTRL_C_STATE_OFFSET + 8;
 
-    unsafe fn new(buf_addr: usize, buf_size: usize, ipc_handle: SysHandle) -> Self {
+    unsafe fn new(
+        buf_addr: usize,
+        buf_size: usize,
+        ipc_handle: SysHandle,
+        is_reader: bool,
+    ) -> Self {
         assert!(buf_addr & (Self::CACHELINE_SIZE - 1) == 0); // Require cacheline alignment.
         assert!(buf_size & (Self::CACHELINE_SIZE - 1) == 0); // Require cacheline alignment.
         assert!((buf_size >> 1) + Self::DATA_OFFSET < buf_size);
         assert!(buf_size.is_power_of_two());
 
-        assert!(Self::version(buf_addr) == 0);
-
         let work_buf_len = buf_size >> 1;
+        let version = Self::version_at(buf_addr).load(Ordering::Acquire);
+        let reader_counter = Self::reader_counter_at(buf_addr).load(Ordering::SeqCst);
+        let writer_counter = Self::writer_counter_at(buf_addr).load(Ordering::SeqCst);
+        let valid = version == 0 && writer_counter.wrapping_sub(reader_counter) <= work_buf_len;
+        let (local_counter, peer_counter, error_code) = if !valid {
+            (0, 0, moto_rt::E_INVALID_DATA)
+        } else if is_reader {
+            (reader_counter, writer_counter, moto_rt::E_OK)
+        } else {
+            (writer_counter, reader_counter, moto_rt::E_OK)
+        };
+
         PipeBuffer {
             buf_addr,
             work_buf_len,
-            work_buf: unsafe {
-                core::slice::from_raw_parts_mut(
-                    (buf_addr + Self::DATA_OFFSET) as *mut u8,
-                    work_buf_len,
-                )
-            },
-            error_code: moto_rt::E_OK,
+            is_reader,
+            local_counter,
+            peer_counter,
+            error_code,
             ipc_handle,
         }
     }
 
-    fn version(buf_addr: usize) -> u64 {
+    fn data_ptr(&self) -> *const u8 {
+        (self.buf_addr + Self::DATA_OFFSET) as *const u8
+    }
+
+    fn data_mut_ptr(&mut self) -> *mut u8 {
+        (self.buf_addr + Self::DATA_OFFSET) as *mut u8
+    }
+
+    fn version_at(buf_addr: usize) -> &'static AtomicU64 {
         unsafe {
             let addr = buf_addr + Self::VERSION_OFFSET;
-            *(addr as *const u64).as_ref().unwrap_unchecked()
+            (addr as *const AtomicU64).as_ref().unwrap_unchecked()
         }
     }
 
@@ -130,8 +152,12 @@ impl PipeBuffer {
     /// input), or `None` while it is open. The writer publishes its last bytes
     /// before the flag, so a caller that found the ring empty before it saw
     /// the flag must look again, or it would report EOF over unread bytes.
-    fn read_after_close(&mut self, dst: &mut [u8]) -> Option<usize> {
-        self.writer_closed().then(|| self.read(dst))
+    fn read_after_close(&mut self, dst: &mut [u8]) -> Result<Option<usize>, ErrorCode> {
+        if self.writer_closed() {
+            Ok(Some(self.read(dst)?))
+        } else {
+            Ok(None)
+        }
     }
 
     /// The reader is shutting this pipe down but has not gone yet: it will
@@ -156,7 +182,8 @@ impl PipeBuffer {
 
     fn failed_write(&mut self, err: ErrorCode, written: usize) -> Result<usize, ErrorCode> {
         self.error_code = err;
-        let written = written.saturating_sub(self.unwrite());
+        let unwound = self.unwrite()?;
+        let written = written.saturating_sub(unwound);
         if written == 0 {
             Err(self.write_error(err))
         } else {
@@ -164,81 +191,133 @@ impl PipeBuffer {
         }
     }
 
-    fn assert_invariants(&self) {
-        assert!(
-            self.reader_counter().load(Ordering::SeqCst)
-                <= self.writer_counter().load(Ordering::SeqCst)
-        );
-    }
-
-    fn can_read(&self) -> bool {
-        self.reader_counter().load(Ordering::Relaxed)
-            < self.writer_counter().load(Ordering::Relaxed)
-    }
-
-    fn can_write(&self) -> bool {
-        self.writer_counter().load(Ordering::Relaxed)
-            < ((self.reader_counter().load(Ordering::Relaxed)) + self.work_buf_len)
-    }
-
-    fn write(&mut self, src: &[u8]) -> usize {
-        let reader_counter = self.reader_counter().load(Ordering::SeqCst);
-        let writer_counter = self.writer_counter().load(Ordering::SeqCst);
-
-        let mut to_write = reader_counter + self.work_buf_len - writer_counter;
-
-        if to_write > src.len() {
-            to_write = src.len();
+    /// Validate the shared-page counters against our private shadow counters
+    /// and ring capacity, returning `(reader_counter, writer_counter, buffered)`.
+    ///
+    /// Latches `E_INVALID_DATA` permanently if the peer corrupted either counter.
+    fn snapshot_counters(&mut self) -> Result<(usize, usize, usize), ErrorCode> {
+        if self.error_code == moto_rt::E_INVALID_DATA {
+            return Err(moto_rt::E_INVALID_DATA);
         }
 
+        let reader_counter = self.reader_counter().load(Ordering::SeqCst);
+        let writer_counter = self.writer_counter().load(Ordering::SeqCst);
+        let buffered = writer_counter.wrapping_sub(reader_counter);
+
+        let valid = if self.is_reader {
+            let prev_buffered = self.peer_counter.wrapping_sub(self.local_counter);
+            reader_counter == self.local_counter
+                && buffered >= prev_buffered
+                && buffered <= self.work_buf_len
+        } else {
+            let prev_buffered = self.local_counter.wrapping_sub(self.peer_counter);
+            writer_counter == self.local_counter && buffered <= prev_buffered
+        };
+
+        if !valid {
+            self.error_code = moto_rt::E_INVALID_DATA;
+            return Err(moto_rt::E_INVALID_DATA);
+        }
+
+        self.peer_counter = if self.is_reader {
+            writer_counter
+        } else {
+            reader_counter
+        };
+        Ok((reader_counter, writer_counter, buffered))
+    }
+
+    fn update_local_counter(&mut self, expected: usize, next: usize) -> Result<(), ErrorCode> {
+        let counter = if self.is_reader {
+            self.reader_counter()
+        } else {
+            self.writer_counter()
+        };
+        if counter
+            .compare_exchange(expected, next, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            self.error_code = moto_rt::E_INVALID_DATA;
+            return Err(moto_rt::E_INVALID_DATA);
+        }
+        self.local_counter = next;
+        Ok(())
+    }
+
+    fn has_unread(&mut self) -> Result<bool, ErrorCode> {
+        Ok(self.snapshot_counters()?.2 > 0)
+    }
+
+    fn copy_from_ring(&self, reader_counter: usize, dst: &mut [u8]) {
+        let len = dst.len();
+        debug_assert!(len <= self.work_buf_len);
+        let reader_offset = reader_counter & (self.work_buf_len - 1);
+        let first = len.min(self.work_buf_len - reader_offset);
+        let data = self.data_ptr();
+        // Safety: `first <= work_buf_len - reader_offset`, `len - first <= reader_offset`
+        // when `first < len`, and `dst` is private caller memory disjoint from the ring.
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.add(reader_offset), dst.as_mut_ptr(), first);
+            if first < len {
+                core::ptr::copy_nonoverlapping(data, dst.as_mut_ptr().add(first), len - first);
+            }
+        }
+    }
+
+    fn write(&mut self, src: &[u8]) -> Result<usize, ErrorCode> {
+        let (_, writer_counter, buffered) = self.snapshot_counters()?;
+        let to_write = (self.work_buf_len - buffered).min(src.len());
         if to_write == 0 {
-            return 0;
+            return Ok(0);
         }
 
         let writer_offset = writer_counter & (self.work_buf_len - 1);
-        if (writer_offset + to_write) <= self.work_buf_len {
-            self.work_buf[writer_offset..(writer_offset + to_write)]
-                .copy_from_slice(&src[0..to_write]);
-            self.writer_counter().fetch_add(to_write, Ordering::SeqCst);
-            return to_write;
+        let first_write = to_write.min(self.work_buf_len - writer_offset);
+        let data = self.data_mut_ptr();
+        // Safety: `first_write <= work_buf_len - writer_offset`,
+        // `to_write - first_write <= writer_offset` when `first_write < to_write`,
+        // and `src` is private caller memory disjoint from the ring.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), data.add(writer_offset), first_write);
+            if first_write < to_write {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(first_write),
+                    data,
+                    to_write - first_write,
+                );
+            }
         }
 
-        let first_write = self.work_buf_len - writer_offset;
-        self.work_buf[writer_offset..self.work_buf_len].copy_from_slice(&src[0..first_write]);
-
-        let second_write = to_write - first_write;
-        self.work_buf[0..second_write].copy_from_slice(&src[first_write..to_write]);
-
-        self.writer_counter().fetch_add(to_write, Ordering::SeqCst);
-        to_write
+        self.update_local_counter(writer_counter, writer_counter.wrapping_add(to_write))?;
+        Ok(to_write)
     }
 
     /// Copy up to `dst.len()` unread bytes into `dst` without consuming them.
-    fn peek(&self, dst: &mut [u8]) -> usize {
-        let writer_counter = self.writer_counter().load(Ordering::SeqCst);
-        let reader_counter = self.reader_counter().load(Ordering::SeqCst);
-
-        let to_read = (writer_counter - reader_counter).min(dst.len());
-        let reader_offset = reader_counter & (self.work_buf_len - 1);
-        let first_read = to_read.min(self.work_buf_len - reader_offset);
-        dst[..first_read]
-            .copy_from_slice(&self.work_buf[reader_offset..(reader_offset + first_read)]);
-        dst[first_read..to_read].copy_from_slice(&self.work_buf[..(to_read - first_read)]);
-        to_read
+    fn peek(&mut self, dst: &mut [u8]) -> Result<usize, ErrorCode> {
+        let (reader_counter, _, buffered) = self.snapshot_counters()?;
+        let to_read = buffered.min(dst.len());
+        if to_read > 0 {
+            self.copy_from_ring(reader_counter, &mut dst[..to_read]);
+        }
+        Ok(to_read)
     }
 
-    fn read(&mut self, dst: &mut [u8]) -> usize {
-        let to_read = self.peek(dst);
-        if to_read > 0 {
-            self.reader_counter().fetch_add(to_read, Ordering::SeqCst);
+    fn read(&mut self, dst: &mut [u8]) -> Result<usize, ErrorCode> {
+        let (reader_counter, _, buffered) = self.snapshot_counters()?;
+        let to_read = buffered.min(dst.len());
+        if to_read == 0 {
+            return Ok(0);
         }
-        to_read
+        self.copy_from_ring(reader_counter, &mut dst[..to_read]);
+
+        self.update_local_counter(reader_counter, reader_counter.wrapping_add(to_read))?;
+        Ok(to_read)
     }
 
     /// Deliver buffered bytes before reporting a peer error. A failed wake
     /// belongs to a later read, once the reader has drained the ring.
-    fn read_available(&mut self, dst: &mut [u8]) -> Option<usize> {
-        let read = self.read(dst);
+    fn read_available(&mut self, dst: &mut [u8]) -> Result<Option<usize>, ErrorCode> {
+        let read = self.read(dst)?;
         if read == 0 {
             return self.read_after_close(dst);
         }
@@ -247,40 +326,28 @@ impl PipeBuffer {
         {
             self.error_code = err;
         }
-        Some(read)
+        Ok(Some(read))
     }
 
     // Assuming the reader is gone, restore the unread bytes.
-    fn unwrite(&mut self) -> usize {
-        let writer_counter = self.writer_counter().load(Ordering::SeqCst);
-        let reader_counter = self.reader_counter().load(Ordering::SeqCst);
-
-        if writer_counter == reader_counter {
-            return 0;
+    fn unwrite(&mut self) -> Result<usize, ErrorCode> {
+        let (reader_counter, writer_counter, buffered) = self.snapshot_counters()?;
+        if buffered == 0 {
+            return Ok(0);
         }
 
-        self.writer_counter()
-            .store(reader_counter, Ordering::SeqCst);
-
-        writer_counter - reader_counter
+        self.update_local_counter(writer_counter, reader_counter)?;
+        Ok(buffered)
     }
 
     // Assuming the reader is gone, recover and retract its unread bytes.
     fn take_unread(&mut self) -> Result<Vec<u8>, ErrorCode> {
-        let writer_counter = self.writer_counter().load(Ordering::SeqCst);
-        let reader_counter = self.reader_counter().load(Ordering::SeqCst);
-        let unread = writer_counter
-            .checked_sub(reader_counter)
-            .filter(|unread| *unread <= self.work_buf_len)
-            .ok_or(moto_rt::E_INVALID_ARGUMENT)?;
-
-        let mut result = vec![0; unread];
-        let reader_offset = reader_counter & (self.work_buf_len - 1);
-        let first = unread.min(self.work_buf_len - reader_offset);
-        result[..first].copy_from_slice(&self.work_buf[reader_offset..reader_offset + first]);
-        result[first..].copy_from_slice(&self.work_buf[..unread - first]);
-        self.writer_counter()
-            .store(reader_counter, Ordering::SeqCst);
+        let (reader_counter, writer_counter, buffered) = self.snapshot_counters()?;
+        let mut result = vec![0; buffered];
+        if buffered > 0 {
+            self.copy_from_ring(reader_counter, &mut result);
+            self.update_local_counter(writer_counter, reader_counter)?;
+        }
         Ok(result)
     }
 }
@@ -322,12 +389,18 @@ struct CtrlCHeader {
 }
 
 impl CtrlCHeader {
-    fn scan(self, buf: &[u8], mut raised: impl FnMut(CtrlCAction)) -> Option<usize> {
-        let last = buf.iter().rposition(|byte| *byte == 0x03)?;
+    fn scan(
+        self,
+        buf: &[u8],
+        mut raised: impl FnMut(CtrlCAction),
+    ) -> Result<Option<usize>, ErrorCode> {
+        let Some(last) = buf.iter().rposition(|byte| *byte == 0x03) else {
+            return Ok(None);
+        };
         for _ in buf[..=last].iter().filter(|byte| **byte == 0x03) {
-            raised(self.raise());
+            raised(self.raise()?);
         }
-        Some(last + 1)
+        Ok(Some(last + 1))
     }
 
     fn state(&self) -> &AtomicU64 {
@@ -357,14 +430,16 @@ impl CtrlCHeader {
         }
     }
 
-    fn install_forward(&self) -> CtrlCForwardRoute {
+    fn install_forward(&self) -> Result<CtrlCForwardRoute, ErrorCode> {
         let mut state = self.state().load(Ordering::SeqCst);
         loop {
-            assert_eq!(state & CTRL_C_FORWARD, 0, "Ctrl+C route already installed");
+            if state & CTRL_C_FORWARD != 0 {
+                return Err(moto_rt::E_ALREADY_IN_USE);
+            }
             let generation = ((state & CTRL_C_GENERATION_MASK) >> CTRL_C_GENERATION_SHIFT)
                 .checked_add(1)
                 .filter(|value| *value <= CTRL_C_FIELD_MASK)
-                .expect("Ctrl+C route generation exhausted");
+                .ok_or(moto_rt::E_INVALID_DATA)?;
             let new_state =
                 (state & CTRL_C_HANDLER) | CTRL_C_FORWARD | (generation << CTRL_C_GENERATION_SHIFT);
             match self.state().compare_exchange(
@@ -374,9 +449,9 @@ impl CtrlCHeader {
                 Ordering::SeqCst,
             ) {
                 Ok(_) => {
-                    return CtrlCForwardRoute {
+                    return Ok(CtrlCForwardRoute {
                         generation: generation as u32,
-                    };
+                    });
                 }
                 Err(current) => state = current,
             }
@@ -404,24 +479,24 @@ impl CtrlCHeader {
         }
     }
 
-    fn raise(&self) -> CtrlCAction {
+    fn raise(&self) -> Result<CtrlCAction, ErrorCode> {
         self.raise_from(self.state().load(Ordering::SeqCst))
     }
 
-    fn raise_from(&self, mut state: u64) -> CtrlCAction {
+    fn raise_from(&self, mut state: u64) -> Result<CtrlCAction, ErrorCode> {
         loop {
             if state & CTRL_C_FORWARD == 0 {
                 if state & CTRL_C_HANDLER == 0 {
-                    return CtrlCAction::Default;
+                    return Ok(CtrlCAction::Default);
                 }
                 let sequence = self
                     .handler_raised()
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
                         value.checked_add(1)
                     })
-                    .expect("Ctrl+C handler sequence exhausted")
+                    .map_err(|_| moto_rt::E_INVALID_DATA)?
                     + 1;
-                return CtrlCAction::Handler(sequence);
+                return Ok(CtrlCAction::Handler(sequence));
             }
 
             let generation = self.generation(state);
@@ -429,7 +504,7 @@ impl CtrlCHeader {
             let next = count
                 .checked_add(1)
                 .filter(|value| *value <= CTRL_C_FIELD_MASK)
-                .expect("Ctrl+C forward-event count exhausted");
+                .ok_or(moto_rt::E_INVALID_DATA)?;
             let new_state = (state & !CTRL_C_COUNT_MASK) | (next << CTRL_C_COUNT_SHIFT);
             match self.state().compare_exchange(
                 state,
@@ -438,14 +513,17 @@ impl CtrlCHeader {
                 Ordering::SeqCst,
             ) {
                 Ok(_) => {
-                    return CtrlCAction::Forward(CtrlCForwardRoute { generation }, next as u32);
+                    return Ok(CtrlCAction::Forward(
+                        CtrlCForwardRoute { generation },
+                        next as u32,
+                    ));
                 }
                 Err(current)
                     if current & CTRL_C_FORWARD != 0 && self.generation(current) == generation =>
                 {
                     state = current;
                 }
-                Err(_) => return CtrlCAction::Dropped,
+                Err(_) => return Ok(CtrlCAction::Dropped),
             }
         }
     }
@@ -475,19 +553,38 @@ struct Counters {
 
 impl Counters {
     fn can_read(&self) -> bool {
-        PipeBuffer::reader_counter_at(self.buf_addr).load(Ordering::Relaxed)
-            < PipeBuffer::writer_counter_at(self.buf_addr).load(Ordering::Relaxed)
-            || self.writer_closed()
+        // Load reader before writer with Acquire so a live unread delta cannot
+        // tear into a false negative; corrupt deltas stay non-zero and wake reads.
+        let reader = PipeBuffer::reader_counter_at(self.buf_addr).load(Ordering::Acquire);
+        let writer = PipeBuffer::writer_counter_at(self.buf_addr).load(Ordering::Acquire);
+        writer != reader || self.writer_closed()
     }
 
     fn can_write(&self) -> bool {
-        PipeBuffer::writer_counter_at(self.buf_addr).load(Ordering::Relaxed)
-            < PipeBuffer::reader_counter_at(self.buf_addr).load(Ordering::Relaxed)
-                + self.work_buf_len
+        // Load writer before reader with Acquire so available space cannot tear
+        // into a false-negative `== work_buf_len`; corrupt deltas wake writes.
+        let writer = PipeBuffer::writer_counter_at(self.buf_addr).load(Ordering::Acquire);
+        let reader = PipeBuffer::reader_counter_at(self.buf_addr).load(Ordering::Acquire);
+        writer.wrapping_sub(reader) != self.work_buf_len
     }
 
-    fn reader_total(&self) -> usize {
-        PipeBuffer::reader_counter_at(self.buf_addr).load(Ordering::Acquire)
+    fn peer_bytes_written(&self) -> usize {
+        let mut reader = PipeBuffer::reader_counter_at(self.buf_addr).load(Ordering::Acquire);
+        for attempt in 0..5 {
+            let writer = PipeBuffer::writer_counter_at(self.buf_addr).load(Ordering::Acquire);
+            if writer.wrapping_sub(reader) <= self.work_buf_len {
+                return writer;
+            }
+            if attempt == 4 {
+                return 0;
+            }
+            let next_reader = PipeBuffer::reader_counter_at(self.buf_addr).load(Ordering::Acquire);
+            if next_reader == reader {
+                return 0;
+            }
+            reader = next_reader;
+        }
+        0
     }
 
     fn close_writer(&self) {
@@ -552,6 +649,7 @@ impl StdioPipe {
                     pipe_data.buf_addr,
                     pipe_data.buf_size,
                     SysHandle::from_u64(pipe_data.ipc_handle),
+                    true,
                 )
             })),
             counters: Some(Counters {
@@ -575,6 +673,7 @@ impl StdioPipe {
                     pipe_data.buf_addr,
                     pipe_data.buf_size,
                     SysHandle::from_u64(pipe_data.ipc_handle),
+                    false,
                 )
             })),
             counters: Some(Counters {
@@ -594,12 +693,11 @@ impl StdioPipe {
             return Ok(0);
         };
         let mut buffer = buffer.lock();
-        buffer.assert_invariants();
         if buf.is_empty() {
             return Err(moto_rt::E_INVALID_ARGUMENT);
         }
         loop {
-            if let Some(read) = buffer.read_available(buf) {
+            if let Some(read) = buffer.read_available(buf)? {
                 return Ok(read);
             }
             if buffer.error_code != moto_rt::E_OK {
@@ -621,7 +719,7 @@ impl StdioPipe {
 
         let mut buffer = buffer.lock();
 
-        if let Some(read) = buffer.read_available(buf) {
+        if let Some(read) = buffer.read_available(buf)? {
             return Ok(read);
         }
         if buffer.error_code != moto_rt::E_OK {
@@ -640,14 +738,14 @@ impl StdioPipe {
             return Ok(0);
         };
 
-        let buffer = buffer.lock();
-        let sz = buffer.peek(buf);
+        let mut buffer = buffer.lock();
+        let sz = buffer.peek(buf)?;
         if sz > 0 {
             return Ok(sz);
         }
         // The writer publishes its last bytes before it closes: look again.
         if buffer.writer_closed() {
-            return Ok(buffer.peek(buf));
+            return buffer.peek(buf);
         }
         if buffer.error_code != moto_rt::E_OK {
             return Err(buffer.error_code);
@@ -666,7 +764,7 @@ impl StdioPipe {
 
         let mut buffer = buffer_ref.lock();
 
-        if !buffer.can_read() {
+        if !buffer.has_unread()? {
             return Ok(());
         }
         if buffer.error_code == moto_rt::E_OK
@@ -674,7 +772,7 @@ impl StdioPipe {
         {
             buffer.error_code = err;
         }
-        if !buffer.can_read() {
+        if !buffer.has_unread()? {
             return Ok(());
         }
         if buffer.error_code != moto_rt::E_OK {
@@ -694,7 +792,7 @@ impl StdioPipe {
 
         let mut buffer = buffer_ref.lock();
 
-        while buffer.can_read() {
+        while buffer.has_unread()? {
             // A departing reader may have drained the pipe before it closed.
             // Otherwise leave the unread tail available to the writer.
             if buffer.error_code != moto_rt::E_OK {
@@ -725,7 +823,6 @@ impl StdioPipe {
         if err != moto_rt::E_OK {
             return Err(err);
         }
-        buffer.assert_invariants();
         if buf.is_empty() {
             return Err(moto_rt::E_INVALID_ARGUMENT);
         }
@@ -733,7 +830,9 @@ impl StdioPipe {
         let mut written = 0_usize;
 
         loop {
-            while !buffer.can_write() {
+            let published = written;
+            let delta = buffer.write(&buf[written..])?;
+            if delta == 0 {
                 // Do not unwrite here: the reader is still draining, so bytes
                 // already in the ring are still on their way to it, and
                 // rewinding the write counter under a live reader would race
@@ -749,10 +848,10 @@ impl StdioPipe {
                 {
                     return buffer.failed_write(err, written);
                 }
+                continue;
             }
 
-            let published = written;
-            written += buffer.write(&buf[written..]);
+            written += delta;
             if buffer.reader_closing() {
                 if published > 0 {
                     return Ok(published);
@@ -791,7 +890,10 @@ impl StdioPipe {
             return (0, Err(err));
         }
 
-        let published = buffer.write(buf);
+        let published = match buffer.write(buf) {
+            Ok(published) => published,
+            Err(err) => return (0, Err(err)),
+        };
         if published == 0 {
             return (0, Err(moto_rt::E_NOT_READY));
         }
@@ -832,7 +934,7 @@ impl StdioPipe {
     }
 
     pub fn ctrl_c_install_forward(&self) -> Result<CtrlCForwardRoute, ErrorCode> {
-        Ok(self.ctrl_c_header()?.install_forward())
+        self.ctrl_c_header()?.install_forward()
     }
 
     pub fn ctrl_c_clear_forward(&self, route: CtrlCForwardRoute) -> Result<bool, ErrorCode> {
@@ -840,7 +942,7 @@ impl StdioPipe {
     }
 
     pub fn ctrl_c_raise(&self) -> Result<CtrlCAction, ErrorCode> {
-        Ok(self.ctrl_c_header()?.raise())
+        self.ctrl_c_header()?.raise()
     }
 
     /// Classify every Ctrl+C through the last one in `buf`.
@@ -856,7 +958,7 @@ impl StdioPipe {
         if !buf.contains(&0x03) {
             return Ok(None);
         }
-        Ok(self.ctrl_c_header()?.scan(buf, raised))
+        self.ctrl_c_header()?.scan(buf, raised)
     }
 
     pub fn ctrl_c_forward_count(&self, route: CtrlCForwardRoute) -> Result<Option<u32>, ErrorCode> {
@@ -869,7 +971,7 @@ impl StdioPipe {
         }
 
         if let Some(buffer) = self.buffer.as_ref() {
-            buffer.lock().reader_counter().load(Ordering::Relaxed)
+            buffer.lock().local_counter
         } else {
             0
         }
@@ -880,7 +982,7 @@ impl StdioPipe {
             return 0;
         }
         if let Some(buffer) = self.buffer.as_ref() {
-            buffer.lock().writer_counter().load(Ordering::Relaxed)
+            buffer.lock().local_counter
         } else {
             0
         }
@@ -888,10 +990,11 @@ impl StdioPipe {
 
     /// Snapshot the number of bytes published by this reader's peer.
     pub fn peer_bytes_written(&self) -> usize {
-        debug_assert!(self.is_reader);
-        self.counters.map_or(0, |counters| {
-            PipeBuffer::writer_counter_at(counters.buf_addr).load(Ordering::Acquire)
-        })
+        if !self.is_reader {
+            return 0;
+        }
+        self.counters
+            .map_or(0, |counters| counters.peer_bytes_written())
     }
 
     /// Return how many bytes the peer has consumed from this writer.
@@ -899,9 +1002,9 @@ impl StdioPipe {
         if self.is_reader {
             return Err(moto_rt::E_INVALID_ARGUMENT);
         }
-        self.counters
-            .map(|counters| counters.reader_total())
-            .ok_or(moto_rt::E_INVALID_ARGUMENT)
+        let buffer = self.buffer.as_ref().ok_or(moto_rt::E_INVALID_ARGUMENT)?;
+        let (reader_counter, _, _) = buffer.lock().snapshot_counters()?;
+        Ok(reader_counter)
     }
 
     /// Recover bytes that a departed reader left in this writer's ring.

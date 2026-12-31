@@ -535,24 +535,20 @@ struct CtrlCRelay {
 }
 
 impl CtrlCRelay {
-    fn new(source: Arc<StdioPipe>, child_process: moto_sys::syscalls::RaiiHandle) -> Self {
-        let route = source
-            .ctrl_c_install_forward()
-            .expect("terminal input pipe has no Ctrl+C header");
-        Self {
+    fn new(source: Arc<StdioPipe>, child_process: moto_sys::syscalls::RaiiHandle) -> Option<Self> {
+        let route = source.ctrl_c_install_forward().ok()?;
+        Some(Self {
             source,
             route,
             child_process,
             seen: 0,
-        }
+        })
     }
 
     fn service(&mut self, child_input: &StdioPipe) {
-        let count = self
-            .source
-            .ctrl_c_forward_count(self.route)
-            .expect("terminal input pipe has no Ctrl+C header")
-            .expect("Ctrl+C relay route disappeared before teardown");
+        let Some(count) = self.source.ctrl_c_forward_count(self.route).ok().flatten() else {
+            return;
+        };
         while self.seen < count {
             raise_child_ctrl_c(child_input, self.child_process.syshandle());
             self.seen += 1;
@@ -569,7 +565,7 @@ impl Drop for CtrlCRelay {
 fn raise_child_ctrl_c(child_input: &StdioPipe, child_process: SysHandle) {
     let action = child_input
         .ctrl_c_raise()
-        .expect("child input pipe has no Ctrl+C header");
+        .unwrap_or(moto_sdk::ipc::stdio_pipe::CtrlCAction::Default);
     apply_child_ctrl_c(child_input, child_process, action);
 }
 
@@ -646,7 +642,8 @@ async fn relay_in(
         }
     };
 
-    let mut ctrl_c = ctrl_c_process.map(|process| CtrlCRelay::new(owned.pipe.clone(), process));
+    let mut ctrl_c =
+        ctrl_c_process.and_then(|process| CtrlCRelay::new(owned.pipe.clone(), process));
     let mut source_signal = owned.pipe.handle().as_future();
     let mut source_alive = true;
     let mut buf = [0_u8; INHERITED_RELAY_BUFFER_SIZE];
@@ -1757,7 +1754,8 @@ impl PosixFile for ChildStdio {
             // output is lost.
             return match self.inner.nonblocking_read(buf) {
                 Ok(sz) => Ok(sz),
-                Err(_) => Ok(0),
+                Err(moto_rt::E_NOT_READY | moto_rt::E_BAD_HANDLE) => Ok(0),
+                Err(err) => Err(err),
             };
         }
         let res = if self.nonblocking.load(Ordering::Acquire) {

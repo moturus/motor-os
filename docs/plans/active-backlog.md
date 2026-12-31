@@ -283,10 +283,10 @@ This review covers Motor OS's core subsystems under `src/sys/`:
    `SHUTDOWN_RECEIVE` / `RST` defects (**IO-19**). (**IO-36**, **IO-37** `[FIXED]`.)
 3. **Userspace Runtime & IPC Soundness / DoS Vectors**: Unchecked arithmetic & POD/aliasing UB
    across `ipc::sync`, `io_channel`, and `TcpSocketStatsV1` (**RT-22**, **RT-23**, **RT-24**,
-   **RT-28**), untrusted `StdioPipe` counter panics in `sys-tty`/`russhd` (**RT-5**), `u32` arg/env
-   encoding overflow (**RT-8**), 100% CPU spin after polled `ChildFd` exit (**RT-9**), `FsClient`
-   cancelled-RPC `IoPage` leak (**RT-13**), `oneshot` send/drop race (**RT-40**), and Motor OS
-   `std::net` empty/multi-address connect handling (**RT-45**). (**RT-4** `[FIXED]`.)
+   **RT-28**), `u32` arg/env encoding overflow (**RT-8**), 100% CPU spin after polled `ChildFd`
+   exit (**RT-9**), `FsClient` cancelled-RPC `IoPage` leak (**RT-13**), `oneshot` send/drop race
+   (**RT-40**), and Motor OS `std::net` empty/multi-address connect handling (**RT-45**). (**RT-4**,
+   **RT-5** `[FIXED]`.)
 4. **High-Leverage Simplifications & Boot/I/O Performance**: Eliminating kernel `StaticPerCpu` and
    `{Process, Thread}::get_mut` `&mut`-from-`&` UB (**S-11**, **S-12**), deleting boot-time
    `BlockCache::pinned_blocks` reads (**P-1** / **S-19**) and redundant spawn/stat RPCs (**P-4**,
@@ -982,14 +982,29 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   `raw_channel_rejects_null_and_wrapping_channel_base`) and
   `moto-sdk/tests/ipc_pipe_and_channel.rs` (`sync_raw_channel_validates_bounds_and_overflow`).
 
-#### RT-5. [HIGH] Untrusted `StdioPipe` Counters Can Panic Parent Services (`sys-tty`, `russhd`)
-- **Locations**: `src/sys/lib/moto-sdk/src/ipc/stdio_pipe.rs:167-236, 723-752`.
-- **Mechanism**: `PipeBuffer::{assert_invariants, write, peek}` trust peer-writable `reader_counter`
-  and `writer_counter` on the shared page; a malicious child setting
-  `writer_counter < reader_counter` or `writer_counter - reader_counter > work_buf_len` panics
-  `sys-tty` (shutting down the VM via `sys-init`), `russhd`, or `rmux`.
-- **Fix**: Validate `writer_counter.wrapping_sub(reader_counter) <= work_buf_len` fallibly in
-  `PipeBuffer`, returning a broken-pipe/corrupt-channel error instead of panicking.
+#### RT-5. [FIXED] [HIGH] Untrusted `StdioPipe` Counters Panic Parent Services (`sys-tty`, `russhd`)
+- **Locations**: `src/sys/lib/moto-sdk/src/ipc/stdio_pipe.rs`;
+  `src/sys/lib/rt.vdso/src/stdio.rs`;
+  `src/sys/lib/moto-sdk/tests/{ipc_stdio_pipe_model.rs, ipc_pipe_and_channel.rs}`;
+  `src/sys/tests/systest/src/stdio.rs`.
+- **Mechanism**: `PipeBuffer::{assert_invariants, write, peek, unwrite, can_write}` and `Counters`
+  trusted peer-writable `reader_counter`, `writer_counter`, `version`, and `CtrlCHeader` counts on
+  the shared page; a malicious child setting `writer_counter < reader_counter`,
+  `writer_counter - reader_counter > work_buf_len`, `reader_counter = usize::MAX`, or saturated
+  Ctrl+C counters panicked `sys-tty` (shutting down the VM via `sys-init`), `russhd`, or `rmux`.
+- **Fix**: Removed `assert_invariants()` and `&'static mut [u8]` ring aliasing in `PipeBuffer`
+  (copying via raw ring pointers), added private `local_counter`/`peer_counter` shadow tracking
+  with fallible `snapshot_counters()` / `update_local_counter()` validation and wrapping CAS
+  updates across `read`, `peek`, `write`, `flush`, `unwrite`, `take_unread`, and
+  `peer_bytes_read`, latching `moto_rt::E_INVALID_DATA` permanently on corruption (including bad
+  initial `version`/counters and `CtrlCHeader` saturation); converted `Counters::{can_read,
+  can_write, peer_bytes_written}` to Acquire-ordered wrapping loads (with bounded retry on torn
+  `peer_bytes_written`), preserved `E_INVALID_DATA` in `rt.vdso` `ChildStdio::read` after remote
+  close, and made `CtrlCRelay::{new, service}` / `raise_child_ctrl_c` panic-free. Covered by
+  `moto-sdk/tests/ipc_stdio_pipe_model.rs`, `moto-sdk/tests/ipc_pipe_and_channel.rs`
+  (`stdio_pipe_rejects_corrupt_counters_and_handles_wraparound`), and
+  `src/sys/tests/systest/src/stdio.rs` (`test_stdio_pipe_take_unread`,
+  `test_corrupt_child_stdio_counters`).
 
 #### RT-6. [MEDIUM-HIGH] Blocking `StdioPipe` Write in `DiagnosticGuard` Deadlocks Panic Reporting
 - **Locations**: `src/sys/lib/rt.vdso/src/util/logging.rs:83-90, 263-301`.

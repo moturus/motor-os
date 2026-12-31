@@ -406,3 +406,58 @@ fn sync_raw_channel_validates_bounds_and_overflow() {
         );
     }
 }
+
+#[test]
+fn stdio_pipe_rejects_corrupt_counters_and_handles_wraparound() {
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    let counter = |addr, offset| unsafe { &*((addr + offset) as *const AtomicUsize) };
+    let u64_at = |addr, offset| unsafe { &*((addr + offset) as *const AtomicU64) };
+
+    let (rx, tx) = make_pair(SysHandle::SELF, SysHandle::SELF).unwrap();
+    let addr = tx.buf_addr;
+    let _reader = unsafe { StdioPipe::new_reader(rx) };
+    let writer = unsafe { StdioPipe::new_writer(tx) };
+    counter(addr, 0).store(usize::MAX, Ordering::SeqCst);
+    assert!(writer.can_write());
+    assert_eq!(writer.write(b"abc"), Err(moto_rt::E_INVALID_DATA));
+    assert_eq!(writer.flush(), Err(moto_rt::E_INVALID_DATA));
+    assert_eq!(writer.take_unread(), Err(moto_rt::E_INVALID_DATA));
+    assert_eq!(writer.peer_bytes_read(), Err(moto_rt::E_INVALID_DATA));
+
+    let mut big_buf = [0u8; 4096];
+    for (bad_r, bad_w) in [(0, 2049), (10, 0)] {
+        let (rx, tx) = make_pair(SysHandle::SELF, SysHandle::SELF).unwrap();
+        let addr = rx.buf_addr;
+        let reader = unsafe { StdioPipe::new_reader(rx) };
+        let _writer = unsafe { StdioPipe::new_writer(tx) };
+        counter(addr, 0).store(bad_r, Ordering::SeqCst);
+        counter(addr, 64).store(bad_w, Ordering::SeqCst);
+        assert!(reader.can_read());
+        assert_eq!(
+            reader.nonblocking_peek(&mut big_buf),
+            Err(moto_rt::E_INVALID_DATA)
+        );
+        assert_eq!(reader.read(&mut big_buf), Err(moto_rt::E_INVALID_DATA));
+    }
+
+    let (rx, tx) = make_pair(SysHandle::SELF, SysHandle::SELF).unwrap();
+    let addr = rx.buf_addr;
+    let reader = unsafe { StdioPipe::new_reader(rx) };
+    let writer = unsafe { StdioPipe::new_writer(tx) };
+    assert_eq!(reader.ctrl_c_register_handler(), Ok(0));
+    u64_at(addr, 48).store(u64::MAX, Ordering::SeqCst);
+    assert_eq!(writer.ctrl_c_raise(), Err(moto_rt::E_INVALID_DATA));
+
+    let (rx, tx) = make_pair(SysHandle::SELF, SysHandle::SELF).unwrap();
+    let start = usize::MAX - 3;
+    counter(rx.buf_addr, 0).store(start, Ordering::SeqCst);
+    counter(rx.buf_addr, 64).store(start, Ordering::SeqCst);
+    let reader = unsafe { StdioPipe::new_reader(rx) };
+    let writer = unsafe { StdioPipe::new_writer(tx) };
+    assert_eq!(writer.write(b"wrapped!"), Ok(8));
+    let mut got = [0u8; 8];
+    assert_eq!(reader.read(&mut got), Ok(8));
+    assert_eq!(&got, b"wrapped!");
+    assert_eq!(writer.peer_bytes_read(), Ok(start.wrapping_add(8)));
+}
