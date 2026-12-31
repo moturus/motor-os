@@ -38,6 +38,10 @@ pub(super) const TESTS: &[SelfTest] = &[
         "fs::lock_manager::queued_owner_cannot_queue_twice",
         lock_queued_owner_cannot_queue_twice,
     ),
+    (
+        "fs::lock_manager::per_connection_limits_and_cleanup",
+        lock_per_connection_limits_and_cleanup,
+    ),
     ("fs::mounts", mounts_check),
     ("fs::mount_config", mount_config),
     ("fs::disk_mount_config", disk_mount_config),
@@ -228,6 +232,94 @@ fn lock_queued_owner_cannot_queue_twice() -> Result<(), String> {
     st_assert_eq!(m.release(1, 1, 1), Ok(vec![2]));
     st_assert_eq!(m.release(1, 2, 2), Ok(vec![]));
     st_assert!(!m.owns(1, 2, 2));
+    Ok(())
+}
+
+fn lock_per_connection_limits_and_cleanup() -> Result<(), String> {
+    use lock_manager::{
+        Acquire, LockManager, MAX_LOCKS_PER_CONNECTION, MAX_QUEUED_PER_CONNECTION, Mode,
+    };
+
+    let mut m = LockManager::default();
+    let cap = MAX_LOCKS_PER_CONNECTION as u64;
+    let qcap = MAX_QUEUED_PER_CONNECTION as u64;
+
+    // Fill connection 1 to MAX_LOCKS_PER_CONNECTION across distinct entries.
+    for i in 1..=cap {
+        st_assert_eq!(
+            m.acquire(i as u128, 1, i, Mode::Exclusive, false, i),
+            Acquire::Granted
+        );
+    }
+    st_assert_eq!(
+        m.acquire(9999, 1, cap + 1, Mode::Shared, false, 77),
+        Acquire::LimitReached(77)
+    );
+    st_assert_eq!(
+        m.acquire(1, 1, 1, Mode::Exclusive, false, 88),
+        Acquire::AlreadyOwned(88)
+    );
+
+    // Contended try-lock reports WouldBlock even at the connection cap.
+    st_assert_eq!(
+        m.acquire(8000, 2, 1, Mode::Exclusive, false, 1),
+        Acquire::Granted
+    );
+    st_assert_eq!(
+        m.acquire(8000, 1, cap + 2, Mode::Exclusive, false, 2),
+        Acquire::WouldBlock
+    );
+
+    // Double-release on an unheld lock must not free an extra slot.
+    st_assert_eq!(m.release(1, 1, 1), Ok(vec![]));
+    st_assert_eq!(m.release(1, 1, 1), Ok(vec![]));
+    st_assert_eq!(
+        m.acquire(9999, 1, cap + 1, Mode::Shared, false, 77),
+        Acquire::Granted
+    );
+    st_assert_eq!(
+        m.acquire(9998, 1, cap + 2, Mode::Shared, false, 78),
+        Acquire::LimitReached(78)
+    );
+
+    // Queued cap and held+queued accounting across promotion.
+    let mut m = LockManager::default();
+    st_assert_eq!(
+        m.acquire(1, 1, 1, Mode::Exclusive, false, 1),
+        Acquire::Granted
+    );
+    for i in 1..=qcap {
+        st_assert_eq!(m.acquire(1, 2, i, Mode::Shared, true, i), Acquire::Queued);
+    }
+    st_assert_eq!(
+        m.acquire(1, 2, qcap + 1, Mode::Shared, true, 999),
+        Acquire::LimitReached(999)
+    );
+    for i in (qcap + 1)..=cap {
+        st_assert_eq!(
+            m.acquire(i as u128, 2, i, Mode::Exclusive, false, i),
+            Acquire::Granted
+        );
+    }
+    st_assert_eq!(
+        m.acquire(9999, 2, cap + 1, Mode::Exclusive, false, 1000),
+        Acquire::LimitReached(1000)
+    );
+
+    // Promoting all queued shared waiters preserves held + queued == cap.
+    let promoted = m.release(1, 1, 1).unwrap();
+    st_assert_eq!(promoted.len(), MAX_QUEUED_PER_CONNECTION);
+    st_assert_eq!(
+        m.acquire(9999, 2, cap + 1, Mode::Exclusive, false, 1001),
+        Acquire::LimitReached(1001)
+    );
+
+    // Disconnecting releases every held slot so the connection starts fresh.
+    st_assert!(m.disconnect(2).is_empty());
+    st_assert_eq!(
+        m.acquire(1, 2, 1, Mode::Exclusive, false, 1),
+        Acquire::Granted
+    );
     Ok(())
 }
 

@@ -17,7 +17,7 @@ pub fn is_none_child(args: &[String]) -> bool {
 pub fn run_none_child(args: &[String]) -> ! {
     use moto_sys::caps::ProcessRole;
 
-    assert_eq!(13, args.len());
+    assert_eq!(14, args.len());
     assert_eq!(
         ProcessRole::None,
         ProcessRole::from_caps(moto_sys::ProcessStaticPage::get().capabilities)
@@ -25,15 +25,16 @@ pub fn run_none_child(args: &[String]) -> ! {
 
     let root = &args[2];
     let no_read = parse_entry_id(&args[3]);
-    let read_only = parse_entry_id(&args[4]);
-    let rx_dir = parse_entry_id(&args[5]);
-    let rx_child = parse_entry_id(&args[6]);
-    let r_dir = parse_entry_id(&args[7]);
-    let rw_dir = parse_entry_id(&args[8]);
-    let source_denied_file = parse_entry_id(&args[9]);
-    let source_denied_dst = parse_entry_id(&args[10]);
-    let destination_denied_file = parse_entry_id(&args[11]);
-    let destination_denied_dst = parse_entry_id(&args[12]);
+    let no_read_dir = parse_entry_id(&args[4]);
+    let read_only = parse_entry_id(&args[5]);
+    let rx_dir = parse_entry_id(&args[6]);
+    let rx_child = parse_entry_id(&args[7]);
+    let r_dir = parse_entry_id(&args[8]);
+    let rw_dir = parse_entry_id(&args[9]);
+    let source_denied_file = parse_entry_id(&args[10]);
+    let source_denied_dst = parse_entry_id(&args[11]);
+    let destination_denied_file = parse_entry_id(&args[12]);
+    let destination_denied_dst = parse_entry_id(&args[13]);
 
     moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
         let client = FsClient::connect().unwrap();
@@ -43,6 +44,21 @@ pub fn run_none_child(args: &[String]) -> ! {
         assert_ne!(0, client.read(read_only, 0, &mut buf).await.unwrap());
         expect_denied(client.write(read_only, 0, b"no").await);
         expect_denied(client.resize(read_only, 0).await);
+
+        for op in [
+            moto_rt::fs::LOCK_SHARED,
+            moto_rt::fs::LOCK_EXCLUSIVE,
+            moto_rt::fs::TRY_LOCK_SHARED,
+            moto_rt::fs::TRY_LOCK_EXCLUSIVE,
+        ] {
+            expect_denied(client.file_lock(no_read, 1, op).await);
+            expect_denied(client.file_lock(no_read_dir, 1, op).await);
+            client.file_lock(read_only, 1, op).await.unwrap();
+            client
+                .file_lock(read_only, 1, moto_rt::fs::UNLOCK)
+                .await
+                .unwrap();
+        }
 
         assert_eq!(
             Some(rx_child),
@@ -371,6 +387,14 @@ pub fn run_all_tests() {
             .set_permissions(no_read, AccessPermissions::None)
             .await
             .unwrap();
+        let no_read_dir = client
+            .create_entry(root_id, EntryKind::Directory, "no-read-dir")
+            .await
+            .unwrap();
+        client
+            .set_permissions(no_read_dir, AccessPermissions::None)
+            .await
+            .unwrap();
         let read_only = create_file(&client, root_id, "read-only", b"readable").await;
         client
             .set_permissions(read_only, AccessPermissions::R)
@@ -444,6 +468,7 @@ pub fn run_all_tests() {
 
         [
             no_read,
+            no_read_dir,
             read_only,
             rx_dir,
             rx_child,

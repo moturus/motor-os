@@ -399,15 +399,25 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   unrecoverable so fire-and-forget writes never drop bytes silently mid-stream). Covered by
   `systest::tcp::test_tcp_tx_queue_is_bounded` alongside `test_write_backpressure_integrity`.
 
-#### IO-12. [HIGH] Unbounded Granted File Locks & Missing Access Check in `on_cmd_file_lock`
-- **Locations**: `src/sys/sys-io/src/runtime/fs/lock_manager.rs:73-121`;
-  `src/sys/sys-io/src/runtime/fs.rs:764-846`.
+#### IO-12. [FIXED] [HIGH] Unbounded Granted File Locks & Missing Access Check in `on_cmd_file_lock`
+- **Locations**: `src/sys/sys-io/src/runtime/fs/lock_manager.rs`;
+  `src/sys/sys-io/src/runtime/fs.rs`;
+  `src/sys/sys-io/src/self_tests/fs/{components.rs, mod.rs}`;
+  `src/sys/tests/systest/src/{file_locking.rs, fs_permissions.rs}`.
 - **Mechanism**: `LockManager::acquire` caps queued waiters (`64`) but puts no cap on `Granted`
   locks per connection (an `open_id = 0..N` loop on `ROOT_ID` grows `sys-io` heap without bound),
   and `on_cmd_file_lock` validates neither target entry existence nor caller read/access
   permissions.
-- **Fix**: Enforce a per-connection granted-lock limit and verify entry existence + caller access
-  permissions in `on_cmd_file_lock`.
+- **Fix**: Bounded active locks (`held + queued <= MAX_LOCKS_PER_CONNECTION = 256`, with
+  `queued <= 64`) per connection in `LockManager`, avoided inserting empty `FileLocks` /
+  `ConnectionLocks` entries before admission checks, tracked `held` across `acquire`, `grant`
+  promotion, `release`, and `disconnect` (ignoring unheld releases and dropping idle connection
+  entries), and validated target entry existence (`fs.metadata`) and caller read access
+  (`Need::Read`) in `on_cmd_file_lock` before lock acquisition while keeping `UNLOCK` purely
+  in-memory and preserving locks on readable files and `read_only = true` mounts. Covered by
+  `sys-io` self-tests (`fs::lock_manager::per_connection_limits_and_cleanup`,
+  `fs::mount_requests`) and `systest` (`fs_permissions::run_none_child`,
+  `file_locking::raw_lock_bounds_and_validation_test`).
 
 #### IO-13. [FIXED] [CRITICAL] `CMD_SPAWN` Maps Eager `PT_LOAD` Under `System` Before Cap Checks
 - **Locations**: `src/sys/lib/moto-sys/src/caps.rs`; `src/sys/kernel/src/uspace/process.rs`;

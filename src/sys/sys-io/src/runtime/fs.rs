@@ -706,7 +706,9 @@ pub(crate) async fn on_msg(
         moto_sdk::sys_io::api_fs::CMD_COPY_FILE_RANGE => {
             on_cmd_copy_file_range(msg, &sender, runtime, role).await
         }
-        moto_sdk::sys_io::api_fs::CMD_FILE_LOCK => on_cmd_file_lock(msg, &sender, runtime).await,
+        moto_sdk::sys_io::api_fs::CMD_FILE_LOCK => {
+            on_cmd_file_lock(msg, &sender, runtime, role).await
+        }
         moto_sdk::sys_io::api_fs::CMD_SPAWN => {
             spawn::on_cmd_spawn(msg, &sender, runtime, capabilities).await
         }
@@ -759,6 +761,7 @@ async fn on_cmd_file_lock(
     msg: moto_sdk::ipc::io_channel::Msg,
     sender: &channel_budget::ClientSender,
     runtime: FsRuntime,
+    role: Role,
 ) -> Result<()> {
     use lock_manager::{Acquire, Mode};
 
@@ -767,8 +770,9 @@ async fn on_cmd_file_lock(
         api_fs::file_lock_msg_decode(msg).map_err(map_native_error)?;
     let connection_id = sender.remote_handle().as_u64();
     if operation == moto_rt::fs::UNLOCK {
-        // Releasing touches only lock state, so it skips the quarantine gate:
-        // a holder can still unlock, and queued waiters get the mount's error.
+        // Releasing touches only lock state, so it skips the quarantine gate
+        // and filesystem checks: a holder can always unlock deleted, chmodded,
+        // or quarantined entries.
         let entry_id =
             mounts::canonical_unchecked(&runtime.mounts, runtime.entry_ids.decode(entry_id));
         let grants = runtime
@@ -786,8 +790,6 @@ async fn on_cmd_file_lock(
         send_lock_grants(grants, &runtime).await;
         return responded.map_err(map_native_error);
     }
-    let access = runtime.decode(entry_id)?;
-    let entry_id = access.id;
     let (mode, blocking) = match operation {
         moto_rt::fs::LOCK_SHARED => (Mode::Shared, true),
         moto_rt::fs::LOCK_EXCLUSIVE => (Mode::Exclusive, true),
@@ -795,6 +797,17 @@ async fn on_cmd_file_lock(
         moto_rt::fs::TRY_LOCK_EXCLUSIVE => (Mode::Exclusive, false),
         _ => return Err(ErrorKind::InvalidInput.into()),
     };
+    let access = runtime.decode(entry_id)?;
+    // Verify entry existence and caller read access before touching lock state
+    // (and before checking peer disconnect below, so no yield sits between
+    // liveness validation and `acquire`).
+    {
+        let fs = access.read().await?;
+        let metadata = fs.metadata(role, access.local).await?;
+        access.healthy()?;
+        moto_sdk::async_fs::check_access(&metadata, role, moto_sdk::async_fs::Need::Read)?;
+    }
+    let entry_id = access.id;
     evict_disconnected_connections(entry_id, mode, &runtime)?;
     // Do not yield between checking the peer and acquiring: a late request
     // must not recreate locks after its connection cleanup has run.
@@ -825,9 +838,10 @@ async fn on_cmd_file_lock(
                 let grants = runtime
                     .locks
                     .borrow_mut()
-                    .release(entry_id, connection_id, open_id)
-                    .expect("an immediate grant cannot have a pending acquisition");
-                send_lock_grants(grants, &runtime).await;
+                    .release(entry_id, connection_id, open_id);
+                if let Ok(grants) = grants {
+                    send_lock_grants(grants, &runtime).await;
+                }
                 return Err(map_native_error(err));
             }
             Ok(())
@@ -835,27 +849,35 @@ async fn on_cmd_file_lock(
         Acquire::Queued => Ok(()),
         Acquire::WouldBlock => Err(ErrorKind::WouldBlock.into()),
         Acquire::AlreadyOwned(_) => Err(ErrorKind::InvalidInput.into()),
-        Acquire::QueueFull(_) => Err(ErrorKind::OutOfMemory.into()),
+        Acquire::LimitReached(_) => Err(ErrorKind::OutOfMemory.into()),
     }
 }
 
 async fn send_lock_grants(mut grants: Vec<PendingLockResponse>, runtime: &FsRuntime) {
-    while let Some(mut grant) = grants.pop() {
-        let denied = if let Err(err) = grant.access.healthy() {
-            grant.response =
-                api_fs::empty_resp_encode(grant.response.id, Err(map_err_into_native(err)));
-            true
-        } else {
-            false
-        };
-        if grant.sender.send(grant.response).await.is_err() || denied {
-            grants.extend(
-                runtime
-                    .locks
-                    .borrow_mut()
-                    .release(grant.access.id, grant.connection_id, grant.open_id)
-                    .expect("granted lock cannot have a pending acquisition"),
+    while let Some(grant) = grants.pop() {
+        if let Err(err) = grant.access.healthy() {
+            let more = runtime.locks.borrow_mut().release(
+                grant.access.id,
+                grant.connection_id,
+                grant.open_id,
             );
+            if let Ok(more) = more {
+                grants.extend(more);
+            }
+            let response =
+                api_fs::empty_resp_encode(grant.response.id, Err(map_err_into_native(err)));
+            let _ = grant.sender.send(response).await;
+            continue;
+        }
+        if grant.sender.send(grant.response).await.is_err() {
+            let more = runtime.locks.borrow_mut().release(
+                grant.access.id,
+                grant.connection_id,
+                grant.open_id,
+            );
+            if let Ok(more) = more {
+                grants.extend(more);
+            }
         }
     }
 }

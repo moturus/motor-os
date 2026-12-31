@@ -442,6 +442,33 @@ async fn requests() -> Result<()> {
     .status()
     .map_err(map_native_error)?;
 
+    // Shared and exclusive locks remain allowed on a read-only mount.
+    runtime.mounts.borrow_mut().find_mut(id).unwrap().read_only = true;
+    for op in [
+        moto_rt::fs::TRY_LOCK_SHARED,
+        moto_rt::fs::TRY_LOCK_EXCLUSIVE,
+    ] {
+        request(
+            &runtime,
+            &server,
+            &mut responses,
+            api_fs::file_lock_msg_encode(wire, 1, op),
+        )
+        .await?
+        .status()
+        .map_err(map_native_error)?;
+        request(
+            &runtime,
+            &server,
+            &mut responses,
+            api_fs::file_lock_msg_encode(wire, 1, moto_rt::fs::UNLOCK),
+        )
+        .await?
+        .status()
+        .map_err(map_native_error)?;
+    }
+    runtime.mounts.borrow_mut().find_mut(id).unwrap().read_only = false;
+
     // A single-block quota failure is atomic; a multi-page request reports
     // its complete prefix when a later block cannot be allocated.
     let before = mounted.read().await?.metadata(Role::None, local).await?;

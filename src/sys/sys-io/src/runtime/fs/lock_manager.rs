@@ -4,7 +4,10 @@ pub type ConnectionId = u64;
 pub type OpenId = u64;
 pub type EntryId = u128;
 
-const MAX_QUEUED_PER_CONNECTION: usize = 64;
+pub(crate) const MAX_QUEUED_PER_CONNECTION: usize = 64;
+pub(crate) const MAX_LOCKS_PER_CONNECTION: usize = 256;
+
+const _: () = assert!(MAX_QUEUED_PER_CONNECTION <= MAX_LOCKS_PER_CONNECTION);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
@@ -18,7 +21,7 @@ pub enum Acquire<T> {
     WouldBlock,
     Queued,
     AlreadyOwned(T),
-    QueueFull(T),
+    LimitReached(T),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,6 +60,7 @@ pub struct LockManager<T> {
 #[derive(Default)]
 struct ConnectionLocks {
     entries: HashSet<EntryId>,
+    held: usize,
     queued: usize,
 }
 
@@ -80,44 +84,55 @@ impl<T> LockManager<T> {
         token: T,
     ) -> Acquire<T> {
         let owner = (connection, open);
-        let file = self.files.entry(entry).or_default();
-        if file.exclusive == Some(owner)
-            || file.shared.contains(&owner)
-            || file
-                .waiters
-                .iter()
-                .any(|waiter| (waiter.connection, waiter.open) == owner)
-        {
-            return Acquire::AlreadyOwned(token);
-        }
-        let compatible = file.waiters.is_empty()
-            && file.exclusive.is_none()
-            && (mode == Mode::Shared || file.shared.is_empty());
-        if compatible {
-            Self::hold(file, owner, mode);
-            self.connections
-                .entry(connection)
-                .or_default()
-                .entries
-                .insert(entry);
-            return Acquire::Granted;
-        }
-        if !blocking {
+        let compatible = match self.files.get(&entry) {
+            Some(file) => {
+                if file.exclusive == Some(owner)
+                    || file.shared.contains(&owner)
+                    || file
+                        .waiters
+                        .iter()
+                        .any(|waiter| (waiter.connection, waiter.open) == owner)
+                {
+                    return Acquire::AlreadyOwned(token);
+                }
+                file.waiters.is_empty()
+                    && file.exclusive.is_none()
+                    && (mode == Mode::Shared || file.shared.is_empty())
+            }
+            None => true,
+        };
+        if !compatible && !blocking {
             return Acquire::WouldBlock;
         }
-        let connection_locks = self.connections.entry(connection).or_default();
-        if connection_locks.queued == MAX_QUEUED_PER_CONNECTION {
-            return Acquire::QueueFull(token);
+        let (held, queued) = self
+            .connections
+            .get(&connection)
+            .map_or((0, 0), |locks| (locks.held, locks.queued));
+        // Count queued waiters against the total cap at admission so promotion
+        // in `grant` is count-neutral (`queued -= 1`, `held += 1`).
+        if held + queued >= MAX_LOCKS_PER_CONNECTION
+            || (!compatible && queued >= MAX_QUEUED_PER_CONNECTION)
+        {
+            return Acquire::LimitReached(token);
         }
-        connection_locks.queued += 1;
+
+        let file = self.files.entry(entry).or_default();
+        let connection_locks = self.connections.entry(connection).or_default();
         connection_locks.entries.insert(entry);
-        file.waiters.push_back(Waiter {
-            connection,
-            open,
-            mode,
-            token,
-        });
-        Acquire::Queued
+        if compatible {
+            Self::hold(file, owner, mode);
+            connection_locks.held += 1;
+            Acquire::Granted
+        } else {
+            connection_locks.queued += 1;
+            file.waiters.push_back(Waiter {
+                connection,
+                open,
+                mode,
+                token,
+            });
+            Acquire::Queued
+        }
     }
 
     pub fn owns(&self, entry: EntryId, connection: ConnectionId, open: OpenId) -> bool {
@@ -176,11 +191,16 @@ impl<T> LockManager<T> {
         {
             return Err(ReleaseError::AcquisitionPending);
         }
-        if file.exclusive == Some(owner) {
+        let released = if file.exclusive == Some(owner) {
             file.exclusive = None;
+            true
         } else {
-            file.shared.remove(&owner);
+            file.shared.remove(&owner)
+        };
+        if !released {
+            return Ok(Vec::new());
         }
+        Self::release_held_slot(&mut self.connections, connection);
         let granted = self.grant(entry);
         self.remove_inactive_connection_entry(entry, connection);
         Ok(granted)
@@ -192,9 +212,6 @@ impl<T> LockManager<T> {
         };
         let mut granted = Vec::new();
         for entry in connection_locks.entries {
-            // `entries` is a hint, not an index: `release` prunes it only for
-            // the connection doing the releasing, so an entry can outlive the
-            // locks it names. Having nothing to drop is a no-op, not an error.
             let Some(file) = self.files.get_mut(&entry) else {
                 continue;
             };
@@ -218,20 +235,31 @@ impl<T> LockManager<T> {
         }
     }
 
-    /// Give back the slot a waiter took against [`MAX_QUEUED_PER_CONNECTION`].
+    /// Move one slot from `queued` to `held` when `grant` promotes a waiter.
     ///
     /// A queued waiter always has live `ConnectionLocks`: `disconnect` drops a
-    /// connection's waiters and its bookkeeping together. That is an invariant
-    /// of this module rather than anything a client can steer, so a mismatch is
-    /// logged instead of asserted -- sys-io is `panic = "abort"`, and one lost
-    /// queue slot is cheaper than losing the filesystem and networking.
-    fn release_queue_slot(
+    /// connection's waiters and its bookkeeping together. Mismatches are logged
+    /// rather than asserted because sys-io is `panic = "abort"`.
+    fn promote_waiter(
         connections: &mut HashMap<ConnectionId, ConnectionLocks>,
         connection: ConnectionId,
     ) {
         match connections.get_mut(&connection) {
-            Some(locks) if locks.queued > 0 => locks.queued -= 1,
+            Some(locks) if locks.queued > 0 => {
+                locks.queued -= 1;
+                locks.held += 1;
+            }
             _ => log::error!("lock_manager: connection {connection} waited without a queue slot"),
+        }
+    }
+
+    fn release_held_slot(
+        connections: &mut HashMap<ConnectionId, ConnectionLocks>,
+        connection: ConnectionId,
+    ) {
+        match connections.get_mut(&connection) {
+            Some(locks) if locks.held > 0 => locks.held -= 1,
+            _ => log::error!("lock_manager: connection {connection} released without a held slot"),
         }
     }
 
@@ -243,14 +271,14 @@ impl<T> LockManager<T> {
                 && file.shared.is_empty()
                 && let Some(waiter) = file.waiters.pop_front()
             {
-                Self::release_queue_slot(&mut self.connections, waiter.connection);
+                Self::promote_waiter(&mut self.connections, waiter.connection);
                 let mode = waiter.mode;
                 Self::hold(file, (waiter.connection, waiter.open), mode);
                 granted.push(waiter.token);
                 if mode == Mode::Shared {
                     while file.waiters.front().is_some_and(|w| w.mode == Mode::Shared) {
                         let waiter = file.waiters.pop_front().unwrap();
-                        Self::release_queue_slot(&mut self.connections, waiter.connection);
+                        Self::promote_waiter(&mut self.connections, waiter.connection);
                         Self::hold(file, (waiter.connection, waiter.open), Mode::Shared);
                         granted.push(waiter.token);
                     }
@@ -275,7 +303,7 @@ impl<T> LockManager<T> {
         });
         if !active && let Some(locks) = self.connections.get_mut(&connection) {
             locks.entries.remove(&entry);
-            if locks.entries.is_empty() {
+            if locks.entries.is_empty() && locks.held == 0 && locks.queued == 0 {
                 self.connections.remove(&connection);
             }
         }

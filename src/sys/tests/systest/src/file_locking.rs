@@ -76,6 +76,7 @@ pub fn run_tests() {
     second.unlock().unwrap();
 
     process_cleanup_test();
+    raw_lock_bounds_and_validation_test();
     println!("file locking tests PASS");
 }
 
@@ -158,6 +159,83 @@ fn process_cleanup_test() {
         .expect("a waited-for child must not retain its lock");
     file.unlock().unwrap();
     let _ = std::fs::remove_file(&ready);
+}
+
+fn raw_lock_bounds_and_validation_test() {
+    use moto_rt::fs::{TRY_LOCK_EXCLUSIVE, TRY_LOCK_SHARED, UNLOCK};
+    use moto_sdk::io::fs::{AccessPermissions, FsClient};
+
+    const MAX_LOCKS_PER_CONNECTION: u64 = 256;
+
+    let mem_path = crate::temp_path("systest-file-lock-bounds");
+    let disk_path = crate::disk_temp_path("systest-file-lock-deleted");
+    std::fs::write(&mem_path, b"x").unwrap();
+    std::fs::write(&disk_path, b"x").unwrap();
+
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let holder = FsClient::connect().unwrap();
+        let (mem_id, _) = holder.stat(mem_path.to_str().unwrap()).await.unwrap();
+        let (disk_id, _) = holder.stat(disk_path.to_str().unwrap()).await.unwrap();
+
+        // Deleted entries on both MotorFs and MemFs, and forged IDs, must fail.
+        holder.delete_entry(disk_id).await.unwrap();
+        for bogus in [disk_id, u128::MAX] {
+            let err = holder
+                .file_lock(bogus, 1, TRY_LOCK_EXCLUSIVE)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    moto_rt::Error::InvalidArgument | moto_rt::Error::InvalidData
+                ),
+                "unexpected error for invalid lock target: {err:?}"
+            );
+        }
+
+        // Per-connection cap on granted locks, slot recovery on UNLOCK, and
+        // full release when the connection closes.
+        for open_id in 1..=MAX_LOCKS_PER_CONNECTION {
+            holder
+                .file_lock(mem_id, open_id, TRY_LOCK_SHARED)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            holder
+                .file_lock(mem_id, MAX_LOCKS_PER_CONNECTION + 1, TRY_LOCK_SHARED)
+                .await,
+            Err(moto_rt::Error::OutOfMemory)
+        );
+        holder.file_lock(mem_id, 1, UNLOCK).await.unwrap();
+        holder
+            .file_lock(mem_id, MAX_LOCKS_PER_CONNECTION + 1, TRY_LOCK_SHARED)
+            .await
+            .unwrap();
+        drop(holder);
+
+        // Revoking permissions blocks new locks while UNLOCK still succeeds;
+        // deleting the entry also rejects new locks.
+        let probe = FsClient::connect().unwrap();
+        probe
+            .file_lock(mem_id, 1, TRY_LOCK_EXCLUSIVE)
+            .await
+            .unwrap();
+        probe
+            .set_permissions(mem_id, AccessPermissions::None)
+            .await
+            .unwrap();
+        assert_eq!(
+            probe.file_lock(mem_id, 2, TRY_LOCK_SHARED).await,
+            Err(moto_rt::Error::NotAllowed)
+        );
+        probe.file_lock(mem_id, 1, UNLOCK).await.unwrap();
+        probe.delete_entry(mem_id).await.unwrap();
+        assert_eq!(
+            probe.file_lock(mem_id, 2, TRY_LOCK_SHARED).await,
+            Err(moto_rt::Error::InvalidArgument)
+        );
+    });
 }
 
 pub fn child() -> ! {
