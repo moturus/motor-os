@@ -8,7 +8,7 @@ pub mod serial_console;
 
 pub(crate) mod oom;
 pub(crate) mod pager;
-mod shared;
+pub(crate) mod shared;
 
 mod sysobject;
 pub use sysobject::SysObject;
@@ -16,7 +16,7 @@ pub use sysobject::SysObject;
 // Syscalls.
 mod sys_cpu;
 mod sys_mem;
-mod sys_obj;
+pub(crate) mod sys_obj;
 mod sys_ray;
 mod sys_ray_dbg;
 

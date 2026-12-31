@@ -165,7 +165,7 @@ fn sys_handle_shared(
     }
 }
 
-fn sys_handle_get(
+pub(crate) fn sys_handle_get(
     retry: &Retry,
     thread: &super::process::Thread,
     parent: SysHandle,
@@ -472,51 +472,4 @@ fn try_sys_obj(
 
         _ => Ok(ResultBuilder::invalid_argument()),
     }
-}
-
-#[cfg(debug_assertions)]
-pub(super) fn self_test(thread: &super::process::Thread, process: Arc<SysObject>) {
-    use core::sync::atomic::Ordering;
-
-    let owner = thread.owner();
-    let parent = owner.reserve_handle().unwrap().add(process);
-    let retry = Retry::default();
-    let get = |parent, url: &str, wake| sys_handle_get(&retry, thread, parent, url, wake);
-    let invalid = Err(moto_rt::E_INVALID_ARGUMENT.into());
-
-    // CAP_IO_MANAGER is numerically SELF. A capability word must never
-    // reach handle cleanup, where putting SELF would exit this thread.
-    assert_eq!(
-        get(SysHandle::SELF, "capabilities", false),
-        Ok(SysHandle::SELF)
-    );
-    assert_eq!(get(SysHandle::SELF, "capabilities", true), invalid);
-    assert_eq!(get(SysHandle::KERNEL, "irq_wait:64", true), invalid);
-
-    // Supply a usable ring and control page before sys-tty owns the console.
-    let size = moto_sys::kernel_log::KERNEL_LOG_RING_SIZE as u64;
-    let ring = owner
-        .address_space()
-        .alloc_user_heap(size / crate::mm::PAGE_SIZE_SMALL + 1)
-        .unwrap();
-    let console = alloc::format!("serial_console:{}:{}", ring.start, ring.start + size);
-    assert_eq!(get(SysHandle::KERNEL, &console, true), invalid);
-    assert!(!super::serial_console::logging_to_uspace());
-    owner.address_space().unmap(ring.start).unwrap();
-
-    // The fixture's main thread is in a syscall, so its wake stays pending.
-    assert!(!thread.has_pending_wakes());
-    let main = get(parent, "main_thread", true).unwrap();
-    assert_eq!(main.as_u64(), parent.as_u64() + 1);
-    assert!(thread.has_pending_wakes());
-    assert_eq!(thread.diag.syscall_wakes.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        thread.diag.last_waker_tid.load(Ordering::Relaxed),
-        thread.tid().as_u64()
-    );
-    assert!(thread.take_wakers().is_empty());
-    owner.put_object(&main).unwrap();
-    owner.put_object(&parent).unwrap();
-
-    crate::raw_log!("sys_obj wake-before-publish tests PASS");
 }

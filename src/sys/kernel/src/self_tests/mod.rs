@@ -1,11 +1,21 @@
 //! Fast in-process kernel self-tests run once at debug boot.
 
+mod process;
+
 use core::sync::atomic::AtomicU64;
 
 use crate::util::StaticPerCpu;
 
 pub(crate) fn run() {
     static_per_cpu();
+}
+
+pub(crate) fn run_post_uspace() {
+    process::run();
+}
+
+pub(crate) fn run_post_sys_io_and_then(on_done: impl FnOnce() + Send + 'static) {
+    process::run_post_sys_io_and_then(on_done);
 }
 
 fn static_per_cpu() {

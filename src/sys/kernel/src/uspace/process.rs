@@ -1,14 +1,8 @@
 // Userspace process.
 
-mod handles;
-mod utcb;
+pub(crate) mod handles;
+pub(crate) mod utcb;
 
-#[cfg(debug_assertions)]
-pub(crate) fn self_test() {
-    handles::self_test();
-    utcb::self_test();
-    thread_status_self_test();
-}
 use handles::{HandlePermit, HandleTable};
 use utcb::UtcbPtr;
 
@@ -434,7 +428,7 @@ impl Process {
         self.capabilities.load(Ordering::Relaxed)
     }
 
-    pub(super) fn reserve_handle(&self) -> Result<HandlePermit<'_>, ErrorCode> {
+    pub(crate) fn reserve_handle(&self) -> Result<HandlePermit<'_>, ErrorCode> {
         self.handles.reserve()
     }
 
@@ -461,7 +455,7 @@ impl Process {
     }
 
     // TODO: put_object should not remove live threads, as they can self-ref.
-    pub(super) fn put_object(&self, handle: &SysHandle) -> Result<(), ()> {
+    pub(crate) fn put_object(&self, handle: &SysHandle) -> Result<(), ()> {
         self.handles.put(handle)
     }
 
@@ -768,7 +762,7 @@ impl Process {
     /// Used for delegated rollback and detached children losing their parent.
     /// The main thread's status lock serializes the kill with its first wake;
     /// the process's start record survives thread teardown.
-    pub(super) fn abandon_if_never_woken(&self) -> bool {
+    pub(crate) fn abandon_if_never_woken(&self) -> bool {
         let (target_mut, mut status_lock) = unsafe { self.get_mut() };
         if *status_lock == ProcessStatus::Created {
             if let Some(main_thread) = target_mut.main_thread.as_ref() {
@@ -1055,7 +1049,7 @@ pub enum ThreadStatus {
 }
 
 impl ThreadStatus {
-    fn is_dead(&self) -> bool {
+    pub(crate) fn is_dead(&self) -> bool {
         matches!(
             self,
             Self::Finished | Self::Exited(_) | Self::Error(_) | Self::Killed(_)
@@ -1064,14 +1058,14 @@ impl ThreadStatus {
 
     // Publish the wake and claim its wait under one lock. Otherwise a
     // waiter can consume the counter and park again before the claim.
-    fn queue_wake(status: &mut LockGuard<'_, Self>, queued: &AtomicU64) -> bool {
+    pub(crate) fn queue_wake(status: &mut LockGuard<'_, Self>, queued: &AtomicU64) -> bool {
         // The lock serializes all writers. Fast waiters read without it.
         let next = queued.load(Ordering::Relaxed).wrapping_add(1);
         queued.store(next, Ordering::Relaxed);
         status.take_in_wait()
     }
 
-    fn take_in_wait(&mut self) -> bool {
+    pub(crate) fn take_in_wait(&mut self) -> bool {
         if let Self::Live(LiveThreadStatus::InWait(nr, op)) = *self {
             *self = Self::Live(LiveThreadStatus::Runnable(nr, op));
             true
@@ -1082,7 +1076,7 @@ impl ThreadStatus {
 
     // Only the scheduler that removed this wait can complete it. If it
     // arrives before the context is saved, on_thread_paused posts the job.
-    fn resume_oom(&mut self, wake_immediately: &AtomicBool) -> bool {
+    pub(crate) fn resume_oom(&mut self, wake_immediately: &AtomicBool) -> bool {
         match *self {
             Self::Live(LiveThreadStatus::Syscall(..)) => {
                 wake_immediately.store(true, Ordering::Relaxed);
@@ -1391,7 +1385,7 @@ impl Thread {
         }
     }
 
-    pub(super) fn add_wait_objects(&self, objects: impl Iterator<Item = WaitObject>) {
+    pub(crate) fn add_wait_objects(&self, objects: impl Iterator<Item = WaitObject>) {
         let mut list = self.sys_wait_objects.lock(line!());
         assert!(list.is_empty());
         list.extend(objects); // Reuses the capacity retained by clear_wait_objects_on_wake().
@@ -1403,11 +1397,11 @@ impl Thread {
     /// borrows. This holds for the running thread, for cleanup once the thread
     /// can never resume, or for the sole user of a never-scheduled thread.
     #[allow(clippy::mut_from_ref)]
-    pub(super) unsafe fn wait_handle_spill(&self) -> &mut Vec<u64> {
+    pub(crate) unsafe fn wait_handle_spill(&self) -> &mut Vec<u64> {
         &mut *self.wait_handle_spill.get()
     }
 
-    pub(super) fn add_waker(&self, waker: SysHandle) {
+    pub(crate) fn add_waker(&self, waker: SysHandle) {
         if waker != SysHandle::NONE {
             self.wakers.lock(line!()).push(waker);
         }
@@ -2757,278 +2751,4 @@ pub fn post_parent_dropped(target: Weak<Process>) {
         Weak::into_raw(target) as usize as u64,
         uCpus::MAX,
     ));
-}
-
-#[cfg(debug_assertions)]
-fn thread_status_self_test() {
-    let wake_immediately = AtomicBool::new(false);
-    let non_wait_states = [
-        ThreadStatus::Created,
-        ThreadStatus::Live(LiveThreadStatus::FirstEntry),
-        ThreadStatus::Live(LiveThreadStatus::Running),
-        ThreadStatus::Live(LiveThreadStatus::Preempted),
-        ThreadStatus::Live(LiveThreadStatus::Runnable(3, 7)),
-        ThreadStatus::PausingDebuggee(LiveThreadStatus::InWait(3, 7)),
-        ThreadStatus::PausedDebuggee(LiveThreadStatus::InWait(3, 7)),
-        ThreadStatus::PausingDebuggee(LiveThreadStatus::OomWait(3, 7)),
-        ThreadStatus::PausedDebuggee(LiveThreadStatus::OomWait(3, 7)),
-        ThreadStatus::Finished,
-        ThreadStatus::Exited(0),
-        ThreadStatus::Error(moto_rt::E_INTERNAL_ERROR),
-        ThreadStatus::Killed(ThreadKilledReason::ProcessKilled),
-    ];
-    for original in non_wait_states {
-        let mut status = original;
-        assert!(!status.take_in_wait());
-        assert_eq!(status, original);
-        assert!(!status.resume_oom(&wake_immediately));
-        assert_eq!(status, original);
-        assert!(!wake_immediately.load(Ordering::Relaxed));
-    }
-
-    // Delayed oom_resume() must leave a thread's next userspace wait untouched.
-    let mut in_wait = ThreadStatus::Live(LiveThreadStatus::InWait(3, 7));
-    assert!(!in_wait.resume_oom(&wake_immediately));
-    assert!(!wake_immediately.load(Ordering::Relaxed));
-    assert_eq!(in_wait, ThreadStatus::Live(LiveThreadStatus::InWait(3, 7)));
-    assert!(in_wait.take_in_wait());
-    assert_eq!(
-        in_wait,
-        ThreadStatus::Live(LiveThreadStatus::Runnable(3, 7))
-    );
-    assert!(!in_wait.take_in_wait());
-
-    // Delivery before pause defers the post until the context is saved.
-    let mut syscall = ThreadStatus::Live(LiveThreadStatus::Syscall(5, 9));
-    assert!(!syscall.take_in_wait());
-    assert!(!syscall.resume_oom(&wake_immediately));
-    assert_eq!(syscall, ThreadStatus::Live(LiveThreadStatus::Syscall(5, 9)));
-    assert!(wake_immediately.swap(false, Ordering::AcqRel));
-
-    // A second park in the same syscall needs its own delivery, even if
-    // the scheduler removed the entry before the thread finished pausing.
-    let mut oom_wait = ThreadStatus::Live(LiveThreadStatus::OomWait(5, 9));
-    assert!(!wake_immediately.load(Ordering::Relaxed));
-    assert!(!oom_wait.take_in_wait());
-    assert_eq!(
-        oom_wait,
-        ThreadStatus::Live(LiveThreadStatus::OomWait(5, 9))
-    );
-    assert!(oom_wait.resume_oom(&wake_immediately));
-    assert_eq!(
-        oom_wait,
-        ThreadStatus::Live(LiveThreadStatus::Runnable(5, 9))
-    );
-    assert!(!oom_wait.resume_oom(&wake_immediately));
-    assert!(!wake_immediately.load(Ordering::Relaxed));
-
-    // A queued wake is visible to the fast path, but the next wait cannot
-    // park until the same critical section has finished its claim.
-    let status = SpinLock::new(ThreadStatus::Live(LiveThreadStatus::Syscall(3, 7)));
-    let queued = AtomicU64::new(0);
-    {
-        let mut locked = status.lock(line!());
-        assert!(!ThreadStatus::queue_wake(&mut locked, &queued));
-        assert_eq!(queued.load(Ordering::Relaxed), 1);
-        assert!(status.try_lock().is_none());
-    }
-    let mut locked = status.lock(line!());
-    *locked = ThreadStatus::Live(LiveThreadStatus::InWait(3, 7));
-    assert!(ThreadStatus::queue_wake(&mut locked, &queued));
-    assert_eq!(
-        *locked,
-        ThreadStatus::Live(LiveThreadStatus::Runnable(3, 7))
-    );
-    assert!(!ThreadStatus::queue_wake(&mut locked, &queued));
-    assert_eq!(queued.load(Ordering::Relaxed), 3);
-    drop(locked);
-
-    for live in [
-        ThreadStatus::Created,
-        ThreadStatus::Live(LiveThreadStatus::FirstEntry),
-        ThreadStatus::Live(LiveThreadStatus::Running),
-        ThreadStatus::Live(LiveThreadStatus::Preempted),
-        ThreadStatus::Live(LiveThreadStatus::Runnable(1, 2)),
-        ThreadStatus::Live(LiveThreadStatus::Syscall(1, 2)),
-        ThreadStatus::Live(LiveThreadStatus::InWait(1, 2)),
-        ThreadStatus::Live(LiveThreadStatus::OomWait(1, 2)),
-        ThreadStatus::PausingDebuggee(LiveThreadStatus::Syscall(1, 2)),
-        ThreadStatus::PausedDebuggee(LiveThreadStatus::Syscall(1, 2)),
-    ] {
-        assert!(!live.is_dead());
-    }
-    for dead in [
-        ThreadStatus::Finished,
-        ThreadStatus::Exited(0),
-        ThreadStatus::Error(moto_rt::E_INTERNAL_ERROR),
-        ThreadStatus::Killed(ThreadKilledReason::ProcessKilled),
-    ] {
-        assert!(dead.is_dead());
-    }
-
-    crate::raw_log!("thread status tests PASS");
-}
-
-#[cfg(debug_assertions)]
-pub(crate) fn exit_wait_cleanup_self_test() {
-    assert_eq!(crate::sched::this_cpu_next_timer_deadline(), None);
-
-    let space = UserAddressSpace::new().unwrap();
-    space.claim_for_process(mm::AllocationClass::User).unwrap();
-    // A failed Process::new must not publish or poison the process static page,
-    // allowing claim rollback and re-claim on the same address space.
-    assert_eq!(
-        Process::new(
-            crate::xray::stats::kernel_stats(),
-            space.clone(),
-            mm::PAGE_SIZE_SMALL,
-            moto_sys::caps::CAP_IO_MANAGER,
-            false,
-            String::new(),
-        )
-        .err(),
-        Some(moto_rt::E_INVALID_ARGUMENT)
-    );
-    space.release_claim();
-    assert!(space.with_process_static_page(|_| ()).is_none());
-    space.claim_for_process(mm::AllocationClass::User).unwrap();
-
-    let (proc, proc_obj) = Process::new(
-        crate::xray::stats::kernel_stats(),
-        space,
-        mm::PAGE_SIZE_SMALL,
-        moto_sys::caps::CAP_IO_MANAGER,
-        false,
-        String::from("wait-cleanup-self-test"),
-    )
-    .unwrap();
-
-    let test_pid = proc.pid().as_u64();
-    proc.address_space()
-        .with_process_static_page(|page| {
-            assert_eq!(page.version, 0);
-            assert_eq!(page.pid, test_pid);
-            assert_eq!(page.capabilities, moto_sys::caps::CAP_IO_MANAGER);
-            assert_eq!(page.active_threads.load(Ordering::Relaxed), 1);
-        })
-        .unwrap();
-    let thread = proc.main_thread().unwrap();
-    let retained_join = thread.join_object.clone().unwrap();
-    let wait_target = SysObject::new(Arc::new(String::from("test:wait-cleanup")));
-    let wait_handle = SysHandle::from_u64(0x55);
-
-    // SAFETY: This test exclusively owns the never-scheduled thread.
-    unsafe { utcb::test_thread(&thread) };
-    *thread.status.lock(line!()) = ThreadStatus::Live(LiveThreadStatus::Syscall(0, 0));
-    super::shared::self_test(&proc);
-    super::sys_obj::self_test(&thread, proc_obj.clone());
-
-    // A non-final thread exiting decrements `active_threads` while keeping the
-    // process static page live for remaining threads.
-    {
-        let worker_user = proc.address_space().alloc_user_stack(4).unwrap();
-        let worker_kernel = proc
-            .address_space()
-            .alloc_kernel_stack(Thread::DEFAULT_KERNEL_STACK_SIZE_PAGES)
-            .unwrap();
-        let worker = {
-            let mut status = proc.status.lock(line!());
-            *status = ProcessStatus::Running;
-            let handles = (
-                proc.reserve_handle().unwrap(),
-                proc.reserve_handle().unwrap(),
-            );
-            let worker = Thread::new(
-                proc.clone(),
-                handles,
-                worker_user,
-                worker_kernel,
-                mm::PAGE_SIZE_SMALL,
-                0,
-            );
-            // SAFETY: Only this test uses the never-scheduled process. Borrow
-            // just the map after Thread::new returns, disjoint from the live
-            // guard's borrow of proc.status.
-            let threads = unsafe { &mut (*Arc::as_ptr(&proc).cast_mut()).threads };
-            threads.insert(worker.tid, worker.clone());
-            worker
-        };
-        let active_threads = || {
-            proc.address_space()
-                .with_process_static_page(|page| page.active_threads.load(Ordering::Relaxed))
-        };
-        assert_eq!(active_threads(), Some(2));
-        *worker.status.lock(line!()) = ThreadStatus::Finished;
-        worker.on_thread_exited();
-        drop(worker);
-        assert_eq!(active_threads(), Some(1));
-        assert!(proc
-            .address_space()
-            .virt_to_phys(moto_sys::ProcessStaticPage::VADDR)
-            .is_some());
-    }
-
-    // Simulate a thread in `sys_wait` that registered objects and armed a
-    // far-future timer, then was killed before `on_thread_paused` parked it.
-    wait_target.add_waiting_thread(&thread, wait_handle);
-    thread.add_wait_objects(core::iter::once(WaitObject::new(wait_target.clone())));
-    let deadline = Instant::from_u64(u64::MAX - 1);
-    thread.new_timeout(deadline);
-    // SAFETY: This test alone accesses the never-scheduled thread's buffer.
-    unsafe { thread.wait_handle_spill() }.resize(128, wait_handle.as_u64());
-    for raw in 1..=8 {
-        thread.add_waker(SysHandle::from_u64(raw));
-    }
-
-    assert_ne!(thread.timer_id.load(Ordering::Acquire), 0);
-    assert_eq!(crate::sched::this_cpu_next_timer_deadline(), Some(deadline));
-    assert!(wait_target.has_waiting_threads());
-    assert_eq!(Arc::strong_count(&wait_target), 2);
-
-    proc.die();
-    assert_eq!(
-        thread.status(),
-        ThreadStatus::Killed(ThreadKilledReason::ProcessKilled)
-    );
-    thread.on_thread_exited();
-
-    assert!(proc
-        .address_space()
-        .with_process_static_page(|_| ())
-        .is_none());
-    assert_eq!(
-        proc.address_space()
-            .virt_to_phys(moto_sys::ProcessStaticPage::VADDR),
-        None
-    );
-
-    assert_eq!(thread.timer_id.load(Ordering::Acquire), 0);
-    assert_eq!(crate::sched::this_cpu_next_timer_deadline(), None);
-    assert!(thread.user_tcb.raw().is_null());
-    assert_eq!(thread.get_thread_data().thread_name(), "");
-    assert!(!wait_target.has_waiting_threads());
-    assert_eq!(Arc::strong_count(&wait_target), 1);
-    assert_eq!(thread.sys_wait_objects.lock(line!()).capacity(), 0);
-    // SAFETY: Cleanup has returned and the thread will never run.
-    assert_eq!(unsafe { thread.wait_handle_spill() }.capacity(), 0);
-    assert!(thread.wakers.lock(line!()).is_empty());
-
-    // Late object wakes racing removal must not re-populate a dead thread's wakers.
-    thread.wake_by_object(wait_handle, false);
-    assert!(thread
-        .clone()
-        .wake_by_object_for_switch(wait_handle)
-        .is_none());
-    assert!(thread.wakers.lock(line!()).is_empty());
-
-    drop(retained_join);
-    drop(proc);
-    drop(proc_obj);
-    assert_eq!(Arc::strong_count(&thread), 1);
-    // Only `thread.this` remains: no leaked `Weak<Thread>` in `Timers` or `SysObject`.
-    assert_eq!(Arc::weak_count(&thread), 1);
-    drop(thread);
-    assert!(crate::xray::stats::stats_from_pid(test_pid).is_none());
-
-    crate::raw_log!("exit wait cleanup tests PASS");
 }

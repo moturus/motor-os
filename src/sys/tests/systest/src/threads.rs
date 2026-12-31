@@ -17,6 +17,39 @@ fn test_thread() {
     println!("-- test_thread PASS");
 }
 
+fn test_active_threads_counter() {
+    let page = moto_sys::ProcessStaticPage::get();
+    let baseline = page.active_threads.load(Ordering::Relaxed);
+    assert!(baseline >= 1);
+
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let entered_worker = entered.clone();
+    let release_worker = release.clone();
+
+    let worker = std::thread::spawn(move || {
+        entered_worker.wait();
+        release_worker.wait();
+    });
+
+    entered.wait();
+    assert_eq!(page.active_threads.load(Ordering::Relaxed), baseline + 1);
+    release.wait();
+    worker.join().unwrap();
+
+    // Thread exit wakes the join handle before decrementing `active_threads`.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while page.active_threads.load(Ordering::Relaxed) != baseline {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "active_threads stayed {} instead of returning to {baseline}",
+            page.active_threads.load(Ordering::Relaxed)
+        );
+        std::thread::yield_now();
+    }
+    println!("-- test_active_threads_counter PASS");
+}
+
 fn test_thread_preemption() {
     // Basically, do some cpu-bound stuff and
     // verify that preemption does not mess up registers.
@@ -382,6 +415,7 @@ fn bench_thread_swap() {
 
 pub fn run_all_tests() {
     test_thread();
+    test_active_threads_counter();
     test_thread_preemption();
     test_thread_parking();
     test_futex();

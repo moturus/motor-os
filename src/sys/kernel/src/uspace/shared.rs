@@ -415,7 +415,7 @@ pub(super) fn peer_owner(
     None
 }
 
-pub(super) fn on_drop(maybe_shared: &SysObject) {
+pub(crate) fn on_drop(maybe_shared: &SysObject) {
     if let Ok(shared) = Arc::downcast::<Shared>(maybe_shared.owner().clone()) {
         if maybe_shared.mark_closed() {
             shared.on_drop(maybe_shared);
@@ -423,7 +423,7 @@ pub(super) fn on_drop(maybe_shared: &SysObject) {
     }
 }
 
-pub(super) fn new_ipc_pair_objects(
+pub(crate) fn new_ipc_pair_objects(
     process1: Weak<Process>,
     process2: Weak<Process>,
 ) -> (Arc<SysObject>, Arc<SysObject>) {
@@ -487,7 +487,7 @@ pub(super) fn create_ipc_pair(
 }
 
 #[cfg(debug_assertions)]
-pub(super) fn self_test(owner: &Arc<Process>) {
+pub(crate) fn self_test(owner: &Arc<Process>) {
     assert!(LISTENERS.lock(line!()).is_empty());
 
     // Named listener: cyclic `sharer` weak pointer upgrades while live and

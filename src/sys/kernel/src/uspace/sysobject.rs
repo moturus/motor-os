@@ -204,7 +204,7 @@ impl SysObject {
         !self.closed.swap(true, Ordering::AcqRel)
     }
 
-    pub(super) fn closed(&self) -> bool {
+    pub(crate) fn closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
 
@@ -386,11 +386,6 @@ impl SysObject {
 
     pub fn wake_count(&self) -> u64 {
         self.wake_counter.load(Ordering::Acquire)
-    }
-
-    #[cfg(debug_assertions)]
-    pub(super) fn has_waiting_threads(&self) -> bool {
-        !matches!(*self.waiting_threads.lock(line!()), WaitingThreads::Empty)
     }
 }
 

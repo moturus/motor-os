@@ -385,7 +385,7 @@ extern "C" fn cpu_main(this_cpu: u64, boot_rsp: u64) -> ! {
         crate::mm::user::exhaustion_self_test();
         crate::uspace::init();
         #[cfg(debug_assertions)]
-        crate::uspace::process::self_test();
+        crate::self_tests::run_post_uspace();
 
         // If we print the boot logo before init_clock(), KVM in the host misbehaves and
         // often does not respond properly to the clock initialization dance.
@@ -451,8 +451,12 @@ pub fn start_userspace_processes() {
 
     assert_eq!(process.pid().as_u64(), moto_sys::stats::PID_SYS_IO);
     #[cfg(debug_assertions)]
-    crate::uspace::process::exit_wait_cleanup_self_test();
+    crate::self_tests::run_post_sys_io_and_then(move || launch_sys_io(process));
+    #[cfg(not(debug_assertions))]
+    launch_sys_io(process);
+}
 
+fn launch_sys_io(process: alloc::sync::Arc<crate::uspace::Process>) {
     // crate::xray::tracing::start();
     // #[cfg(debug_assertions)]
     // log::set_max_level(log::LevelFilter::Debug);
