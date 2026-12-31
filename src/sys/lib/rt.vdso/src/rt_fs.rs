@@ -315,37 +315,14 @@ impl AsyncFsClient {
     }
 
     fn file_open(&self, path: &str, opts: u32) -> Result<File> {
-        self.file_open_inner(path, opts).map(|(file, _)| file)
+        log::trace!("file_open('{path}', {opts:x})");
+        validate_open_opts(opts)?;
+        self.file_open_canonical(CanonicalPath::parse(path)?, opts)
+            .map(|(file, _)| file)
     }
 
-    /// `file_open`, also reporting whether the call created the entry.
-    fn file_open_inner(&self, path: &str, opts: u32) -> Result<(File, bool)> {
-        log::trace!("file_open('{path}', {opts:x})");
-
-        if (opts & moto_rt::fs::O_NONBLOCK) != 0 {
-            // Not yet.
-            return Err(moto_rt::Error::NotImplemented);
-        }
-
-        if ((opts & moto_rt::fs::O_TRUNCATE) != 0) && ((opts & moto_rt::fs::O_APPEND) != 0) {
-            return Err(moto_rt::Error::InvalidArgument);
-        }
-
-        // Sys-io refuses modifications without CAP_FS_WRITE; refuse the intent
-        // up front, even for an existing file, before any create or truncate.
-        const WRITE_INTENT: u32 = moto_rt::fs::O_WRITE
-            | moto_rt::fs::O_APPEND
-            | moto_rt::fs::O_TRUNCATE
-            | moto_rt::fs::O_CREATE
-            | moto_rt::fs::O_CREATE_NEW;
-        if (opts & WRITE_INTENT) != 0
-            && (moto_sys::ProcessStaticPage::get().capabilities & moto_sys::caps::CAP_FS_WRITE) == 0
-        {
-            return Err(moto_rt::Error::NotAllowed);
-        }
-
-        let path = CanonicalPath::parse(path)?;
-
+    /// Opens an already-canonicalized path, also reporting whether it created the entry.
+    fn file_open_canonical(&self, path: CanonicalPath, opts: u32) -> Result<(File, bool)> {
         let (entry_id, entry_kind, created) = match self.stat_internal(path.clone()) {
             Ok((entry_id, entry_kind)) => (entry_id, entry_kind, false),
             Err(moto_rt::Error::NotFound)
@@ -602,6 +579,7 @@ impl AsyncFsClient {
         entry_id: EntryId,
         source: RolePermissions,
         created: bool,
+        strip_none_write: bool,
     ) -> Result<RolePermissions> {
         self.blocking_run(move |fs_client| async move {
             let destination = fs_client.metadata(entry_id).await?.permissions()?;
@@ -611,7 +589,7 @@ impl AsyncFsClient {
             }
             // A finished mode the higher roles' bytes cannot hold is refused
             // before any data moves, not after the copy.
-            let completed = copied_permissions(destination, source);
+            let completed = copied_permissions(destination, source, strip_none_write);
             if !moto_sdk::io::fs::perms_monotonic(completed) {
                 return Err(moto_rt::Error::NotAllowed);
             }
@@ -633,6 +611,9 @@ impl AsyncFsClient {
                     staging.none = lower(Role::None);
                 }
                 Role::None => staging.none = AccessPermissions::Rw,
+            }
+            if strip_none_write && caller != Role::None {
+                staging.none = staging.none.meet(AccessPermissions::Rx);
             }
             // Motor FS refuses this when the parent denies the caller `w`: the
             // copy fails here, with the destination untouched.
@@ -662,12 +643,16 @@ impl AsyncFsClient {
             return Err(moto_rt::Error::NotAllowed);
         }
 
+        let opts = moto_rt::fs::O_CREATE | moto_rt::fs::O_WRITE;
+        validate_open_opts(opts)?;
+        let to = CanonicalPath::parse(to)?;
+        let strip_none_write = is_protected_tree_path(&to.abs_path);
         // Open without truncating, so that the truncation and the permission
         // changes address the entry this open found, whatever the path names
         // by then.
-        let (dst, created) =
-            self.file_open_inner(to, moto_rt::fs::O_CREATE | moto_rt::fs::O_WRITE)?;
-        let completed = self.prepare_copy(dst.entry_id, source_permissions, created)?;
+        let (dst, created) = self.file_open_canonical(to, opts)?;
+        let completed =
+            self.prepare_copy(dst.entry_id, source_permissions, created, strip_none_write)?;
 
         const CHUNK_SIZE: u64 = 64 * 1024;
 
@@ -1803,11 +1788,46 @@ fn copied_access(access: AccessPermissions) -> AccessPermissions {
     }
 }
 
+fn validate_open_opts(opts: u32) -> Result<()> {
+    if (opts & moto_rt::fs::O_NONBLOCK) != 0 {
+        return Err(moto_rt::Error::NotImplemented);
+    }
+    if ((opts & moto_rt::fs::O_TRUNCATE) != 0) && ((opts & moto_rt::fs::O_APPEND) != 0) {
+        return Err(moto_rt::Error::InvalidArgument);
+    }
+    // Sys-io refuses modifications without CAP_FS_WRITE; refuse the intent
+    // up front, even for an existing file, before any create or truncate.
+    const WRITE_INTENT: u32 = moto_rt::fs::O_WRITE
+        | moto_rt::fs::O_APPEND
+        | moto_rt::fs::O_TRUNCATE
+        | moto_rt::fs::O_CREATE
+        | moto_rt::fs::O_CREATE_NEW;
+    if (opts & WRITE_INTENT) != 0
+        && (moto_sys::ProcessStaticPage::get().capabilities & moto_sys::caps::CAP_FS_WRITE) == 0
+    {
+        return Err(moto_rt::Error::NotAllowed);
+    }
+    Ok(())
+}
+
+fn is_protected_tree_path(path: &str) -> bool {
+    path == "/system"
+        || path.starts_with("/system/")
+        || path == "/user"
+        || path.starts_with("/user/")
+}
+
 /// The mode a finished copy gives `destination`: the source's, for the
-/// caller's role and below.
-fn copied_permissions(destination: RolePermissions, source: RolePermissions) -> RolePermissions {
+/// caller's role and below, without granting `Role::None` write under
+/// `/system` or `/user`.
+fn copied_permissions(
+    destination: RolePermissions,
+    source: RolePermissions,
+    strip_none_write: bool,
+) -> RolePermissions {
     let mut permissions = destination;
-    match current_fs_role() {
+    let caller = current_fs_role();
+    match caller {
         Role::System => {
             let system = copied_access(source.system);
             let interactive = source.interactive.meet(system);
@@ -1819,6 +1839,9 @@ fn copied_permissions(destination: RolePermissions, source: RolePermissions) -> 
             permissions.none = source.none.meet(interactive);
         }
         Role::None => permissions.none = copied_access(source.none),
+    }
+    if strip_none_write && caller != Role::None {
+        permissions.none = permissions.none.meet(AccessPermissions::Rx);
     }
     permissions
 }

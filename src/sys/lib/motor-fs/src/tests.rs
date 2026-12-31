@@ -966,7 +966,15 @@ async fn basic_test() -> Result<()> {
     assert_eq!(1, fs.metadata(Role::System, root).await?.size);
 
     assert_eq!(0, fs.metadata(Role::System, first).await?.size);
-    assert_eq!(root, fs.get_parent(Role::System, first).await?.unwrap());
+    assert_eq!(
+        moto_sdk::async_fs::ROOT_ID,
+        fs.get_parent(Role::System, first).await?.unwrap()
+    );
+    assert!(
+        fs.get_parent(Role::System, moto_sdk::async_fs::ROOT_ID)
+            .await?
+            .is_none()
+    );
 
     assert_eq!(
         fs.create_entry(
@@ -1153,7 +1161,10 @@ async fn basic_test() -> Result<()> {
     fs.move_entry(Role::System, dir22, root, "dir22").await?;
     assert_eq!("dir22", fs.name(Role::System, dir22).await?);
     assert_eq!(4, fs.metadata(Role::System, root).await.unwrap().size);
-    assert_eq!(root, fs.get_parent(Role::System, dir22).await?.unwrap());
+    assert_eq!(
+        moto_sdk::async_fs::ROOT_ID,
+        fs.get_parent(Role::System, dir22).await?.unwrap()
+    );
     assert_eq!(
         fs.empty_blocks().await.unwrap(),
         NUM_BLOCKS - RESERVED_BLOCKS as u64 - 5

@@ -212,12 +212,20 @@ pub fn run() {
     );
     command(&["up", renamed], "", TOOL_CAPS, 1);
     permissions(renamed, files::FILE_PERMISSIONS);
-    permissions(CONFIG_DIRECTORY, RolePermissions::all(Access::Rwx));
+    permissions(
+        CONFIG_DIRECTORY,
+        RolePermissions::new(Access::Rwx, Access::Rwx, Access::Rx),
+    );
     command(&["up", renamed], "", TOOL_CAPS, 1);
     permissions(
         CONFIG_DIRECTORY,
         RolePermissions::new(Access::Rwx, Access::Rwx, Access::None),
     );
+    let writable_ancestry = "/none/tmp/wg-writable-ancestry.toml";
+    std::fs::write(writable_ancestry, &edited.text).unwrap();
+    permissions(writable_ancestry, files::FILE_PERMISSIONS);
+    command(&["up", writable_ancestry], "", TOOL_CAPS, 1);
+    std::fs::remove_file(writable_ancestry).unwrap();
     // Removing Interactive write access is irreversible through chmod by that
     // role. Test it last, then delete the fixture through its writable parent.
     permissions(

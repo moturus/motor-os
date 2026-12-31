@@ -177,8 +177,10 @@ pub fn run_all_tests() {
         return;
     }
     // A panic aborts systest without cleanup: unseal and remove what an
-    // earlier run left behind before starting over.
-    let root = crate::temp_path("systest-sysbox-chmod");
+    // earlier run left behind before starting over. Tests that grant None
+    // write must live under `/none`, because sys-io forbids None write under
+    // `/system` and `/user`.
+    let root = std::path::Path::new("/none/tmp").join("systest-sysbox-chmod");
     let _ = crate::set_directory_access(&root.join("protected"), AccessPermissions::Rwx);
     for directory in ["ordering", "ordering/inner"] {
         let _ = crate::set_directory_access(&root.join(directory), AccessPermissions::Rwx);

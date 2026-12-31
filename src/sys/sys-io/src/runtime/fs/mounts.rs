@@ -13,6 +13,18 @@ pub(crate) const MAX_MOUNT_ID: MountId = (1 << 24) - 1;
 pub(crate) const LOCAL_MASK: u128 = (moto_sdk::async_fs::MAX_FS_BLOCKS - 1) as u128
     | (((moto_sdk::async_fs::MAX_FS_GENERATIONS - 1) as u128) << 64);
 
+/// True for `/system`, `/user`, and any descendant path on a component boundary.
+pub(crate) fn is_protected_tree_path(path: &str) -> bool {
+    path == "/system"
+        || path.starts_with("/system/")
+        || path == "/user"
+        || path.starts_with("/user/")
+}
+
+fn is_protected_root_child(name: &str) -> bool {
+    matches!(name, "system" | "user")
+}
+
 pub(crate) fn split(id: EntryId) -> (MountId, EntryId) {
     (
         (((id >> 112) | ((id >> 40) & 0xff0000)) as u32),
@@ -31,6 +43,7 @@ pub(crate) struct Mount {
     pub parent: Option<MountPoint>,
     pub corrupted: bool,
     pub read_only: bool,
+    pub protected_tree: bool,
     pub source: Option<MountBlockSource>,
 }
 
@@ -63,6 +76,7 @@ impl MountTable {
                 parent: None,
                 corrupted: false,
                 read_only: false,
+                protected_tree: false,
                 source: None,
             }],
             next_id: 1,
@@ -108,6 +122,7 @@ impl MountTable {
             return Err(ErrorKind::AlreadyExists.into());
         }
         let id = self.next_id;
+        let protected_tree = is_protected_tree_path(&parent.path);
         self.mounts.push(Mount {
             id,
             kind: fs.kind(),
@@ -115,6 +130,7 @@ impl MountTable {
             parent: Some(parent),
             corrupted: false,
             read_only: false,
+            protected_tree,
             source: None,
         });
         self.next_id += 1;
@@ -152,6 +168,7 @@ pub(crate) struct Resolved {
     pub local: EntryId,
     pub id: EntryId,
     pub kind: MountKind,
+    pub protected_tree: bool,
     fs: Rc<LocalRwLock<FS>>,
     table: Rc<RefCell<MountTable>>,
     /// Aliasing/forwarding must also recheck the originating mount after waits.
@@ -172,6 +189,7 @@ impl Resolved {
             local,
             id: join(mount, local),
             kind: found.kind,
+            protected_tree: found.protected_tree,
             fs: found.fs.clone(),
             table: table.clone(),
             origin: None,
@@ -182,7 +200,12 @@ impl Resolved {
         let (origin, local) = split(internal);
         let (mount, local) = {
             let mounts = table.borrow();
-            mounts.healthy(origin)?;
+            let origin_mount = mounts.healthy(origin)?;
+            // MotorFs accepts both ROOT_ID (0) and ROOT_DIR_ID for root; sys-io
+            // only ever exposes ROOT_ID, so reject the raw on-disk root alias.
+            if origin_mount.kind == MountKind::MotorFs && local == motor_fs::ROOT_DIR_ID {
+                return Err(ErrorKind::InvalidInput.into());
+            }
             mounts.canonical(origin, local)
         };
         let mut resolved = Self::on_mount(table, mount, local)?;
@@ -225,7 +248,9 @@ impl Resolved {
     /// Backend output validation; never apply this check to a client ID.
     pub fn check_local(&self, local: EntryId) -> Result<EntryId> {
         self.healthy()?;
-        if local & !LOCAL_MASK != 0 {
+        if local & !LOCAL_MASK != 0
+            || (self.kind == MountKind::MotorFs && local == motor_fs::ROOT_DIR_ID)
+        {
             self.table.borrow_mut().mark_corrupted(self.mount, local);
             return Err(ErrorKind::InvalidData.into());
         }
@@ -250,6 +275,62 @@ impl Resolved {
         } else {
             Ok(())
         }
+    }
+
+    /// True when this entry lies at or beneath `/system` or `/user`.
+    /// O(1) for sub-mounts; walks cached parent links on mount 0 while holding `fs`.
+    pub async fn in_protected_tree(&self, fs: &FS) -> Result<bool> {
+        if self.mount != 0 {
+            return Ok(self.protected_tree);
+        }
+        if self.local == ROOT_ID {
+            return Ok(false);
+        }
+        let max_entries = fs.max_entries();
+        let mut cur = self.local;
+        let mut saved = cur;
+        let mut steps = 0_u64;
+        let mut limit = 64_u64;
+        let mut total = 0_u64;
+        while total < max_entries {
+            let Some(parent) = fs.get_parent(Role::System, cur).await? else {
+                // `self.local == ROOT_ID` returned above, and `cur` never becomes `ROOT_ID`.
+                return Err(ErrorKind::InvalidData.into());
+            };
+            let parent = self.check_local(parent)?;
+            if parent == ROOT_ID {
+                let name = fs.name(Role::System, cur).await?;
+                return Ok(is_protected_root_child(&name));
+            }
+            if parent == saved {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            cur = parent;
+            steps += 1;
+            total += 1;
+            if steps == limit {
+                saved = cur;
+                steps = 0;
+                limit = limit.saturating_mul(2);
+            }
+            if total.is_multiple_of(256) {
+                moto_sdk::async_runtime::yield_to_io().await;
+                self.healthy()?;
+            }
+        }
+        Err(ErrorKind::InvalidData.into())
+    }
+
+    /// True when a child named `name` created or moved under `self` lies at or
+    /// beneath `/system` or `/user` (including `/system` and `/user` themselves).
+    pub async fn target_in_protected_tree(&self, fs: &FS, name: &str) -> Result<bool> {
+        if self.mount != 0 {
+            return Ok(self.protected_tree);
+        }
+        if self.local == ROOT_ID {
+            return Ok(is_protected_root_child(name));
+        }
+        self.in_protected_tree(fs).await
     }
 
     /// Name/sibling requests on a mounted root refer to the shadowed entry.

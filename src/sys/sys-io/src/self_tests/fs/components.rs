@@ -709,6 +709,32 @@ fn mount_config() -> Result<(), String> {
     st_assert!(
         matches!(valid[0].backend, Backend::MemFs { max_size: Some(cap), .. } if cap == 64 << 20)
     );
+    for (path, expected) in [
+        ("/system", true),
+        ("/system/tmp", true),
+        ("/user", true),
+        ("/user/data/nested", true),
+        ("/", false),
+        ("/system2", false),
+        ("/username", false),
+        ("/none/system", false),
+    ] {
+        st_assert_eq!(mounts::is_protected_tree_path(path), expected);
+    }
+    for bad in [
+        "[[mount]]\ntype='memfs'\npath='/system/tmp'\nmode='rwxrwxrwx'",
+        "[[mount]]\ntype='memfs'\npath='/user/tmp'\nmode='rw-rw-rw-'",
+        "[[mount]]\ntype='memfs'\npath='/user/data'\nmode='rwxrwxrwx'",
+    ] {
+        st_assert!(parse_mount_config(bad).is_err());
+    }
+    for ok in [
+        "[[mount]]\ntype='memfs'\npath='/user/tmp'\nmode='rwxrwxr-x'",
+        "[[mount]]\ntype='memfs'\npath='/none/tmp'\nmode='rwxrwxrwx'",
+        "[[mount]]\ntype='memfs'\npath='/username'\nmode='rwxrwxrwx'",
+    ] {
+        st_assert!(parse_mount_config(ok).is_ok());
+    }
     for (value, expected) in [("1024", 1024), ("2K", 2048), ("3G", 3 << 30)] {
         st_assert_eq!(size(Size::Text(value.into())).unwrap(), expected);
     }
@@ -803,6 +829,69 @@ fn mount_config() -> Result<(), String> {
             .kind(),
             ErrorKind::NotFound
         );
+        // Inherited `rwxrwxrwx` shadowed mode under `/user` is rejected;
+        // explicit non-None-writable `mode` succeeds.
+        let user = root
+            .write()
+            .await
+            .map_err(|err| err.to_string())?
+            .create_entry(
+                Role::System,
+                ROOT_ID,
+                EntryKind::Directory,
+                "user",
+                RolePermissions::new(
+                    AccessPermissions::Rwx,
+                    AccessPermissions::Rwx,
+                    AccessPermissions::Rx,
+                ),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        root.write()
+            .await
+            .map_err(|err| err.to_string())?
+            .create_entry(
+                Role::System,
+                user,
+                EntryKind::Directory,
+                "bad",
+                RolePermissions::all(AccessPermissions::Rwx),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        st_assert_eq!(
+            mount_one(
+                &runtime.mounts,
+                &runtime.free_caches,
+                ValidatedMount {
+                    path: "/user/bad".into(),
+                    backend: Backend::MemFs {
+                        max_size: Some(4096),
+                        mode: None,
+                    },
+                },
+                Role::System,
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+        mount_one(
+            &runtime.mounts,
+            &runtime.free_caches,
+            ValidatedMount {
+                path: "/user/bad".into(),
+                backend: Backend::MemFs {
+                    max_size: Some(4096),
+                    mode: Some(parent_mode),
+                },
+            },
+            Role::System,
+        )
+        .await
+        .map_err(|err| err.to_string())?;
 
         // Mounting needs no `x` on the directory, and a configured mode
         // replaces the shadowed directory's.

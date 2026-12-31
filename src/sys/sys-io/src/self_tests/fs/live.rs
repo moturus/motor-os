@@ -62,6 +62,52 @@ pub(crate) async fn test_live_filesystems(runtime: &FsRuntime) -> Result<(), Str
     let root = runtime.root().map_err(|err| err.to_string())?;
     let fs = root.read().await.map_err(|err| err.to_string())?;
     if let fs::FS::MotorFs(motor_fs) = &*fs {
+        st_assert!(
+            !root
+                .in_protected_tree(&fs)
+                .await
+                .map_err(|e| e.to_string())?
+        );
+        st_assert!(
+            root.target_in_protected_tree(&fs, "user")
+                .await
+                .map_err(|e| e.to_string())?
+        );
+        st_assert_eq!(
+            runtime
+                .resolve(motor_fs::ROOT_DIR_ID)
+                .err()
+                .map(|e| e.kind()),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+        for (name, expected) in [("system", true), ("user", true), ("none", false)] {
+            let (id, _) = fs
+                .stat(Role::System, moto_sdk::async_fs::ROOT_ID, name)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("missing /{name}"))?;
+            let entry = runtime.resolve(id).map_err(|e| e.to_string())?;
+            st_assert_eq!(
+                entry
+                    .in_protected_tree(&fs)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                expected
+            );
+            if name == "system"
+                && let Some((cfg_id, _)) = fs
+                    .stat(Role::System, id, "cfg")
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                let cfg = runtime.resolve(cfg_id).map_err(|e| e.to_string())?;
+                st_assert!(
+                    cfg.in_protected_tree(&fs)
+                        .await
+                        .map_err(|e| e.to_string())?
+                );
+            }
+        }
         runtime.free_caches.reclaim();
         st_assert_eq!(motor_fs.cached_free_bytes(), 0);
     }

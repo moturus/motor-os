@@ -269,6 +269,16 @@ pub(crate) fn parse(
         {
             return Err(named(&"mount hides system configuration"));
         }
+        if let Backend::MemFs {
+            mode: Some(mode), ..
+        } = backend
+            && mounts::is_protected_tree_path(&path)
+            && mode.none.can_write()
+        {
+            return Err(named(
+                &"mount under /system or /user must deny None write access",
+            ));
+        }
         if mounts
             .iter()
             .flatten()
@@ -379,6 +389,11 @@ pub(crate) async fn mount_one(
         };
         (mode, empty)
     };
+    if mounts::is_protected_tree_path(&config.path) && mode.none.can_write() {
+        return Err(invalid(
+            "mount under /system or /user must deny None write access",
+        ));
+    }
     let ram = super::super::guest_ram_mib() << 20;
     let memfs = memfs::MemFs::new(memfs::MemFsConfig {
         max_size: max_size.unwrap_or_else(|| memory::default_capacity(ram)),

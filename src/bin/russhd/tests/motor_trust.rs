@@ -137,30 +137,6 @@ fn none_decides_what_is_trusted() {
     set_none(&users, Access::None);
     assert_eq!(read(&users, Readers::TrustedOnly), Ok(Some(registry())));
 
-    // None must not be able to write the file ...
-    set_none(&key_file, Access::Rw);
-    assert_eq!(
-        read(&key_file, Readers::Anyone),
-        Err("None can write the file")
-    );
-    set_none(&key_file, Access::R);
-
-    // ... or to replace it, which a writable directory above it allows. The
-    // trust root is the last directory checked.
-    set_none(&keys, Access::Rwx);
-    assert_eq!(
-        read(&key_file, Readers::Anyone),
-        Err("None can write a path component")
-    );
-    set_none(&keys, Access::Rx);
-    set_none(&tree.root, Access::Rwx);
-    assert_eq!(
-        read(&key_file, Readers::Anyone),
-        Err("None can write a path component")
-    );
-    assert!(trusted_file::read(&key_file, Some(&keys), Readers::Anyone).is_ok());
-    set_none(&tree.root, Access::Rx);
-
     // The size limit is exact. Only the length is compared: a megabyte makes
     // a poor assertion message.
     let length = || read(&key_file, Readers::Anyone).map(|text| text.map(|text| text.len()));
@@ -170,17 +146,50 @@ fn none_decides_what_is_trusted() {
     assert_eq!(length(), Err("the file exceeds 1 MiB"));
     std::fs::write(&key_file, KEY).unwrap();
 
-    // russhd's own trust root is /user. This tree is below it. One that is as
-    // private, but in None's own directory, is checked through the root.
+    // russhd's own trust root is /user. This tree is below it.
     assert_eq!(tree.logs_in(), (true, true));
+
+    // None-writable file and directory checks run under /none/tmp because
+    // sys-io forbids granting None write under /user. The trust root stops the
+    // walk at `outside.root` so each local mode change is tested in isolation.
     let outside = Tree::new("/none/tmp");
-    set_none(&outside.users(), Access::None);
-    assert!(
-        trusted_file::read(&outside.users(), Some(&outside.root), Readers::TrustedOnly).is_ok()
+    let (out_users, out_keys, out_key_file) = (outside.users(), outside.keys(), outside.key_file());
+    let read_outside = |path: &Path, root: &Path, readers| {
+        trusted_file::read(path, Some(root), readers)
+            .map(|bytes| bytes.map(|bytes| String::from_utf8(bytes).unwrap()))
+    };
+    set_none(&out_users, Access::None);
+    assert!(read_outside(&out_users, &outside.root, Readers::TrustedOnly).is_ok());
+
+    // None must not be able to write the file ...
+    set_none(&out_key_file, Access::Rw);
+    assert_eq!(
+        read_outside(&out_key_file, &outside.root, Readers::Anyone),
+        Err("None can write the file")
     );
+    set_none(&out_key_file, Access::R);
+
+    // ... or to replace it, which a writable directory above it allows. The
+    // trust root is the last directory checked.
+    set_none(&out_keys, Access::Rwx);
+    assert_eq!(
+        read_outside(&out_key_file, &outside.root, Readers::Anyone),
+        Err("None can write a path component")
+    );
+    set_none(&out_keys, Access::Rx);
+    set_none(&outside.root, Access::Rwx);
+    assert_eq!(
+        read_outside(&out_key_file, &outside.root, Readers::Anyone),
+        Err("None can write a path component")
+    );
+    assert!(read_outside(&out_key_file, &out_keys, Readers::Anyone).is_ok());
+    set_none(&outside.root, Access::Rx);
+
+    // With russhd's default trust root (/user), a tree under /none/tmp is
+    // checked through `/` and rejected because /none/tmp is None-writable.
     assert_eq!(
         trusted_file::read(
-            &outside.users(),
+            &out_users,
             trusted_file::default_trust_root().as_deref(),
             Readers::TrustedOnly
         ),

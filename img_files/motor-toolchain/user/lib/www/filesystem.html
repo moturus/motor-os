@@ -639,8 +639,18 @@ not parse.</p>
   readonly round-trip (<code>rw-</code> &rarr; <code>r--</code> &rarr; <code>rw-</code>)
   therefore fails on its second step. Replacing such a file requires reading it,
   writing a new file, and renaming it into place under a writable parent.</li>
+  <li><code>sys-io</code> enforces the <code>/system</code> and <code>/user</code>
+  boundary at run time as well as at image creation: <code>Role::None</code> mutations
+  under <code>/system</code> or <code>/user</code> (including sub-mounts) always fail
+  with <code>PermissionDenied</code> (<code>NotAllowed</code> natively) regardless of
+  stored modes, while reads, listing, locks, execution, and copies out still work when
+  entry modes permit. For every role, <code>create_entry_with_permissions</code>,
+  <code>set_all_permissions</code>, <code>sys-fs.toml</code> memfs <code>mode</code>,
+  and cross-tree renames into <code>/system</code> or <code>/user</code> reject entries
+  that grant None write access.</li>
   <li><code>std::fs::copy</code> transfers contents plus mode: the destination takes the
-  source's permissions, so a copy needs the caller's <code>w</code> on the
+  source's permissions (stripping None write when copying into <code>/system</code> or
+  <code>/user</code>), so a copy needs the caller's <code>w</code> on the
   destination's parent even when the destination file is writable and already has
   that mode. Where the parent denies it, or the mode would exceed a higher role's
   byte, the copy is refused before truncation; replacing such a file's contents in

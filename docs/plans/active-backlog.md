@@ -633,24 +633,29 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   in `memfs`, use `BTreeMap::range((Excluded(last_name), Unbounded))`. Add unit and `systest` tests
   for concurrent next-entry deletion, slot reuse, and hash collisions.
 
-#### IO-30. [HIGH] `None`-Role Writes in System Trees
-- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:907-1472`;
-  `src/sys/sys-io/src/runtime/fs/mounts.rs:53-118, 281-318`;
-  `img_files/motor-os-base/system/cfg/sys-fs.toml:1-14`;
-  `src/sys/lib/motor-fs/src/fs.rs:788-798`; `src/sys/lib/memfs/src/lib.rs:56, 284-287`.
+#### IO-30. [FIXED] [HIGH] `None`-Role Writes in System Trees
+- **Locations**: `src/sys/sys-io/src/runtime/fs.rs`; `src/sys/sys-io/src/runtime/fs/mounts.rs`;
+  `src/sys/sys-io/src/runtime/fs/config.rs`; `src/sys/lib/motor-fs/src/fs.rs`;
+  `src/sys/lib/rt.vdso/src/rt_fs.rs`; `docs/fs-permissions.md`;
+  `img_files/motor-toolchain/user/lib/www/filesystem.html`.
 - **Mechanism**: `/system` and `/user` (and their `memfs` sub-mounts `/system/tmp` and `/user/tmp`)
-  are currently protected from `Role::None` writes only by initial image modes. Neither `sys-io` nor
-  the filesystems enforce a tree-level boundary, so a later `chmod` (`CMD_SET_PERMISSIONS` /
-  `CMD_SET_ALL_PERMISSIONS`) by `System` (or `Interactive` under `/user`) can grant `Role::None`
-  write access inside `/system` or `/user`.
-- **Fix**: Decide policy first: whether `sys-io` should unconditionally forbid `Role::None` writes
-  under `/system` and `/user` regardless of entry modes, and whether `System`/`Interactive` may
-  grant `Role::None` write bits there. For implementation, tag sub-mounts in `MountTable` with their
-  owning tree at mount time (O(1) for `/system/tmp`, `/user/tmp`, `/none/tmp`), resolve `/system`
-  and `/user` root IDs on mount 0 at boot, and benchmark `get_parent` ancestor walks (only on
-  `Role::None` mutations / `chmod` granting `None` write — 2–6 cached parent reads with zero
-  cost on `System`/`Interactive` and no rename re-tagging complexity) vs. maintaining tree
-  membership across renames. Add `sys-io` self-tests covering `chmod`, sub-mounts, and renames.
+  were previously protected from `Role::None` writes only by initial image modes, allowing runtime
+  `chmod` or cross-tree renames to grant `Role::None` write access inside `/system` or `/user`.
+- **Fix**: Implemented runtime `/system` and `/user` tree enforcement in `sys-io` matching
+  `imager`. `Mount` caches `protected_tree` on component boundaries at mount time (O(1) for
+  sub-mounts), `MotorFs::get_parent` returns canonical `ROOT_ID` (`0`) for top-level entries
+  matching `MemFs`, `Resolved::resolve` / `check_local` reject the raw `motor_fs::ROOT_DIR_ID`
+  on-disk root alias, and `Resolved::in_protected_tree` / `target_in_protected_tree` walk
+  cycle-checked cached parent links on mount 0 while holding the filesystem lock (zero cost on
+  ordinary `System`/`Interactive` operations and reads). Every mutating handler unconditionally
+  rejects `Role::None` under `/system` and `/user` (including sub-mounts and pre-existing
+  permissive modes), while `create_with_permissions`, `set_all_permissions`, explicit and inherited
+  `sys-fs.toml` memfs root modes, and mount-0 cross-tree `move_entry` reject entries/subtrees
+  granting `Role::None` write (or importing unprotected sub-mounts). `rt.vdso::copy` strips
+  `Role::None` write when copying into `/system` or `/user`. Covered by `motor-fs` unit tests,
+  `sys-io` self-tests (`fs::protected_trees`, `fs::mount_config`, and live `MotorFs` root checks in
+  `test_live_filesystems`), and live Motor OS `systest` (`fs_permissions::run_all_tests`), with
+  existing tests that intentionally grant `Role::None` write moved under `/none/tmp`.
 
 #### IO-31. [MEDIUM] Global Filesystem Flush Authority
 - **Locations**: `src/sys/lib/moto-sdk/src/sys_io/api_fs.rs:46-66`;

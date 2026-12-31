@@ -491,7 +491,143 @@ pub fn run_all_tests() {
     }
     assert_eq!(Some(0), command.status().unwrap().code());
 
+    test_protected_trees(started);
     println!("fs_permissions::run_all_tests PASS");
+}
+
+/// Verifies live `/user` (Motor FS) and `/user/tmp` (memfs) enforcement of the
+/// `/system` and `/user` `None`-write boundary, cross-tree moves, and `copy`.
+fn test_protected_trees(stamp: u128) {
+    let pid = moto_sys::ProcessStaticPage::get().pid;
+    let user_disk = std::path::PathBuf::from(format!("/user/.io30-disk-{pid}-{stamp}"));
+    let user_mem = std::path::PathBuf::from(format!("/user/tmp/.io30-mem-{pid}-{stamp}"));
+    let none_disk = crate::disk_temp_path(&format!("io30-stage-{pid}-{stamp}"));
+    let none_mem = crate::none_temp_path(&format!("io30-copy-{pid}-{stamp}"));
+    std::fs::create_dir(&user_disk).unwrap();
+    std::fs::create_dir(&user_mem).unwrap();
+    std::fs::create_dir(&none_disk).unwrap();
+    std::fs::create_dir(&none_mem).unwrap();
+
+    let none_rw = RolePermissions::new(
+        AccessPermissions::Rwx,
+        AccessPermissions::Rw,
+        AccessPermissions::Rw,
+    );
+    let none_rwx = RolePermissions::all(AccessPermissions::Rwx);
+    let clean_file = RolePermissions::new(
+        AccessPermissions::Rwx,
+        AccessPermissions::Rw,
+        AccessPermissions::R,
+    );
+    let clean_dir = RolePermissions::new(
+        AccessPermissions::Rwx,
+        AccessPermissions::Rwx,
+        AccessPermissions::Rx,
+    );
+
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let client = FsClient::connect().unwrap();
+        for dir_path in [&user_disk, &user_mem] {
+            let (dir_id, _) = client.stat(dir_path.to_str().unwrap()).await.unwrap();
+            for forbidden in [none_rw, none_rwx] {
+                expect_denied(
+                    client
+                        .create_entry_with_permissions(dir_id, EntryKind::File, "bad", forbidden)
+                        .await,
+                );
+                expect_denied(client.set_all_permissions(dir_id, forbidden).await);
+            }
+            let file_id = client
+                .create_entry_with_permissions(dir_id, EntryKind::File, "ok", clean_file)
+                .await
+                .unwrap();
+            expect_denied(client.set_all_permissions(file_id, none_rw).await);
+            client
+                .set_all_permissions(
+                    file_id,
+                    RolePermissions::new(
+                        AccessPermissions::Rwx,
+                        AccessPermissions::Rx,
+                        AccessPermissions::Rx,
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Cross-tree mount-0 moves from `/none/dev` into `/user`.
+        let (stage_id, _) = client.stat(none_disk.to_str().unwrap()).await.unwrap();
+        let (user_disk_id, _) = client.stat(user_disk.to_str().unwrap()).await.unwrap();
+        let bad_file = client
+            .create_entry_with_permissions(stage_id, EntryKind::File, "bad-file", none_rw)
+            .await
+            .unwrap();
+        let bad_tree = client
+            .create_entry_with_permissions(stage_id, EntryKind::Directory, "bad-tree", clean_dir)
+            .await
+            .unwrap();
+        client
+            .create_entry_with_permissions(bad_tree, EntryKind::File, "leaf", none_rw)
+            .await
+            .unwrap();
+        let good_file = client
+            .create_entry_with_permissions(stage_id, EntryKind::File, "good-file", clean_file)
+            .await
+            .unwrap();
+        let good_tree = client
+            .create_entry_with_permissions(stage_id, EntryKind::Directory, "good-tree", clean_dir)
+            .await
+            .unwrap();
+        client
+            .create_entry_with_permissions(good_tree, EntryKind::File, "leaf", clean_file)
+            .await
+            .unwrap();
+        expect_denied(client.move_entry(bad_file, user_disk_id, "imp-file").await);
+        expect_denied(client.move_entry(bad_tree, user_disk_id, "imp-tree").await);
+        client
+            .move_entry(good_file, user_disk_id, "imp-good")
+            .await
+            .unwrap();
+        client
+            .move_entry(good_tree, user_disk_id, "imp-good-tree")
+            .await
+            .unwrap();
+
+        // `std::fs::copy` from a None-writable file in `/none/tmp` into `/user/tmp`
+        // (both direct and `..`-normalized paths) strips None write from the destination.
+        let (none_mem_id, _) = client.stat(none_mem.to_str().unwrap()).await.unwrap();
+        let src_id = client
+            .create_entry_with_permissions(none_mem_id, EntryKind::File, "src", none_rw)
+            .await
+            .unwrap();
+        assert_eq!(4, client.write(src_id, 0, b"data").await.unwrap());
+        let src_path = none_mem.join("src");
+        let dotdot_dst = std::path::PathBuf::from(format!(
+            "/none/tmp/../../user/tmp/.io30-mem-{pid}-{stamp}/copied-rel"
+        ));
+        for (dst_arg, canonical) in [
+            (user_mem.join("copied"), user_mem.join("copied")),
+            (dotdot_dst, user_mem.join("copied-rel")),
+        ] {
+            assert_eq!(4, std::fs::copy(&src_path, &dst_arg).unwrap());
+            assert_eq!(b"data", std::fs::read(&canonical).unwrap().as_slice());
+            let (dst_id, _) = client.stat(canonical.to_str().unwrap()).await.unwrap();
+            assert_eq!(
+                clean_file,
+                client
+                    .metadata(dst_id)
+                    .await
+                    .unwrap()
+                    .permissions()
+                    .unwrap()
+            );
+        }
+    });
+
+    std::fs::remove_dir_all(user_disk).unwrap();
+    std::fs::remove_dir_all(user_mem).unwrap();
+    std::fs::remove_dir_all(none_disk).unwrap();
+    std::fs::remove_dir_all(none_mem).unwrap();
 }
 
 const WRITE_CAP_CHILD: &str = "fs-write-cap-child";

@@ -394,6 +394,14 @@ nor `/devtools`.
   transitions and ordinary narrowing are allowed for every role on files and
   directories whose current parent grants that role `w`. Direct `rw-` → `rwx` remains
   denied; editable executables can use `rw-` → `r-x` → `rwx`.
+- **Protected `/system` and `/user` trees.** `sys-io` enforces the same `/system` and
+  `/user` boundary at runtime as the imager enforces offline: `Role::None` mutations
+  under `/system` or `/user` (including sub-mounts) are unconditionally denied with
+  `NotAllowed` (`PermissionDenied` in std) regardless of stored modes, while reads,
+  listing, locks, execution, and copies out remain available when entry modes permit.
+  For every role, `create_entry_with_permissions`, `set_all_permissions`,
+  `sys-fs.toml` memfs `mode`, and cross-tree renames into `/system` or `/user` reject
+  entries granting `Role::None` write access.
 - **Parent authority for permission changes.** Every runtime permission change
   requires `CAP_FS_WRITE` and the calling role's `w` on the entry's immediate parent,
   including narrowing, changes to lower roles, and unchanged-mode requests. Entry-ID
@@ -433,7 +441,8 @@ nor `/devtools`.
   another process seals the parent before close, the final chmod fails and the file
   stays private until an authorized role restores the parent's write access.
 - **`std::fs::copy` and `cp`.** Copying transfers contents plus mode: the destination
-  takes the source's permissions, so copying needs the caller's `w` on the
+  takes the source's permissions (stripping `Role::None` write when copying into
+  `/system` or `/user`), so copying needs the caller's `w` on the
   destination's parent even when the destination file itself is writable and already
   has that mode. Where the parent denies it, or the finished mode exceeds a higher
   role's byte (such as copying an executable onto a file that System holds at `rw-`),

@@ -135,16 +135,22 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
         Self::check_access(&metadata, role, entry_id, need)
     }
 
+    async fn parent_internal(&self, id: EntryIdInternal) -> Result<Option<EntryIdInternal>> {
+        if id == ROOT_DIR_ID_INTERNAL {
+            return Ok(None);
+        }
+        let block = self.block_cache.get_block(id.block_no()).await?;
+        dir_entry!(block).validate_entry(id)?;
+        Ok(Some(dir_entry!(block).parent_id()))
+    }
+
     /// Runtime permission changes are gated like deletion: by `caller`'s write
     /// on the entry's current parent. Only System may change the root. The
     /// setters hold `&mut self`, so the parent cannot change before their
     /// transaction commits.
     async fn require_chmod_authority(&self, caller: Role, entry_id: EntryIdInternal) -> Result<()> {
-        match self.get_parent(caller, entry_id.into()).await? {
-            Some(parent) => {
-                self.require_access(caller, parent.into(), Need::Write)
-                    .await
-            }
+        match self.parent_internal(entry_id).await? {
+            Some(parent) => self.require_access(caller, parent, Need::Write).await,
             None if caller == Role::System => Ok(()),
             None => Err(ErrorKind::PermissionDenied.into()),
         }
@@ -533,11 +539,10 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
         // which will create a detached cycle.
         let mut ancestor_id = new_parent_id;
         loop {
-            let Some(grandparent_id) = self.get_parent(role, ancestor_id.into()).await? else {
+            let Some(grandparent_id) = self.parent_internal(ancestor_id).await? else {
                 assert_eq!(ancestor_id, ROOT_DIR_ID_INTERNAL);
                 break;
             };
-            let grandparent_id = EntryIdInternal::from(grandparent_id);
             if grandparent_id == entry_id {
                 log::debug!("MotorFS::move_entry: cannot move an entry under its own child.");
                 return Err(ErrorKind::InvalidInput.into());
@@ -545,8 +550,7 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
             ancestor_id = grandparent_id;
         }
 
-        let old_parent_id = self.get_parent(role, entry_id.into()).await?.unwrap();
-        let old_parent_id = EntryIdInternal::from(old_parent_id);
+        let old_parent_id = self.parent_internal(entry_id).await?.unwrap();
 
         // Moving requires write on both the source and destination directories.
         self.require_access(role, old_parent_id, Need::Write)
@@ -679,9 +683,8 @@ impl<BD: AsyncBlockDevice + 'static> FileSystem for MotorFs<BD> {
         }
 
         // Deletion is gated by write on the parent directory.
-        if let Some(parent) = self.get_parent(role, entry_id.into()).await? {
-            self.require_access(role, parent.into(), Need::Write)
-                .await?;
+        if let Some(parent) = self.parent_internal(entry_id).await? {
+            self.require_access(role, parent, Need::Write).await?;
         }
 
         log::trace!("delete_entry {entry_id:?}");
@@ -752,9 +755,8 @@ impl<BD: AsyncBlockDevice + 'static> FileSystem for MotorFs<BD> {
 
         // Listing is gated by execute (traverse) on the directory (the entry's
         // parent).
-        if let Some(parent) = self.get_parent(role, entry_id.into()).await? {
-            self.require_access(role, parent.into(), Need::Execute)
-                .await?;
+        if let Some(parent) = self.parent_internal(entry_id).await? {
+            self.require_access(role, parent, Need::Execute).await?;
         }
 
         let entry_block = self
@@ -798,16 +800,13 @@ impl<BD: AsyncBlockDevice + 'static> FileSystem for MotorFs<BD> {
     async fn get_parent(&self, _role: Role, entry_id: EntryId) -> Result<Option<EntryId>> {
         self.check_err()?;
         let id = self.internal_id(entry_id)?;
-        if id == ROOT_DIR_ID_INTERNAL {
-            return Ok(None);
-        }
-
-        let block = self.block_cache.get_block(id.block_no()).await?;
-        dir_entry!(block).validate_entry(id)?;
-
-        #[allow(clippy::let_and_return)]
-        let res = Ok(Some(dir_entry!(block).parent_id().into()));
-        res
+        Ok(self.parent_internal(id).await?.map(|parent| {
+            if parent == ROOT_DIR_ID_INTERNAL {
+                moto_sdk::async_fs::ROOT_ID
+            } else {
+                parent.into()
+            }
+        }))
     }
 
     async fn name(&self, _role: Role, entry_id: EntryId) -> Result<String> {

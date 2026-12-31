@@ -28,6 +28,7 @@ pub(super) const TESTS: &[&[SelfTest]] = &[
         ("fs::quarantined_unlock", quarantined_unlock),
         ("fs::flush_after_error", flush_after_error),
         ("fs::dhcp_snapshot", dhcp_snapshot),
+        ("fs::protected_trees", protected_trees),
         ("fs::remote_page_pool_isolation", remote_page_pool_isolation),
         ("fs::spawn_cooperative_yield", spawn_cooperative_yield),
     ],
@@ -1174,6 +1175,260 @@ async fn check_spawn_yield() -> Result<()> {
             "unexpected CMD_SPAWN status",
         )?;
         ensure(yielded == expect_yield, "unexpected scan_relocations yield")?;
+    }
+    Ok(())
+}
+
+/// Verifies internal IO-30 invariants on synthetic fixtures: backend-seeded
+/// `rwxrwxrwx` entries under `/system` and `/user` (mount 0 and sub-mounts),
+/// `Role::System` mode rejections on `/system` and mount roots, cross-tree
+/// sub-mount import denial, and `ROOT_ID` creation of `/system` and `/user`.
+fn protected_trees() -> std::result::Result<(), String> {
+    moto_sdk::async_runtime::LocalRuntime::new()
+        .block_on(protected_trees_inner())
+        .map_err(|err| err.to_string())
+}
+
+async fn protected_trees_inner() -> Result<()> {
+    use AccessPermissions as A;
+    use moto_sdk::async_fs::ROOT_ID;
+    use moto_sys::caps::{CAP_FS_WRITE, CAP_SYS};
+
+    let all = RolePermissions::all(A::Rwx);
+    let clean_dir = RolePermissions::new(A::Rwx, A::Rwx, A::Rx);
+    let clean_file = RolePermissions::new(A::Rwx, A::Rw, A::R);
+    let none_rw = RolePermissions::new(A::Rwx, A::Rw, A::Rw);
+    let (sys_caps, none_caps) = (CAP_SYS | CAP_FS_WRITE, CAP_FS_WRITE);
+
+    let runtime = runtime()?;
+    let root = runtime.root()?;
+    let mk = async |parent, kind, name, mode, data: Option<&[u8]>| -> Result<u128> {
+        let mut fs = root.write().await?;
+        let id = fs
+            .create_entry(Role::System, parent, kind, name, mode)
+            .await?;
+        if let Some(bytes) = data {
+            fs.write(Role::System, id, 0, bytes).await?;
+        }
+        Ok(id)
+    };
+    let system = mk(ROOT_ID, EntryKind::Directory, "system", all, None).await?;
+    let sys_file = mk(system, EntryKind::File, "file", all, Some(b"sys")).await?;
+    let sys_tmp_sh = mk(system, EntryKind::Directory, "tmp", all, None).await?;
+    let user = mk(ROOT_ID, EntryKind::Directory, "user", all, None).await?;
+    let user_dir = mk(user, EntryKind::Directory, "dir", all, None).await?;
+    let user_file = mk(user_dir, EntryKind::File, "file", all, Some(b"usr")).await?;
+    let user_data_sh = mk(user, EntryKind::Directory, "data", all, None).await?;
+    let none_dir = mk(ROOT_ID, EntryKind::Directory, "none", all, None).await?;
+    let none_file = mk(none_dir, EntryKind::File, "file", all, Some(b"non")).await?;
+    let holder = mk(none_dir, EntryKind::Directory, "holder", clean_dir, None).await?;
+    let holder_mnt = mk(holder, EntryKind::Directory, "mnt", clean_dir, None).await?;
+    let none_tmp_sh = mk(none_dir, EntryKind::Directory, "tmp", all, None).await?;
+    let uname_dir = mk(ROOT_ID, EntryKind::Directory, "username", all, None).await?;
+    let uname_file = mk(uname_dir, EntryKind::File, "file", all, Some(b"ok")).await?;
+
+    let add_mount = async |shadowed, path: &str, data: Option<&[u8]>| -> Result<(u128, u128)> {
+        let point = mounts::MountPoint {
+            mount: 0,
+            shadowed,
+            path: path.into(),
+        };
+        let mid = runtime
+            .mounts
+            .borrow_mut()
+            .insert(memfs(64 * 1024)?, point)?;
+        let mroot = mounts::join(mid, ROOT_ID);
+        let Some(bytes) = data else {
+            return Ok((mroot, mroot));
+        };
+        let m = mounts::Resolved::on_mount(&runtime.mounts, mid, ROOT_ID)?;
+        let mut fs = m.write().await?;
+        let f = fs
+            .create_entry(Role::System, ROOT_ID, EntryKind::File, "pre", all)
+            .await?;
+        fs.write(Role::System, f, 0, bytes).await?;
+        Ok((mroot, m.export(f)?))
+    };
+    let (sys_tmp_root, sub_sys) = add_mount(sys_tmp_sh, "/system/tmp", Some(b"ss")).await?;
+    let (user_data_root, sub_user) = add_mount(user_data_sh, "/user/data", Some(b"su")).await?;
+    let (none_tmp_root, none_tmp_file) = add_mount(none_tmp_sh, "/none/tmp", Some(b"nt")).await?;
+    add_mount(holder_mnt, "/none/holder/mnt", None).await?;
+
+    let listener = io_channel::listen("sys-io-protected-trees-test");
+    let (client, mut responses) =
+        io_channel::connect("sys-io-protected-trees-test").map_err(map_native_error)?;
+    let (server, _requests) = listener.await.map_err(map_native_error)?;
+    let server = runtime
+        .channel_budget
+        .admit_fs(server)
+        .map_err(|_| std::io::Error::other("self-test channel budget"))?;
+
+    let mut seq = 1_u64;
+    let mut rpc =
+        async |rt: &FsRuntime, caps, mut msg: io_channel::Msg| -> Result<io_channel::Msg> {
+            msg.id = seq;
+            seq += 1;
+            on_msg(msg, server.clone(), rt.clone(), caps).await;
+            responses.recv().await.map_err(map_native_error)
+        };
+    let enc = |id| runtime.entry_ids.encode(id);
+    let denied = |res: Result<()>| {
+        res.err().and_then(|e| e.raw_os_error()) == Some(moto_rt::E_NOT_ALLOWED as i32)
+    };
+    let page = async || client.alloc_page(u64::MAX).await.map_err(map_native_error);
+    let cwp = async |dir, kind, name, mode| -> Result<io_channel::Msg> {
+        Ok(api_fs::create_with_permissions_msg_encode(
+            dir,
+            kind,
+            name,
+            mode,
+            page().await?,
+        ))
+    };
+
+    // 1. Role::None mutations denied on worst-case `rwxrwxrwx` entries; read/copy-out/lock work.
+    for (dir, file) in [
+        (system, sys_file),
+        (user_dir, user_file),
+        (sys_tmp_root, sub_sys),
+        (user_data_root, sub_user),
+    ] {
+        let pages = client
+            .alloc_pages(2, u64::MAX)
+            .await
+            .map_err(map_native_error)?;
+        for msg in [
+            api_fs::write_msg_encode(enc(file), 0, 1, page().await?),
+            api_fs::write_multi_msg_encode(enc(file), 0, 4097, pages),
+            api_fs::resize_msg_encode(enc(file), 0),
+            api_fs::create_entry_msg_encode(enc(dir), false, "f", page().await?),
+            api_fs::create_entry_msg_encode(enc(dir), true, "d", page().await?),
+            cwp(enc(dir), EntryKind::File, "p", clean_file).await?,
+            api_fs::delete_entry_msg_encode(enc(file)),
+            api_fs::set_permissions_msg_encode(enc(file), A::R),
+            api_fs::set_all_permissions_msg_encode(enc(file), clean_file),
+        ] {
+            ensure(
+                rpc(&runtime, none_caps, msg).await?.status() == Err(moto_rt::Error::NotAllowed),
+                "None mutation in protected tree",
+            )?;
+        }
+        for (src, dst) in [
+            (file, dir),
+            (file, none_dir),
+            (file, none_tmp_root),
+            (none_file, dir),
+            (none_tmp_file, dir),
+        ] {
+            ensure(
+                denied(move_entry(&runtime, Role::None, src, dst, "mv", false).await),
+                "None move touching protected tree",
+            )?;
+        }
+        for (src, sz) in [(none_file, 0), (none_tmp_file, 2)] {
+            ensure(
+                denied(
+                    copy_file_range(&runtime, Role::None, src, 0, file, 0, sz)
+                        .await
+                        .map(|_| ()),
+                ),
+                "None copy into protected tree",
+            )?;
+        }
+        let resp = rpc(
+            &runtime,
+            none_caps,
+            api_fs::read_msg_encode(enc(file), 0, 2),
+        )
+        .await?;
+        let (n, p) = api_fs::read_resp_decode(resp, &client).map_err(map_native_error)?;
+        drop(p);
+        ensure(
+            n == 2
+                && copy_file_range(&runtime, Role::None, file, 0, none_tmp_file, 0, 2).await? == 2,
+            "None read/copy-out in protected tree",
+        )?;
+        for op in [moto_rt::fs::TRY_LOCK_EXCLUSIVE, moto_rt::fs::UNLOCK] {
+            rpc(
+                &runtime,
+                none_caps,
+                api_fs::file_lock_msg_encode(enc(file), 1, op),
+            )
+            .await?
+            .status()
+            .map_err(map_native_error)?;
+        }
+    }
+    for file in [uname_file, none_tmp_file] {
+        rpc(
+            &runtime,
+            none_caps,
+            api_fs::write_msg_encode(enc(file), 0, 1, page().await?),
+        )
+        .await?
+        .status()
+        .map_err(map_native_error)?;
+    }
+
+    // 2. Role::System cannot grant None write on `/system` or protected mount roots.
+    for (dir, target) in [
+        (system, system),
+        (system, sys_file),
+        (sys_tmp_root, sys_tmp_root),
+        (sys_tmp_root, sub_sys),
+        (user_data_root, user_data_root),
+    ] {
+        for forbidden in [none_rw, all] {
+            for msg in [
+                cwp(enc(dir), EntryKind::File, "nope", forbidden).await?,
+                api_fs::set_all_permissions_msg_encode(enc(target), forbidden),
+            ] {
+                ensure(
+                    rpc(&runtime, sys_caps, msg).await?.status() == Err(moto_rt::Error::NotAllowed),
+                    "System granting None write in protected tree",
+                )?;
+            }
+        }
+    }
+    for msg in [
+        api_fs::set_all_permissions_msg_encode(enc(user_data_root), clean_dir),
+        api_fs::set_all_permissions_msg_encode(enc(uname_dir), all),
+    ] {
+        rpc(&runtime, sys_caps, msg)
+            .await?
+            .status()
+            .map_err(map_native_error)?;
+    }
+
+    // 3. Cross-tree rename rejects importing a directory shadowing an unprotected sub-mount.
+    ensure(
+        denied(move_entry(&runtime, Role::System, holder, user_dir, "imp-mnt", false).await),
+        "cross-tree move imported unprotected sub-mount",
+    )?;
+
+    // 4. Empty mount-0 ROOT_ID enforces the same rule for creating `/system` and `/user`.
+    let fresh = self::runtime()?;
+    for name in ["system", "user"] {
+        for (caps, msg) in [
+            (
+                none_caps,
+                api_fs::create_entry_msg_encode(0, true, name, page().await?),
+            ),
+            (sys_caps, cwp(0, EntryKind::Directory, name, all).await?),
+        ] {
+            ensure(
+                rpc(&fresh, caps, msg).await?.status() == Err(moto_rt::Error::NotAllowed),
+                "forbidden /system or /user creation at ROOT_ID",
+            )?;
+        }
+        rpc(
+            &fresh,
+            sys_caps,
+            cwp(0, EntryKind::Directory, name, clean_dir).await?,
+        )
+        .await?
+        .status()
+        .map_err(map_native_error)?;
     }
     Ok(())
 }

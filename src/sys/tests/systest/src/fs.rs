@@ -433,7 +433,7 @@ fn copy_test() {
     // A panic aborts systest without cleanup. Keep this fixture outside the
     // shared test directory, where a sealed leftover would break other
     // tests, and heal whatever an earlier run left before starting over.
-    let root = crate::temp_path("systest-copy");
+    let root = crate::none_temp_path("systest-copy");
     let _ = crate::set_directory_access(&root.join("protected"), AccessPermissions::Rwx);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -760,7 +760,7 @@ fn copy_ceiling_test() {
         return;
     }
 
-    let root = crate::temp_path("systest-copy-ceiling");
+    let root = crate::none_temp_path("systest-copy-ceiling");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let source = root.join("executable");
@@ -770,6 +770,14 @@ fn copy_ceiling_test() {
     std::fs::write(&destination, b"before copy").unwrap();
     moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
         let client = FsClient::connect().unwrap();
+        let (root_id, EntryKind::Directory) = client.stat(root.to_str().unwrap()).await.unwrap()
+        else {
+            panic!("copy root is not a directory")
+        };
+        client
+            .set_all_permissions(root_id, RolePermissions::all(AccessPermissions::Rwx))
+            .await
+            .unwrap();
         let (source_id, EntryKind::File) = client.stat(source.to_str().unwrap()).await.unwrap()
         else {
             panic!("copy source is not a file")

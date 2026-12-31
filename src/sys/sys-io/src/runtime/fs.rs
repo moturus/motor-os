@@ -3,7 +3,7 @@ use moto_sdk::async_fs::AccessPermissions;
 use moto_sdk::async_fs::EntryId;
 use moto_sdk::async_fs::Role;
 use moto_sdk::async_fs::RolePermissions;
-use moto_sdk::async_fs::{EntryKind, FileSystem};
+use moto_sdk::async_fs::{EntryKind, FileSystem, ROOT_ID};
 use moto_sdk::async_runtime::{AsFuture, LocalRuntime};
 use moto_sdk::ipc::io_channel;
 use moto_sdk::sys_io::api_fs;
@@ -110,6 +110,15 @@ impl FS {
         match self {
             FS::MotorFs(motor_fs) => memory::FreeCache::BlockCache(motor_fs.free_block_cache()),
             FS::MemFs(fs) => memory::FreeCache::MemFs(fs.free_block_cache()),
+        }
+    }
+
+    /// Upper bound on distinct entries in this filesystem, used to detect
+    /// corrupted on-disk directory cycles without an arbitrary depth cliff.
+    pub(crate) fn max_entries(&self) -> u64 {
+        match self {
+            FS::MotorFs(motor_fs) => motor_fs.num_blocks(),
+            FS::MemFs(mem_fs) => mem_fs.entry_count(),
         }
     }
 
@@ -417,6 +426,102 @@ impl FsRuntime {
         }
         Ok(())
     }
+}
+
+fn not_allowed() -> std::io::Error {
+    map_native_error(moto_rt::Error::NotAllowed)
+}
+
+async fn deny_protected_none_mutation(entry: &mounts::Resolved, fs: &FS, role: Role) -> Result<()> {
+    if role == Role::None && entry.in_protected_tree(fs).await? {
+        return Err(not_allowed());
+    }
+    Ok(())
+}
+
+async fn deny_protected_create(
+    parent: &mounts::Resolved,
+    fs: &FS,
+    role: Role,
+    name: &str,
+    permissions: RolePermissions,
+) -> Result<()> {
+    if (role == Role::None || permissions.none.can_write())
+        && parent.target_in_protected_tree(fs, name).await?
+    {
+        return Err(not_allowed());
+    }
+    Ok(())
+}
+
+async fn deny_protected_chmod(
+    entry: &mounts::Resolved,
+    fs: &FS,
+    role: Role,
+    permissions: RolePermissions,
+) -> Result<()> {
+    if (role == Role::None || permissions.none.can_write()) && entry.in_protected_tree(fs).await? {
+        return Err(not_allowed());
+    }
+    Ok(())
+}
+
+/// Rejects moving a file or directory tree from outside `/system`/`/user` into
+/// `/system` or `/user` if any moved entry grants `Role::None` write access or
+/// shadows a sub-mount (whose cached `protected_tree` flag would be false).
+async fn deny_protected_tree_import(
+    runtime: &FsRuntime,
+    entry: &mounts::Resolved,
+    fs: &FS,
+) -> Result<()> {
+    let max_entries = fs.max_entries();
+    let mut visited = 0_u64;
+    // O(depth) stack: each level holds at most one pending sibling cursor.
+    let mut stack = Vec::new();
+    let mut current = Some(entry.local);
+    let mut is_root_entry = true;
+    while let Some(local) = current {
+        visited += 1;
+        if visited > max_entries {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        // Do not advance into siblings of the moved root entry itself.
+        if !is_root_entry && let Some(next) = fs.get_next_entry(Role::System, local).await? {
+            let next = entry.check_local(next)?;
+            stack
+                .try_reserve(1)
+                .map_err(|_| std::io::Error::from(ErrorKind::OutOfMemory))?;
+            stack.push(next);
+        }
+        is_root_entry = false;
+        let metadata = fs.metadata(Role::System, local).await?;
+        if metadata.permissions()?.none.can_write() {
+            return Err(not_allowed());
+        }
+        if metadata.try_kind()? == EntryKind::Directory {
+            if runtime
+                .mounts
+                .borrow()
+                .find_by_mount_point(entry.mount, local)
+                .is_some()
+            {
+                return Err(not_allowed());
+            }
+            if let Some(first) = fs.get_first_entry(Role::System, local).await? {
+                let first = entry.check_local(first)?;
+                stack
+                    .try_reserve(1)
+                    .map_err(|_| std::io::Error::from(ErrorKind::OutOfMemory))?;
+                stack.push(first);
+            }
+        }
+        if visited.is_multiple_of(64) {
+            moto_sdk::async_runtime::yield_to_io().await;
+            entry.writable()?;
+        }
+        current = stack.pop();
+    }
+    Ok(())
 }
 
 /// Every mutation of an executable that is being loaded or is mapped for
@@ -942,16 +1047,21 @@ async fn on_cmd_create_file(
     let (parent_id, fname) =
         api_fs::create_entry_msg_decode(msg, sender).map_err(map_native_error)?;
     let parent = runtime.decode(parent_id)?;
+    if role == Role::None && parent.protected_tree {
+        return Err(not_allowed());
+    }
     runtime.admit_allocation(msg.command, &parent)?;
     let parent_id = parent.local;
+    let permissions = default_file_permissions(role);
     let mut fs = parent.write().await?;
+    deny_protected_create(&parent, &fs, role, fname.as_str(), permissions).await?;
     let entry_id = fs
         .create_entry(
             role,
             parent_id,
             EntryKind::File,
             fname.as_str(),
-            default_file_permissions(role),
+            permissions,
         )
         .await
         .map_err(|err| {
@@ -976,15 +1086,19 @@ async fn on_cmd_create_with_permissions(
     let (parent_id, kind, fname, raw_permissions) =
         api_fs::create_with_permissions_msg_decode(msg, sender).map_err(map_native_error)?;
     let parent = runtime.decode(parent_id)?;
-    runtime.admit_allocation(msg.command, &parent)?;
-    let parent_id = parent.local;
     let permissions = RolePermissions::new(
         raw_permissions[0].try_into()?,
         raw_permissions[1].try_into()?,
         raw_permissions[2].try_into()?,
     );
+    if (role == Role::None || permissions.none.can_write()) && parent.protected_tree {
+        return Err(not_allowed());
+    }
+    runtime.admit_allocation(msg.command, &parent)?;
+    let parent_id = parent.local;
 
     let mut fs = parent.write().await?;
+    deny_protected_create(&parent, &fs, role, fname.as_str(), permissions).await?;
     let entry_id = fs
         .create_entry(role, parent_id, kind, fname.as_str(), permissions)
         .await
@@ -1006,16 +1120,21 @@ async fn on_cmd_create_dir(
     let (parent_id, fname) =
         api_fs::create_entry_msg_decode(msg, sender).map_err(map_native_error)?;
     let parent = runtime.decode(parent_id)?;
+    if role == Role::None && parent.protected_tree {
+        return Err(not_allowed());
+    }
     runtime.admit_allocation(msg.command, &parent)?;
     let parent_id = parent.local;
+    let permissions = default_directory_permissions(role);
     let mut fs = parent.write().await?;
+    deny_protected_create(&parent, &fs, role, fname.as_str(), permissions).await?;
     let entry_id = fs
         .create_entry(
             role,
             parent_id,
             EntryKind::Directory,
             fname.as_str(),
-            default_directory_permissions(role),
+            permissions,
         )
         .await
         .map_err(|err| {
@@ -1092,9 +1211,13 @@ async fn on_cmd_write(
     if len as usize > moto_sdk::ipc::io_channel::PAGE_SIZE {
         return Err(std::io::Error::from(ErrorKind::InvalidInput));
     }
+    if role == Role::None && file.protected_tree {
+        return Err(not_allowed());
+    }
 
     runtime.admit_allocation(msg.command, &file)?;
     let mut fs = file.write().await?;
+    deny_protected_none_mutation(&file, &fs, role).await?;
     refuse_if_executing(&runtime, file.id)?;
     let written = fs
         .write(role, file.local, offset, &io_page.bytes()[..(len as usize)])
@@ -1127,6 +1250,9 @@ async fn on_cmd_write_multi(
     let (file_id, offset, len, pages) =
         api_fs::write_multi_msg_decode(msg, sender).map_err(map_native_error)?;
     let file = runtime.decode(file_id)?;
+    if role == Role::None && file.protected_tree {
+        return Err(not_allowed());
+    }
     runtime.admit_allocation(msg.command, &file)?;
 
     // One FS lock acquire for the whole message. The decode above recovered
@@ -1134,6 +1260,7 @@ async fn on_cmd_write_multi(
     let mut total = 0_u32;
     {
         let mut fs_guard = file.write().await?;
+        deny_protected_none_mutation(&file, &fs_guard, role).await?;
         refuse_if_executing(&runtime, file.id)?;
         let mut chunk_offset = offset;
         for (io_page, size) in pages.iter().zip(api_fs::io_chunks(offset, len)) {
@@ -1387,6 +1514,7 @@ async fn on_cmd_set_permissions(
     let access = AccessPermissions::try_from(raw_access)?;
 
     let mut fs = entry.write().await?;
+    deny_protected_none_mutation(&entry, &fs, role).await?;
     refuse_if_executing(&runtime, entry.id)?;
     let resp = api_fs::empty_resp_encode(
         msg.id,
@@ -1415,6 +1543,7 @@ async fn on_cmd_set_all_permissions(
     );
 
     let mut fs = entry.write().await?;
+    deny_protected_chmod(&entry, &fs, role, permissions).await?;
     refuse_if_executing(&runtime, entry.id)?;
     let resp = api_fs::empty_resp_encode(
         msg.id,
@@ -1437,6 +1566,7 @@ pub(crate) async fn on_cmd_resize(
     let (file_id, new_size) = api_fs::resize_msg_decode(msg);
     let file = runtime.decode(file_id)?;
     let mut fs = file.write().await?;
+    deny_protected_none_mutation(&file, &fs, role).await?;
     refuse_if_executing(&runtime, file.id)?;
     let resp = api_fs::empty_resp_encode(
         msg.id,
@@ -1461,6 +1591,7 @@ pub(crate) async fn on_cmd_delete_entry(
     let entry = runtime.decode(entry_id)?;
     entry.protect_root()?;
     let mut fs = entry.write().await?;
+    deny_protected_none_mutation(&entry, &fs, role).await?;
     refuse_if_executing(&runtime, entry.id)?;
     let resp = api_fs::empty_resp_encode(
         msg.id,
@@ -1612,12 +1743,30 @@ pub(crate) async fn move_entry(
     parent.writable()?;
     entry.protect_root()?;
     if entry.mount != parent.mount {
+        if role == Role::None {
+            if entry.protected_tree || parent.protected_tree {
+                return Err(not_allowed());
+            }
+            if entry.mount == 0 && entry.in_protected_tree(&*entry.read().await?).await? {
+                return Err(not_allowed());
+            }
+            if parent.mount == 0
+                && parent
+                    .target_in_protected_tree(&*parent.read().await?, name)
+                    .await?
+            {
+                return Err(not_allowed());
+            }
+        }
         // Root protection precedes CrossesDevices, including the destination.
         if replace {
             let fs = parent.read().await?;
             check_replacement(runtime, &parent, &fs, name).await?;
         }
         return Err(ErrorKind::CrossesDevices.into());
+    }
+    if role == Role::None && entry.protected_tree {
+        return Err(not_allowed());
     }
     runtime.admit_allocation(
         if replace {
@@ -1629,6 +1778,21 @@ pub(crate) async fn move_entry(
     )?;
     let mut fs = entry.write().await?;
     parent.healthy()?;
+    if role == Role::None {
+        if entry.in_protected_tree(&fs).await? || parent.target_in_protected_tree(&fs, name).await?
+        {
+            return Err(not_allowed());
+        }
+    } else if entry.mount == 0 && entry.local != ROOT_ID && entry.local != parent.local {
+        let metadata = fs.metadata(Role::System, entry.local).await?;
+        if (metadata.try_kind()? == EntryKind::Directory
+            || metadata.permissions()?.none.can_write())
+            && parent.target_in_protected_tree(&fs, name).await?
+            && !entry.in_protected_tree(&fs).await?
+        {
+            deny_protected_tree_import(runtime, &entry, &fs).await?;
+        }
+    }
     refuse_if_executing(runtime, entry.id)?;
     if replace {
         check_replacement(runtime, &parent, &fs, name).await?;
@@ -1668,6 +1832,9 @@ pub(crate) async fn copy_file_range(
 ) -> Result<u64> {
     let from = runtime.resolve(from)?;
     let to = runtime.resolve(to)?;
+    if role == Role::None && to.protected_tree {
+        return Err(not_allowed());
+    }
     runtime.admit_allocation(api_fs::CMD_COPY_FILE_RANGE, &to)?;
     let size = size.min(api_fs::WRITE_MAX_BYTES as u64);
     from_offset
@@ -1677,10 +1844,14 @@ pub(crate) async fn copy_file_range(
     if from.mount == to.mount {
         let mut fs = to.write().await?;
         from.healthy()?;
+        deny_protected_none_mutation(&to, &fs, role).await?;
         refuse_if_executing(runtime, to.id)?;
         return fs
             .copy_file_range(role, from.local, from_offset, to.local, to_offset, size)
             .await;
+    }
+    if role == Role::None && to.mount == 0 {
+        deny_protected_none_mutation(&to, &*to.read().await?, role).await?;
     }
     // On the heap: a stack buffer would grow every request's task.
     let mut buffer = spawn::try_zeroed(moto_sdk::async_fs::BLOCK_SIZE)?;
@@ -1703,6 +1874,7 @@ pub(crate) async fn copy_file_range(
                 return Ok(0);
             }
             let mut fs = to.write().await?;
+            deny_protected_none_mutation(&to, &fs, role).await?;
             refuse_if_executing(runtime, to.id)?;
             fs.write(role, to.local, dst, &buffer[..read]).await
         }
