@@ -402,14 +402,13 @@ pub fn empty_resp_encode(msg_id: u64, status: Result<()>) -> Msg {
     resp
 }
 
-/// Release donated pages without allocating when a request is refused
-/// before its handler runs. Only visit slots defined by the request layout.
-pub fn release_donated_pages(msg: &Msg, sender: &Sender) {
+fn donated_page_indices(msg: &Msg) -> &[u16] {
     let indices = msg.payload.shared_pages();
     match msg.command {
         CMD_WRITE if msg.flags != 0 => {
-            if let Some(count) = write_multi_page_count(msg.payload.args_64()[2], msg.flags) {
-                sender.release_remote_pages(&indices[..count]);
+            match write_multi_page_count(msg.payload.args_64()[2], msg.flags) {
+                Some(count) => &indices[..count],
+                None => &[],
             }
         }
         CMD_STAT
@@ -420,10 +419,76 @@ pub fn release_donated_pages(msg: &Msg, sender: &Sender) {
         | CMD_MOVE_ENTRY
         | CMD_MOVE_NOREPLACE
         | CMD_SPAWN
-        | CMD_WRITE => {
-            let _ = sender.get_remote_page(indices[SINGLE_PAGE_SLOT]);
+        | CMD_WRITE => &indices[SINGLE_PAGE_SLOT..=SINGLE_PAGE_SLOT],
+        _ => &[],
+    }
+}
+
+/// Release donated pages without allocating when a request is refused
+/// before its handler runs. Only visit slots defined by the request layout.
+pub fn release_donated_pages(msg: &Msg, sender: &Sender) {
+    sender.release_remote_pages(donated_page_indices(msg));
+}
+
+/// Release unpublished client-owned pages encoded in `msg` if sending is
+/// cancelled or fails before publication.
+pub(crate) fn release_local_pages(msg: &Msg, sender: &Sender) {
+    sender.release_local_pages(donated_page_indices(msg));
+}
+
+/// Response resource disposition derived from the request layout so cancelled
+/// or late-arriving `Ok` replies release server pages and stopped child handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResponseKind {
+    Plain,
+    SinglePage,
+    MultiRead,
+    SpawnHandle,
+}
+
+impl ResponseKind {
+    pub(crate) fn for_request(msg: &Msg) -> Self {
+        match msg.command {
+            CMD_METADATA | CMD_GET_NAME | CMD_GET_MOUNTS => Self::SinglePage,
+            CMD_READ => {
+                let (_, _, len) = read_msg_decode(*msg);
+                if len as usize <= PAGE_SIZE {
+                    Self::SinglePage
+                } else {
+                    Self::MultiRead
+                }
+            }
+            CMD_SPAWN => Self::SpawnHandle,
+            _ => Self::Plain,
         }
-        _ => (),
+    }
+
+    pub(crate) fn release(self, msg: &Msg, sender: &Sender) {
+        if msg.status().is_err() {
+            return;
+        }
+        match self {
+            Self::Plain => {}
+            Self::SinglePage => {
+                let _ = sender.get_remote_page(msg.payload.shared_pages()[SINGLE_PAGE_SLOT]);
+            }
+            Self::MultiRead => {
+                let num_pages = (msg.flags >> READ_RESP_PAGES_SHIFT) as usize;
+                if num_pages <= READ_MAX_PAGES {
+                    sender.release_remote_pages(&msg.payload.shared_pages()[..num_pages]);
+                }
+            }
+            Self::SpawnHandle => {
+                if msg.handle > moto_sys::SysHandle::SELF.as_u64() {
+                    let handle = moto_sys::SysHandle::from_u64(msg.handle);
+                    // Only close if the handle is confirmed to be a process, so a
+                    // corrupt reply cannot close an unrelated handle in our table.
+                    if moto_sys::SysCpu::kill(handle).is_ok() {
+                        let _ = moto_sys::SysObj::put(handle);
+                    }
+                }
+            }
+        }
     }
 }
 

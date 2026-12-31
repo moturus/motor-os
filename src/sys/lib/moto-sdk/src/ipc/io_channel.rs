@@ -1614,16 +1614,19 @@ impl Sender {
     }
 
     // The caller has bounded the list using the message layout. Even after
-    // an error we own every distinct peer page in it, including the suffix.
-    fn for_each_remote_page(&self, indices: &[u16], mut take: impl FnMut(IoPage)) -> Result<()> {
-        let owner = self.inner.endpoint_type.peer();
+    // an error we own every distinct page in it, including the suffix.
+    fn for_each_page(
+        owner: EndpointType,
+        indices: &[u16],
+        mut take: impl FnMut(RawIoPage),
+    ) -> Result<()> {
         let mut seen = 0_u64;
         let mut result = Ok(());
         for &index in indices {
             match owner.decode_page(index) {
                 Ok(page) if seen & (1 << page.page_idx) == 0 => {
                     seen |= 1 << page.page_idx;
-                    take(self.inner.remote_page(page));
+                    take(page);
                 }
                 _ => result = Err(moto_rt::Error::InvalidArgument),
             }
@@ -1633,12 +1636,22 @@ impl Sender {
 
     pub(crate) fn get_remote_pages(&self, indices: &[u16]) -> Result<Vec<IoPage>> {
         let mut pages = Vec::with_capacity(indices.len());
-        self.for_each_remote_page(indices, |page| pages.push(page))?;
+        Self::for_each_page(self.inner.endpoint_type.peer(), indices, |page| {
+            pages.push(self.inner.remote_page(page));
+        })?;
         Ok(pages)
     }
 
     pub(crate) fn release_remote_pages(&self, indices: &[u16]) {
-        let _ = self.for_each_remote_page(indices, drop);
+        let _ = Self::for_each_page(self.inner.endpoint_type.peer(), indices, |page| {
+            drop(self.inner.remote_page(page));
+        });
+    }
+
+    pub(crate) fn release_local_pages(&self, indices: &[u16]) {
+        let _ = Self::for_each_page(self.inner.endpoint_type, indices, |page| {
+            drop(self.inner.local_page(page));
+        });
     }
 
     // See enqueue() in mpmc.cc.
@@ -1684,6 +1697,11 @@ impl Sender {
         Ok(())
     }
 
+    fn get_local_page(&self, index: u16) -> Result<IoPage> {
+        let page = self.inner.endpoint_type.decode_page(index)?;
+        Ok(self.inner.local_page(page))
+    }
+
     /// Send a message with the live, unpublished local page encoded in `msg`.
     /// Failure or cancellation before publication releases the page, even
     /// before the first poll. A later wake error leaves the page in the queue.
@@ -1694,11 +1712,7 @@ impl Sender {
     ) -> impl core::future::Future<Output = Result<()>> + '_ {
         // Create the guard before returning the future so even an unpolled
         // cancellation wakes local allocators.
-        let page = self
-            .inner
-            .endpoint_type
-            .decode_page(page_idx)
-            .map(|page| self.inner.local_page(page));
+        let page = self.get_local_page(page_idx);
         async move {
             let page = page?;
             self.enqueue(msg).await?;
@@ -1724,7 +1738,7 @@ impl Sender {
         self.wake_receiver()
     }
 
-    fn wake_receiver(&self) -> Result<()> {
+    pub(crate) fn wake_receiver(&self) -> Result<()> {
         if self
             .raw_channel()
             .should_wake_receiver(self.inner.endpoint_type)
@@ -1734,7 +1748,7 @@ impl Sender {
         Ok(())
     }
 
-    async fn enqueue(&self, msg: Msg) -> Result<()> {
+    pub(crate) async fn enqueue(&self, msg: Msg) -> Result<()> {
         match self.try_enqueue(msg) {
             Err(moto_rt::Error::NotReady) => {}
             result => return result,
@@ -1939,6 +1953,28 @@ impl Receiver {
         Ok(msg)
     }
 
+    fn wake_sender_if_waiting(&self) {
+        if match self.inner.endpoint_type {
+            EndpointType::Client => self
+                .raw_channel()
+                .is_server_waiting(WaitType::WaitingToSend),
+
+            EndpointType::Server => self
+                .raw_channel()
+                .is_client_waiting(WaitType::WaitingToSend),
+        } {
+            // Ignore errors on recv.
+            let _ = moto_sys::SysCpu::wake(self.inner.remote_handle);
+        }
+    }
+
+    pub(crate) fn try_recv_and_wake(&mut self) -> Result<Msg> {
+        let msg = self.try_recv()?;
+        self.last_recv_tsc = tsc_now();
+        self.wake_sender_if_waiting();
+        Ok(msg)
+    }
+
     pub fn poll_recv(&mut self, cx: &mut core::task::Context<'_>) -> core::task::Poll<Result<Msg>> {
         match self.inner.endpoint_type {
             EndpointType::Client => self
@@ -2012,18 +2048,7 @@ impl Receiver {
                 Err(err) => return core::task::Poll::Ready(Err(err)),
                 Ok(msg) => {
                     self.last_recv_tsc = tsc_now();
-                    if match self.inner.endpoint_type {
-                        EndpointType::Client => self
-                            .raw_channel()
-                            .is_server_waiting(WaitType::WaitingToSend),
-
-                        EndpointType::Server => self
-                            .raw_channel()
-                            .is_client_waiting(WaitType::WaitingToSend),
-                    } {
-                        // Ignore errors on recv.
-                        let _ = moto_sys::SysCpu::wake(self.inner.remote_handle);
-                    }
+                    self.wake_sender_if_waiting();
                     return core::task::Poll::Ready(Ok(msg));
                 }
             }

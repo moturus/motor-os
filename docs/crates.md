@@ -118,8 +118,9 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
   (image-matched `std::net` and `rt.vdso` programs use it automatically). It
   adds `TcpListener::{close, close_async, is_closed}`, `TcpStream::{close,
   pending_error}`, `UdpSocket::is_wildcard_bind`, and
-  `UdpSocket::resolve_local_addr_async`, returns immediately on zero-length TCP
-  reads, and removes the internal `test-support` feature.
+  `UdpSocket::resolve_local_addr_async`, makes `FsClient` futures
+  cancellation-safe, returns immediately on zero-length TCP reads, and removes
+  the internal `test-support` feature.
 - `moto-sdk 0.3.0` requires `moto-sys 0.5.0`, removes `get_page` from channel
   endpoints, and removes `StdioPipe::read_timeout`, `StdioPipe::write_timeout`,
   and `IoStatsService::run_self_tests`. Use `get_remote_page` once per page

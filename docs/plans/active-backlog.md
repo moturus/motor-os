@@ -283,9 +283,9 @@ This review covers Motor OS's core subsystems under `src/sys/`:
    `[FIXED]`.)
 3. **Userspace Runtime & IPC Soundness / DoS Vectors**: Unchecked arithmetic & POD/aliasing UB
    across `ipc::sync`, `io_channel`, and `TcpSocketStatsV1` (**RT-22**, **RT-23**, **RT-24**,
-   **RT-28**), `u32` arg/env encoding overflow (**RT-8**), `FsClient` cancelled-RPC `IoPage` leak
-   (**RT-13**), `oneshot` send/drop race (**RT-40**), and Motor OS `std::net` empty/multi-address
-   connect handling (**RT-45**). (**RT-4**, **RT-5**, **RT-9** `[FIXED]`.)
+   **RT-28**), `u32` arg/env encoding overflow (**RT-8**), `oneshot` send/drop race (**RT-40**),
+   and Motor OS `std::net` empty/multi-address connect handling (**RT-45**). (**RT-4**, **RT-5**,
+   **RT-9**, **RT-13** `[FIXED]`.)
 4. **High-Leverage Simplifications & Boot/I/O Performance**: Eliminating kernel `StaticPerCpu` and
    `{Process, Thread}::get_mut` `&mut`-from-`&` UB (**S-11**, **S-12**), deleting boot-time
    `BlockCache::pinned_blocks` reads (**P-1** / **S-19**) and redundant spawn/stat RPCs (**P-4**,
@@ -1081,13 +1081,31 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   (`test_tcp_listener_close_wakes_accept_and_rebinds`, `test_tcp_stream_close_wakes_blocked_io`,
   `test_tcp_dup_last_close_semantics`).
 
-#### RT-13. [HIGH] Cancelled `FsClient` `ResponseFuture` Leaks Channel `IoPage`s Until Deadlock
-- **Locations**: `src/sys/lib/moto-sdk/src/io/fs.rs:53-133`.
-- **Mechanism**: `ResponseFuture` has no `Drop` impl, so dropping/cancelling an in-flight FS RPC
-  leaks its `responses` map entry and any server-attached `IoPage` permanently until all 64 channel
-  pages are exhausted (and hits `todo!()` at `io/fs.rs:120` on unexpected wire completions).
-- **Fix**: Track cancelled request IDs on `ResponseFuture::drop` so `FsDriver` drains and frees late
-  response `IoPage`s, and return errors instead of panicking on unexpected wire responses.
+#### RT-13. [FIXED] [HIGH] Cancelled `FsClient` `ResponseFuture` Leaks Channel `IoPage`s
+- **Locations**: `src/sys/lib/moto-sdk/src/io/fs.rs`, `src/sys/lib/moto-sdk/src/sys_io/api_fs.rs`,
+  `src/sys/lib/moto-sdk/src/ipc/io_channel.rs`.
+- **Mechanism**: `ResponseFuture` had no `Drop` impl, and `FsClient::read` / `write` pipelined
+  batches without cancellation guards, so dropping an in-flight FS RPC leaked `responses` entries
+  and server-attached `IoPage`s (or delegated `CMD_SPAWN` child handles) until all 64 server pages
+  exhausted and deadlocked. Request-side client `IoPage`s were also converted via `IoPage::into_u16`
+  before `enqueue`, leaking on pre-publication cancellation, and unexpected/duplicate wire replies
+  hit `todo!()` / `panic!()`.
+- **Fix (landed)**: Derived `api_fs::ResponseKind` (`Plain`, `SinglePage`, `MultiRead`,
+  `SpawnHandle`) directly from `&Msg` and shared request-page layout traversal between
+  `api_fs::release_donated_pages` and `api_fs::release_local_pages` (zero hot-path page-waiter
+  clones). Registered every `FsClient` request in `responses` before publication behind an RAII
+  `InFlightRequest` guard and pre-`async` `UnpublishedMsg` guard (disarmed only after
+  `Sender::enqueue` publishes the message). Cancelled or late-arriving `Ok` replies immediately
+  release server pages and kill/close stopped child handles (gating `SysObj::put` on
+  `SysCpu::kill().is_ok()`, ignoring error replies), and `Drop for FsClient` drains already-queued
+  replies to clean up late cancelled resources. In direct mode (`!response_pump`), opportunistically
+  drained `io_receiver` on cancellation and while waiting for `client_queue` space or client pages
+  (with direct-waiter handoff to avoid lost wakeups). Unified receive demux across `ResponseFuture`,
+  `recv_any`, and `run_response_pump` to latch `Error::InvalidData` (and wake waiters via
+  `LocalNotify`) on unknown or duplicate `msg.id` instead of panicking. Covered by live `sys-io-fs`
+  tests in `src/sys/lib/moto-sdk/tests/fs_client.rs` across direct and pumped modes (>128 page and
+  queue-pressure cancellations, cancelled `spawn` cleanup on flush and `FsClient::drop`, cancelled
+  error replies, and direct-mode concurrent waiter handoff).
 
 #### RT-14. [MEDIUM-HIGH] `AsyncFsClient::get()` `Relaxed` Load UB & Permanent Init-Error Latching
 - **Locations**: `src/sys/lib/rt.vdso/src/rt_fs.rs:179-201`.

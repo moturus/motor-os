@@ -19,9 +19,9 @@ wildcard/connected endpoint resolution), so direct `moto-sdk` networking
 clients must upgrade to `0.3.1` (image-matched `std::net` and `rt.vdso`
 programs use it automatically). It adds `TcpListener::{close, close_async,
 is_closed}`, `TcpStream::{close, pending_error}`,
-`UdpSocket::is_wildcard_bind`, and `UdpSocket::resolve_local_addr_async`,
-returns immediately on zero-length TCP reads, and removes the internal
-`test-support` feature.
+`UdpSocket::is_wildcard_bind`, and `UdpSocket::resolve_local_addr_async`, makes
+`FsClient` futures cancellation-safe, returns immediately on zero-length TCP
+reads, and removes the internal `test-support` feature.
 
 Version 0.3.0 requires `moto-sys 0.5` and `moto-rt 0.17.10`. It replaces channel
 endpoint `get_page` with `get_remote_page` for received pages (use
