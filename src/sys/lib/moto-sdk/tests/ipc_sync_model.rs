@@ -39,6 +39,7 @@ struct Kernel {
     mappings: BTreeSet<u64>,
     refuse: bool,
     mapping_limit: Option<usize>,
+    map_address: Option<u64>,
     lost_name: bool,
     reply: Option<(Vec<SysHandle>, Result<(), ErrorCode>)>,
     response_seq: Option<(u64, u64)>,
@@ -57,6 +58,12 @@ impl SysMem {
         KERNEL.with_borrow_mut(|kernel| {
             if kernel.refuse || kernel.mapping_limit == Some(kernel.mappings.len()) {
                 return Err(E_OUT_OF_MEMORY);
+            }
+            if let Some(address) = kernel.map_address.take() {
+                if address != 0 {
+                    assert!(kernel.mappings.insert(address));
+                }
+                return Ok(address);
             }
             let page: &'static mut [u64; 512] = Box::leak(Box::new([0; 512]));
             let address = page.as_mut_ptr() as u64;
@@ -381,4 +388,181 @@ fn a_late_response_does_not_allow_reusing_a_timed_out_rpc() {
     reply(&[client.handle().0], Ok(()));
     assert_eq!(client.do_rpc(None), Ok(()));
     assert!(!client.rpc_pending());
+}
+
+#[test]
+fn raw_channel_validates_bounds_alignment_zst_and_overflow() {
+    #[derive(Debug, PartialEq, Eq)]
+    #[repr(align(8))]
+    struct AlignedZst;
+
+    const INV: ErrorCode = E_INVALID_ARGUMENT;
+    let mut client = sync::ClientConnection::new(ChannelSize::Small).unwrap();
+    let base = client.data_mut().as_mut_ptr();
+    let raw = client.raw_channel();
+    let len = raw.size();
+    let end = unsafe { base.add(len) };
+
+    unsafe {
+        // Valid boundaries, exact end, and zero-length slices at channel end.
+        assert_eq!(raw.put_bytes(b"head", base), Ok(()));
+        assert_eq!(raw.put_bytes(b"tail", base.add(len - 4)), Ok(()));
+        assert_eq!(raw.get_bytes(base, 4), Ok(&b"head"[..]));
+        assert_eq!(raw.get_bytes(base.add(len - 4), 4), Ok(&b"tail"[..]));
+        assert_eq!(raw.get_bytes(base, len).map(|s| s.len()), Ok(len));
+        assert_eq!(raw.get_bytes_mut(base, len).map(|s| s.len()), Ok(len));
+        assert_eq!(raw.get_bytes(end, 0), Ok(&[][..]));
+        assert_eq!(raw.get_bytes_mut(end, 0), Ok(&mut [][..]));
+        assert_eq!(raw.put_bytes(&[], end), Ok(()));
+
+        // Overlapping put_bytes is rejected to preserve src's noalias invariant,
+        // while adjacent non-overlapping and empty copies succeed.
+        let src_head = raw.get_bytes(base, 4).unwrap();
+        assert_eq!(raw.put_bytes(src_head, base), Err(INV));
+        assert_eq!(raw.put_bytes(src_head, base.add(3)), Err(INV));
+        assert_eq!(raw.put_bytes(&src_head[..0], base), Ok(()));
+        assert_eq!(raw.put_bytes(src_head, base.add(4)), Ok(()));
+        assert_eq!(raw.get_bytes(base.add(4), 4), Ok(&b"head"[..]));
+        assert_eq!(raw.put_bytes(b"next", base.add(4)), Ok(()));
+        let src_next = raw.get_bytes(base.add(4), 4).unwrap();
+        assert_eq!(raw.put_bytes(src_next, base.add(1)), Err(INV));
+        assert_eq!(raw.put_bytes(src_next, base), Ok(()));
+        assert_eq!(raw.get_bytes(base, 4), Ok(&b"next"[..]));
+
+        let words = raw.get_at_mut::<u64>(base.cast(), len / 8).unwrap();
+        words[len / 8 - 1] = 0x1122_3344_5566_7788;
+        assert_eq!(
+            raw.get_at::<u64>(base.add(len - 8).cast(), 1),
+            Ok(&[0x1122_3344_5566_7788][..])
+        );
+        assert_eq!(raw.get_at::<u64>(end.cast(), 0), Ok(&[][..]));
+        assert_eq!(raw.get_at_mut::<u64>(end.cast(), 0), Ok(&mut [][..]));
+        assert_eq!(raw.get_at::<()>(base.cast(), 4).map(|s| s.len()), Ok(4));
+        assert_eq!(raw.get_at_mut::<()>(end.cast(), 4).map(|s| s.len()), Ok(4));
+        assert_eq!(
+            raw.get_at::<AlignedZst>(base.cast(), 2).map(|s| s.len()),
+            Ok(2)
+        );
+        *raw.get_mut::<u64>() = 0xfeed_face;
+        assert_eq!(*raw.get::<u64>(), 0xfeed_face);
+
+        // Out-of-bounds, start_addr < base, null, and start_addr + size wraparound.
+        let wrap_to_zero = usize::MAX - (base as usize + 16) + 1;
+        for (ptr, count) in [
+            (base, len + 1),
+            (end, 1),
+            (base.wrapping_add(len + 1), 0),
+            (base.wrapping_sub(8), 0),
+            (base.wrapping_sub(8), 1),
+            (base.add(16), wrap_to_zero),
+            (base, usize::MAX),
+            (usize::MAX as *mut u8, 1),
+            (core::ptr::null_mut(), 0),
+            (core::ptr::null_mut(), 1),
+        ] {
+            assert_eq!(raw.get_bytes(ptr, count), Err(INV));
+            assert_eq!(raw.get_bytes_mut(ptr, count), Err(INV));
+        }
+        for (src, dst) in [
+            (&[1u8][..], end),
+            (&[1, 2][..], base.add(len - 1)),
+            (&[][..], base.wrapping_add(len + 1)),
+            (&[1][..], base.wrapping_sub(8)),
+            (&[1][..], usize::MAX as *mut u8),
+            (&[][..], core::ptr::null_mut()),
+            (&[1][..], core::ptr::null_mut()),
+        ] {
+            assert_eq!(raw.put_bytes(src, dst), Err(INV));
+        }
+
+        // Element multiplication wraparound, > isize::MAX, OOB, null, and misaligned.
+        let max_u64 = (usize::MAX & !7) as *mut u64;
+        for (ptr, count) in [
+            (base.cast::<u64>(), len / 8 + 1),
+            (base.add(len - 8).cast(), 2),
+            (end.cast(), 1),
+            (base.wrapping_sub(8).cast(), 1),
+            (base.cast(), (usize::MAX / 8) + 1),
+            (base.cast(), (isize::MAX as usize / 8) + 1),
+            (max_u64, 1),
+            (core::ptr::null_mut(), 0),
+            (core::ptr::null_mut(), 1),
+            (base.add(4).cast(), 0),
+            (base.add(4).cast(), 1),
+        ] {
+            assert_eq!(raw.get_at::<u64>(ptr, count), Err(INV));
+            assert_eq!(raw.get_at_mut::<u64>(ptr, count), Err(INV));
+        }
+        for (ptr, count) in [
+            (base.cast::<u32>(), (usize::MAX / 4) + 1),
+            (base.add(2).cast(), 0),
+            (base.add(2).cast(), 1),
+        ] {
+            assert_eq!(raw.get_at::<u32>(ptr, count), Err(INV));
+            assert_eq!(raw.get_at_mut::<u32>(ptr, count), Err(INV));
+        }
+
+        // ZST length limit, bounds, and alignment checks.
+        for (ptr, count) in [
+            (base.cast::<()>(), (isize::MAX as usize) + 1),
+            (base.cast(), usize::MAX),
+            (base.wrapping_add(len + 1).cast(), 0),
+            (core::ptr::null_mut(), 0),
+        ] {
+            assert_eq!(raw.get_at::<()>(ptr, count), Err(INV));
+            assert_eq!(raw.get_at_mut::<()>(ptr, count), Err(INV));
+        }
+        assert_eq!(raw.get_at::<AlignedZst>(base.add(1).cast(), 0), Err(INV));
+        assert_eq!(
+            raw.get_at_mut::<AlignedZst>(base.add(4).cast(), 1),
+            Err(INV)
+        );
+    }
+}
+
+#[test]
+fn raw_channel_rejects_null_and_wrapping_channel_base() {
+    const INV: ErrorCode = E_INVALID_ARGUMENT;
+
+    KERNEL.with_borrow_mut(|kernel| kernel.map_address = Some(0));
+    let null_conn = sync::LocalServerConnection::new(ChannelSize::Small).unwrap();
+    let null_raw = null_conn.raw_channel();
+    unsafe {
+        assert_eq!(null_raw.get_bytes(core::ptr::null(), 0), Err(INV));
+        assert_eq!(null_raw.get_bytes_mut(core::ptr::null_mut(), 0), Err(INV));
+        assert_eq!(null_raw.get_bytes(16 as *const u8, 1), Err(INV));
+        assert_eq!(null_raw.get_at::<u64>(core::ptr::null(), 0), Err(INV));
+        assert_eq!(
+            null_raw.get_at_mut::<u64>(core::ptr::null_mut(), 0),
+            Err(INV)
+        );
+        assert_eq!(null_raw.put_bytes(&[], core::ptr::null_mut()), Err(INV));
+        assert_eq!(null_raw.put_bytes(&[1], 16 as *mut u8), Err(INV));
+    }
+    assert!(std::panic::catch_unwind(|| unsafe { null_raw.get::<u64>() }).is_err());
+    assert!(std::panic::catch_unwind(|| unsafe { null_raw.get_mut::<u64>() }).is_err());
+
+    // Channel base near usize::MAX whose range wraps past the end of address space.
+    let top_addr = usize::MAX - 15;
+    KERNEL.with_borrow_mut(|kernel| kernel.map_address = Some(top_addr as u64));
+    let top_conn = sync::LocalServerConnection::new(ChannelSize::Small).unwrap();
+    let top_raw = top_conn.raw_channel();
+    let top_base = top_addr as *mut u8;
+    unsafe {
+        for count in [0usize, 1, 16] {
+            assert_eq!(top_raw.get_bytes(top_base, count), Err(INV));
+            assert_eq!(top_raw.get_bytes_mut(top_base, count), Err(INV));
+        }
+        for count in [0usize, 1, 2] {
+            assert_eq!(top_raw.get_at::<u64>(top_base.cast(), count), Err(INV));
+            assert_eq!(top_raw.get_at_mut::<u64>(top_base.cast(), count), Err(INV));
+        }
+        assert_eq!(top_raw.put_bytes(&[], top_base), Err(INV));
+        assert_eq!(top_raw.put_bytes(&[1], top_base), Err(INV));
+        assert_eq!(top_raw.put_bytes(&[0; 16], top_base), Err(INV));
+        assert_eq!(top_raw.get_bytes(usize::MAX as *const u8, 1), Err(INV));
+        assert_eq!(top_raw.put_bytes(&[1], usize::MAX as *mut u8), Err(INV));
+    }
+    assert!(std::panic::catch_unwind(|| unsafe { top_raw.get::<u64>() }).is_err());
+    assert!(std::panic::catch_unwind(|| unsafe { top_raw.get_mut::<u64>() }).is_err());
 }

@@ -355,3 +355,54 @@ fn io_channel_server_requires_accept() {
     let received = server.recv().unwrap();
     assert_eq!(received.id, 42);
 }
+
+#[test]
+fn sync_raw_channel_validates_bounds_and_overflow() {
+    use moto_sdk::ipc::sync::{ChannelSize, ClientConnection as SyncClientConnection};
+
+    const INV: moto_sys::ErrorCode = moto_rt::E_INVALID_ARGUMENT;
+    let mut client = SyncClientConnection::new(ChannelSize::Small).unwrap();
+    let base = client.data_mut().as_mut_ptr();
+    let raw = client.raw_channel();
+    let len = raw.size();
+    let end = unsafe { base.add(len) };
+
+    unsafe {
+        assert_eq!(raw.put_bytes(b"ping", base), Ok(()));
+        let src = raw.get_bytes(base, 4).unwrap();
+        assert_eq!(src, b"ping");
+        assert_eq!(raw.put_bytes(src, base.add(2)), Err(INV));
+        assert_eq!(raw.put_bytes(src, base.add(4)), Ok(()));
+        assert_eq!(raw.get_bytes(base.add(4), 4), Ok(&b"ping"[..]));
+        assert_eq!(raw.get_bytes(end, 0), Ok(&[][..]));
+        assert_eq!(raw.put_bytes(&[], end), Ok(()));
+        assert_eq!(
+            raw.get_at::<u64>(base.cast(), len / 8).map(|s| s.len()),
+            Ok(len / 8)
+        );
+        assert_eq!(raw.get_at_mut::<u64>(end.cast(), 0), Ok(&mut [][..]));
+
+        let wrap_to_zero = usize::MAX - (base as usize + 16) + 1;
+        assert_eq!(raw.get_bytes(base.add(16), wrap_to_zero), Err(INV));
+        assert_eq!(raw.get_bytes_mut(base, usize::MAX), Err(INV));
+        assert_eq!(raw.get_bytes(end, 1), Err(INV));
+        assert_eq!(raw.get_bytes(base.wrapping_sub(8), 1), Err(INV));
+        assert_eq!(raw.get_bytes(core::ptr::null(), 0), Err(INV));
+        assert_eq!(raw.put_bytes(&[1], end), Err(INV));
+        assert_eq!(raw.put_bytes(&[1], usize::MAX as *mut u8), Err(INV));
+        assert_eq!(
+            raw.get_at::<u64>(base.cast(), (usize::MAX / 8) + 1),
+            Err(INV)
+        );
+        assert_eq!(
+            raw.get_at_mut::<u32>(base.cast(), (usize::MAX / 4) + 1),
+            Err(INV)
+        );
+        assert_eq!(raw.get_at::<u64>(base.add(4).cast(), 0), Err(INV));
+        assert_eq!(raw.get_at_mut::<u32>(base.add(2).cast(), 1), Err(INV));
+        assert_eq!(
+            raw.get_at::<()>(base.cast(), (isize::MAX as usize) + 1),
+            Err(INV)
+        );
+    }
+}

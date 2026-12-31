@@ -282,11 +282,11 @@ This review covers Motor OS's core subsystems under `src/sys/`:
    device removal (**RT-47**), `NetPool` slot-free wakeup gap (**RT-25**), and vsock
    `SHUTDOWN_RECEIVE` / `RST` defects (**IO-19**). (**IO-36**, **IO-37** `[FIXED]`.)
 3. **Userspace Runtime & IPC Soundness / DoS Vectors**: Unchecked arithmetic & POD/aliasing UB
-   across `ipc::sync`, `io_channel`, and `TcpSocketStatsV1` (**RT-4**, **RT-22**, **RT-23**,
-   **RT-24**, **RT-28**), untrusted `StdioPipe` counter panics in `sys-tty`/`russhd` (**RT-5**),
-   `u32` arg/env encoding overflow (**RT-8**), 100% CPU spin after polled `ChildFd` exit
-   (**RT-9**), `FsClient` cancelled-RPC `IoPage` leak (**RT-13**), `oneshot` send/drop race
-   (**RT-40**), and Motor OS `std::net` empty/multi-address connect handling (**RT-45**).
+   across `ipc::sync`, `io_channel`, and `TcpSocketStatsV1` (**RT-22**, **RT-23**, **RT-24**,
+   **RT-28**), untrusted `StdioPipe` counter panics in `sys-tty`/`russhd` (**RT-5**), `u32` arg/env
+   encoding overflow (**RT-8**), 100% CPU spin after polled `ChildFd` exit (**RT-9**), `FsClient`
+   cancelled-RPC `IoPage` leak (**RT-13**), `oneshot` send/drop race (**RT-40**), and Motor OS
+   `std::net` empty/multi-address connect handling (**RT-45**). (**RT-4** `[FIXED]`.)
 4. **High-Leverage Simplifications & Boot/I/O Performance**: Eliminating kernel `StaticPerCpu` and
    `{Process, Thread}::get_mut` `&mut`-from-`&` UB (**S-11**, **S-12**), deleting boot-time
    `BlockCache::pinned_blocks` reads (**P-1** / **S-19**) and redundant spawn/stat RPCs (**P-4**,
@@ -963,13 +963,24 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 
 ### 1.3 Userspace Runtime, SDK & Core Services (`rt.vdso`, `moto-sdk`, `moto-rt` & System Daemons)
 
-#### RT-4. [HIGH] Unchecked Offset/Size Arithmetic Wraparound in `moto_sdk::ipc::sync::RawChannel`
-- **Locations**: `src/sys/lib/moto-sdk/src/ipc/sync.rs:81-146`.
-- **Mechanism**: `RawChannel::{get_at, get_at_mut, get_bytes, get_bytes_mut, put_bytes}` compute
+#### RT-4. [FIXED] [HIGH] Unchecked Offset/Size Wraparound in `moto_sdk::ipc::sync::RawChannel`
+- **Locations**: `src/sys/lib/moto-sdk/src/ipc/sync.rs`;
+  `src/sys/lib/moto-sdk/tests/{ipc_sync_model.rs, ipc_pipe_and_channel.rs}`.
+- **Mechanism**: `RawChannel::{get_at, get_at_mut, get_bytes, get_bytes_mut, put_bytes}` computed
   `start_addr + size_of::<T>() * size` with unchecked arithmetic, wrapping around `usize::MAX` in
-  release builds to bypass shared-memory channel bounds checks.
-- **Fix**: Validate all offset and byte-length calculations in `RawChannel` with `checked_mul` /
-  `checked_add` against channel buffer size before forming raw pointers or slices.
+  release builds to bypass shared-memory channel bounds checks (and omitting null, alignment, ZST
+  length, `isize::MAX` slice-size, wrapping-channel, and `put_bytes` overlap checks).
+- **Fix**: Unified all `RawChannel` range validation through `RawChannel::validate_range` using
+  `checked_mul` / `checked_add`, rejecting null channel bases/pointers, channels with
+  `self.size > isize::MAX` or wrapping `self.addr + self.size`, misaligned pointers (including
+  zero-length slices), element counts exceeding `isize::MAX`, and out-of-bounds or wrapping ranges
+  with `Err(moto_rt::E_INVALID_ARGUMENT)`; delegated `get_bytes`/`get_bytes_mut` to
+  `get_at`/`get_at_mut`, checked `get`/`get_mut` via `validate_range`, and rejected overlapping
+  `src`/`dst` ranges in `put_bytes` before `copy_nonoverlapping` to uphold `src`'s `noalias`
+  contract. Covered by `moto-sdk/tests/ipc_sync_model.rs`
+  (`raw_channel_validates_bounds_alignment_zst_and_overflow`,
+  `raw_channel_rejects_null_and_wrapping_channel_base`) and
+  `moto-sdk/tests/ipc_pipe_and_channel.rs` (`sync_raw_channel_validates_bounds_and_overflow`).
 
 #### RT-5. [HIGH] Untrusted `StdioPipe` Counters Can Panic Parent Services (`sys-tty`, `russhd`)
 - **Locations**: `src/sys/lib/moto-sdk/src/ipc/stdio_pipe.rs:167-236, 723-752`.

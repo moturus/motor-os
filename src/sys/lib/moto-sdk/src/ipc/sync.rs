@@ -57,21 +57,54 @@ impl RawChannel {
         self.size
     }
 
+    // Validates that this channel does not wrap the address space and that
+    // [buf, buf + len * size_of::<T>()) lies within it without overflow, null,
+    // or misalignment, satisfying Rust's slice length/size bounds.
+    fn validate_range<T: Sized>(&self, buf: *const T, len: usize) -> Result<(), ErrorCode> {
+        if self.addr == 0
+            || self.size > isize::MAX as usize
+            || buf.is_null()
+            || !buf.is_aligned()
+            || len > isize::MAX as usize
+        {
+            return Err(moto_rt::E_INVALID_ARGUMENT);
+        }
+
+        let channel_end = self
+            .addr
+            .checked_add(self.size)
+            .ok_or(moto_rt::E_INVALID_ARGUMENT)?;
+        let byte_len = core::mem::size_of::<T>()
+            .checked_mul(len)
+            .ok_or(moto_rt::E_INVALID_ARGUMENT)?;
+        let start_addr = buf.addr();
+        let end_addr = start_addr
+            .checked_add(byte_len)
+            .ok_or(moto_rt::E_INVALID_ARGUMENT)?;
+        if start_addr < self.addr || end_addr > channel_end {
+            return Err(moto_rt::E_INVALID_ARGUMENT);
+        }
+
+        Ok(())
+    }
+
     /// # Safety
     ///
     /// Assumes RawChannel is properly initialized and contains T.
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn get_mut<T: Sized>(&self) -> &mut T {
-        assert!(core::mem::size_of::<T>() <= self.size);
-        unsafe { (self.addr as *mut T).as_mut().unwrap_unchecked() }
+        let ptr = self.addr as *mut T;
+        assert!(self.validate_range(ptr.cast_const(), 1).is_ok());
+        unsafe { &mut *ptr }
     }
 
     /// # Safety
     ///
     /// Assumes RawChannel is properly initialized and contains T.
     pub unsafe fn get<T: Sized>(&self) -> &T {
-        assert!(core::mem::size_of::<T>() <= self.size);
-        unsafe { (self.addr as *const T).as_ref().unwrap_unchecked() }
+        let ptr = self.addr as *const T;
+        assert!(self.validate_range(ptr, 1).is_ok());
+        unsafe { &*ptr }
     }
 
     /// # Safety
@@ -83,13 +116,7 @@ impl RawChannel {
         buf: *mut T,
         size: usize,
     ) -> Result<&mut [T], ErrorCode> {
-        let start_addr = buf as usize;
-        if (start_addr < self.addr)
-            || ((start_addr + core::mem::size_of::<T>() * size) > (self.addr + self.size))
-        {
-            return Err(moto_rt::E_INVALID_ARGUMENT);
-        }
-
+        self.validate_range(buf.cast_const(), size)?;
         Ok(unsafe { core::slice::from_raw_parts_mut(buf, size) })
     }
 
@@ -97,13 +124,7 @@ impl RawChannel {
     ///
     /// Assumes RawChannel is properly initialized and contains T.
     pub unsafe fn get_at<T: Sized>(&self, buf: *const T, size: usize) -> Result<&[T], ErrorCode> {
-        let start_addr = buf as usize;
-        if (start_addr < self.addr)
-            || ((start_addr + core::mem::size_of::<T>() * size) > (self.addr + self.size))
-        {
-            return Err(moto_rt::E_INVALID_ARGUMENT);
-        }
-
+        self.validate_range(buf, size)?;
         Ok(unsafe { core::slice::from_raw_parts(buf, size) })
     }
 
@@ -111,12 +132,7 @@ impl RawChannel {
     ///
     /// Assumes RawChannel is properly initialized.
     pub unsafe fn get_bytes(&self, buf: *const u8, size: usize) -> Result<&[u8], ErrorCode> {
-        let start_addr = buf as usize;
-        if (start_addr < self.addr) || ((start_addr + size) > (self.addr + self.size)) {
-            return Err(moto_rt::E_INVALID_ARGUMENT);
-        }
-
-        Ok(unsafe { core::slice::from_raw_parts(buf, size) })
+        unsafe { self.get_at(buf, size) }
     }
 
     /// # Safety
@@ -124,24 +140,28 @@ impl RawChannel {
     /// Assumes RawChannel is properly initialized.
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn get_bytes_mut(&self, buf: *mut u8, size: usize) -> Result<&mut [u8], ErrorCode> {
-        let start_addr = buf as usize;
-        if (start_addr < self.addr) || ((start_addr + size) > (self.addr + self.size)) {
-            return Err(moto_rt::E_INVALID_ARGUMENT);
-        }
-
-        Ok(unsafe { core::slice::from_raw_parts_mut(buf, size) })
+        unsafe { self.get_at_mut(buf, size) }
     }
 
     /// # Safety
     ///
     /// Assumes RawChannel is properly initialized.
     pub unsafe fn put_bytes(&self, src: &[u8], dst: *mut u8) -> Result<(), ErrorCode> {
-        let start_addr = dst as usize;
-        if (start_addr < self.addr) || ((start_addr + src.len()) > (self.addr + self.size)) {
+        let len = src.len();
+        self.validate_range(dst.cast_const(), len)?;
+        let src_start = src.as_ptr().addr();
+        let dst_start = dst.addr();
+        let src_end = src_start
+            .checked_add(len)
+            .ok_or(moto_rt::E_INVALID_ARGUMENT)?;
+        let dst_end = dst_start
+            .checked_add(len)
+            .ok_or(moto_rt::E_INVALID_ARGUMENT)?;
+        if src_start < dst_end && dst_start < src_end {
             return Err(moto_rt::E_INVALID_ARGUMENT);
         }
 
-        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, len) };
         Ok(())
     }
 }
