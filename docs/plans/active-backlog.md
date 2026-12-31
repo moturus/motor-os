@@ -271,16 +271,12 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 
 ## Executive Summary — Top Priorities
 
-1. **`sys-io` Privilege, Admission & Resource-Exhaustion Bugs**: `CMD_SPAWN` eager `PT_LOAD`
-   mapping under `System` class before cap checks (**IO-13**), unbounded synchronous `DT_RELASZ`
-   scan (**IO-14**), unbounded granted file locks & missing access check (**IO-12**), `None`-role
-   writes in system trees (**IO-30**), infallible `BlockHolder::new` / unreclaimed `free_blocks`
-   (**IO-17**), and `rmux` service-name squatting (**K-23**).
+1. **`sys-io` Privilege, Admission & Resource-Exhaustion Bugs**: `rmux` service-name squatting
+   (**K-23**). (**IO-12**, **IO-13**, **IO-14**, **IO-17**, **IO-30** `[FIXED]`.)
 2. **Networking Correctness, Timeout, & Port-Lifecycle Bugs**: TCP port-reservation split allowing
    listener/ephemeral collisions with active connections (**IO-43**), `AcceptPump` 1,023-RPC storm
-   & late-poll hang on device removal (**RT-47**), `NetPool` slot-free wakeup gap (**RT-25**), and
-   vsock `SHUTDOWN_RECEIVE` / `RST` defects (**IO-19**). (**IO-36**, **IO-37**, **RT-12**
-   `[FIXED]`.)
+   & late-poll hang on device removal (**RT-47**), and `NetPool` slot-free wakeup gap (**RT-25**).
+   (**IO-11**, **IO-19**, **IO-36**, **IO-37**, **RT-12** `[FIXED]`.)
 3. **Userspace Runtime & IPC Soundness / DoS Vectors**: Unchecked arithmetic & POD/aliasing UB
    across `ipc::sync`, `io_channel`, and `TcpSocketStatsV1` (**RT-22**, **RT-23**, **RT-24**,
    **RT-28**), `u32` arg/env encoding overflow (**RT-8**), `oneshot` send/drop race (**RT-40**),
@@ -2948,19 +2944,19 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 #### INV-2. [HIGH] Native Lorry Self-Build Stall
 - **Locations**: Lorry: `src/bin/lorry/src/{executor.rs:447-520, 1147, process.rs:117-170,
   motor_child.rs:200-245}`; harness: `src/tests/cross-test.sh:336-358`; open shared-stall vectors:
-  **IO-14** (`elf.rs:175-260`), **IO-17** (`block_cache.rs:55-59`, fixed), **RT-9**
+  **IO-14** (`elf.rs:175-260`, fixed), **IO-17** (`block_cache.rs:55-59`, fixed), **RT-9**
   (`runtime.rs`, fixed), **RT-25** (`pool.rs:77-176`); diagnostic limit:
   `src/sys/kernel/src/uspace/sys_ray_dbg.rs:140-165` (`has_ancestor` at `:152`).
 - **Mechanism**: A blocked `rustc` or pipe EOF issue in `process.rs:135-168` alone cannot freeze a
   separate SSH status query. A shared stall implies a `sys-io`/VirtIO single-thread stall
-  (**IO-14**), a `russhd` runtime stall (**RT-25**; **RT-9** is fixed), or an undetected
+  (**IO-14** is fixed), a `russhd` runtime stall (**RT-25**; **RT-9** is fixed), or an undetected
   kernel/OOM wait stall. Note that `sys_ray_dbg.rs:152` blocks `mdbg print-stacks 2` (`sys-io`)
   from shells descended from `sys-io`.
-- **Fix**: Fix remaining open whole-runtime stall bugs (**RT-25**) first (**RT-9** is fixed). On
-  recurrence, capture from the serial console: `ps`, `top`, `free`, `ss`, `stats`, and `mdbg
-  print-stacks` for `lorry`, its worker, `rustc`, and `russhd`, plus `sys-io` (PID 2) stacks via
-  VMM/GDB; add opt-in tracing in `lorry` (`executor.rs`, `process.rs`) for unit ID, child PID, pipe
-  EOF timestamps, and `child.wait()`.
+- **Fix**: Fix remaining open whole-runtime stall bugs (**RT-25**) first (**IO-14**, **IO-17**,
+  and **RT-9** are fixed). On recurrence, capture from the serial console: `ps`, `top`, `free`,
+  `ss`, `stats`, and `mdbg print-stacks` for `lorry`, its worker, `rustc`, and `russhd`, plus
+  `sys-io` (PID 2) stacks via VMM/GDB; add opt-in tracing in `lorry` (`executor.rs`, `process.rs`)
+  for unit ID, child PID, pipe EOF timestamps, and `child.wait()`.
 
 #### INV-3. [MEDIUM-HIGH] `strobe` Logging Rotation RPC Stall
 - **Locations**: `src/sys/strobe/src/logging.rs:163-199, 251-345` (`sync_channel(64)` at `:328`,
