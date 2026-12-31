@@ -6,8 +6,7 @@
 
 #![allow(clippy::redundant_allocation)]
 
-use crate::async_fs::Result;
-use crate::async_fs::{AsyncBlockDevice, Block};
+use crate::async_fs::{AsyncBlockDevice, BLOCK_SIZE, Block, Result};
 
 use core::cell::{Cell, RefCell};
 use core::num::NonZero;
@@ -32,7 +31,42 @@ use crate::iobuf::VirtioIoBuf as IoBuf;
 
 const MAX_COMPLETIONS_IN_FLIGHT: usize = 64;
 
+/// Maximum free block buffers retained per cache for fast reuse (256 KiB).
+/// Matches the 64-block journal batch size so normal bursts reuse buffers
+/// without unbounded retention.
+const MAX_FREE_BLOCKS: usize = 64;
+
 use crate::async_fs::block_device::MAX_IO_RUN;
+
+#[cfg(feature = "std")]
+fn out_of_memory() -> Error {
+    std::io::ErrorKind::OutOfMemory.into()
+}
+
+#[cfg(not(feature = "std"))]
+fn out_of_memory() -> Error {
+    Error::OutOfMemory
+}
+
+#[cfg(target_os = "motor")]
+fn try_rc<T>(val: T) -> Result<Rc<T>> {
+    Rc::try_new(val).map_err(|_| out_of_memory())
+}
+
+#[cfg(not(target_os = "motor"))]
+fn try_rc<T>(val: T) -> Result<Rc<T>> {
+    Ok(Rc::new(val))
+}
+
+/// Uniquely owned `Rc<BlockHolder>` passed to block-device reads without
+/// tearing down and reallocating the `Rc` box around each miss.
+struct OwnedBlock(Rc<BlockHolder>);
+
+impl AsMut<IoBuf> for OwnedBlock {
+    fn as_mut(&mut self) -> &mut IoBuf {
+        Rc::get_mut(&mut self.0).expect("unique block").as_mut()
+    }
+}
 
 pub struct BlockHolder {
     iobuf: IoBuf,
@@ -51,11 +85,10 @@ impl AsRef<IoBuf> for BlockHolder {
 }
 
 impl BlockHolder {
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Self {
-        Self {
-            iobuf: IoBuf::new_from_size_align(4096).unwrap(),
-        }
+    pub fn try_new() -> Result<Self> {
+        Ok(Self {
+            iobuf: IoBuf::new_from_size_align(BLOCK_SIZE).ok_or_else(out_of_memory)?,
+        })
     }
 
     pub fn as_bytes(&self) -> &[u8] {
@@ -99,7 +132,9 @@ impl BlockHolder {
 struct InnerCachedBlock {
     block_no: u64,
 
-    dirty_block: Option<BlockHolder>,
+    // Always uniquely owned while stored here, so consume_dirty and
+    // discard_dirty move it without allocating.
+    dirty_block: Option<Rc<BlockHolder>>,
     // A full overwrite on a cache miss has no before-image. On abort the
     // cache must forget it so the next reader fetches the original bytes.
     clean_block: Option<Rc<BlockHolder>>,
@@ -115,12 +150,12 @@ impl Drop for InnerCachedBlock {
 
         // A discarded cold overwrite is already unlinked. Its number may
         // belong to a different cached block by the time the last handle dies.
-        let Some(clean) = self.clean_block.take() else {
+        let Some(mut clean) = self.clean_block.take() else {
             return;
         };
         let mut caches = self.supporting_caches.borrow_mut();
         caches.clear_expiring_block(self.block_no);
-        if Rc::strong_count(&clean) == 1 {
+        if Rc::get_mut(&mut clean).is_some() {
             caches.push_free_block(clean);
         }
         // else: the block data is still referenced, e.g. by a CheckpointedBlock
@@ -132,7 +167,7 @@ impl Drop for InnerCachedBlock {
 /// Holder of a block to be written to BD.
 #[derive(Clone)]
 pub struct CheckpointedBlock {
-    block: Rc<BlockHolder>, // This is what we are writing.
+    block: Option<Rc<BlockHolder>>, // Always Some until Drop.
 
     // Need to keep a reference of the cached block, otherwise
     // it may get dropped and a read will return old data.
@@ -142,13 +177,13 @@ pub struct CheckpointedBlock {
 
 impl AsRef<[u8]> for CheckpointedBlock {
     fn as_ref(&self) -> &[u8] {
-        self.block.as_bytes()
+        self.block.as_deref().unwrap().as_bytes()
     }
 }
 
 impl AsRef<IoBuf> for CheckpointedBlock {
     fn as_ref(&self) -> &IoBuf {
-        self.block.as_ref().as_ref()
+        self.block.as_deref().unwrap().as_ref()
     }
 }
 
@@ -158,30 +193,29 @@ impl CheckpointedBlock {
 
         let inner = cached_block.inner.borrow();
         Self {
-            block: inner.clean_block.clone().unwrap(),
+            block: Some(inner.clean_block.clone().unwrap()),
             _inner: cached_block.inner.clone(),
             caches: inner.supporting_caches.clone(),
         }
     }
 
-    pub fn block_mut(&mut self) -> &mut Block {
-        if Rc::strong_count(&self.block) > 1 {
-            let mut block = self.caches.borrow_mut().pop_free_block();
-            {
-                let block_ref: &mut Block = Rc::get_mut(&mut block).unwrap().as_block_mut();
-                *block_ref = *self.block.as_ref().as_block();
-            }
-            core::mem::swap(&mut block, &mut self.block);
+    pub fn block_mut(&mut self) -> Result<&mut Block> {
+        let block = self.block.as_mut().unwrap();
+        if Rc::get_mut(block).is_none() {
+            let mut copy = self.caches.borrow_mut().pop_free_block()?;
+            *Rc::get_mut(&mut copy).unwrap().as_block_mut() = *block.as_block();
+            *block = copy;
         }
-        Rc::get_mut(&mut self.block).unwrap().as_block_mut()
+        Ok(Rc::get_mut(block).unwrap().as_block_mut())
     }
 }
 
 impl Drop for CheckpointedBlock {
     fn drop(&mut self) {
-        if Rc::strong_count(&self.block) == 1 {
-            let mut caches = self.caches.borrow_mut();
-            caches.push_free_block(self.block.clone());
+        if let Some(mut block) = self.block.take()
+            && Rc::get_mut(&mut block).is_some()
+        {
+            self.caches.borrow_mut().push_free_block(block);
         }
     }
 }
@@ -194,23 +228,36 @@ pub struct CachedBlock {
 const _: () = assert!(size_of::<CachedBlock>() <= 32);
 
 impl CachedBlock {
-    fn new(
+    fn new_clean(
         block_no: u64,
-        clean_block: Option<Rc<BlockHolder>>,
+        clean_block: Rc<BlockHolder>,
         supporting_caches: Rc<RefCell<SupportingCaches>>,
-    ) -> Self {
-        // Cold overwrites start dirty. Only a discarded handle lacks both copies.
-        let dirty_block = clean_block
-            .is_none()
-            .then(|| supporting_caches.borrow_mut().new_dirty_block());
-        Self {
-            inner: Rc::new(RefCell::new(InnerCachedBlock {
-                dirty_block,
-                clean_block,
-                supporting_caches,
-                block_no,
-            })),
-        }
+    ) -> Result<Self> {
+        // Install clean_block only after try_rc succeeds so an allocation
+        // failure drops an empty InnerCachedBlock without touching caches.
+        let inner = try_rc(RefCell::new(InnerCachedBlock {
+            block_no,
+            dirty_block: None,
+            clean_block: None,
+            supporting_caches,
+        }))?;
+        inner.borrow_mut().clean_block = Some(clean_block);
+        Ok(Self { inner })
+    }
+
+    fn new_dirty(block_no: u64, supporting_caches: Rc<RefCell<SupportingCaches>>) -> Result<Self> {
+        // Allocate the handle first so neither try_rc nor new_dirty_block
+        // failure can drop a dirty InnerCachedBlock or skew dirty_blocks.
+        let inner = try_rc(RefCell::new(InnerCachedBlock {
+            block_no,
+            dirty_block: None,
+            clean_block: None,
+            supporting_caches: supporting_caches.clone(),
+        }))?;
+        let mut dirty = supporting_caches.borrow_mut().new_dirty_block()?;
+        Rc::get_mut(&mut dirty).unwrap().clear();
+        inner.borrow_mut().dirty_block = Some(dirty);
+        Ok(Self { inner })
     }
 
     pub fn block_no(&self) -> u64 {
@@ -232,36 +279,36 @@ impl CachedBlock {
 
     /// Get a read/write reference to the underlying data. Marks the block dirty.
     #[inline]
-    pub fn block_mut(&mut self) -> core::cell::RefMut<'_, Block> {
+    pub fn block_mut(&mut self) -> Result<core::cell::RefMut<'_, Block>> {
         self.modify(false)
     }
 
     /// Zero the dirty copy without copying the original block first.
     #[inline]
-    pub fn clear(&mut self) {
-        self.modify(true);
+    pub fn clear(&mut self) -> Result<()> {
+        self.modify(true).map(|_| ())
     }
 
     #[inline]
-    fn modify(&mut self, clear: bool) -> core::cell::RefMut<'_, Block> {
+    fn modify(&mut self, clear: bool) -> Result<core::cell::RefMut<'_, Block>> {
         let mut block_ref = self.inner.borrow_mut();
 
         if block_ref.dirty_block.is_none() {
             let clean = block_ref.clean_block.as_deref().expect("discarded block");
-            let mut dirty = block_ref.supporting_caches.borrow_mut().new_dirty_block();
+            let mut dirty = block_ref.supporting_caches.borrow_mut().new_dirty_block()?;
             if !clear {
-                *dirty.as_block_mut() = *clean.as_block();
+                *Rc::get_mut(&mut dirty).unwrap().as_block_mut() = *clean.as_block();
             }
             block_ref.dirty_block = Some(dirty);
         }
 
-        core::cell::RefMut::map(block_ref, |inner| {
-            let dirty = inner.dirty_block.as_mut().unwrap();
+        Ok(core::cell::RefMut::map(block_ref, |inner| {
+            let dirty = Rc::get_mut(inner.dirty_block.as_mut().unwrap()).unwrap();
             if clear {
                 dirty.clear();
             }
             dirty.as_block_mut()
-        })
+        }))
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -277,14 +324,14 @@ impl CachedBlock {
         let mut inner_ref = self.inner.borrow_mut();
 
         let dirty = inner_ref.dirty_block.take().unwrap();
-        let clean = inner_ref.clean_block.replace(Rc::new(dirty));
+        let clean = inner_ref.clean_block.replace(dirty);
         let mut caches = inner_ref.supporting_caches.borrow_mut();
         #[cfg(debug_assertions)]
         {
             caches.dirty_blocks -= 1;
         }
-        if let Some(clean) = clean
-            && Rc::strong_count(&clean) == 1
+        if let Some(mut clean) = clean
+            && Rc::get_mut(&mut clean).is_some()
         {
             caches.push_free_block(clean);
         }
@@ -313,9 +360,41 @@ impl core::fmt::Debug for BackgroundMessage {
     }
 }
 
-#[derive(Default)]
+/// Independently drainable handle to a [`BlockCache`]'s free-block pool.
+///
+/// Holds a weak reference so unmounted or dropped caches are not kept alive.
+#[derive(Clone)]
+pub struct FreeBlockCache {
+    caches: Weak<RefCell<SupportingCaches>>,
+}
+
+impl FreeBlockCache {
+    /// Bytes currently held in the free-block pool (`0` once dropped).
+    pub fn cached_free_bytes(&self) -> u64 {
+        self.caches
+            .upgrade()
+            .map_or(0, |caches| caches.borrow().cached_free_bytes())
+    }
+
+    /// Release all cached free buffers back to the allocator without acquiring
+    /// filesystem locks. Returns `false` if the underlying cache was dropped.
+    pub fn release_free_blocks(&self) -> bool {
+        let Some(caches) = self.caches.upgrade() else {
+            return false;
+        };
+        caches.borrow_mut().release_free_blocks();
+        true
+    }
+
+    /// Whether the underlying [`BlockCache`] is still alive.
+    pub fn is_alive(&self) -> bool {
+        self.caches.strong_count() > 0
+    }
+}
+
 struct SupportingCaches {
     free_blocks: Vec<Rc<BlockHolder>>,
+    free_blocks_cap: usize,
     expiring_blocks: BTreeMap<u64, Weak<RefCell<InnerCachedBlock>>>,
     write_error: Option<Error>,
     /// How many blocks are dirty now. Debug builds check after every
@@ -326,6 +405,17 @@ struct SupportingCaches {
 }
 
 impl SupportingCaches {
+    fn new(free_blocks_cap: usize) -> Self {
+        Self {
+            free_blocks: Vec::new(),
+            free_blocks_cap,
+            expiring_blocks: BTreeMap::new(),
+            write_error: None,
+            #[cfg(debug_assertions)]
+            dirty_blocks: 0,
+        }
+    }
+
     #[cfg(feature = "std")]
     fn clone_error(error: &Error) -> Error {
         if let Some(code) = error.raw_os_error() {
@@ -357,25 +447,36 @@ impl SupportingCaches {
         Err(core::mem::replace(error, replacement))
     }
 
+    fn cached_free_bytes(&self) -> u64 {
+        self.free_blocks.len() as u64 * BLOCK_SIZE as u64
+    }
+
+    fn release_free_blocks(&mut self) {
+        self.free_blocks.clear();
+        self.free_blocks.shrink_to_fit();
+    }
+
     fn push_free_block(&mut self, block: Rc<BlockHolder>) {
-        self.free_blocks.push(block);
+        if self.free_blocks.len() < self.free_blocks_cap && self.free_blocks.try_reserve(1).is_ok()
+        {
+            self.free_blocks.push(block);
+        }
     }
 
-    fn pop_free_block(&mut self) -> Rc<BlockHolder> {
-        self.free_blocks
-            .pop()
-            .unwrap_or_else(|| Rc::new(BlockHolder::new()))
+    fn pop_free_block(&mut self) -> Result<Rc<BlockHolder>> {
+        if let Some(block) = self.free_blocks.pop() {
+            return Ok(block);
+        }
+        try_rc(BlockHolder::try_new()?)
     }
 
-    fn new_dirty_block(&mut self) -> BlockHolder {
+    fn new_dirty_block(&mut self) -> Result<Rc<BlockHolder>> {
+        let block = self.pop_free_block()?;
         #[cfg(debug_assertions)]
         {
             self.dirty_blocks += 1;
         }
-        match self.free_blocks.pop() {
-            Some(block) => Rc::into_inner(block).expect("shared free block"),
-            None => BlockHolder::new(),
-        }
+        Ok(block)
     }
 
     fn push_expiring_block(&mut self, block_no: u64, block: &Rc<RefCell<InnerCachedBlock>>) {
@@ -549,8 +650,40 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
         pinned_blocks_start: u64,
         pinned_blocks_num: usize,
     ) -> Result<Self> {
-        let block_dev: Rc<BD> = Rc::from(block_dev);
-        let supporting_caches = Rc::new(RefCell::new(SupportingCaches::default()));
+        let cache_cap = NonZero::new(cache_size).expect("cache_size must be non-zero");
+        let block_dev: Rc<BD> = try_rc(*block_dev)?;
+        let supporting_caches = try_rc(RefCell::new(SupportingCaches::new(
+            cache_size.min(MAX_FREE_BLOCKS),
+        )))?;
+
+        let mut pinned_blocks = Vec::new();
+        pinned_blocks
+            .try_reserve_exact(pinned_blocks_num)
+            .map_err(|_| out_of_memory())?;
+        for idx in 0..pinned_blocks_num {
+            let block_no = pinned_blocks_start + idx as u64;
+            let holder = OwnedBlock(try_rc(BlockHolder::try_new()?)?);
+            let (OwnedBlock(block), result) = block_dev.read_block(block_no, holder).await;
+
+            result.inspect_err(|err| {
+                log::error!("Error reading block 0x{block_no:x}: {err:?}.");
+            })?;
+
+            pinned_blocks.push(CachedBlock::new_clean(
+                block_no,
+                block,
+                supporting_caches.clone(),
+            )?);
+        }
+
+        let holder = OwnedBlock(try_rc(BlockHolder::try_new()?)?);
+        let (OwnedBlock(block), result) = block_dev.read_block(0, holder).await;
+
+        result.inspect_err(|err| {
+            log::error!("Error reading superblock: {err:?}.");
+        })?;
+
+        let superblock = CachedBlock::new_clean(0, block, supporting_caches.clone())?;
 
         let sender = {
             #[cfg(target_os = "motor")]
@@ -631,30 +764,6 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
             sender
         };
 
-        let mut pinned_blocks = Vec::with_capacity(pinned_blocks_num);
-        for idx in 0..pinned_blocks_num {
-            let block_no = pinned_blocks_start + idx as u64;
-            let (block, result) = block_dev.read_block(block_no, BlockHolder::new()).await;
-
-            result.inspect_err(|err| {
-                log::error!("Error reading block 0x{block_no:x}: {err:?}.");
-            })?;
-
-            pinned_blocks.push(CachedBlock::new(
-                block_no,
-                Some(Rc::new(block)),
-                supporting_caches.clone(),
-            ));
-        }
-
-        let (block, result) = block_dev.read_block(0, BlockHolder::new()).await;
-
-        result.inspect_err(|err| {
-            log::error!("Error reading superblock: {err:?}.");
-        })?;
-
-        let superblock = CachedBlock::new(0, Some(Rc::new(block)), supporting_caches.clone());
-
         let async_stub = AsyncStub {
             num_blocks: block_dev.num_blocks(),
             caches: supporting_caches.clone(),
@@ -664,7 +773,7 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
         Ok(Self {
             block_dev,
             cache_size,
-            lru_cache: RefCell::new(LruCache::new(NonZero::new(cache_size).unwrap())),
+            lru_cache: RefCell::new(LruCache::new(cache_cap)),
             supporting_caches,
             pending_reads: RefCell::new(BTreeMap::new()),
             async_stub,
@@ -676,6 +785,20 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
             pinned_blocks,
             superblock,
         })
+    }
+
+    pub fn free_block_cache(&self) -> FreeBlockCache {
+        FreeBlockCache {
+            caches: Rc::downgrade(&self.supporting_caches),
+        }
+    }
+
+    pub fn cached_free_bytes(&self) -> u64 {
+        self.supporting_caches.borrow().cached_free_bytes()
+    }
+
+    pub fn release_free_blocks(&self) {
+        self.supporting_caches.borrow_mut().release_free_blocks();
     }
 
     /// Report the first checkpoint, device write or flush failure, if any.
@@ -834,23 +957,14 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
         };
 
         self.cache_misses.set(self.cache_misses.get() + 1);
-        let rc_block = self.supporting_caches.borrow_mut().pop_free_block();
-        let Ok(block) = Rc::try_unwrap(rc_block) else {
-            panic!()
-        };
+        let holder = OwnedBlock(self.supporting_caches.borrow_mut().pop_free_block()?);
 
-        let (block, result) = self.block_dev.read_block(block_no, block).await;
+        let (OwnedBlock(block), result) = self.block_dev.read_block(block_no, holder).await;
         if let Err(err) = result {
-            self.supporting_caches
-                .borrow_mut()
-                .push_free_block(Rc::new(block));
+            self.supporting_caches.borrow_mut().push_free_block(block);
             return Err(err);
         }
-        let cached_block = CachedBlock::new(
-            block_no,
-            Some(Rc::new(block)),
-            self.supporting_caches.clone(),
-        );
+        let cached_block = CachedBlock::new_clean(block_no, block, self.supporting_caches.clone())?;
 
         // Publish the block before the guard wakes the waiters (on drop), so
         // that they find it in the cache.
@@ -884,6 +998,7 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
             while next < end
                 && guards.len() < MAX_IO_RUN
                 && self.get_cached(next).is_none()
+                && guards.try_reserve(1).is_ok()
                 && self.try_claim_pending_read(next)
             {
                 guards.push(PendingReadGuard {
@@ -892,9 +1007,13 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
                 });
                 next += 1;
             }
-            debug_assert!(!guards.is_empty());
+            if guards.is_empty() {
+                return;
+            }
 
-            self.read_claimed_run(run_first, guards.len()).await;
+            if !self.read_claimed_run(run_first, guards.len()).await {
+                return;
+            }
             // The guards drop here: pending entries are removed and their
             // waiters woken — after the blocks were published above.
         }
@@ -902,15 +1021,18 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
 
     /// Read `count` blocks at `first_block_no` — all claimed in
     /// `pending_reads` by the caller — with one device request, and publish
-    /// them in the cache.
-    async fn read_claimed_run(&self, first_block_no: u64, count: usize) {
-        let mut bufs = Vec::with_capacity(count);
+    /// them in the cache. Returns `false` if allocation failed under memory
+    /// pressure so `prefetch_range` stops immediately.
+    async fn read_claimed_run(&self, first_block_no: u64, count: usize) -> bool {
+        let mut bufs = Vec::new();
+        if bufs.try_reserve(count).is_err() {
+            return false;
+        }
         for _ in 0..count {
-            let rc_block = self.supporting_caches.borrow_mut().pop_free_block();
-            let Ok(block) = Rc::try_unwrap(rc_block) else {
-                panic!()
+            let Ok(block) = self.supporting_caches.borrow_mut().pop_free_block() else {
+                return false;
             };
-            bufs.push(block);
+            bufs.push(OwnedBlock(block));
         }
 
         self.cache_misses
@@ -918,39 +1040,42 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
         let (bufs, result) = self.block_dev.read_blocks(first_block_no, bufs).await;
         match result {
             Ok(()) => {
-                for (idx, block) in bufs.into_iter().enumerate() {
+                for (idx, OwnedBlock(block)) in bufs.into_iter().enumerate() {
                     let block_no = first_block_no + idx as u64;
-                    let cached_block = CachedBlock::new(
-                        block_no,
-                        Some(Rc::new(block)),
-                        self.supporting_caches.clone(),
-                    );
+                    let Ok(cached_block) =
+                        CachedBlock::new_clean(block_no, block, self.supporting_caches.clone())
+                    else {
+                        return false;
+                    };
                     self.push_block(block_no, cached_block);
                 }
+                true
             }
             Err(err) => {
                 log::error!("Error reading {count} blocks at 0x{first_block_no:x}: {err:?}.");
                 let mut caches = self.supporting_caches.borrow_mut();
-                for block in bufs {
-                    caches.push_free_block(Rc::new(block));
+                for OwnedBlock(block) in bufs {
+                    caches.push_free_block(block);
                 }
+                true
             }
         }
     }
 
     /// Start a full-block overwrite without reading the old data on a miss.
-    pub fn get_empty_block(&self, block_no: u64) -> CachedBlock {
+    pub fn get_empty_block(&self, block_no: u64) -> Result<CachedBlock> {
         assert_ne!(0, block_no);
         assert!(!self.is_pinned(block_no));
         debug_assert!(!self.pending_reads.borrow().contains_key(&block_no));
 
-        let mut block = self.get_cached(block_no).unwrap_or_else(|| {
-            let block = CachedBlock::new(block_no, None, self.supporting_caches.clone());
-            self.push_block(block_no, block.clone());
-            block
-        });
-        block.clear();
-        block
+        if let Some(mut block) = self.get_cached(block_no) {
+            block.clear()?;
+            return Ok(block);
+        }
+
+        let block = CachedBlock::new_dirty(block_no, self.supporting_caches.clone())?;
+        self.push_block(block_no, block.clone());
+        Ok(block)
     }
 
     /// Roll back an exclusive overwrite. A block obtained without reading
@@ -978,7 +1103,7 @@ impl<BD: AsyncBlockDevice + 'static> BlockCache<BD> {
         {
             caches.dirty_blocks -= 1;
         }
-        caches.push_free_block(Rc::new(dirty));
+        caches.push_free_block(dirty);
     }
 
     /// No block may be dirty between transactions.

@@ -187,7 +187,7 @@ native_crates() {
     # The file-backed unit tests need Tokio. Exercise the native channels
     # with the in-memory block device instead.
     core_crate src/sys/lib/moto-sys
-    core_crate src/sys/lib/motor-fs --test committer
+    core_crate src/sys/lib/motor-fs --test committer --test oom_rollback
     core_crate src/sys/tools/sysbox
     run_crate src/sys/tests/systest
     # The stdlib Command formatting tests live next to systest.

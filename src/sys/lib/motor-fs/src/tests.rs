@@ -758,7 +758,7 @@ fn rollback_after_cache_eviction() {
 
         // A cold overwrite has no original bytes in memory. Evict it while
         // dirty and keep a handle alive past rollback and the next read.
-        let cold = cache.get_empty_block(1);
+        let cold = cache.get_empty_block(1)?;
         cache.get_block(2).await?;
         cache.discard_dirty(cold.clone());
         let original = cache.get_block(1).await?;
@@ -768,7 +768,7 @@ fn rollback_after_cache_eviction() {
 
         // The old handle must not erase the new, evicted identity. A warm
         // overwrite can restore that same block without another device read.
-        let warm = cache.get_empty_block(1);
+        let warm = cache.get_empty_block(1)?;
         let warm_id = warm.unique_id();
         let cleared = warm.block().as_bytes().iter().all(|&b| b == 0);
         cache.discard_dirty(warm);
@@ -785,7 +785,7 @@ fn rollback_after_cache_eviction() {
             let mut block = txn.get_empty_block_mut(id)?;
             assert_eq!(block.unique_id(), tracked.unique_id());
             assert!(block.block().as_bytes().iter().all(|&b| b == 0));
-            block.block_mut().as_bytes_mut()[0] = 7;
+            block.block_mut()?.as_bytes_mut()[0] = 7;
         }
         drop(txn);
         assert!(tracked.block().as_bytes() == root);
@@ -5878,7 +5878,7 @@ fn committer_failure_rejects_subsequent_txns() {
             let mut txn = Txn::new_mut(&mut fs);
             txn.get_block(file_block_no)
                 .await?
-                .block_mut()
+                .block_mut()?
                 .as_bytes_mut()
                 .fill(0xee);
             txn.get_empty_block_mut(BlockNo::from_u64(42))?;

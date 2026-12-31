@@ -403,6 +403,7 @@ pub(crate) async fn mount_one(
 
 async fn mount_motor(
     table: &Rc<RefCell<mounts::MountTable>>,
+    caches: &memory::FreeCaches,
     devices: &mut Devices,
     path: String,
     source: MountBlockSource,
@@ -419,6 +420,7 @@ async fn mount_motor(
     }
     let point = mounts::Resolved::resolve(table, id)?;
     let fs = devices.open(source, cache_blocks).await?;
+    let cache = fs.free_cache();
     let mut mounts = table.borrow_mut();
     let id = mounts.insert(
         fs,
@@ -431,6 +433,8 @@ async fn mount_motor(
     let mount = mounts.find_mut(id).unwrap();
     mount.source = Some(source.identity);
     mount.read_only = read_only;
+    drop(mounts);
+    caches.add(cache);
     let state = if read_only { "ro" } else { "rw" };
     log::log!(
         if read_only {
@@ -484,7 +488,18 @@ pub(crate) async fn load(
                 source,
                 cache_blocks,
                 read_only,
-            } => mount_motor(table, devices, mount.path, source, cache_blocks, read_only).await,
+            } => {
+                mount_motor(
+                    table,
+                    caches,
+                    devices,
+                    mount.path,
+                    source,
+                    cache_blocks,
+                    read_only,
+                )
+                .await
+            }
         };
         if let Err(error) = result {
             log::error!("Ignoring mount in /system/cfg/sys-fs.toml: {context}: {error}");

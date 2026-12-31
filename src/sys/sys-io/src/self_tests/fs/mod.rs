@@ -226,9 +226,7 @@ async fn requests() -> Result<()> {
         .await?;
     root.check_local(shadowed)?;
     let child = memfs(8192)?;
-    if let FS::MemFs(fs) = &child {
-        runtime.free_caches.add(fs.free_block_cache());
-    }
+    runtime.free_caches.add(child.free_cache());
     let id = runtime.mounts.borrow_mut().insert(
         child,
         mounts::MountPoint {

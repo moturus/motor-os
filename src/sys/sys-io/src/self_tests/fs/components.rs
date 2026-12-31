@@ -917,7 +917,74 @@ fn memfs_memory() -> Result<(), String> {
     st_assert!(caches.refused(|| moto_sys::LOW_MEMORY_PAGES - 1));
     st_assert!(!caches.refused(|| moto_sys::LOW_MEMORY_PAGES + 1));
     caches.reclaim(); // Empty and repeated drains free no page twice.
-    Ok(())
+
+    // BlockCache free-block pools join the same FreeCaches list via weak handles.
+    use moto_sdk::async_fs::{
+        BLOCK_SIZE,
+        block_cache::{BlockCache, CheckpointedBlock},
+    };
+    struct DummyDevice;
+
+    #[async_trait::async_trait(?Send)]
+    impl AsyncBlockDevice for DummyDevice {
+        type Completion = core::future::Ready<(Vec<CheckpointedBlock>, std::io::Result<()>)>;
+
+        fn num_blocks(&self) -> u64 {
+            4
+        }
+
+        async fn read_block<T: AsMut<VirtioIoBuf> + Unpin>(
+            &self,
+            _: u64,
+            mut block: T,
+        ) -> (T, std::io::Result<()>) {
+            block.as_mut().clear();
+            (block, Ok(()))
+        }
+
+        async fn write_block<T: AsRef<VirtioIoBuf> + Unpin>(
+            &self,
+            _: u64,
+            block: T,
+        ) -> (T, std::io::Result<()>) {
+            (block, Ok(()))
+        }
+
+        async fn write_blocks_with_completion(
+            &self,
+            _: u64,
+            blocks: Vec<CheckpointedBlock>,
+        ) -> std::io::Result<Self::Completion> {
+            Ok(core::future::ready((blocks, Ok(()))))
+        }
+
+        async fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    moto_sdk::async_runtime::LocalRuntime::new().block_on(async {
+        let block_cache = BlockCache::new(Box::new(DummyDevice), 1, 2, 1)
+            .await
+            .map_err(|err| err.to_string())?;
+        let handle = block_cache.free_block_cache();
+        caches.add(handle.clone());
+        let dirty = block_cache
+            .get_empty_block(1)
+            .map_err(|err| err.to_string())?;
+        block_cache.discard_dirty(dirty);
+        st_assert_eq!(block_cache.cached_free_bytes(), BLOCK_SIZE as u64);
+
+        caches.reclaim();
+        st_assert_eq!(block_cache.cached_free_bytes(), 0);
+
+        drop(block_cache);
+        moto_sdk::async_runtime::yield_now().await;
+        st_assert!(!handle.is_alive());
+        caches.reclaim();
+        st_assert!(!handle.release_free_blocks());
+        Ok(())
+    })
 }
 
 fn mbr_extents() -> Result<(), String> {

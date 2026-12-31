@@ -321,6 +321,18 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
         self.block_cache.cache_stats()
     }
 
+    pub fn free_block_cache(&self) -> moto_sdk::async_fs::block_cache::FreeBlockCache {
+        self.block_cache.free_block_cache()
+    }
+
+    pub fn cached_free_bytes(&self) -> u64 {
+        self.block_cache.cached_free_bytes()
+    }
+
+    pub fn release_free_blocks(&self) {
+        self.block_cache.release_free_blocks();
+    }
+
     #[cfg(test)]
     pub(crate) async fn set_error_pct(&mut self, error_pct: u8) {
         self.txn_logger.set_error_pct(error_pct).await;
@@ -342,7 +354,7 @@ impl<BD: AsyncBlockDevice + 'static> MotorFs<BD> {
         }
         let (superblock, root_dir) = Superblock::format(dev.num_blocks());
 
-        let mut iobuf = IoBuf::new_from_size_align(BLOCK_SIZE).unwrap();
+        let mut iobuf = IoBuf::new_from_size_align(BLOCK_SIZE).ok_or(ErrorKind::OutOfMemory)?;
         AsMut::<[u8]>::as_mut(&mut iobuf).clone_from_slice(superblock.as_bytes());
         let (mut iobuf, res) = dev.write_block(0, iobuf).await;
         res?;

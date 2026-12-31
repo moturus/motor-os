@@ -59,6 +59,12 @@ pub(crate) async fn test_live_filesystems(runtime: &FsRuntime) -> Result<(), Str
             .await
             .map_err(|err| format!("pager windows on {path}: {err}"))?;
     }
+    let root = runtime.root().map_err(|err| err.to_string())?;
+    let fs = root.read().await.map_err(|err| err.to_string())?;
+    if let fs::FS::MotorFs(motor_fs) = &*fs {
+        runtime.free_caches.reclaim();
+        st_assert_eq!(motor_fs.cached_free_bytes(), 0);
+    }
     Ok(())
 }
 

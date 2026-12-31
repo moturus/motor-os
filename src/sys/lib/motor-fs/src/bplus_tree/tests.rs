@@ -99,7 +99,7 @@ async fn build_children(fs: &mut MotorFs, children: &[(u64, Spec<'_>)]) -> Resul
                     let child_block_no = Superblock::allocate_block(&mut txn).await?;
                     {
                         let mut block = txn.get_empty_block_mut(child_block_no)?;
-                        for (i, b) in block.block_mut().as_bytes_mut().iter_mut().enumerate() {
+                        for (i, b) in block.block_mut()?.as_bytes_mut().iter_mut().enumerate() {
                             *b = resize_pat(key, i);
                         }
                     }
@@ -134,7 +134,7 @@ async fn build_file(fs: &mut MotorFs, children: &[(u64, Spec<'_>)], size: u64) -
     let mut txn = Txn::new_mut(fs);
     {
         let mut entry = txn.get_block(id.block_no).await?;
-        let mut entry_ref = entry.block_mut();
+        let mut entry_ref = entry.block_mut()?;
         let root = entry_ref.get_mut_at_offset::<RootNode>(BTREE_ROOT_OFFSET);
         root.num_keys = links.len() as u8;
         root.kind = RootNode::KIND_ROOT;
@@ -395,7 +395,7 @@ fn invalid_truncate_path() {
                 let mut txn = Txn::new_mut(&mut fs);
                 let mut block = txn.get_block(id).await?;
                 block
-                    .block_mut()
+                    .block_mut()?
                     .get_mut_at_offset::<RootNode>(BTREE_ROOT_OFFSET)
                     .kv[0]
                     .child_block_no = if tag == "cycle" { id } else { journal };
@@ -474,7 +474,7 @@ fn undercounted_blocks() {
             let mut txn = Txn::new_mut(&mut fs);
             let mut entry = txn.get_block(id).await?;
             entry
-                .block_mut()
+                .block_mut()?
                 .get_mut_at_offset::<BlockHeader>(0)
                 .set_blocks_in_use(count);
             txn.commit().await?;

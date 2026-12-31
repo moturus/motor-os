@@ -106,6 +106,13 @@ impl FS {
         }
     }
 
+    pub(crate) fn free_cache(&self) -> memory::FreeCache {
+        match self {
+            FS::MotorFs(motor_fs) => memory::FreeCache::BlockCache(motor_fs.free_block_cache()),
+            FS::MemFs(fs) => memory::FreeCache::MemFs(fs.free_block_cache()),
+        }
+    }
+
     /// A name lookup without the traverse check, for sys-io's own protections.
     pub(crate) async fn lookup_unchecked(
         &self,
@@ -459,9 +466,10 @@ pub(super) async fn init(
             )
         })?;
 
+    let free_caches = Rc::new(memory::FreeCaches::default());
+    free_caches.add(fs.free_cache());
     let mounts = Rc::new(RefCell::new(mounts::MountTable::new(fs)));
     mounts.borrow_mut().find_mut(0).unwrap().source = Some(source.identity);
-    let free_caches = Rc::new(memory::FreeCaches::default());
     config::load(&mounts, &free_caches, &mut devices)
         .await
         .unwrap_or_else(|err| {

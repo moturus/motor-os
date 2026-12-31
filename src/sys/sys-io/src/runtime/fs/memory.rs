@@ -1,21 +1,56 @@
-//! Memfs physical-memory limit and reactive cache reclamation.
-use memfs::FreeBlockCache;
+//! Physical-memory limit and reactive cache reclamation.
 use moto_sdk::sys_io::api_fs::{self, MountKind};
 use std::cell::RefCell;
 use std::io::{ErrorKind, Result};
 
+pub(crate) enum FreeCache {
+    MemFs(memfs::FreeBlockCache),
+    BlockCache(moto_sdk::async_fs::block_cache::FreeBlockCache),
+}
+
+impl From<memfs::FreeBlockCache> for FreeCache {
+    fn from(cache: memfs::FreeBlockCache) -> Self {
+        Self::MemFs(cache)
+    }
+}
+
+impl From<moto_sdk::async_fs::block_cache::FreeBlockCache> for FreeCache {
+    fn from(cache: moto_sdk::async_fs::block_cache::FreeBlockCache) -> Self {
+        Self::BlockCache(cache)
+    }
+}
+
+impl FreeCache {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::MemFs(_) => true,
+            Self::BlockCache(cache) => cache.is_alive(),
+        }
+    }
+
+    fn release_free_blocks(&self) -> bool {
+        match self {
+            Self::MemFs(cache) => {
+                cache.release_free_blocks();
+                true
+            }
+            Self::BlockCache(cache) => cache.release_free_blocks(),
+        }
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct FreeCaches(RefCell<Vec<FreeBlockCache>>);
+pub(crate) struct FreeCaches(RefCell<Vec<FreeCache>>);
 
 impl FreeCaches {
-    pub(crate) fn add(&self, cache: FreeBlockCache) {
-        self.0.borrow_mut().push(cache);
+    pub(crate) fn add(&self, cache: impl Into<FreeCache>) {
+        let mut caches = self.0.borrow_mut();
+        caches.retain(FreeCache::is_alive);
+        caches.push(cache.into());
     }
 
     pub(crate) fn reclaim(&self) {
-        for cache in self.0.borrow().iter() {
-            cache.release_free_blocks();
-        }
+        self.0.borrow_mut().retain(FreeCache::release_free_blocks);
     }
 
     pub(crate) fn reclaim_if_pressured(&self) {

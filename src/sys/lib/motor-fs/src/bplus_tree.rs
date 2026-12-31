@@ -381,7 +381,7 @@ impl<const ORDER: usize> Node<ORDER> {
             return Err(ErrorKind::InvalidData.into());
         }
         let mut block = txn.get_block(this_block_no).await?;
-        let mut block_ref = block.block_mut();
+        let mut block_ref = block.block_mut()?;
         block_ref
             .get_mut_at_offset::<Self>(Self::offset_in_block())
             .kv[pos]
@@ -511,7 +511,7 @@ impl<const ORDER: usize> Node<ORDER> {
         let mut this_block = txn.get_block(node_block_no).await?;
 
         let right_key = {
-            let mut this_block_ref = this_block.block_mut();
+            let mut this_block_ref = this_block.block_mut()?;
             let this = this_block_ref.get_mut_at_offset::<Self>(Self::offset_in_block());
             assert!(this.is_full());
 
@@ -551,7 +551,7 @@ impl<const ORDER: usize> Node<ORDER> {
         val: BlockNo,
     ) -> Result<()> {
         let mut node_block = txn.get_block(node_block_no).await?;
-        let mut node_ref_mut = node_block.block_mut();
+        let mut node_ref_mut = node_block.block_mut()?;
         let node_mut = node_ref_mut.get_mut_at_offset::<Self>(Self::offset_in_block());
         assert!((node_mut.num_keys as usize) < ORDER);
 
@@ -674,7 +674,7 @@ impl<const ORDER: usize> Node<ORDER> {
             core::mem::drop(block_ref);
 
             let mut block = txn.get_block(this_block_no).await?;
-            let mut block_ref = block.block_mut();
+            let mut block_ref = block.block_mut()?;
             let this_mut = block_ref.get_mut_at_offset::<Self>(Self::offset_in_block());
             for idx in pos..((this_mut.num_keys - 1) as usize) {
                 this_mut.kv[idx] = this_mut.kv[idx + 1];
@@ -720,7 +720,7 @@ impl<const ORDER: usize> Node<ORDER> {
         {
             // Remove {expired_key, node_block_no} from this.
             let mut block = txn.get_block(this_block_no).await?;
-            let mut block_ref = block.block_mut();
+            let mut block_ref = block.block_mut()?;
             let this_mut = block_ref.get_mut_at_offset::<Self>(Self::offset_in_block());
             let first_key = this_mut.kv[0].key;
             // A child whose keys lie outside its routing range names another slot.
@@ -930,7 +930,7 @@ impl<const ORDER: usize> Node<ORDER> {
             let sibling_kind = sibling.kind;
 
             drop(sibling_ref);
-            let mut sibling_ref = sibling_block.block_mut();
+            let mut sibling_ref = sibling_block.block_mut()?;
             let sibling =
                 sibling_ref.get_mut_at_offset::<NonRootNode>(NonRootNode::offset_in_block());
             sibling.num_keys -= 1;
@@ -941,7 +941,7 @@ impl<const ORDER: usize> Node<ORDER> {
         {
             // Insert it into _this_ node.
             let mut child_block = txn.get_block(child_block_no).await?;
-            let mut block_ref = child_block.block_mut();
+            let mut block_ref = child_block.block_mut()?;
             let this = block_ref.get_mut_at_offset::<NonRootNode>(NonRootNode::offset_in_block());
             if this.kind != sibling_kind || this.is_root() {
                 return Err(ErrorKind::InvalidData.into());
@@ -992,7 +992,7 @@ impl<const ORDER: usize> Node<ORDER> {
             let sibling_kind = sibling.kind;
 
             drop(sibling_ref);
-            let mut sibling_ref = sibling_block.block_mut();
+            let mut sibling_ref = sibling_block.block_mut()?;
             let sibling =
                 sibling_ref.get_mut_at_offset::<NonRootNode>(NonRootNode::offset_in_block());
             sibling.kv[..sibling_keys].rotate_left(1);
@@ -1004,7 +1004,7 @@ impl<const ORDER: usize> Node<ORDER> {
         {
             // Insert it into _this_ node.
             let mut child_block = txn.get_block(child_block_no).await?;
-            let mut block_ref = child_block.block_mut();
+            let mut block_ref = child_block.block_mut()?;
             let this = block_ref.get_mut_at_offset::<NonRootNode>(NonRootNode::offset_in_block());
             if this.kind != sibling_kind || this.is_root() {
                 return Err(ErrorKind::InvalidData.into());
@@ -1028,7 +1028,7 @@ impl<const ORDER: usize> Node<ORDER> {
         new_key: u64,
     ) -> Result<()> {
         let mut parent_block = txn.get_block(parent_block_no).await?;
-        let mut parent_ref = parent_block.block_mut();
+        let mut parent_ref = parent_block.block_mut()?;
         let parent = parent_ref.get_mut_at_offset::<Self>(Self::offset_in_block());
 
         let child_pos = parent.find_child_pos(child_block_no, old_key)?;
@@ -1097,7 +1097,7 @@ impl<const ORDER: usize> Node<ORDER> {
 
         // Merge this node into the left sibling; this node will be deleted.
         let mut sibling_block = txn.get_block(left_sibling).await?;
-        let mut sibling_ref = sibling_block.block_mut();
+        let mut sibling_ref = sibling_block.block_mut()?;
         let sibling = sibling_ref.get_mut_at_offset::<NonRootNode>(NonRootNode::offset_in_block());
 
         // Because we first tried (unsuccessfully) borrowing from the sibling, the
@@ -1174,7 +1174,7 @@ impl<const ORDER: usize> Node<ORDER> {
         }
 
         let mut this_block = txn.get_block(child_block_no).await?;
-        let mut this_ref = this_block.block_mut();
+        let mut this_ref = this_block.block_mut()?;
         let this = this_ref.get_mut_at_offset::<NonRootNode>(NonRootNode::offset_in_block());
 
         // The sibling has min keys; this node has at most min - 1 (it may have
@@ -1321,7 +1321,7 @@ impl<const ORDER: usize> Node<ORDER> {
         // right-most data block and hand it over; the leaf stays valid.
         if leaf_num_keys >= 2 {
             let mut leaf_block = txn.get_block(leaf_no).await?;
-            let mut leaf_ref = leaf_block.block_mut();
+            let mut leaf_ref = leaf_block.block_mut()?;
             let leaf = leaf_ref.get_mut_at_offset::<NonRootNode>(BTREE_NODE_OFFSET);
             leaf.num_keys = (leaf_num_keys - 1) as u8;
             return Ok(SpareBlock {
@@ -1352,7 +1352,7 @@ impl<const ORDER: usize> Node<ORDER> {
             };
             if parent_keys >= 2 {
                 let mut block = txn.get_block(parent_no).await?;
-                let mut block_ref = block.block_mut();
+                let mut block_ref = block.block_mut()?;
                 block_ref
                     .get_mut_at_offset::<NonRootNode>(BTREE_NODE_OFFSET)
                     .num_keys = (parent_keys - 1) as u8;
@@ -1480,7 +1480,7 @@ impl<const ORDER: usize> Node<ORDER> {
         if let Some(mid_no) = mid_no {
             NonRootNode::init_block(txn, mid_no, leaf_flag, under)?;
             let mut entry_block = txn.get_empty_block_mut(entry_no)?;
-            let mut entry_ref = entry_block.block_mut();
+            let mut entry_ref = entry_block.block_mut()?;
             let bh = entry_ref.get_mut_at_offset::<BlockHeader>(0);
             bh.set_block_type(BlockType::FileEntry);
             bh.set_in_use(true);
@@ -1493,7 +1493,7 @@ impl<const ORDER: usize> Node<ORDER> {
             };
         } else {
             let mut entry_block = txn.get_empty_block_mut(entry_no)?;
-            let mut entry_ref = entry_block.block_mut();
+            let mut entry_ref = entry_block.block_mut()?;
             let bh = entry_ref.get_mut_at_offset::<BlockHeader>(0);
             bh.set_block_type(BlockType::FileEntry);
             bh.set_in_use(true);
@@ -1505,7 +1505,7 @@ impl<const ORDER: usize> Node<ORDER> {
 
         let mut entry_block = txn.get_block(entry_no).await?;
         entry_block
-            .block_mut()
+            .block_mut()?
             .get_mut_at_offset::<BlockHeader>(0)
             .set_blocks_in_use(blocks_in_use);
 
@@ -1634,7 +1634,7 @@ impl<const ORDER: usize> Node<ORDER> {
             // Detach the chopped branches from this node.
             {
                 let mut block = txn.get_block(this_block_no).await?;
-                let mut block_ref = block.block_mut();
+                let mut block_ref = block.block_mut()?;
                 let this = block_ref.get_mut_at_offset::<Self>(Self::offset_in_block());
                 this.num_keys = cut as u8;
                 if cut == 0 {
@@ -1722,7 +1722,7 @@ impl NonRootNode {
         assert!(kvs.len() <= BTREE_NODE_ORDER);
         debug_assert_eq!(kind & !Self::KIND_LEAF, 0);
         let mut block = txn.get_empty_block_mut(block_no)?;
-        let mut block_ref = block.block_mut();
+        let mut block_ref = block.block_mut()?;
         block_ref
             .get_mut_at_offset::<BlockHeader>(0)
             .set_block_type(BlockType::TreeNode);
@@ -1757,7 +1757,7 @@ impl NonRootNode {
             }
             if lower_key < cur_key {
                 let mut block = txn.get_block(node_block_no).await?;
-                let mut block_ref = block.block_mut();
+                let mut block_ref = block.block_mut()?;
                 let node = block_ref.get_mut_at_offset::<Self>(BTREE_NODE_OFFSET);
                 node.kv[0].key = lower_key;
             }
@@ -1813,7 +1813,7 @@ impl RootNode {
 
         // Get the root block.
         let mut root_block = txn.get_block(root_block_no).await?;
-        let mut root_block_ref = root_block.block_mut();
+        let mut root_block_ref = root_block.block_mut()?;
         let root = root_block_ref.get_mut_at_offset::<Self>(Self::offset_in_block());
         assert_eq!(root.num_keys as usize, Self::order());
 
@@ -1870,7 +1870,7 @@ impl RootNode {
     ) -> Result<()> {
         // Get the root block.
         let mut root_block = txn.get_block(root_block_no).await?;
-        let mut root_block_ref = root_block.block_mut();
+        let mut root_block_ref = root_block.block_mut()?;
         let root = root_block_ref.get_mut_at_offset::<RootNode>(RootNode::offset_in_block());
 
         /*

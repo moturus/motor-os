@@ -151,12 +151,12 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         assert!(matches!(self.fs, FsHandle::Exclusive(_)));
 
         if let Some(txn_block) = self.txn_cache.get_mut(&block_no) {
-            txn_block.clear();
+            txn_block.clear()?;
             return Ok(txn_block.clone());
         }
 
         self.check_capacity()?;
-        let block = self.block_cache().get_empty_block(block_no.as_u64());
+        let block = self.block_cache().get_empty_block(block_no.as_u64())?;
         self.txn_cache.insert(block_no, block.clone());
 
         Ok(block)
@@ -236,7 +236,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         // already nested).
         {
             let mut entry_block = txn.get_block(entry_id.block_no).await?;
-            let mut entry_ref = entry_block.block_mut();
+            let mut entry_ref = entry_block.block_mut()?;
             let meta = DirEntryBlock::from_block_mut(&mut entry_ref).metadata_mut();
             meta.set_access(target, access);
 
@@ -332,13 +332,13 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         // Finally, update the entry record itself.
         {
             let mut entry_block = txn.get_block(entry_id.block_no).await?;
-            let entry_ref = &mut *entry_block.block_mut();
+            let mut entry_ref = entry_block.block_mut()?;
 
-            DirEntryBlock::from_block_mut(entry_ref)
+            DirEntryBlock::from_block_mut(&mut entry_ref)
                 .set_name(new_name)
                 .unwrap(); // new_name has been validated => unwrap().
-            DirEntryBlock::from_block_mut(entry_ref).set_parent_id(new_parent_id);
-            DirEntryBlock::from_block_mut(entry_ref)
+            DirEntryBlock::from_block_mut(&mut entry_ref).set_parent_id(new_parent_id);
+            DirEntryBlock::from_block_mut(&mut entry_ref)
                 .metadata_mut()
                 .modified = Timestamp::now();
         }
@@ -388,7 +388,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         if final_size <= INLINE_CAPACITY {
             {
                 let mut entry_block = txn.get_block(file_id.block_no).await?;
-                let mut entry_ref = entry_block.block_mut();
+                let mut entry_ref = entry_block.block_mut()?;
                 let bytes = entry_ref.as_bytes_mut();
                 // A write starting past the current end leaves a hole; zero it.
                 if offset > prev_file_size {
@@ -419,7 +419,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
 
         // Step 2: update the data block.
         let mut data_block = txn.get_block(data_block_no).await?;
-        data_block.block_mut().as_bytes_mut()
+        data_block.block_mut()?.as_bytes_mut()
             [(offset - block_start) as usize..(new_file_size - block_start) as usize]
             .copy_from_slice(buf);
 
@@ -480,7 +480,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         let mut txn = Txn::new_mut(fs);
         {
             let mut entry_block = txn.get_block(file_id.block_no).await?;
-            let mut entry_ref = entry_block.block_mut();
+            let mut entry_ref = entry_block.block_mut()?;
             let bytes = entry_ref.as_bytes_mut();
             let lo = prev_size.min(new_size) as usize;
             let hi = prev_size.max(new_size) as usize;
@@ -564,7 +564,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         // surviving bytes (the old tree root lived in this region).
         {
             let mut entry_block = txn.get_block(file_id.block_no).await?;
-            let mut entry_ref = entry_block.block_mut();
+            let mut entry_ref = entry_block.block_mut()?;
             if DirEntryBlock::from_block(&entry_ref).blocks_in_use() != freed_count + 1 {
                 return Err(ErrorKind::InvalidData.into());
             }
@@ -632,7 +632,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
             && let Some(data) = DirEntryBlock::data_block_at_key(&mut self, file, key).await?
         {
             let end = (prev_size - key * BLOCK_SIZE as u64).min(BLOCK_SIZE as u64) as usize;
-            self.get_block(data).await?.block_mut().as_bytes_mut()[start..end].fill(0);
+            self.get_block(data).await?.block_mut()?.as_bytes_mut()[start..end].fill(0);
         }
         DirEntryBlock::set_file_size_in_entry(&mut self, file, new_size).await?;
         self.commit().await
@@ -834,7 +834,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
 
         {
             let mut entry_block = txn.get_block(entry_id.block_no).await?;
-            let mut entry_ref = entry_block.block_mut();
+            let mut entry_ref = entry_block.block_mut()?;
             let metadata = DirEntryBlock::from_block_mut(&mut entry_ref).metadata_mut();
             metadata.set_permissions(permissions);
             metadata.modified = Timestamp::now();
@@ -863,7 +863,7 @@ impl<'a, BD: AsyncBlockDevice + 'static> Txn<'a, BD> {
         let mut entry_block = txn.get_block(entry_id.block_no).await?;
         dir_entry!(entry_block).validate_entry(entry_id)?;
         {
-            let mut entry_ref = entry_block.block_mut();
+            let mut entry_ref = entry_block.block_mut()?;
             let metadata = DirEntryBlock::from_block_mut(&mut entry_ref).metadata_mut();
             metadata.set_permissions(permissions);
             metadata.created = source.created;

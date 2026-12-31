@@ -351,7 +351,7 @@ impl TxnLogger {
             }
             stub.write_block(0, CheckpointedBlock::new(&header)).await?;
             stub.flush().await?;
-            *main.block_mut() = *header.block();
+            *main.block_mut()? = *header.block();
             main.consume_dirty();
         }
 
@@ -464,7 +464,7 @@ impl TxnLogger {
         maybe_inject_test_error(error_pct)?;
 
         block_cache_stub.commit().await;
-        sb.block_mut()
+        sb.block_mut()?
             .get_mut_at_offset::<Superblock>(0)
             .txn_log_data = txn_log_data;
 

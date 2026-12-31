@@ -459,13 +459,26 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   65,507` bytes) on `sys-io`'s abort-on-OOM heap.
 - **Fix**: Use fallible allocation in `icmp::echo` and tighten `rx_payload` sizing.
 
-#### IO-17. [HIGH] Infallible `BlockHolder::new` & Unbounded/Unreclaimed `BlockCache::free_blocks`
-- **Locations**: `src/sys/lib/moto-sdk/src/async_fs/block_cache.rs:55-59, 318`.
-- **Mechanism**: `BlockHolder::new()` calls `IoBuf::new_from_size_align(4096).unwrap()` (aborting
-  `sys-io` on OOM), while `SupportingCaches::free_blocks` grows without cap and is not wired to
+#### IO-17. [FIXED] [HIGH] Infallible `BlockHolder::new` & Unbounded `BlockCache::free_blocks`
+- **Locations**: `src/sys/lib/moto-sdk/src/async_fs/block_cache.rs`;
+  `src/sys/lib/motor-fs/src/{fs.rs, txn.rs, txn_log.rs, layout.rs, bplus_tree.rs}`;
+  `src/sys/sys-io/src/runtime/fs.rs`; `src/sys/sys-io/src/runtime/fs/{config.rs, memory.rs}`;
+  `src/sys/lib/moto-sdk/tests/block_cache.rs`; `src/sys/lib/motor-fs/tests/oom_rollback.rs`;
+  `src/sys/sys-io/src/self_tests/fs/{components.rs, live.rs}`.
+- **Mechanism**: `BlockHolder::new()` called `IoBuf::new_from_size_align(4096).unwrap()` (aborting
+  `sys-io` on OOM), while `SupportingCaches::free_blocks` grew without cap and was not wired to
   `FreeCaches::reclaim()`.
-- **Fix**: Make `BlockHolder` allocation fallible, bound `SupportingCaches::free_blocks`, and
-  release cached free buffers on `reclaim()`.
+- **Fix**: Replaced infallible `BlockHolder::new()` with fallible `BlockHolder::try_new() -> Result`
+  (and fallible `MotorFs::format` `IoBuf` allocation), propagated `Result` through `BlockCache`,
+  `CachedBlock::{block_mut, clear}`, `CheckpointedBlock::block_mut`, `BlockCache::get_empty_block`,
+  best-effort `prefetch_range`, and all `motor-fs` transaction paths (preserving `dirty_blocks`
+  accounting and `Txn::drop` rollback on mid-transaction OOM, and avoiding allocations in
+  `consume_dirty`/`discard_dirty`). Capped `SupportingCaches::free_blocks` at
+  `min(cache_size, 64)` (`<= 256 KiB` per mount) with fallible `try_reserve(1)`, exposed a weak
+  `block_cache::FreeBlockCache` reclaim handle (`cached_free_bytes`, `release_free_blocks`,
+  `is_alive`), and wired every `MotorFs` mount (root + boot sub-mounts) into `sys-io`'s
+  `FreeCaches::reclaim()` with dead-weak pruning. Covered by `moto-sdk/tests/block_cache.rs`,
+  `motor-fs/tests/oom_rollback.rs`, and `sys-io` self-tests `fs::memfs_memory` / live root reclaim.
 
 #### IO-19. [HIGH] Vsock `SHUTDOWN_RECEIVE` Buffers RX Data & `RST` Misses Queued Control Frames
 - **Locations**: `src/sys/sys-io/src/runtime/vsock/connection.rs:150-195, 257-269`;
@@ -2107,16 +2120,16 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   `src/sys/tests/systest/src/fs.rs:971-983` (`block_cache_capacity_test`).
 - **Mechanism**: `block_cache_blocks()` sizes the root `MotorFs` cache to
   `((ram_mib >> 10) + 1) * 16` MiB on guests `>= 1639` MiB — 144 MiB on an 8 GiB guest, enough for
-  `rustc` or LLVM alone but not both together. Because `BlockCache` recycles evicted buffers into
-  `SupportingCaches::free_blocks` without releasing them back to the OS (and
-  `FreeCaches::reclaim_if_pressured` only reclaims `memfs`, not `BlockCache`; see also **IO-17**),
-  raising the static cap to `RAM/16` (512 MiB on 8 GiB) without a shrink path would permanently pin
-  up to 512 MiB in `sys-io` after demand falls.
+  `rustc` or LLVM alone but not both together. While **IO-17** capped and wired
+  `SupportingCaches::free_blocks` into `FreeCaches::reclaim()`, `BlockCache` still has no
+  pressure-driven clean-LRU eviction, so raising the static cap to `RAM/16` (512 MiB on 8 GiB)
+  without a shrink path would permanently pin up to 512 MiB of clean LRU blocks in `sys-io` after
+  demand falls.
 - **Fix**: Benchmark `rustc`/LLVM build workloads on 4–8 GiB guests at 144 MiB vs. `RAM/16` to
-  measure executable re-read savings. If justified, add pressure-driven clean-LRU eviction and
-  `free_blocks` release in `BlockCache` wired into `sys-io`'s `low_memory()` /
-  `FreeCaches::reclaim_if_pressured` before raising the cap, and update `block_cache_capacity_test`
-  and docs (`architecture.html`, `filesystem.html`).
+  measure executable re-read savings. If justified, add pressure-driven clean-LRU eviction in
+  `BlockCache` wired into `sys-io`'s `low_memory()` / `FreeCaches::reclaim_if_pressured` before
+  raising the cap, and update `block_cache_capacity_test` and docs (`architecture.html`,
+  `filesystem.html`).
 
 #### P-45. [MEDIUM-HIGH] Multi-Block `on_cmd_write_multi` Transactions & Journaling Overhead
 - **Locations**: `src/sys/sys-io/src/runtime/fs.rs:1097-1138` (`on_cmd_write_multi`);
@@ -2896,20 +2909,20 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 #### INV-7. [HIGH] Unresolved `sys-io` Abort During Listener Exhaustion (2026-09-10)
 - **Locations**: Panic/abort config & hook: `src/sys/Cargo.toml:54, 57` (`panic = "abort"`),
   `src/sys/sys-io/src/main.rs:49-64`, `src/sys/kernel/src/uspace/process.rs:1017-1019, 2483-2492`.
-  Remaining open infallible abort/panic sites under OOM: **IO-17** (`block_cache.rs:55-59`,
-  `.unwrap()` at `:57`), `SocketSet::add`/`DemuxIndex::resync`
+  Remaining open infallible abort/panic sites under OOM (**IO-17** is fixed):
+  `SocketSet::add`/`DemuxIndex::resync`
   (`src/sys/sys-io/netstack/src/iface/socket_set.rs:43-89, 329-352`), `LocalRuntime::spawn`
   (**P-9**), `MotoSocket::new_*` (`src/sys/sys-io/src/runtime/net/socket.rs:472-567`, `Rc::new` at
   `:491, 521, 554`), and `TcpListener::{resolve_bind_addresses, bind}`
   (`src/sys/sys-io/src/runtime/net/tcp_listener.rs:466-498, 760-784`).
-- **Mechanism**: Although TCP `RingBuffer::grow_to`/`release_to` and `TcpListener::accept`
-  reservations degrade gracefully on OOM, under extreme memory pressure **IO-17**,
+- **Mechanism**: Although TCP `RingBuffer::grow_to`/`release_to`, `TcpListener::accept`, and
+  `BlockCache` (**IO-17**) degrade gracefully on OOM, under extreme memory pressure
   `SocketSet::add`/`DemuxIndex::resync`, `LocalRuntime::spawn` (**P-9**), `MotoSocket::new_*`, and
   `TcpListener::{resolve_bind_addresses, bind}` can still abort `sys-io` (halting the VM). Moreover,
   Rust's alloc-error handler bypasses `std::panic::set_hook` (`main.rs:49`), and even when the panic
   hook runs under OOM, `log::error!("{info}")` (`main.rs:60`) allocates before `log_backtrace(-1)`
   (`:61`), risking a silent double-abort with no backtrace.
-- **Fix**: Fix **IO-17** and remaining infallible OOM sites (**P-9**, `SocketSet`, `MotoSocket`,
+- **Fix**: Fix the remaining infallible OOM sites (**P-9**, `SocketSet`, `MotoSocket`,
   `TcpListener`). In `sys-io/src/main.rs:49-64`, call `moto_rt::error::log_backtrace(-1)` and log a
   stack-formatted (allocation-free) panic location + `MemoryStats` via `SysRay::log` *before* any
   heap-allocating `log::error!`. On recurrence, retain the full kernel serial log (symbolicating

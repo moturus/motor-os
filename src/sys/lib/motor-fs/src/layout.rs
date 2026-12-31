@@ -342,7 +342,10 @@ impl Superblock {
             .checked_add(1)
             .ok_or(ErrorKind::InvalidData)?;
         let block_no = Self::allocate_block(txn).await?;
-        sb_block.block_mut().get_mut_at_offset::<Self>(0).generation = generation;
+        sb_block
+            .block_mut()?
+            .get_mut_at_offset::<Self>(0)
+            .generation = generation;
         Ok(EntryIdInternal::new(block_no, generation))
     }
 
@@ -353,7 +356,7 @@ impl Superblock {
         ALLOC_BLOCK_CALLS.with(|c| c.set(c.get() + 1));
 
         let mut sb_block = txn.get_block(BlockNo(0)).await?;
-        let mut superblock_ref = sb_block.block_mut();
+        let mut superblock_ref = sb_block.block_mut()?;
         let superblock = superblock_ref.get_mut_at_offset::<Self>(0);
 
         if superblock.free_blocks == 0 {
@@ -394,7 +397,7 @@ impl Superblock {
             BlockType::EmptyBlock => (Some(maybe_next), head_bn),
         };
 
-        let mut superblock_ref = sb_block.block_mut();
+        let mut superblock_ref = sb_block.block_mut()?;
         let superblock = superblock_ref.get_mut_at_offset::<Self>(0);
         if let Some(next_head) = opt_next_head {
             superblock.freelist_head = next_head;
@@ -435,7 +438,7 @@ impl Superblock {
         // We are reallocating: all "freed" blocks were already accounted as free,
         // so we must adjust the count to avoid double-counting them.
         sb_block
-            .block_mut()
+            .block_mut()?
             .get_mut_at_offset::<Superblock>(0)
             .free_blocks = free_blocks_prev;
 
@@ -463,7 +466,7 @@ impl Superblock {
     ) -> Result<()> {
         assert!(block_no.as_u64() > 1);
         let mut sb_block = txn.get_block(BlockNo(0)).await?.clone();
-        let mut sb_mut_ref = sb_block.block_mut();
+        let mut sb_mut_ref = sb_block.block_mut()?;
         let this = sb_mut_ref.get_mut_at_offset::<Self>(0);
 
         assert!(block_no.as_u64() < (this.num_blocks - MAX_BLOCKS_IN_TXN_LOG as u64));
@@ -475,7 +478,7 @@ impl Superblock {
         }
 
         let mut target_block = txn.get_block(block_no).await?.clone();
-        let mut target_mut_ref = target_block.block_mut();
+        let mut target_mut_ref = target_block.block_mut()?;
         let ebh = target_mut_ref.get_mut_at_offset::<EmptyBlockHeader>(0);
         ebh.block_type = BlockType::EmptyBlock as u8;
         ebh.next_empty_block = this.freelist_head;
@@ -492,7 +495,7 @@ impl Superblock {
         let mut target_block = txn.get_block(block_no).await?.clone();
         let mut sb_block = txn.get_block(BlockNo(0)).await?.clone();
 
-        let mut target_mut_ref = target_block.block_mut();
+        let mut target_mut_ref = target_block.block_mut()?;
 
         let bh = target_mut_ref.get_mut_at_offset::<BlockHeader>(0);
         let blocks_in_use = match BlockType::from_u8(bh.block_type)? {
@@ -502,7 +505,7 @@ impl Superblock {
             BlockType::EmptyBlock => panic!("This is a bug."),
         };
 
-        let mut sb_mut_ref = sb_block.block_mut();
+        let mut sb_mut_ref = sb_block.block_mut()?;
         let this = sb_mut_ref.get_mut_at_offset::<Self>(0);
         let ebh = target_mut_ref.get_mut_at_offset::<EmptyBlockHeader>(0);
         ebh.next_empty_block = this.freelist_head;
@@ -917,7 +920,7 @@ impl DirEntryBlock {
         // Reset the entry's data region to an empty B+ tree root.
         {
             let mut entry_block = txn.get_block(file_id.block_no).await?;
-            let mut entry_ref = entry_block.block_mut();
+            let mut entry_ref = entry_block.block_mut()?;
             Self::from_block_mut(&mut entry_ref)
                 .btree_root
                 .init_new_root();
@@ -927,7 +930,7 @@ impl DirEntryBlock {
         if !data.is_empty() {
             let data_block_no = Self::insert_data_block(txn, file_id, 0).await?;
             let mut data_block = txn.get_block(data_block_no).await?;
-            data_block.block_mut().as_bytes_mut()[..data.len()].copy_from_slice(&data);
+            data_block.block_mut()?.as_bytes_mut()[..data.len()].copy_from_slice(&data);
         }
 
         Ok(())
@@ -940,7 +943,7 @@ impl DirEntryBlock {
         new_size: u64,
     ) -> Result<()> {
         let mut entry_block = txn.get_block(file_block_no).await?;
-        let mut entry_ref = entry_block.block_mut();
+        let mut entry_ref = entry_block.block_mut()?;
         let entry = DirEntryBlock::from_block_mut(&mut entry_ref);
         assert_eq!(entry.kind(), EntryKind::File);
 
@@ -959,7 +962,7 @@ impl DirEntryBlock {
         permissions: moto_sdk::async_fs::RolePermissions,
     ) -> Result<()> {
         let mut child_block = txn.get_empty_block_mut(entry_id.block_no)?;
-        let mut child_block_ref = child_block.block_mut();
+        let mut child_block_ref = child_block.block_mut()?;
         let child = Self::from_block_mut(&mut child_block_ref);
 
         child.block_header.block_type = match kind {
@@ -1034,7 +1037,7 @@ impl DirEntryBlock {
         // re-linked (a move/rename re-links the same block under a new name).
         let (entry_next, name_buf, name_len) = {
             let mut entry_block = txn.get_block(entry_id.block_no).await?;
-            let mut entry_ref = entry_block.block_mut();
+            let mut entry_ref = entry_block.block_mut()?;
             let entry = DirEntryBlock::from_block_mut(&mut entry_ref);
             assert_eq!(entry.parent_id, parent_id); // The caller must ensure this.
             if mark_not_used {
@@ -1108,7 +1111,7 @@ impl DirEntryBlock {
                 };
                 if pred_next.block_no == entry_id.block_no {
                     let mut pred_block = txn.get_block(pred_block_no).await?;
-                    Self::from_block_mut(&mut pred_block.block_mut()).next_entry_id =
+                    Self::from_block_mut(&mut *pred_block.block_mut()?).next_entry_id =
                         entry_next.unwrap_or_else(EntryIdInternal::null);
                     break;
                 }
@@ -1117,10 +1120,10 @@ impl DirEntryBlock {
         }
 
         let mut parent_block = txn.get_block(parent_id.block_no).await?;
-        Self::from_block_mut(&mut parent_block.block_mut())
+        Self::from_block_mut(&mut *parent_block.block_mut()?)
             .metadata
             .modified = Timestamp::now();
-        Self::from_block_mut(&mut parent_block.block_mut())
+        Self::from_block_mut(&mut *parent_block.block_mut()?)
             .metadata
             .size -= 1;
 
@@ -1134,7 +1137,7 @@ impl DirEntryBlock {
         key: u64,
     ) -> Result<()> {
         let mut parent_block = txn.get_block(parent_block_no).await?;
-        Self::from_block_mut(&mut parent_block.block_mut())
+        Self::from_block_mut(&mut *parent_block.block_mut()?)
             .metadata
             .modified = Timestamp::now();
 
@@ -1219,7 +1222,7 @@ impl DirEntryBlock {
         }
 
         let mut tail_block = txn.get_block(tail_block_no).await?;
-        Self::from_block_mut(&mut tail_block.block_mut()).next_entry_id = child_id;
+        Self::from_block_mut(&mut *tail_block.block_mut()?).next_entry_id = child_id;
         Ok(())
     }
 
@@ -1230,7 +1233,7 @@ impl DirEntryBlock {
         key: u64,
     ) -> Result<()> {
         let mut parent_block = txn.get_block(parent_block_no).await?;
-        Self::from_block_mut(&mut parent_block.block_mut())
+        Self::from_block_mut(&mut *parent_block.block_mut()?)
             .metadata
             .modified = Timestamp::now();
 
@@ -1242,10 +1245,10 @@ impl DirEntryBlock {
         dir_id: EntryIdInternal,
     ) -> Result<()> {
         let mut dir_block = txn.get_block(dir_id.block_no).await?;
-        Self::from_block_mut(&mut dir_block.block_mut())
+        Self::from_block_mut(&mut *dir_block.block_mut()?)
             .metadata
             .size += 1;
-        Self::from_block_mut(&mut dir_block.block_mut())
+        Self::from_block_mut(&mut *dir_block.block_mut()?)
             .metadata
             .modified = Timestamp::now();
         Ok(())
@@ -1257,7 +1260,7 @@ impl DirEntryBlock {
         val: u64,
     ) -> Result<()> {
         let mut entry_block = txn.get_block(entry_block_no).await?;
-        let mut block_mut = entry_block.block_mut();
+        let mut block_mut = entry_block.block_mut()?;
         let self_ = Self::from_block_mut(&mut block_mut);
         self_.block_header.blocks_in_use += val;
         self_.metadata.modified = Timestamp::now();
@@ -1270,7 +1273,7 @@ impl DirEntryBlock {
         val: u64,
     ) -> Result<()> {
         let mut entry_block = txn.get_block(entry_block_no).await?;
-        let mut block_mut = entry_block.block_mut();
+        let mut block_mut = entry_block.block_mut()?;
         let self_ = Self::from_block_mut(&mut block_mut);
         self_.metadata.modified = Timestamp::now();
         // Every block that leaves the entry was counted when it joined.
@@ -1432,7 +1435,7 @@ mod tests {
                 let mut txn = Txn::new_mut(&mut fs);
                 txn.get_block(BlockNo(0))
                     .await?
-                    .block_mut()
+                    .block_mut()?
                     .get_mut_at_offset::<Superblock>(0)
                     .generation = u64::MAX - 1;
                 txn.commit().await?;
