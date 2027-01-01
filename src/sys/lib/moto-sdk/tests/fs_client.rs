@@ -517,10 +517,15 @@ fn cancelled_file_lock_unblocks_other_clients() {
                 .unwrap();
             client2.file_lock(file_id, 7, UNLOCK).await.unwrap();
 
-            // 2. Cancel an already-granted unpolled Ready lock.
+            // 2. An uncontended lock can complete on its first poll. Hold the
+            // lock until client2 has queued its request, then drain the grant
+            // via metadata without polling the lock future again.
+            client1.file_lock(file_id, 1, LOCK_EXCLUSIVE).await.unwrap();
             {
                 let mut fut = pin!(client2.file_lock(file_id, 7, LOCK_EXCLUSIVE));
                 assert!(poll_once(&mut fut).await.is_pending());
+                let _ = client2.metadata(file_id).await.unwrap();
+                client1.file_lock(file_id, 1, UNLOCK).await.unwrap();
                 let _ = client2.metadata(file_id).await.unwrap();
                 assert_eq!(
                     client3.file_lock(file_id, 1, TRY_LOCK_EXCLUSIVE).await,
