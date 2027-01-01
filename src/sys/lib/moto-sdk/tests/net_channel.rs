@@ -744,6 +744,181 @@ fn tcp_listener_cancelled_close_async_keeps_slot_until_reply() {
     });
 }
 
+#[test]
+fn closing_during_connect_on_last_slot_closes_late_connection() {
+    LocalRuntime::new().block_on(async {
+        let (peer_client, peer_driver) = connect().await.unwrap();
+        let peer_driver_task = LocalRuntime::spawn(peer_driver.run());
+
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let peer_listener =
+            TcpListener::bind_reserved(peer_client.try_reserve().unwrap(), &addr, None, None)
+                .await
+                .unwrap();
+        let peer_addr = *peer_listener.socket_addr();
+
+        // 1. Nonblocking connect closed on the sole slot while `Arc<TcpStream>`
+        // keeps `NetChannel` alive: the driver must keep receiving until the
+        // connect reply arrives, send `OrphanClose`, and exit cleanly.
+        {
+            peer_listener.post_accept(peer_client.try_reserve().unwrap());
+            let (client, driver) = connect().await.unwrap();
+            let driver_task = LocalRuntime::spawn(driver.run());
+
+            let stream = TcpStream::connect_nonblocking_reserved(
+                client.try_reserve().unwrap(),
+                &peer_addr,
+                None,
+                None,
+            )
+            .unwrap();
+            stream.close();
+            assert_eq!(client.reservations(), 0);
+            assert_eq!(client.try_reserve().err(), Some(ReserveError::ShuttingDown));
+
+            let ((), peer_stream) = within_timeout(
+                Duration::from_secs(5),
+                futures_join(driver_task, async {
+                    let (peer_stream, _) = peer_listener.accept().await.unwrap();
+                    assert_peer_eof_or_reset(&peer_stream).await;
+                    peer_stream
+                }),
+                "nonblocking connect close on sole slot",
+            )
+            .await;
+
+            // Keep `stream` alive across both `driver_task` and peer EOF so
+            // closing cannot rely on `Arc<NetChannel>` drop.
+            drop(stream);
+            drop(peer_stream);
+        }
+
+        // 2. Cancelled async `connect_reserved` on the sole remaining slot
+        // while a previously closed socket `Arc` still retains `Arc<NetChannel>`.
+        {
+            let (client, driver) = connect().await.unwrap();
+            let driver_task = LocalRuntime::spawn(driver.run());
+
+            let sole_slot = client.try_reserve().unwrap();
+            peer_listener.post_accept(reserve_with_retry(&peer_client).await);
+            let (retained_res, peer1_res) = futures_join(
+                TcpStream::connect_reserved(
+                    client.try_reserve().unwrap(),
+                    &peer_addr,
+                    None,
+                    None,
+                    None,
+                ),
+                peer_listener.accept(),
+            )
+            .await;
+            let retained = retained_res.unwrap();
+            let (peer1, _) = peer1_res.unwrap();
+            retained.close();
+            assert_eq!(read_all_until_eof(&peer1).await, b"");
+            drop(peer1);
+            assert_eq!(client.reservations(), 1);
+
+            peer_listener.post_accept(reserve_with_retry(&peer_client).await);
+            {
+                let mut fut = Box::pin(TcpStream::connect_reserved(
+                    sole_slot, &peer_addr, None, None, None,
+                ));
+                let mut polled_pending = false;
+                core::future::poll_fn(|cx| {
+                    polled_pending = fut.as_mut().poll(cx).is_pending();
+                    Poll::Ready(())
+                })
+                .await;
+                assert!(polled_pending);
+            }
+            assert_eq!(client.reservations(), 0);
+            assert_eq!(client.try_reserve().err(), Some(ReserveError::ShuttingDown));
+
+            let ((), peer2) = within_timeout(
+                Duration::from_secs(5),
+                futures_join(driver_task, async {
+                    let (peer2, _) = peer_listener.accept().await.unwrap();
+                    assert_peer_eof_or_reset(&peer2).await;
+                    peer2
+                }),
+                "cancelled connect_reserved on sole slot",
+            )
+            .await;
+
+            drop(retained);
+            drop(peer2);
+        }
+
+        // 3. Failed connect reply after `stream.close()` on the sole slot must
+        // release the open claim and exit the driver while `stream` is held.
+        let closed_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        {
+            let (client, driver) = connect().await.unwrap();
+            let driver_task = LocalRuntime::spawn(driver.run());
+
+            let stream = TcpStream::connect_nonblocking_reserved(
+                client.try_reserve().unwrap(),
+                &closed_addr,
+                None,
+                None,
+            )
+            .unwrap();
+            stream.close();
+            assert_eq!(client.reservations(), 0);
+            assert_eq!(client.try_reserve().err(), Some(ReserveError::ShuttingDown));
+
+            within_timeout(
+                Duration::from_secs(5),
+                driver_task,
+                "failed connect close on sole slot",
+            )
+            .await;
+            drop(stream);
+        }
+
+        // 4. Forced shutdown prevents acquiring new open claims on an already
+        // exiting channel.
+        {
+            let (client, driver) = connect().await.unwrap();
+            let res = client.try_reserve().unwrap();
+            client.request_shutdown();
+            assert_eq!(
+                TcpStream::connect_nonblocking_reserved(res, &closed_addr, None, None).err(),
+                Some(moto_rt::E_NOT_CONNECTED)
+            );
+            within_timeout(Duration::from_secs(5), driver.run(), "forced shutdown exit").await;
+        }
+
+        drop(peer_listener);
+        peer_driver_task.await;
+    });
+}
+
+async fn assert_peer_eof_or_reset(peer: &TcpStream) {
+    let mut buf = [0u8; 16];
+    let mut bufs = [&mut buf[..]];
+    match peer.read_future(&mut bufs, false).await {
+        Ok(0) | Err(moto_rt::E_CONNECTION_RESET) => {}
+        other => panic!("expected peer EOF or reset after late connect close, got {other:?}"),
+    }
+}
+
+async fn within_timeout<F: Future>(dur: Duration, fut: F, context: &str) -> F::Output {
+    let mut fut = core::pin::pin!(fut);
+    let mut timer = core::pin::pin!(sleep(dur));
+    core::future::poll_fn(|cx| {
+        if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+            Poll::Ready(out)
+        } else if timer.as_mut().poll(cx).is_ready() {
+            panic!("timed out waiting for {context}");
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
 async fn futures_join<F1: Future, F2: Future>(f1: F1, f2: F2) -> (F1::Output, F2::Output) {
     let mut f1 = core::pin::pin!(f1);
     let mut f2 = core::pin::pin!(f2);

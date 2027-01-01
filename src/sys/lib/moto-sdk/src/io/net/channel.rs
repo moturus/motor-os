@@ -39,9 +39,13 @@ const CONTROL_TX_CAP: usize = ORDINARY_TX_CAP + MAX_OPEN_RPCS + NUM_SLOTS;
 /// - bits 8..16:  in-flight open-capable RPCs + queued orphan-close messages (`0..=16`)
 /// - bit 16:      `CLIENT_EVER` (set on first reserve)
 /// - bit 17:      `CLIENT_CLOSED` (set when last slot releases or on shutdown/failure)
+///
+/// Driver tasks exit once `CLIENT_CLOSED` is set and `ACTIVE_MASK == 0`, or
+/// immediately on forced shutdown/failure.
 const SLOT_MASK: u32 = (1 << NUM_SLOTS) - 1;
 const OPEN_CLAIMS_SHIFT: u32 = 8;
 const OPEN_CLAIMS_MASK: u32 = 0xFF;
+const ACTIVE_MASK: u32 = SLOT_MASK | (OPEN_CLAIMS_MASK << OPEN_CLAIMS_SHIFT);
 const CLIENT_EVER: u32 = 1 << 16;
 const CLIENT_CLOSED: u32 = 1 << 17;
 
@@ -75,7 +79,8 @@ pub enum ReserveError {
 /// One reserved socket slot on a host-owned channel.
 ///
 /// Dropping it releases the slot; releasing the last one closes the channel
-/// to new reservations and asks its driver to drain and exit.
+/// to new reservations and asks its driver to drain and exit once any
+/// in-flight open claims resolve.
 pub struct Reservation(ChannelReservation);
 
 impl Reservation {
@@ -707,11 +712,14 @@ struct OpenRpcRegistration<'a> {
 
 impl Drop for OpenRpcRegistration<'_> {
     fn drop(&mut self) {
-        if !self.sent
-            && let Some(waiter) = self.channel.rpc_table.lock().remove(self.id)
-        {
+        if self.sent {
+            return;
+        }
+        let waiter = self.channel.rpc_table.lock().remove(self.id);
+        if let Some(waiter) = waiter {
             debug_assert!(waiter.is_open_claim());
             self.channel.release_open_claim();
+            drop(waiter);
         }
     }
 }
@@ -1181,10 +1189,13 @@ impl NetChannel {
     }
 
     fn release_open_claim(&self) {
-        let prev = self
-            .client_state
-            .fetch_sub(1 << OPEN_CLAIMS_SHIFT, Ordering::AcqRel);
+        let step = 1 << OPEN_CLAIMS_SHIFT;
+        let prev = self.client_state.fetch_sub(step, Ordering::AcqRel);
         debug_assert!(((prev >> OPEN_CLAIMS_SHIFT) & OPEN_CLAIMS_MASK) > 0);
+        let next = prev - step;
+        if (next & CLIENT_CLOSED != 0) && (next & ACTIVE_MASK == 0) {
+            self.begin_exit();
+        }
     }
 
     /// Reserve one of the 4 `SubchannelSlot`s atomically alongside the open
@@ -1224,7 +1235,7 @@ impl NetChannel {
     fn client_release_reservation(&self, slot_idx: u8) {
         let bit = 1_u32 << slot_idx;
         let mut state = self.client_state.load(Ordering::Acquire);
-        let closed_now = loop {
+        let should_exit = loop {
             debug_assert_ne!(state & bit, 0, "released an unreserved slot");
             let next_mask = (state & SLOT_MASK) & !bit;
             let next = (state & !bit) | if next_mask == 0 { CLIENT_CLOSED } else { 0 };
@@ -1234,11 +1245,11 @@ impl NetChannel {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break next_mask == 0,
+                Ok(_) => break (next & CLIENT_CLOSED != 0) && (next & ACTIVE_MASK == 0),
                 Err(current) => state = current,
             }
         };
-        if closed_now {
+        if should_exit {
             self.begin_exit();
         }
     }
@@ -1612,7 +1623,7 @@ impl NetChannel {
         req.id = self.new_req_id();
         {
             let mut rpc_table = self.rpc_table.lock();
-            if self.is_failed() {
+            if self.is_failed() || self.exiting.load(Ordering::Acquire) {
                 drop(rpc_table);
                 self.fail_rpc_waiter(req.id, waiter);
                 return;
@@ -1722,7 +1733,7 @@ impl NetChannel {
         let waiter = RpcWaiter::Accept { listener };
         {
             let mut rpc_table = self.rpc_table.lock();
-            if self.is_failed() {
+            if self.is_failed() || self.exiting.load(Ordering::Acquire) {
                 return false;
             }
             self.acquire_open_claim();
@@ -1756,14 +1767,15 @@ impl NetChannel {
         debug_assert!(waiter.is_open_claim());
         {
             let mut rpc_table = self.rpc_table.lock();
-            if self.is_failed() {
+            if self.is_failed() || self.exiting.load(Ordering::Acquire) {
                 return Err(moto_rt::E_NOT_CONNECTED);
             }
             self.acquire_open_claim();
             rpc_table.insert_open(req.id, waiter);
         }
         if let Err(err) = self.stage_msg(req) {
-            if self.rpc_table.lock().remove(req.id).is_some() {
+            let removed = self.rpc_table.lock().remove(req.id);
+            if removed.is_some() {
                 self.release_open_claim();
             }
             return Err(err);

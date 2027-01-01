@@ -1126,17 +1126,17 @@ async fn run_action(
             let counter = poll_pending(connect);
 
             // Both connects are admitted while the retained query keeps the
-            // final-slot IPC mapping alive after its driver exits.
+            // final-slot IPC mapping alive. The final-slot driver stays alive
+            // until the cancelled open resolves and sends orphan close, so the
+            // late connection closes before `final_query` is even dropped.
             expect_frame(sync, FINAL_SLOT_ADMITTED).await;
             assert_eq!(client.reservations(), 2);
             final_driver_thread.join().unwrap();
+            expect_frame(sync, TRANSFER_DONE).await;
             assert!(final_query_wake.0.load(Ordering::Acquire) > 0);
             let waker = Waker::noop();
             let mut context = Context::from_waker(waker);
-            assert_eq!(
-                final_query.as_mut().poll(&mut context),
-                Poll::Ready(Err(moto_rt::Error::NotConnected))
-            );
+            assert_eq!(final_query.as_mut().poll(&mut context), Poll::Ready(Ok(())));
             drop(final_query);
             assert_eq!(final_client.reservations(), 0);
             assert_eq!(
@@ -1147,7 +1147,6 @@ async fn run_action(
                 final_client.try_reserve().err(),
                 Some(moto_sdk::io::net::ReserveError::ShuttingDown)
             );
-            expect_frame(sync, TRANSFER_DONE).await;
             write_frame(sync, CASE_DONE).await;
             vec![final_counter, counter]
         }
