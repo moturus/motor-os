@@ -2,12 +2,47 @@
 //! adversarial peer shared-page counter corruption.
 #![cfg(not(target_os = "motor"))]
 extern crate alloc;
+extern crate self as core;
 extern crate self as moto_rt;
 extern crate self as moto_sys;
 
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{BTreeMap, BTreeSet};
+pub use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+// Schedule a drain/refill between counter observations in the host model.
+// All operations use real atomics. Disarm the callback during the pipe I/O it runs.
+thread_local! {
+    static AFTER_LOAD: Cell<Option<Box<dyn FnMut()>>> = const { Cell::new(None) };
+}
+
+pub mod sync {
+    pub mod atomic {
+        pub use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[repr(transparent)]
+        pub struct AtomicUsize(std::sync::atomic::AtomicUsize);
+
+        impl std::ops::Deref for AtomicUsize {
+            type Target = std::sync::atomic::AtomicUsize;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl AtomicUsize {
+            pub fn load(&self, order: Ordering) -> usize {
+                let value = self.0.load(order);
+                if let Some(mut action) = crate::AFTER_LOAD.take() {
+                    action();
+                    crate::AFTER_LOAD.set(Some(action));
+                }
+                value
+            }
+        }
+    }
+}
 
 pub type ErrorCode = u16;
 pub const E_OK: ErrorCode = 0;
@@ -227,7 +262,7 @@ fn writer_and_reader_reject_corrupt_counters_without_panicking() {
 
     // Reader: > work_buf_len, usize::MAX, reader_counter > writer_counter with 4 KiB read buf.
     let mut big_buf = [0u8; 4096];
-    for (bad_r, bad_w) in [(0, 2049), (0, usize::MAX), (10, 0)] {
+    for (bad_r, bad_w) in [(0, 2049), (0, usize::MAX), (10, 0), (10, 9)] {
         let (r, _w, addr, _) = pair();
         atomic_usize(addr, 0).store(bad_r, Ordering::SeqCst);
         atomic_usize(addr, 64).store(bad_w, Ordering::SeqCst);
@@ -267,6 +302,39 @@ fn writer_and_reader_reject_corrupt_counters_without_panicking() {
         let (r, w) = unsafe { (StdioPipe::new_reader(rx), StdioPipe::new_writer(tx)) };
         assert_eq!(r.nonblocking_read(&mut big_buf), Err(E_INVALID_DATA));
         assert_eq!(w.nonblocking_write(b"a"), Err(E_INVALID_DATA));
+    }
+}
+
+#[test]
+fn peer_progress_during_continuous_drain_and_refill() {
+    use std::rc::Rc;
+
+    for start in [0, usize::MAX - 4096] {
+        let (rx, tx) = make_pair(SysHandle::SELF, SysHandle::SELF).unwrap();
+        let len = rx.buf_size >> 1;
+        atomic_usize(rx.buf_addr, 0).store(start, Ordering::SeqCst);
+        atomic_usize(rx.buf_addr, 64).store(start, Ordering::SeqCst);
+        let r = Rc::new(unsafe { StdioPipe::new_reader(rx) });
+        let w = Rc::new(unsafe { StdioPipe::new_writer(tx) });
+        let mut buf = vec![1; len];
+        assert_eq!(w.write(&buf), Ok(len));
+        let before = w.total_written();
+
+        // Let the reader overtake even the sampled writer before the next load.
+        let (reader, writer) = (r.clone(), w.clone());
+        AFTER_LOAD.set(Some(Box::new(move || {
+            for _ in 0..2 {
+                assert_eq!(reader.nonblocking_read(&mut buf), Ok(len));
+                assert_eq!(writer.nonblocking_write(&buf), Ok(len));
+            }
+        })));
+        let sampled = r.peer_bytes_written();
+        AFTER_LOAD.set(None);
+        let after = w.total_written();
+        assert_ne!(after, before, "the pipe must advance during the sample");
+        let delta = sampled.wrapping_sub(before);
+        assert_eq!(delta % len, 0);
+        assert!(delta <= after.wrapping_sub(before));
     }
 }
 

@@ -569,22 +569,23 @@ impl Counters {
     }
 
     fn peer_bytes_written(&self) -> usize {
-        let mut reader = PipeBuffer::reader_counter_at(self.buf_addr).load(Ordering::Acquire);
-        for attempt in 0..5 {
-            let writer = PipeBuffer::writer_counter_at(self.buf_addr).load(Ordering::Acquire);
-            if writer.wrapping_sub(reader) <= self.work_buf_len {
-                return writer;
-            }
-            if attempt == 4 {
-                return 0;
-            }
-            let next_reader = PipeBuffer::reader_counter_at(self.buf_addr).load(Ordering::Acquire);
-            if next_reader == reader {
-                return 0;
-            }
-            reader = next_reader;
+        let reader = PipeBuffer::reader_counter_at(self.buf_addr);
+        let before = reader.load(Ordering::Acquire);
+        let writer = PipeBuffer::writer_counter_at(self.buf_addr).load(Ordering::Acquire);
+        let distance = writer.wrapping_sub(before);
+        if distance <= self.work_buf_len {
+            return writer;
         }
-        0
+
+        // Every byte beyond one ring required the reader to make space before
+        // publication. By now the reader may even have passed this writer sample.
+        // Treat a jump of half the counter range or more as a rewind.
+        let consumed = reader.load(Ordering::Acquire).wrapping_sub(before);
+        if consumed <= isize::MAX as usize && distance - self.work_buf_len <= consumed {
+            writer
+        } else {
+            0
+        }
     }
 
     fn close_writer(&self) {

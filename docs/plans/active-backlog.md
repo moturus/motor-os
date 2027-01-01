@@ -1608,18 +1608,6 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   by `listen()` (e.g., `compare_exchange(0, DEFAULT_ACCEPT_BACKLOG)`), and pause/gate prefetching
   cleanly when nonblocking mode is cleared if desired.
 
-#### RT-50. [MEDIUM] Contended `StdioPipe` `peer_bytes_written` Can Report Zero Progress
-- **Locations**: `src/sys/lib/moto-sdk/src/ipc/stdio_pipe.rs:571-588`;
-  `src/sys/lib/moto-sdk/tests/ipc_stdio_pipe_model.rs:305-328` (`:326`).
-- **Mechanism**: `Counters::peer_bytes_written` (`stdio_pipe.rs:571-588`, added in **RT-5**)
-  returns `0` after 5 consecutive drain/refill races (`attempt == 4` at `:578-580`), conflating
-  transient contention on a healthy active pipe with zero progress or corrupt counters (`:582-584`)
-  and contradicting the monotonic progress invariant asserted in
-  `moto-sdk/tests/ipc_stdio_pipe_model.rs:326`.
-- **Fix**: Distinguish live advancing contention from corrupt counters in
-  `Counters::peer_bytes_written` (rather than returning `0` after 5 torn samples on an active pipe)
-  and add deterministic contention coverage.
-
 ---
 
 ### 1.4 Shell, SSH, Sysbox & Userland Tools
