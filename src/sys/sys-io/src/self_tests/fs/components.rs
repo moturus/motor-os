@@ -42,6 +42,10 @@ pub(super) const TESTS: &[SelfTest] = &[
         "fs::lock_manager::per_connection_limits_and_cleanup",
         lock_per_connection_limits_and_cleanup,
     ),
+    (
+        "fs::lock_manager::cancel_queued_granted_and_starting",
+        lock_cancel_queued_granted_and_starting,
+    ),
     ("fs::mounts", mounts_check),
     ("fs::mount_config", mount_config),
     ("fs::disk_mount_config", disk_mount_config),
@@ -105,23 +109,50 @@ fn entry_ids_codecs() -> Result<(), String> {
     Ok(())
 }
 
+fn req(entry: u128, connection: u64, open: u64, request_id: u64) -> lock_manager::LockRequest {
+    lock_manager::LockRequest {
+        entry,
+        connection,
+        open,
+        request_id,
+    }
+}
+
+fn acq(
+    m: &mut lock_manager::LockManager<u64>,
+    entry: u128,
+    conn: u64,
+    open: u64,
+    id: u64,
+    mode: lock_manager::Mode,
+    blocking: bool,
+) -> lock_manager::Acquire<u64> {
+    m.acquire(req(entry, conn, open, id), mode, blocking, id)
+}
+
 fn lock_compatibility_fifo_and_shared_batching() -> Result<(), String> {
     use lock_manager::{Acquire, LockManager, Mode};
     let mut m = LockManager::default();
-    st_assert_eq!(m.acquire(1, 1, 1, Mode::Shared, true, 1), Acquire::Granted);
-    st_assert_eq!(m.acquire(1, 2, 2, Mode::Shared, true, 2), Acquire::Granted);
     st_assert_eq!(
-        m.acquire(1, 3, 3, Mode::Exclusive, true, 3),
+        acq(&mut m, 1, 1, 1, 1, Mode::Shared, true),
+        Acquire::Granted
+    );
+    st_assert_eq!(
+        acq(&mut m, 1, 2, 2, 2, Mode::Shared, true),
+        Acquire::Granted
+    );
+    st_assert_eq!(
+        acq(&mut m, 1, 3, 3, 3, Mode::Exclusive, true),
         Acquire::Queued
     );
     st_assert_eq!(
-        m.acquire(1, 4, 4, Mode::Shared, false, 4),
+        acq(&mut m, 1, 4, 4, 4, Mode::Shared, false),
         Acquire::WouldBlock
     );
     st_assert_eq!(m.release(1, 1, 1), Ok(vec![]));
     st_assert_eq!(m.release(1, 2, 2), Ok(vec![3]));
-    st_assert_eq!(m.acquire(1, 4, 4, Mode::Shared, true, 4), Acquire::Queued);
-    st_assert_eq!(m.acquire(1, 5, 5, Mode::Shared, true, 5), Acquire::Queued);
+    st_assert_eq!(acq(&mut m, 1, 4, 4, 4, Mode::Shared, true), Acquire::Queued);
+    st_assert_eq!(acq(&mut m, 1, 5, 5, 5, Mode::Shared, true), Acquire::Queued);
     st_assert_eq!(m.release(1, 3, 3), Ok(vec![4, 5]));
     Ok(())
 }
@@ -130,15 +161,15 @@ fn lock_disconnect_releases_and_cancels() -> Result<(), String> {
     use lock_manager::{Acquire, LockManager, Mode};
     let mut m = LockManager::default();
     st_assert_eq!(
-        m.acquire(1, 1, 1, Mode::Exclusive, true, 1),
+        acq(&mut m, 1, 1, 1, 1, Mode::Exclusive, true),
         Acquire::Granted
     );
     st_assert_eq!(
-        m.acquire(1, 2, 2, Mode::Exclusive, true, 2),
+        acq(&mut m, 1, 2, 2, 2, Mode::Exclusive, true),
         Acquire::Queued
     );
     st_assert_eq!(
-        m.acquire(1, 3, 3, Mode::Exclusive, true, 3),
+        acq(&mut m, 1, 3, 3, 3, Mode::Exclusive, true),
         Acquire::Queued
     );
     st_assert!(m.disconnect(2).is_empty());
@@ -151,14 +182,14 @@ fn lock_finds_stale_holder_and_waiter() -> Result<(), String> {
     use lock_manager::{Acquire, LockManager, Mode};
     let mut m = LockManager::default();
     st_assert_eq!(
-        m.acquire(1, 1, 1, Mode::Exclusive, true, 1),
+        acq(&mut m, 1, 1, 1, 1, Mode::Exclusive, true),
         Acquire::Granted
     );
     st_assert_eq!(
-        m.acquire(1, 2, 2, Mode::Exclusive, true, 2),
+        acq(&mut m, 1, 2, 2, 2, Mode::Exclusive, true),
         Acquire::Queued
     );
-    st_assert_eq!(m.acquire(1, 3, 3, Mode::Shared, true, 3), Acquire::Queued);
+    st_assert_eq!(acq(&mut m, 1, 3, 3, 3, Mode::Shared, true), Acquire::Queued);
 
     st_assert_eq!(
         m.find_connection_if_contended(1, Mode::Exclusive, |connection| {
@@ -199,11 +230,11 @@ fn lock_release_rejects_queued_owner() -> Result<(), String> {
     use lock_manager::{Acquire, LockManager, Mode, ReleaseError};
     let mut m = LockManager::default();
     st_assert_eq!(
-        m.acquire(1, 1, 1, Mode::Exclusive, true, 1),
+        acq(&mut m, 1, 1, 1, 1, Mode::Exclusive, true),
         Acquire::Granted
     );
     st_assert_eq!(
-        m.acquire(1, 2, 2, Mode::Exclusive, true, 2),
+        acq(&mut m, 1, 2, 2, 2, Mode::Exclusive, true),
         Acquire::Queued
     );
 
@@ -217,15 +248,15 @@ fn lock_queued_owner_cannot_queue_twice() -> Result<(), String> {
     use lock_manager::{Acquire, LockManager, Mode};
     let mut m = LockManager::default();
     st_assert_eq!(
-        m.acquire(1, 1, 1, Mode::Exclusive, true, 1),
+        acq(&mut m, 1, 1, 1, 1, Mode::Exclusive, true),
         Acquire::Granted
     );
     st_assert_eq!(
-        m.acquire(1, 2, 2, Mode::Exclusive, true, 2),
+        acq(&mut m, 1, 2, 2, 2, Mode::Exclusive, true),
         Acquire::Queued
     );
     st_assert_eq!(
-        m.acquire(1, 2, 2, Mode::Shared, true, 3),
+        acq(&mut m, 1, 2, 2, 3, Mode::Shared, true),
         Acquire::AlreadyOwned(3)
     );
 
@@ -247,26 +278,26 @@ fn lock_per_connection_limits_and_cleanup() -> Result<(), String> {
     // Fill connection 1 to MAX_LOCKS_PER_CONNECTION across distinct entries.
     for i in 1..=cap {
         st_assert_eq!(
-            m.acquire(i as u128, 1, i, Mode::Exclusive, false, i),
+            acq(&mut m, i as u128, 1, i, i, Mode::Exclusive, false),
             Acquire::Granted
         );
     }
     st_assert_eq!(
-        m.acquire(9999, 1, cap + 1, Mode::Shared, false, 77),
+        acq(&mut m, 9999, 1, cap + 1, 77, Mode::Shared, false),
         Acquire::LimitReached(77)
     );
     st_assert_eq!(
-        m.acquire(1, 1, 1, Mode::Exclusive, false, 88),
+        acq(&mut m, 1, 1, 1, 88, Mode::Exclusive, false),
         Acquire::AlreadyOwned(88)
     );
 
     // Contended try-lock reports WouldBlock even at the connection cap.
     st_assert_eq!(
-        m.acquire(8000, 2, 1, Mode::Exclusive, false, 1),
+        acq(&mut m, 8000, 2, 1, 1, Mode::Exclusive, false),
         Acquire::Granted
     );
     st_assert_eq!(
-        m.acquire(8000, 1, cap + 2, Mode::Exclusive, false, 2),
+        acq(&mut m, 8000, 1, cap + 2, 2, Mode::Exclusive, false),
         Acquire::WouldBlock
     );
 
@@ -274,35 +305,35 @@ fn lock_per_connection_limits_and_cleanup() -> Result<(), String> {
     st_assert_eq!(m.release(1, 1, 1), Ok(vec![]));
     st_assert_eq!(m.release(1, 1, 1), Ok(vec![]));
     st_assert_eq!(
-        m.acquire(9999, 1, cap + 1, Mode::Shared, false, 77),
+        acq(&mut m, 9999, 1, cap + 1, 77, Mode::Shared, false),
         Acquire::Granted
     );
     st_assert_eq!(
-        m.acquire(9998, 1, cap + 2, Mode::Shared, false, 78),
+        acq(&mut m, 9998, 1, cap + 2, 78, Mode::Shared, false),
         Acquire::LimitReached(78)
     );
 
     // Queued cap and held+queued accounting across promotion.
     let mut m = LockManager::default();
     st_assert_eq!(
-        m.acquire(1, 1, 1, Mode::Exclusive, false, 1),
+        acq(&mut m, 1, 1, 1, 1, Mode::Exclusive, false),
         Acquire::Granted
     );
     for i in 1..=qcap {
-        st_assert_eq!(m.acquire(1, 2, i, Mode::Shared, true, i), Acquire::Queued);
+        st_assert_eq!(acq(&mut m, 1, 2, i, i, Mode::Shared, true), Acquire::Queued);
     }
     st_assert_eq!(
-        m.acquire(1, 2, qcap + 1, Mode::Shared, true, 999),
+        acq(&mut m, 1, 2, qcap + 1, 999, Mode::Shared, true),
         Acquire::LimitReached(999)
     );
     for i in (qcap + 1)..=cap {
         st_assert_eq!(
-            m.acquire(i as u128, 2, i, Mode::Exclusive, false, i),
+            acq(&mut m, i as u128, 2, i, i, Mode::Exclusive, false),
             Acquire::Granted
         );
     }
     st_assert_eq!(
-        m.acquire(9999, 2, cap + 1, Mode::Exclusive, false, 1000),
+        acq(&mut m, 9999, 2, cap + 1, 1000, Mode::Exclusive, false),
         Acquire::LimitReached(1000)
     );
 
@@ -310,16 +341,85 @@ fn lock_per_connection_limits_and_cleanup() -> Result<(), String> {
     let promoted = m.release(1, 1, 1).unwrap();
     st_assert_eq!(promoted.len(), MAX_QUEUED_PER_CONNECTION);
     st_assert_eq!(
-        m.acquire(9999, 2, cap + 1, Mode::Exclusive, false, 1001),
+        acq(&mut m, 9999, 2, cap + 1, 1001, Mode::Exclusive, false),
         Acquire::LimitReached(1001)
     );
 
     // Disconnecting releases every held slot so the connection starts fresh.
     st_assert!(m.disconnect(2).is_empty());
     st_assert_eq!(
-        m.acquire(1, 2, 1, Mode::Exclusive, false, 1),
+        acq(&mut m, 1, 2, 1, 1, Mode::Exclusive, false),
         Acquire::Granted
     );
+    Ok(())
+}
+
+fn lock_cancel_queued_granted_and_starting() -> Result<(), String> {
+    use lock_manager::{
+        Acquire::*,
+        BeginError, LockManager, MAX_LOCKS_PER_CONNECTION, MAX_QUEUED_PER_CONNECTION,
+        Mode::{Exclusive as X, Shared as S},
+    };
+
+    // Pre-acquire `starting`: duplicate, cancel across unrelated release, disconnect.
+    let mut m = LockManager::default();
+    st_assert_eq!(m.begin_acquire(req(1, 1, 1, 50)), Ok(()));
+    st_assert_eq!(
+        m.begin_acquire(req(1, 1, 1, 50)),
+        Err(BeginError::Duplicate)
+    );
+    st_assert_eq!(acq(&mut m, 2, 1, 2, 51, X, false), Granted);
+    st_assert_eq!(m.release(2, 1, 2), Ok(vec![]));
+    st_assert_eq!(m.cancel(req(1, 1, 1, 50)), (None, vec![]));
+    st_assert!(m.finish_acquire(req(1, 1, 1, 50)));
+    st_assert_eq!(m.begin_acquire(req(1, 1, 1, 52)), Ok(()));
+    st_assert!(!m.finish_acquire(req(1, 1, 1, 52)));
+    st_assert_eq!(m.begin_acquire(req(1, 1, 1, 53)), Ok(()));
+    st_assert!(m.disconnect(1).is_empty());
+    st_assert!(m.finish_acquire(req(1, 1, 1, 53)));
+
+    // Queued cancel & disconnect behind Shared holder promote Shared waiters.
+    st_assert_eq!(acq(&mut m, 1, 1, 1, 1, S, true), Granted);
+    st_assert_eq!(acq(&mut m, 1, 2, 2, 2, X, true), Queued);
+    st_assert_eq!(acq(&mut m, 1, 3, 3, 3, S, true), Queued);
+    st_assert_eq!(acq(&mut m, 1, 4, 4, 4, X, true), Queued);
+    st_assert_eq!(acq(&mut m, 1, 5, 5, 5, S, true), Queued);
+    st_assert_eq!(m.cancel(req(1, 2, 2, 99)), (None, vec![]));
+    st_assert_eq!(m.cancel(req(1, 2, 2, 0)), (None, vec![]));
+    st_assert_eq!(m.cancel(req(1, 2, 2, 2)), (Some(2), vec![3]));
+    st_assert_eq!(m.disconnect(4), vec![5]);
+    st_assert!(m.owns(1, 1, 1) && m.owns(1, 3, 3) && m.owns(1, 5, 5));
+
+    // Granted cancel & release_request require matching request_id.
+    let mut m = LockManager::default();
+    st_assert_eq!(acq(&mut m, 1, 1, 1, 10, X, true), Granted);
+    st_assert_eq!(acq(&mut m, 1, 2, 1, 20, X, true), Queued);
+    st_assert_eq!(m.cancel(req(1, 1, 1, 9)), (None, vec![]));
+    st_assert_eq!(m.cancel(req(1, 1, 1, 10)), (None, vec![20]));
+    st_assert_eq!(m.release(1, 2, 1), Ok(vec![]));
+    st_assert_eq!(acq(&mut m, 1, 2, 1, 21, S, true), Granted);
+    st_assert!(m.release_request(req(1, 2, 1, 20)).is_empty());
+    st_assert_eq!(m.cancel(req(1, 2, 1, 20)), (None, vec![]));
+    st_assert!(m.owns(1, 2, 1));
+    st_assert_eq!(m.cancel(req(1, 2, 1, 21)), (None, vec![]));
+    st_assert!(!m.owns(1, 2, 1));
+
+    // Cancelling a queued waiter or held lock frees its slot.
+    let (cap, qcap) = (
+        MAX_LOCKS_PER_CONNECTION as u64,
+        MAX_QUEUED_PER_CONNECTION as u64,
+    );
+    st_assert_eq!(acq(&mut m, 1, 1, 1, 1, X, false), Granted);
+    for i in 1..=qcap {
+        st_assert_eq!(acq(&mut m, 1, 2, i, i, S, true), Queued);
+    }
+    st_assert_eq!(m.cancel(req(1, 2, 1, 1)), (Some(1), vec![]));
+    st_assert_eq!(acq(&mut m, 1, 2, qcap + 1, qcap + 1, S, true), Queued);
+    for i in 1..=cap {
+        st_assert_eq!(acq(&mut m, 100 + i as u128, 3, i, i, X, false), Granted);
+    }
+    st_assert_eq!(m.cancel(req(101, 3, 1, 1)), (None, vec![]));
+    st_assert_eq!(acq(&mut m, 999, 3, cap + 1, cap + 1, X, false), Granted);
     Ok(())
 }
 

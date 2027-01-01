@@ -870,13 +870,34 @@ fn evict_disconnected_connections(
     }
 }
 
+struct StartingLockGuard<'a> {
+    locks: &'a RefCell<lock_manager::LockManager<PendingLockResponse>>,
+    req: lock_manager::LockRequest,
+    active: bool,
+}
+
+impl StartingLockGuard<'_> {
+    fn finish(mut self) -> bool {
+        self.active = false;
+        self.locks.borrow_mut().finish_acquire(self.req)
+    }
+}
+
+impl Drop for StartingLockGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.locks.borrow_mut().finish_acquire(self.req);
+        }
+    }
+}
+
 async fn on_cmd_file_lock(
     msg: moto_sdk::ipc::io_channel::Msg,
     sender: &channel_budget::ClientSender,
     runtime: FsRuntime,
     role: Role,
 ) -> Result<()> {
-    use lock_manager::{Acquire, Mode};
+    use lock_manager::{Acquire, BeginError, LockRequest, Mode};
 
     let request_id = msg.id;
     let (entry_id, open_id, operation) =
@@ -903,6 +924,32 @@ async fn on_cmd_file_lock(
         send_lock_grants(grants, &runtime).await;
         return responded.map_err(map_native_error);
     }
+    if operation == api_fs::FILE_LOCK_CANCEL {
+        let target_id = api_fs::file_lock_cancel_target(msg);
+        if target_id == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        // Like UNLOCK, cancellation touches only in-memory lock state.
+        let entry_id =
+            mounts::canonical_unchecked(&runtime.mounts, runtime.entry_ids.decode(entry_id));
+        let (cancelled, grants) = runtime.locks.borrow_mut().cancel(LockRequest {
+            entry: entry_id,
+            connection: connection_id,
+            open: open_id,
+            request_id: target_id,
+        });
+        // Deliver third-party grants before replying to the cancelling client so
+        // a full server_queue on the cancelling client cannot stall promoted waiters.
+        send_lock_grants(grants, &runtime).await;
+        if let Some(waiter) = cancelled {
+            let resp = api_fs::empty_resp_encode(waiter.response.id, Err(moto_rt::Error::NotReady));
+            let _ = waiter.sender.send(resp).await;
+        }
+        let _ = sender
+            .send(api_fs::empty_resp_encode(request_id, Ok(())))
+            .await;
+        return Ok(());
+    }
     let (mode, blocking) = match operation {
         moto_rt::fs::LOCK_SHARED => (Mode::Shared, true),
         moto_rt::fs::LOCK_EXCLUSIVE => (Mode::Exclusive, true),
@@ -911,6 +958,26 @@ async fn on_cmd_file_lock(
         _ => return Err(ErrorKind::InvalidInput.into()),
     };
     let access = runtime.decode(entry_id)?;
+    let entry_id = access.id;
+    let req = LockRequest {
+        entry: entry_id,
+        connection: connection_id,
+        open: open_id,
+        request_id,
+    };
+    let starting = if request_id != 0 {
+        match runtime.locks.borrow_mut().begin_acquire(req) {
+            Ok(()) => Some(StartingLockGuard {
+                locks: &runtime.locks,
+                req,
+                active: true,
+            }),
+            Err(BeginError::Duplicate) => return Err(ErrorKind::InvalidInput.into()),
+            Err(BeginError::LimitReached) => return Err(ErrorKind::OutOfMemory.into()),
+        }
+    } else {
+        None
+    };
     // Verify entry existence and caller read access before touching lock state
     // (and before checking peer disconnect below, so no yield sits between
     // liveness validation and `acquire`).
@@ -920,13 +987,15 @@ async fn on_cmd_file_lock(
         access.healthy()?;
         moto_sdk::async_fs::check_access(&metadata, role, moto_sdk::async_fs::Need::Read)?;
     }
-    let entry_id = access.id;
-    evict_disconnected_connections(entry_id, mode, &runtime)?;
     // Do not yield between checking the peer and acquiring: a late request
     // must not recreate locks after its connection cleanup has run.
     if connection_is_disconnected(connection_id)? {
         return Err(ErrorKind::NotConnected.into());
     }
+    if starting.is_some_and(StartingLockGuard::finish) {
+        return Err(ErrorKind::WouldBlock.into());
+    }
+    evict_disconnected_connections(entry_id, mode, &runtime)?;
     let pending = PendingLockResponse {
         access,
         connection_id,
@@ -934,28 +1003,19 @@ async fn on_cmd_file_lock(
         sender: sender.clone(),
         response: api_fs::empty_resp_encode(request_id, Ok(())),
     };
-    let result = runtime.locks.borrow_mut().acquire(
-        entry_id,
-        connection_id,
-        open_id,
-        mode,
-        blocking,
-        pending,
-    );
+    let result = runtime
+        .locks
+        .borrow_mut()
+        .acquire(req, mode, blocking, pending);
     match result {
         Acquire::Granted => {
-            let response = sender
+            if sender
                 .send(api_fs::empty_resp_encode(request_id, Ok(())))
-                .await;
-            if let Err(err) = response {
-                let grants = runtime
-                    .locks
-                    .borrow_mut()
-                    .release(entry_id, connection_id, open_id);
-                if let Ok(grants) = grants {
-                    send_lock_grants(grants, &runtime).await;
-                }
-                return Err(map_native_error(err));
+                .await
+                .is_err()
+            {
+                let grants = runtime.locks.borrow_mut().release_request(req);
+                send_lock_grants(grants, &runtime).await;
             }
             Ok(())
         }
@@ -968,29 +1028,23 @@ async fn on_cmd_file_lock(
 
 async fn send_lock_grants(mut grants: Vec<PendingLockResponse>, runtime: &FsRuntime) {
     while let Some(grant) = grants.pop() {
+        let req = lock_manager::LockRequest {
+            entry: grant.access.id,
+            connection: grant.connection_id,
+            open: grant.open_id,
+            request_id: grant.response.id,
+        };
         if let Err(err) = grant.access.healthy() {
-            let more = runtime.locks.borrow_mut().release(
-                grant.access.id,
-                grant.connection_id,
-                grant.open_id,
-            );
-            if let Ok(more) = more {
-                grants.extend(more);
-            }
+            let more = runtime.locks.borrow_mut().release_request(req);
+            grants.extend(more);
             let response =
                 api_fs::empty_resp_encode(grant.response.id, Err(map_err_into_native(err)));
             let _ = grant.sender.send(response).await;
             continue;
         }
         if grant.sender.send(grant.response).await.is_err() {
-            let more = runtime.locks.borrow_mut().release(
-                grant.access.id,
-                grant.connection_id,
-                grant.open_id,
-            );
-            if let Ok(more) = more {
-                grants.extend(more);
-            }
+            let more = runtime.locks.borrow_mut().release_request(req);
+            grants.extend(more);
         }
     }
 }

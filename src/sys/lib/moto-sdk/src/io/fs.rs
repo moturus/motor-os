@@ -15,7 +15,8 @@ use crate::sys_io::api_fs::{self, ResponseKind};
 #[doc(hidden)]
 pub use crate::sys_io::api_fs::{MountBlockSource, MountInfo, MountKind};
 use alloc::collections::btree_map::{BTreeMap, Entry};
-use alloc::rc::Rc;
+use alloc::collections::vec_deque::VecDeque;
+use alloc::rc::{Rc, Weak};
 use alloc::string::String;
 use core::{
     cell::{Cell, RefCell},
@@ -37,13 +38,24 @@ pub struct FsClient {
     request_counter: Cell<u64>,
 
     responses: RefCell<BTreeMap<u64, ResponseSlot>>,
+    pending_cancels: RefCell<VecDeque<Msg>>,
+    cancel_flush: RefCell<CancelFlush>,
+    in_flight_cancels: Cell<usize>,
     response_pump: Cell<bool>,
     response_error: Cell<Option<moto_rt::Error>>,
     error_notify: crate::async_runtime::LocalNotify,
+    direct_notify: crate::async_runtime::LocalNotify,
 }
 
 impl Drop for FsClient {
     fn drop(&mut self) {
+        // Drop the flush task's SysHandleFuture before io_sender/io_receiver
+        // close remote_handle, so LocalRuntime never waits on a closed handle.
+        let flush = self.cancel_flush.get_mut();
+        flush.wait = None;
+        if let Some(waker) = flush.waker.take() {
+            waker.wake();
+        }
         let responses = self.responses.get_mut();
         if responses.is_empty() {
             return;
@@ -56,6 +68,7 @@ impl Drop for FsClient {
                     | Some(ResponseSlot::Pending { kind, .. }) => {
                         kind.release(&msg, &self.io_sender);
                     }
+                    Some(ResponseSlot::CancelAck) => {}
                     Some(ResponseSlot::Ready { kind, msg: ready }) => {
                         kind.release(&ready, &self.io_sender);
                         break;
@@ -82,6 +95,7 @@ enum ResponseSlot {
         msg: Msg,
     },
     Cancelled(ResponseKind),
+    CancelAck,
 }
 
 struct InFlightRequest {
@@ -150,6 +164,33 @@ impl Drop for DirectDrainGuard<'_> {
         if self.polled_receiver {
             self.client.drain_incoming_nonblocking();
             self.client.wake_direct_waiter(None);
+        }
+    }
+}
+
+#[derive(Default)]
+struct CancelFlush {
+    spawned: bool,
+    waker: Option<Waker>,
+    wait: Option<crate::async_runtime::SysHandleFuture>,
+}
+
+struct CancelFlushGuard {
+    weak: Weak<FsClient>,
+    send_wait_registered: bool,
+}
+
+impl Drop for CancelFlushGuard {
+    fn drop(&mut self) {
+        if let Some(client) = self.weak.upgrade() {
+            if self.send_wait_registered {
+                client.io_sender.unregister_send_wait();
+            }
+            *client.cancel_flush.borrow_mut() = CancelFlush::default();
+            if !client.response_pump.get() {
+                client.drain_incoming_nonblocking();
+                client.wake_direct_waiter(None);
+            }
         }
     }
 }
@@ -227,8 +268,9 @@ impl FsClient {
         }
     }
 
-    fn cancel_request(&self, id: u64, published: bool) {
+    fn cancel_request(self: &Rc<Self>, id: u64, published: bool) {
         let mut release = None;
+        let mut cancel_lock = None;
         {
             let mut responses = self.responses.borrow_mut();
             if !published || self.response_error.get().is_some() {
@@ -239,19 +281,33 @@ impl FsClient {
                 match slot {
                     ResponseSlot::Pending { kind, .. } => {
                         let kind = *kind;
-                        *slot = ResponseSlot::Cancelled(kind);
+                        if let ResponseKind::FileLock { entry_id, open_id } = kind {
+                            *slot = ResponseSlot::Cancelled(ResponseKind::Plain);
+                            cancel_lock = Some((entry_id, open_id));
+                        } else {
+                            *slot = ResponseSlot::Cancelled(kind);
+                        }
                     }
                     ResponseSlot::Ready { .. } => {
                         if let Some(ResponseSlot::Ready { kind, msg }) = responses.remove(&id) {
-                            release = Some((kind, msg));
+                            if let ResponseKind::FileLock { entry_id, open_id } = kind {
+                                if msg.status().is_ok() {
+                                    cancel_lock = Some((entry_id, open_id));
+                                }
+                            } else {
+                                release = Some((kind, msg));
+                            }
                         }
                     }
-                    ResponseSlot::Cancelled(_) => {}
+                    ResponseSlot::Cancelled(_) | ResponseSlot::CancelAck => {}
                 }
             }
         }
         if let Some((kind, msg)) = release {
             kind.release(&msg, &self.io_sender);
+        }
+        if let Some((entry_id, open_id)) = cancel_lock {
+            self.enqueue_file_lock_cancel(entry_id, open_id, id);
         }
         if !self.response_pump.get() {
             self.drain_incoming_nonblocking();
@@ -259,10 +315,189 @@ impl FsClient {
         }
     }
 
+    fn needs_cancel_flush(&self) -> bool {
+        !self.pending_cancels.borrow().is_empty()
+            || (!self.response_pump.get() && self.in_flight_cancels.get() > 0)
+    }
+
+    fn wake_cancel_flush(&self) {
+        let waker = self.cancel_flush.borrow_mut().waker.take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn try_send_cancel(&self, mut msg: Msg) -> Result<bool> {
+        let id = self.new_request_id();
+        msg.id = id;
+        match self.io_sender.try_send(msg) {
+            Ok(()) => {
+                let prev = self
+                    .responses
+                    .borrow_mut()
+                    .insert(id, ResponseSlot::CancelAck);
+                debug_assert!(prev.is_none());
+                self.in_flight_cancels.set(self.in_flight_cancels.get() + 1);
+                Ok(true)
+            }
+            Err(moto_rt::Error::NotReady) => Ok(false),
+            Err(err) => {
+                self.latch_error(err);
+                Err(err)
+            }
+        }
+    }
+
+    fn drain_pending_cancels_nonblocking(&self) -> Result<()> {
+        if self.pending_cancels.borrow().is_empty() {
+            return Ok(());
+        }
+        if let Some(err) = self.response_error.get() {
+            self.pending_cancels.borrow_mut().clear();
+            return Err(err);
+        }
+        loop {
+            let Some(msg) = self.pending_cancels.borrow().front().copied() else {
+                self.wake_cancel_flush();
+                return Ok(());
+            };
+            if self.try_send_cancel(msg)? {
+                let popped = self.pending_cancels.borrow_mut().pop_front();
+                debug_assert!(popped.is_some());
+            } else {
+                return Err(moto_rt::Error::NotReady);
+            }
+        }
+    }
+
+    fn enqueue_file_lock_cancel(self: &Rc<Self>, entry_id: EntryId, open_id: u64, target_id: u64) {
+        if self.response_error.get().is_some() {
+            return;
+        }
+        let msg = api_fs::file_lock_cancel_msg_encode(entry_id, open_id, target_id);
+        if self.pending_cancels.borrow().is_empty() {
+            match self.try_send_cancel(msg) {
+                Ok(true) => {
+                    self.maybe_spawn_cancel_flush();
+                    return;
+                }
+                Ok(false) => {}
+                Err(_) => return,
+            }
+        }
+        self.pending_cancels.borrow_mut().push_back(msg);
+        self.maybe_spawn_cancel_flush();
+    }
+
+    async fn flush_pending_cancels_async(&self) -> Result<()> {
+        self.poll_with_direct_drain(
+            self.io_sender
+                .send_when_ready(|_| self.drain_pending_cancels_nonblocking()),
+        )
+        .await
+    }
+
+    fn maybe_spawn_cancel_flush(self: &Rc<Self>) {
+        if self.response_error.get().is_some()
+            || !self.needs_cancel_flush()
+            || !crate::async_runtime::on_runtime_thread()
+        {
+            return;
+        }
+        {
+            let mut flush = self.cancel_flush.borrow_mut();
+            if flush.spawned {
+                let waker = flush.waker.take();
+                drop(flush);
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+                return;
+            }
+            flush.spawned = true;
+        }
+        let weak = Rc::downgrade(self);
+        crate::async_runtime::LocalRuntime::spawn(async move {
+            let mut guard = CancelFlushGuard {
+                weak,
+                send_wait_registered: false,
+            };
+            core::future::poll_fn(|cx| {
+                // Upgrade locally so the spawned task never pins Rc<FsClient> across Poll::Pending.
+                let Some(client) = guard.weak.upgrade() else {
+                    return Poll::Ready(());
+                };
+                client.cancel_flush.borrow_mut().waker = None;
+                loop {
+                    let need_send = match client.drain_pending_cancels_nonblocking() {
+                        Ok(()) => {
+                            if guard.send_wait_registered {
+                                client.io_sender.unregister_send_wait();
+                                guard.send_wait_registered = false;
+                                client.cancel_flush.borrow_mut().wait = None;
+                            }
+                            false
+                        }
+                        Err(moto_rt::Error::NotReady) => true,
+                        Err(_) => return Poll::Ready(()),
+                    };
+                    // Direct mode must keep draining server_queue until sys-io
+                    // acknowledges every sent cancel, otherwise full replies can
+                    // exhaust sys-io tickets before FILE_LOCK_CANCEL is popped.
+                    let need_recv =
+                        !client.response_pump.get() && client.in_flight_cancels.get() > 0;
+                    if !need_send && !need_recv {
+                        return Poll::Ready(());
+                    }
+                    if need_send && !guard.send_wait_registered {
+                        client.io_sender.register_send_wait();
+                        guard.send_wait_registered = true;
+                        continue;
+                    }
+                    if !client.response_pump.get() {
+                        match client.poll_direct_recv(cx, &mut false) {
+                            Poll::Ready(Ok(())) => continue,
+                            Poll::Ready(Err(_)) => return Poll::Ready(()),
+                            Poll::Pending => {}
+                        }
+                    }
+                    if need_send {
+                        let wait_poll = {
+                            let mut flush = client.cancel_flush.borrow_mut();
+                            crate::async_runtime::SysHandleFuture::for_wait(
+                                &mut flush.wait,
+                                client.io_sender.remote_handle(),
+                            )
+                            .do_poll(cx)
+                        };
+                        match wait_poll {
+                            Poll::Ready(Ok(())) => continue,
+                            Poll::Ready(Err(err)) => {
+                                if !client.response_pump.get() {
+                                    client.drain_incoming_nonblocking();
+                                    client.latch_error(err);
+                                } else {
+                                    client.pending_cancels.borrow_mut().clear();
+                                }
+                                return Poll::Ready(());
+                            }
+                            Poll::Pending => {}
+                        }
+                    }
+                    client.cancel_flush.borrow_mut().waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+            })
+            .await;
+        });
+    }
+
     fn latch_error(&self, err: moto_rt::Error) {
         if self.response_error.get().is_none() {
             self.response_error.set(Some(err));
         }
+        self.pending_cancels.borrow_mut().clear();
+        self.in_flight_cancels.set(0);
         let discard_ready = err == moto_rt::Error::InvalidData;
         let mut wakers = alloc::vec::Vec::new();
         let mut to_release = alloc::vec::Vec::new();
@@ -275,7 +510,7 @@ impl FsClient {
                     }
                     true
                 }
-                ResponseSlot::Cancelled(_) => false,
+                ResponseSlot::Cancelled(_) | ResponseSlot::CancelAck => false,
                 ResponseSlot::Ready { kind, msg } => {
                     if discard_ready {
                         to_release.push((*kind, *msg));
@@ -289,6 +524,7 @@ impl FsClient {
         for (kind, msg) in to_release {
             kind.release(&msg, &self.io_sender);
         }
+        self.wake_cancel_flush();
         for waker in wakers {
             waker.wake();
         }
@@ -298,6 +534,7 @@ impl FsClient {
     fn deliver_incoming(&self, msg: Msg, take_if: impl FnOnce(u64) -> bool) -> Result<Option<Msg>> {
         let mut wake = None;
         let mut release = None;
+        let mut cancel_acked = false;
         let mut protocol_error = false;
         let mut direct = None;
         {
@@ -319,6 +556,10 @@ impl FsClient {
                         entry.remove();
                         release = Some(kind);
                     }
+                    ResponseSlot::CancelAck => {
+                        entry.remove();
+                        cancel_acked = true;
+                    }
                     ResponseSlot::Ready { .. } => {
                         protocol_error = true;
                     }
@@ -332,42 +573,70 @@ impl FsClient {
             self.latch_error(moto_rt::Error::InvalidData);
             return Err(moto_rt::Error::InvalidData);
         }
+        if cancel_acked {
+            let remaining = self.in_flight_cancels.get();
+            debug_assert!(remaining > 0);
+            self.in_flight_cancels.set(remaining.saturating_sub(1));
+        }
         if let Some(kind) = release {
             kind.release(&msg, &self.io_sender);
         }
         if let Some(waker) = wake {
             waker.wake();
         }
+        if let Err(err) = self.drain_pending_cancels_nonblocking()
+            && err != moto_rt::Error::NotReady
+            && direct.is_none()
+        {
+            return Err(err);
+        }
+        if cancel_acked
+            && self.in_flight_cancels.get() == 0
+            && self.pending_cancels.borrow().is_empty()
+        {
+            self.wake_cancel_flush();
+        }
         Ok(direct)
     }
 
-    fn drain_incoming_nonblocking(&self) {
+    fn drain_incoming_nonblocking(&self) -> bool {
         if self.response_pump.get() || self.response_error.get().is_some() {
-            return;
+            return false;
         }
+        let had_pending = !self.pending_cancels.borrow().is_empty();
+        if let Err(err) = self.drain_pending_cancels_nonblocking()
+            && err != moto_rt::Error::NotReady
+        {
+            return false;
+        }
+        let mut drained = had_pending && self.pending_cancels.borrow().is_empty();
         loop {
             let msg = {
                 let Ok(mut receiver) = self.io_receiver.try_borrow_mut() else {
-                    return;
+                    return drained;
                 };
                 match receiver.try_recv_and_wake() {
                     Ok(msg) => msg,
-                    Err(moto_rt::Error::NotReady) => return,
+                    Err(moto_rt::Error::NotReady) => return drained,
                     Err(err) => {
                         drop(receiver);
                         self.latch_error(err);
-                        return;
+                        return drained;
                     }
                 }
             };
+            drained = true;
             if self.deliver_incoming(msg, |_| false).is_err() {
-                return;
+                return drained;
             }
         }
     }
 
     fn wake_direct_waiter(&self, exclude: Option<&Waker>) {
-        if self.response_pump.get() || self.response_error.get().is_some() {
+        if self.response_pump.get()
+            || self.response_error.get().is_some()
+            || self.cancel_flush.borrow().spawned
+        {
             return;
         }
         let waker = self
@@ -383,6 +652,7 @@ impl FsClient {
         if let Some(waker) = waker {
             waker.wake();
         }
+        self.direct_notify.notify_all();
     }
 
     fn poll_recv_any(
@@ -391,6 +661,10 @@ impl FsClient {
         batch: &mut [Option<InFlightRequest>],
     ) -> Poll<Result<(usize, Msg)>> {
         debug_assert!(batch.iter().any(Option::is_some));
+        let _ = self.drain_pending_cancels_nonblocking();
+        if !self.response_pump.get() && self.cancel_flush.borrow().spawned {
+            self.drain_incoming_nonblocking();
+        }
         {
             let mut responses = self.responses.borrow_mut();
             for (idx, slot) in batch.iter_mut().enumerate() {
@@ -421,7 +695,9 @@ impl FsClient {
             }
         }
 
-        if self.response_pump.get() {
+        // While CancelFlush is spawned in direct mode, it is the sole poller of
+        // io_receiver so a parked future cannot steal recv_future's waker.
+        if self.response_pump.get() || self.cancel_flush.borrow().spawned {
             return Poll::Pending;
         }
 
@@ -456,6 +732,34 @@ impl FsClient {
         }
     }
 
+    fn poll_direct_recv(
+        &self,
+        cx: &mut core::task::Context<'_>,
+        polled_receiver: &mut bool,
+    ) -> Poll<Result<()>> {
+        let Ok(mut receiver) = self.io_receiver.try_borrow_mut() else {
+            return Poll::Pending;
+        };
+        *polled_receiver = true;
+        let recv_poll = receiver.poll_recv(cx);
+        drop(receiver);
+        match recv_poll {
+            Poll::Ready(Ok(msg)) => match self.deliver_incoming(msg, |_| false) {
+                Ok(_) => Poll::Ready(Ok(())),
+                Err(err) => {
+                    *polled_receiver = false;
+                    Poll::Ready(Err(err))
+                }
+            },
+            Poll::Ready(Err(err)) => {
+                self.latch_error(err);
+                *polled_receiver = false;
+                Poll::Ready(Err(err))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
     async fn poll_with_direct_drain<T>(
         &self,
         fut: impl core::future::Future<Output = Result<T>>,
@@ -466,12 +770,14 @@ impl FsClient {
             polled_receiver: false,
         };
         let mut error_wait = None;
+        let mut direct_wait = None;
         core::future::poll_fn(|cx| {
             if let Some(err) = self.response_error.get() {
                 return Poll::Ready(Err(err));
             }
             loop {
                 if let Poll::Ready(result) = fut.as_mut().poll(cx) {
+                    direct_wait = None;
                     if guard.polled_receiver {
                         guard.polled_receiver = false;
                         self.drain_incoming_nonblocking();
@@ -488,27 +794,33 @@ impl FsClient {
                     }
                     return Poll::Pending;
                 }
-                let recv_poll = {
-                    let Ok(mut receiver) = self.io_receiver.try_borrow_mut() else {
-                        return Poll::Pending;
-                    };
-                    guard.polled_receiver = true;
-                    receiver.poll_recv(cx)
-                };
-                match recv_poll {
-                    Poll::Ready(Ok(msg)) => {
-                        if let Err(err) = self.deliver_incoming(msg, |_| false) {
-                            guard.polled_receiver = false;
-                            return Poll::Ready(Err(err));
-                        }
-                    }
-                    Poll::Ready(Err(err)) => {
-                        self.latch_error(err);
-                        guard.polled_receiver = false;
+                if self.cancel_flush.borrow().spawned {
+                    let drained = self.drain_incoming_nonblocking();
+                    if let Some(err) = self.response_error.get() {
                         return Poll::Ready(Err(err));
                     }
-                    Poll::Pending => return Poll::Pending,
+                    if drained {
+                        continue;
+                    }
+                } else {
+                    match self.poll_direct_recv(cx, &mut guard.polled_receiver) {
+                        Poll::Ready(Ok(())) => continue,
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Pending => {}
+                    }
                 }
+                let wait = error_wait.get_or_insert_with(|| self.error_notify.notified());
+                if core::pin::Pin::new(wait).poll(cx).is_ready()
+                    && let Some(err) = self.response_error.get()
+                {
+                    return Poll::Ready(Err(err));
+                }
+                let handoff = direct_wait.get_or_insert_with(|| self.direct_notify.notified());
+                if core::pin::Pin::new(handoff).poll(cx).is_ready() {
+                    direct_wait = None;
+                    continue;
+                }
+                return Poll::Pending;
             }
         })
         .await
@@ -535,6 +847,9 @@ impl FsClient {
             if let Some(err) = guard.fs_client.response_error.get() {
                 return Err(err);
             }
+            if !guard.fs_client.pending_cancels.borrow().is_empty() {
+                guard.fs_client.flush_pending_cancels_async().await?;
+            }
             let mut msg = guard.msg.unwrap();
             let mut req = guard
                 .fs_client
@@ -548,7 +863,10 @@ impl FsClient {
             // ownership and arm late-reply cleanup before waking the peer.
             guard.disarm();
             req.mark_published();
-            guard.fs_client.io_sender.wake_receiver()?;
+            if let Err(err) = guard.fs_client.io_sender.wake_receiver() {
+                guard.fs_client.latch_error(err);
+                return Err(err);
+            }
             Ok(req)
         }
     }
@@ -576,9 +894,13 @@ impl FsClient {
             io_receiver: RefCell::new(io_receiver),
             request_counter: Cell::new(0),
             responses: Default::default(),
+            pending_cancels: Default::default(),
+            cancel_flush: Default::default(),
+            in_flight_cancels: Cell::new(0),
             response_pump: Cell::new(false),
             response_error: Cell::new(None),
             error_notify: crate::async_runtime::LocalNotify::new(),
+            direct_notify: crate::async_runtime::LocalNotify::new(),
         }))
     }
 

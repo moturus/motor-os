@@ -7,10 +7,10 @@ use core::time::Duration;
 use std::rc::Rc;
 use std::time::Instant;
 
-use moto_sdk::async_fs::{EntryKind, ROOT_ID};
+use moto_sdk::async_fs::{EntryId, EntryKind, ROOT_ID};
 use moto_sdk::async_runtime::{LocalRuntime, sleep, yield_now};
 use moto_sdk::io::fs::FsClient;
-use moto_sdk::ipc::io_channel::{PAGE_SIZE, QUEUE_SIZE};
+use moto_sdk::ipc::io_channel::{self, PAGE_SIZE, QUEUE_SIZE};
 use moto_sdk::sys_io::api_fs::{self, SpawnRequest};
 use moto_sys::SysRay;
 use moto_sys::stats::ProcessInfoV1;
@@ -249,4 +249,294 @@ fn direct_mode_cancelling_second_waiter_wakes_surviving_waiter() {
         }
         client.flush().await.unwrap();
     });
+}
+
+async fn saturate_and_cancel_locks<'a>(
+    client: &'a Rc<FsClient>,
+    dir_id: EntryId,
+    file_id: EntryId,
+    open_base: u64,
+) -> impl Drop + 'a {
+    let mut queued = Vec::with_capacity(48);
+    for i in 0..48u64 {
+        let mut fut = Box::pin(client.file_lock(file_id, open_base + i, moto_rt::fs::LOCK_SHARED));
+        assert!(poll_once(&mut fut).await.is_pending());
+        queued.push(fut);
+    }
+    let mut held = Vec::with_capacity(QUEUE_SIZE as usize);
+    for _ in 0..QUEUE_SIZE {
+        let mut fut = Box::pin(client.get_first_entry(dir_id));
+        let _ = poll_once(&mut fut).await;
+        held.push(fut);
+    }
+    drop(queued);
+    held
+}
+
+#[test]
+fn cancelled_file_lock_unblocks_other_clients() {
+    use moto_rt::fs::{LOCK_EXCLUSIVE, LOCK_SHARED, TRY_LOCK_EXCLUSIVE, UNLOCK};
+
+    for pumped in [false, true] {
+        with_client(pumped, |client2| async move {
+            let client1 = FsClient::connect_with_backoff().await.unwrap();
+            let client3 = FsClient::connect_with_backoff().await.unwrap();
+            let (dir_id, kind) = client1
+                .stat(std::env::temp_dir().to_str().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(kind, EntryKind::Directory);
+            let fname = format!("fs_lock_cancel_{}_{}", std::process::id(), pumped as u8);
+            let file_id = client1
+                .create_entry(dir_id, EntryKind::File, &fname)
+                .await
+                .unwrap();
+
+            // 0. Raw FILE_LOCK_CANCEL with target_id == 0 is rejected.
+            if !pumped {
+                let (tx, mut rx) = io_channel::connect(api_fs::FS_URL).unwrap();
+                let mut bad = api_fs::file_lock_cancel_msg_encode(file_id, 1, 0);
+                bad.id = 1;
+                tx.send(bad).await.unwrap();
+                assert_eq!(
+                    rx.recv().await.unwrap().status(),
+                    Err(moto_rt::Error::InvalidArgument)
+                );
+            }
+
+            // 1. Cancel a queued exclusive lock while keeping client2 connected.
+            client1.file_lock(file_id, 1, LOCK_EXCLUSIVE).await.unwrap();
+            {
+                let mut fut = pin!(client2.file_lock(file_id, 7, LOCK_EXCLUSIVE));
+                assert!(poll_once(&mut fut).await.is_pending());
+            }
+            client1.file_lock(file_id, 1, UNLOCK).await.unwrap();
+            client2.flush().await.unwrap();
+            client3
+                .file_lock(file_id, 1, TRY_LOCK_EXCLUSIVE)
+                .await
+                .unwrap();
+            client3.file_lock(file_id, 1, UNLOCK).await.unwrap();
+            client2
+                .file_lock(file_id, 7, TRY_LOCK_EXCLUSIVE)
+                .await
+                .unwrap();
+            client2.file_lock(file_id, 7, UNLOCK).await.unwrap();
+
+            // 2. Cancel an already-granted unpolled Ready lock.
+            {
+                let mut fut = pin!(client2.file_lock(file_id, 7, LOCK_EXCLUSIVE));
+                assert!(poll_once(&mut fut).await.is_pending());
+                let _ = client2.metadata(file_id).await.unwrap();
+                assert_eq!(
+                    client3.file_lock(file_id, 1, TRY_LOCK_EXCLUSIVE).await,
+                    Err(moto_rt::Error::NotReady)
+                );
+            }
+            client2.flush().await.unwrap();
+            client3
+                .file_lock(file_id, 1, TRY_LOCK_EXCLUSIVE)
+                .await
+                .unwrap();
+            client3.file_lock(file_id, 1, UNLOCK).await.unwrap();
+
+            // 3. Cancelling a head Exclusive waiter behind a Shared holder
+            // promotes a queued Shared waiter on client3 immediately.
+            client1.file_lock(file_id, 1, LOCK_SHARED).await.unwrap();
+            let mut excl_waiter = Box::pin(client2.file_lock(file_id, 7, LOCK_EXCLUSIVE));
+            assert!(poll_once(&mut excl_waiter).await.is_pending());
+            let _ = client2.metadata(file_id).await.unwrap();
+            let mut shared_waiter = pin!(client3.file_lock(file_id, 1, LOCK_SHARED));
+            assert!(poll_once(&mut shared_waiter).await.is_pending());
+            drop(excl_waiter);
+            client2.flush().await.unwrap();
+            shared_waiter.await.unwrap();
+            client3.file_lock(file_id, 1, UNLOCK).await.unwrap();
+            client1.file_lock(file_id, 1, UNLOCK).await.unwrap();
+
+            client1.delete_entry(file_id).await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn cancelled_file_lock_under_queue_saturation() {
+    use moto_rt::fs::{LOCK_EXCLUSIVE, LOCK_SHARED, TRY_LOCK_EXCLUSIVE, UNLOCK};
+
+    for pumped in [false, true] {
+        with_client(pumped, |client2| async move {
+            let client1 = FsClient::connect_with_backoff().await.unwrap();
+            let client3 = FsClient::connect_with_backoff().await.unwrap();
+            let (dir_id, _) = client1
+                .stat(std::env::temp_dir().to_str().unwrap())
+                .await
+                .unwrap();
+            let fname = format!("fs_lock_sat_{}_{}", std::process::id(), pumped as u8);
+            let file_id = client1
+                .create_entry(dir_id, EntryKind::File, &fname)
+                .await
+                .unwrap();
+
+            // 1. FIFO flush before re-lock of the same open_id under saturation.
+            client1.file_lock(file_id, 1, LOCK_EXCLUSIVE).await.unwrap();
+            let held = saturate_and_cancel_locks(&client2, dir_id, file_id, 100).await;
+            assert_eq!(
+                client2.file_lock(file_id, 100, TRY_LOCK_EXCLUSIVE).await,
+                Err(moto_rt::Error::NotReady)
+            );
+            drop(held);
+
+            // 2. Idle client2 flushes buffered cancels via its Weak<FsClient> task.
+            let held = saturate_and_cancel_locks(&client2, dir_id, file_id, 200).await;
+            client1.file_lock(file_id, 1, UNLOCK).await.unwrap();
+            client3.file_lock(file_id, 1, LOCK_EXCLUSIVE).await.unwrap();
+            client3.file_lock(file_id, 1, UNLOCK).await.unwrap();
+            drop(held);
+
+            // 3. Deterministic 192-reply stall: 64 queued cancels (128 replies
+            // in client_queue) + 64 held cancels (64 replies in pending_cancels).
+            client2.flush().await.unwrap();
+            client1.file_lock(file_id, 1, LOCK_EXCLUSIVE).await.unwrap();
+            let mut batch1 = Vec::with_capacity(64);
+            for i in 0..64u64 {
+                let mut fut = Box::pin(client2.file_lock(file_id, 400 + i, LOCK_SHARED));
+                assert!(poll_once(&mut fut).await.is_pending());
+                batch1.push(fut);
+            }
+            client2.flush().await.unwrap();
+            client1.file_lock(file_id, 1, UNLOCK).await.unwrap();
+            let mut c1_excl = pin!(client1.file_lock(file_id, 1, LOCK_EXCLUSIVE));
+            assert!(poll_once(&mut c1_excl).await.is_pending());
+            client1.flush().await.unwrap();
+            let mut batch2 = Vec::with_capacity(64);
+            for i in 0..64u64 {
+                let mut fut = Box::pin(client2.file_lock(file_id, 500 + i, LOCK_SHARED));
+                assert!(poll_once(&mut fut).await.is_pending());
+                batch2.push(fut);
+            }
+            client2.flush().await.unwrap();
+            drop(batch2);
+            drop(batch1);
+            c1_excl.await.unwrap();
+            client1.file_lock(file_id, 1, UNLOCK).await.unwrap();
+
+            // 4a. Deterministic try_send_cancel -> Ok(true) (pending_cancels
+            // stays empty) with 63 * 2 = 126 > 64 replies on an idle client2.
+            let fname_b = format!("fs_lock_sat_b_{}_{}", std::process::id(), pumped as u8);
+            let file_b = client1
+                .create_entry(dir_id, EntryKind::File, &fname_b)
+                .await
+                .unwrap();
+            client2.flush().await.unwrap();
+            client1.file_lock(file_id, 1, LOCK_EXCLUSIVE).await.unwrap();
+            client1.file_lock(file_b, 1, LOCK_EXCLUSIVE).await.unwrap();
+            let mut c3_shared = pin!(client3.file_lock(file_b, 1, LOCK_SHARED));
+            assert!(poll_once(&mut c3_shared).await.is_pending());
+            client3.flush().await.unwrap();
+            let mut c2_shared = Box::pin(client2.file_lock(file_b, 700, LOCK_SHARED));
+            assert!(poll_once(&mut c2_shared).await.is_pending());
+            client2.flush().await.unwrap();
+            let mut queued63 = Vec::with_capacity(63);
+            for i in 0..63u64 {
+                let mut fut = Box::pin(client2.file_lock(file_id, 600 + i, LOCK_SHARED));
+                assert!(poll_once(&mut fut).await.is_pending());
+                queued63.push(fut);
+            }
+            client2.flush().await.unwrap();
+            yield_now().await;
+            drop(queued63);
+            // Two flushes cross sys-io's IO_YIELD_BUDGET (32) so all 63 cancels
+            // (126 > 64 replies) saturate client2 before file_b unlocks (LIFO).
+            client1.flush().await.unwrap();
+            client1.flush().await.unwrap();
+            client1.file_lock(file_b, 1, UNLOCK).await.unwrap();
+            c3_shared.await.unwrap();
+            drop(c2_shared);
+            client3.file_lock(file_b, 1, UNLOCK).await.unwrap();
+            client1.file_lock(file_id, 1, UNLOCK).await.unwrap();
+
+            // 4b. Deterministic waker-steal check: hold CancelFlush parked with
+            // in_flight_cancels == 1 via a stalled blocker in send_lock_grants,
+            // poll a second future once, then emit 2 + 62 = 64 replies before
+            // LIFO-granting thief (#65) ahead of c3_shared on file_b.
+            let fname_c = format!("fs_lock_sat_c_{}_{}", std::process::id(), pumped as u8);
+            let file_c = client1
+                .create_entry(dir_id, EntryKind::File, &fname_c)
+                .await
+                .unwrap();
+            client2.flush().await.unwrap();
+            yield_now().await;
+            let blocker = FsClient::connect_with_backoff().await.unwrap();
+            blocker.enable_response_pump();
+            let mut blocker_fill = Vec::with_capacity(QUEUE_SIZE as usize);
+            for _ in 0..QUEUE_SIZE {
+                let mut fut = Box::pin(blocker.get_first_entry(dir_id));
+                assert!(poll_once(&mut fut).await.is_pending());
+                blocker_fill.push(fut);
+            }
+            client1.flush().await.unwrap();
+            client1.flush().await.unwrap();
+            client1.file_lock(file_id, 1, LOCK_SHARED).await.unwrap();
+            client1.file_lock(file_b, 1, LOCK_EXCLUSIVE).await.unwrap();
+            client1.file_lock(file_c, 1, LOCK_EXCLUSIVE).await.unwrap();
+            let mut excl = Box::pin(client2.file_lock(file_id, 700, LOCK_EXCLUSIVE));
+            assert!(poll_once(&mut excl).await.is_pending());
+            client2.flush().await.unwrap();
+            let mut blocker_lock = Box::pin(blocker.file_lock(file_id, 1, LOCK_SHARED));
+            assert!(poll_once(&mut blocker_lock).await.is_pending());
+            client1.flush().await.unwrap();
+            let mut c3_shared = pin!(client3.file_lock(file_b, 1, LOCK_SHARED));
+            assert!(poll_once(&mut c3_shared).await.is_pending());
+            client3.flush().await.unwrap();
+            let mut batch_c = Vec::with_capacity(62);
+            for i in 0..62u64 {
+                let mut fut = Box::pin(client2.file_lock(file_c, 800 + i, LOCK_SHARED));
+                assert!(poll_once(&mut fut).await.is_pending());
+                batch_c.push(fut);
+            }
+            client2.flush().await.unwrap();
+            yield_now().await;
+            drop(excl);
+            client1.flush().await.unwrap();
+            yield_now().await;
+            let mut thief = Box::pin(client2.file_lock(file_b, 701, LOCK_SHARED));
+            assert!(poll_once(&mut thief).await.is_pending());
+            client1.flush().await.unwrap();
+            drop(blocker_lock);
+            drop(blocker_fill);
+            drop(blocker);
+            client1.file_lock(file_c, 1, UNLOCK).await.unwrap();
+            client1.flush().await.unwrap();
+            client1.file_lock(file_b, 1, UNLOCK).await.unwrap();
+            c3_shared.await.unwrap();
+            drop(thief);
+            drop(batch_c);
+            client3.file_lock(file_b, 1, UNLOCK).await.unwrap();
+            client1.file_lock(file_id, 1, UNLOCK).await.unwrap();
+            client1.delete_entry(file_b).await.unwrap();
+            client1.delete_entry(file_c).await.unwrap();
+
+            // 5. Dropping FsClient right after saturating cancels is not pinned.
+            client1.file_lock(file_id, 1, LOCK_EXCLUSIVE).await.unwrap();
+            {
+                let ephemeral = FsClient::connect_with_backoff().await.unwrap();
+                if pumped {
+                    ephemeral.enable_response_pump();
+                    LocalRuntime::spawn(ephemeral.clone().run_response_pump());
+                }
+                let held = saturate_and_cancel_locks(&ephemeral, dir_id, file_id, 300).await;
+                yield_now().await;
+                drop(held);
+                let weak = Rc::downgrade(&ephemeral);
+                drop(ephemeral);
+                if !pumped {
+                    assert!(weak.upgrade().is_none(), "flush task pinned Rc<FsClient>");
+                }
+            }
+            client1.file_lock(file_id, 1, UNLOCK).await.unwrap();
+            client3.file_lock(file_id, 1, LOCK_EXCLUSIVE).await.unwrap();
+            client3.file_lock(file_id, 1, UNLOCK).await.unwrap();
+            client1.delete_entry(file_id).await.unwrap();
+        });
+    }
 }

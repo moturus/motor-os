@@ -1583,7 +1583,7 @@ impl Sender {
         }
     }
 
-    fn register_send_wait(&self) {
+    pub(crate) fn register_send_wait(&self) {
         let mut count = self.inner.send_waiters.lock();
         let was_zero = *count == 0;
         *count = count.checked_add(1).expect("too many send waiters");
@@ -1595,7 +1595,7 @@ impl Sender {
         }
     }
 
-    fn unregister_send_wait(&self) {
+    pub(crate) fn unregister_send_wait(&self) {
         let mut count = self.inner.send_waiters.lock();
         assert_ne!(*count, 0, "unregistered send waiter");
         *count -= 1;
@@ -1748,8 +1748,11 @@ impl Sender {
         Ok(())
     }
 
-    pub(crate) async fn enqueue(&self, msg: Msg) -> Result<()> {
-        match self.try_enqueue(msg) {
+    pub(crate) async fn send_when_ready(
+        &self,
+        mut try_send: impl FnMut(&Self) -> Result<()>,
+    ) -> Result<()> {
+        match try_send(self) {
             Err(moto_rt::Error::NotReady) => {}
             result => return result,
         }
@@ -1757,13 +1760,17 @@ impl Sender {
         let _registration = SendWaitRegistration::new(self);
         let mut wait = None;
         loop {
-            match self.try_enqueue(msg) {
+            match try_send(self) {
                 Err(moto_rt::Error::NotReady) => {
                     SysHandleFuture::for_wait(&mut wait, self.inner.remote_handle).await?;
                 }
                 result => return result,
             }
         }
+    }
+
+    pub(crate) async fn enqueue(&self, msg: Msg) -> Result<()> {
+        self.send_when_ready(|sender| sender.try_enqueue(msg)).await
     }
 
     /// True if [`Self::alloc_page`] would succeed without waiting. Racy by
@@ -1836,8 +1843,9 @@ impl Sender {
 }
 
 pub struct Receiver {
-    inner: Arc<IoChannelImpl>,
+    // Drop any registered SysHandleFuture before inner closes remote_handle.
     recv_future: Option<SysHandleFuture>,
+    inner: Arc<IoChannelImpl>,
     // TSC of the last received message: a recently active channel is
     // registered as a spin source (crate::async_runtime::SpinSource) when the
     // receiver goes Pending.

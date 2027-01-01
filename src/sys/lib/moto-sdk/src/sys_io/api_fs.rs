@@ -247,6 +247,16 @@ pub fn get_mounts_resp_decode(msg: Msg, sender: &Sender) -> Result<(MountInfo, u
     Ok((MountInfo::decode(bytes)?, next))
 }
 
+/// Cancel an in-flight or already-granted file lock request by its message ID.
+pub const FILE_LOCK_CANCEL: u8 = 6;
+const _: () = assert!(
+    FILE_LOCK_CANCEL != moto_rt::fs::LOCK_SHARED
+        && FILE_LOCK_CANCEL != moto_rt::fs::LOCK_EXCLUSIVE
+        && FILE_LOCK_CANCEL != moto_rt::fs::TRY_LOCK_SHARED
+        && FILE_LOCK_CANCEL != moto_rt::fs::TRY_LOCK_EXCLUSIVE
+        && FILE_LOCK_CANCEL != moto_rt::fs::UNLOCK
+);
+
 pub fn file_lock_msg_encode(entry_id: EntryId, open_id: u64, operation: u8) -> Msg {
     let mut msg = Msg::new();
     msg.command = CMD_FILE_LOCK;
@@ -258,6 +268,16 @@ pub fn file_lock_msg_encode(entry_id: EntryId, open_id: u64, operation: u8) -> M
 
 pub fn file_lock_msg_decode(msg: Msg) -> Result<(EntryId, u64, u8)> {
     Ok((msg.payload.arg_128(), msg.handle, msg.payload.args_8()[16]))
+}
+
+pub fn file_lock_cancel_msg_encode(entry_id: EntryId, open_id: u64, target_request_id: u64) -> Msg {
+    let mut msg = file_lock_msg_encode(entry_id, open_id, FILE_LOCK_CANCEL);
+    msg.wake_handle = target_request_id;
+    msg
+}
+
+pub fn file_lock_cancel_target(msg: Msg) -> u64 {
+    msg.wake_handle
 }
 
 pub fn stat_msg_encode(parent_id: u128, fname: &str, io_page: IoPage) -> Msg {
@@ -437,13 +457,14 @@ pub(crate) fn release_local_pages(msg: &Msg, sender: &Sender) {
 }
 
 /// Response resource disposition derived from the request layout so cancelled
-/// or late-arriving `Ok` replies release server pages and stopped child handles.
+/// or late-arriving `Ok` replies release server pages, locks, and stopped child handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ResponseKind {
     Plain,
     SinglePage,
     MultiRead,
     SpawnHandle,
+    FileLock { entry_id: EntryId, open_id: u64 },
 }
 
 impl ResponseKind {
@@ -459,6 +480,16 @@ impl ResponseKind {
                 }
             }
             CMD_SPAWN => Self::SpawnHandle,
+            CMD_FILE_LOCK => {
+                let (entry_id, open_id, operation) = file_lock_msg_decode(*msg).unwrap();
+                match operation {
+                    moto_rt::fs::LOCK_SHARED
+                    | moto_rt::fs::LOCK_EXCLUSIVE
+                    | moto_rt::fs::TRY_LOCK_SHARED
+                    | moto_rt::fs::TRY_LOCK_EXCLUSIVE => Self::FileLock { entry_id, open_id },
+                    _ => Self::Plain,
+                }
+            }
             _ => Self::Plain,
         }
     }
@@ -468,7 +499,7 @@ impl ResponseKind {
             return;
         }
         match self {
-            Self::Plain => {}
+            Self::Plain | Self::FileLock { .. } => {}
             Self::SinglePage => {
                 let _ = sender.get_remote_page(msg.payload.shared_pages()[SINGLE_PAGE_SLOT]);
             }
