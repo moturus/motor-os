@@ -390,9 +390,20 @@ impl TxnLogger {
             self.txn_batch_holder = Rc::new(RefCell::new(TxnBatch::new(next_id)));
         }
 
-        // No failure or await after taking ownership of dirty blocks.
+        // Reserve an unshared superblock copy before taking dirty blocks so
+        // OOM rolls back cleanly and commit_txn_batch can stamp txn_log_data
+        // without allocating.
         let mut txn_batch = self.txn_batch_holder.borrow_mut();
         let need_to_spawn_watcher = txn_batch.block_map.is_empty();
+        debug_assert_eq!(need_to_spawn_watcher, !txn_batch.block_map.contains_key(&0));
+        let reserved_sb = if need_to_spawn_watcher {
+            Some(CheckpointedBlock::try_new_unshared(&self.superblock)?)
+        } else {
+            None
+        };
+
+        // No failure or await after taking ownership of dirty blocks.
+        let mut superblock_dirty = false;
         for (block_no, block) in blocks.drain() {
             debug_assert_eq!(block_no.as_u64(), block.block_no());
             if !block.is_dirty() {
@@ -401,15 +412,28 @@ impl TxnLogger {
             block.consume_dirty();
             if block_no.is_null() {
                 debug_assert_eq!(self.superblock.unique_id(), block.unique_id());
+                superblock_dirty = true;
             } else {
                 txn_batch
                     .block_map
                     .insert(block_no.as_u64(), CheckpointedBlock::new(&block));
             }
         }
-        txn_batch
-            .block_map
-            .insert(0, CheckpointedBlock::new(&self.superblock));
+        if let Some(sb) = reserved_sb {
+            txn_batch.block_map.insert(0, sb);
+        } else if superblock_dirty {
+            *txn_batch
+                .block_map
+                .get_mut(&0)
+                .unwrap()
+                .block_mut()
+                .expect("batch superblock copy must be unshared") = *self.superblock.block();
+        } else {
+            debug_assert_eq!(
+                AsRef::<[u8]>::as_ref(&txn_batch.block_map[&0]),
+                self.superblock.block().as_bytes()
+            );
+        }
 
         drop(txn_batch);
 

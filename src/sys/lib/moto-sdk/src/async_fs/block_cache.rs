@@ -199,6 +199,24 @@ impl CheckpointedBlock {
         }
     }
 
+    /// Snapshot `cached_block` (dirty or clean) into a uniquely owned buffer so
+    /// subsequent [`Self::block_mut`] calls cannot fail with OOM until cloned.
+    pub fn try_new_unshared(cached_block: &CachedBlock) -> Result<Self> {
+        let inner = cached_block.inner.borrow();
+        let src = inner
+            .dirty_block
+            .as_deref()
+            .or(inner.clean_block.as_deref())
+            .expect("discarded block");
+        let mut copy = inner.supporting_caches.borrow_mut().pop_free_block()?;
+        *Rc::get_mut(&mut copy).unwrap().as_block_mut() = *src.as_block();
+        Ok(Self {
+            block: Some(copy),
+            _inner: cached_block.inner.clone(),
+            caches: inner.supporting_caches.clone(),
+        })
+    }
+
     pub fn block_mut(&mut self) -> Result<&mut Block> {
         let block = self.block.as_mut().unwrap();
         if Rc::get_mut(block).is_none() {

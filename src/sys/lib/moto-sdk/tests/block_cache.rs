@@ -332,9 +332,12 @@ fn block_cache_propagates_oom_without_corruption() {
         assert!(!cached.is_dirty());
         assert_eq!(cached.block().as_bytes(), orig_bytes.as_bytes());
 
-        // Shared CheckpointedBlock::block_mut fails with OOM without corrupting data.
+        // Shared CheckpointedBlock::block_mut and try_new_unshared fail with OOM.
         assert!(is_oom(&checkpointed.block_mut().err().unwrap()));
         assert_eq!(AsRef::<[u8]>::as_ref(&checkpointed), orig_bytes.as_bytes());
+        assert!(is_oom(
+            &CheckpointedBlock::try_new_unshared(&cached).err().unwrap()
+        ));
 
         // Best-effort prefetch_range bails cleanly under OOM without stranding pending_reads.
         cache.prefetch_range(4, 8).await;
@@ -350,8 +353,17 @@ fn block_cache_propagates_oom_without_corruption() {
         let b4 = cache.get_block(4).await.unwrap();
         assert_eq!(b4.block().as_bytes()[0], 4);
 
+        let mut unshared_clean = CheckpointedBlock::try_new_unshared(&cached).unwrap();
+        assert_eq!(
+            AsRef::<[u8]>::as_ref(&unshared_clean),
+            orig_bytes.as_bytes()
+        );
+
         cached.block_mut().unwrap().as_bytes_mut()[0] = 0xaa;
         assert!(cached.is_dirty());
+        let mut unshared_dirty = CheckpointedBlock::try_new_unshared(&cached).unwrap();
+        assert!(cached.is_dirty());
+        assert_eq!(AsRef::<[u8]>::as_ref(&unshared_dirty)[0], 0xaa);
         cached.consume_dirty();
         assert!(!cached.is_dirty());
         assert_eq!(cached.block().as_bytes()[0], 0xaa);
@@ -360,10 +372,33 @@ fn block_cache_propagates_oom_without_corruption() {
         checkpointed.block_mut().unwrap().as_bytes_mut()[0] = 0xbb;
         assert_eq!(AsRef::<[u8]>::as_ref(&checkpointed)[0], 0xbb);
 
+        // Unshared snapshots mutate in place under OOM without touching cached data.
+        cache.release_free_blocks();
+        tracker.set_fail_all(true);
+        unshared_clean.block_mut().unwrap().as_bytes_mut()[0] = 0xcc;
+        unshared_dirty.block_mut().unwrap().as_bytes_mut()[0] = 0xdd;
+        assert_eq!(AsRef::<[u8]>::as_ref(&unshared_clean)[0], 0xcc);
+        assert_eq!(AsRef::<[u8]>::as_ref(&unshared_dirty)[0], 0xdd);
+        assert_eq!(cached.block().as_bytes()[0], 0xaa);
+        let shared_again = unshared_dirty.clone();
+        assert!(is_oom(&unshared_dirty.block_mut().err().unwrap()));
+        drop(shared_again);
+        unshared_dirty.block_mut().unwrap().as_bytes_mut()[0] = 0xee;
+        assert_eq!(AsRef::<[u8]>::as_ref(&unshared_dirty)[0], 0xee);
+        tracker.set_fail_all(false);
+
         #[cfg(debug_assertions)]
         cache.debug_check_clean();
 
-        drop((b2, b4, cached, checkpointed, cache));
+        drop((
+            b2,
+            b4,
+            cached,
+            checkpointed,
+            unshared_clean,
+            unshared_dirty,
+            cache,
+        ));
         yield_once().await;
         assert_eq!(tracker.live_blocks(), 0);
     });
