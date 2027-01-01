@@ -18,7 +18,7 @@ use moto_rt::mutex::Mutex;
 use moto_sys::ErrorCode;
 
 use super::stream::{InnerRxStream, StreamKind};
-use super::tcp::{TcpListener, TcpStream};
+use super::tcp::{ListenerClose, TcpListener, TcpStream};
 use super::udp::UdpSocket;
 use super::vsock::VsockStream;
 use super::wait::{WaitSet, WaiterId};
@@ -429,7 +429,7 @@ pub(super) enum RpcWaiter {
     },
     Teardown {
         reservation: ChannelReservation,
-        tx: crate::async_runtime::oneshot::Sender<io_channel::Msg>,
+        close: Arc<ListenerClose>,
     },
 }
 
@@ -900,10 +900,7 @@ impl NetChannel {
                     event_listener,
                 ));
             }
-            Some(RpcWaiter::Teardown { reservation, tx }) => {
-                drop(reservation);
-                let _ = tx.send(msg);
-            }
+            Some(RpcWaiter::Teardown { reservation, close }) => close.finish(reservation),
             None if self.is_failed() => {}
             None => panic!("unexpected msg"),
         }
@@ -1378,10 +1375,7 @@ impl NetChannel {
             RpcWaiter::UdpBind { tx, .. } => {
                 let _ = tx.send(Err(moto_rt::E_NOT_CONNECTED));
             }
-            RpcWaiter::Teardown { reservation, tx } => {
-                drop(reservation);
-                let _ = tx.send(resp);
-            }
+            RpcWaiter::Teardown { reservation, close } => close.finish(reservation),
         }
     }
 
@@ -1843,50 +1837,31 @@ impl NetChannel {
         self.maybe_wake_io_thread();
     }
 
-    /// Synchronously register a teardown RPC (`msg.id != 0`) using the slot's
-    /// reserved RPC + driver-TX budget. `reservation` moves into `rpc_table`
-    /// and is released only when `sys-io` replies (or the channel fails), so
-    /// cancelling the awaiting future keeps `rx_task` and the slot alive until
-    /// teardown completes. Falls back to fire-and-forget `enqueue_teardown` if
-    /// `CLIENT_CLOSED` is already set.
+    /// The RPC owns the slot through acknowledgement or channel failure,
+    /// independently of callers cancelling their waits. Even forced shutdown
+    /// drains the RPC table when the driver disconnects.
     pub(super) fn start_teardown_rpc(
         &self,
         reservation: ChannelReservation,
         mut msg: io_channel::Msg,
-    ) -> Option<crate::async_runtime::oneshot::Receiver<io_channel::Msg>> {
+        close: Arc<ListenerClose>,
+    ) {
         debug_assert!(core::ptr::eq(self, reservation.channel().as_ref()));
         debug_assert_eq!(msg.id, 0);
-        if self.is_failed() {
-            drop(reservation);
-            return None;
-        }
-        if self.client_state.load(Ordering::Acquire) & CLIENT_CLOSED != 0 {
-            self.enqueue_teardown(reservation, msg);
-            return None;
-        }
-
-        let (tx, rx) = crate::async_runtime::oneshot();
-        let msg = {
+        {
             let mut rpc_table = self.rpc_table.lock();
             if self.is_failed() {
                 drop(rpc_table);
-                drop(reservation);
-                return None;
-            }
-            if self.client_state.load(Ordering::Acquire) & CLIENT_CLOSED != 0 {
-                drop(rpc_table);
-                self.enqueue_teardown(reservation, msg);
-                return None;
+                close.finish(reservation);
+                return;
             }
             msg.id = self.new_req_id();
-            rpc_table.insert_teardown(msg.id, RpcWaiter::Teardown { reservation, tx });
-            msg
-        };
+            rpc_table.insert_teardown(msg.id, RpcWaiter::Teardown { reservation, close });
+        }
 
         let mut queue = self.control_tx.lock();
         if self.is_failed() {
-            drop(queue);
-            return Some(rx);
+            return;
         }
         queue.push_reserved(ControlTxEntry::Driver {
             msg,
@@ -1897,7 +1872,6 @@ impl NetChannel {
             self.discard_queued_work();
         }
         self.maybe_wake_io_thread();
-        Some(rx)
     }
 
     fn on_orphan_message(&self, msg: io_channel::Msg) {

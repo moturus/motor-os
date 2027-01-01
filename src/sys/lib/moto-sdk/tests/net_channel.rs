@@ -667,6 +667,18 @@ fn tcp_listener_and_stream_close_are_idempotent_while_arc_held() {
 
 #[test]
 fn tcp_listener_cancelled_close_async_keeps_slot_until_reply() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake, Waker};
+
+    #[derive(Default)]
+    struct Notified(AtomicBool);
+
+    impl Wake for Notified {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     LocalRuntime::new().block_on(async {
         let (client1, driver1) = connect().await.unwrap();
         let driver1_task = LocalRuntime::spawn(driver1.run());
@@ -674,70 +686,88 @@ fn tcp_listener_cancelled_close_async_keeps_slot_until_reply() {
         let driver2_task = LocalRuntime::spawn(driver2.run());
         let keep_c2 = client2.try_reserve().unwrap();
 
-        // 1. Sole slot on `client1`: poll `close_async()` once to stage
-        // `TcpListenerDrop` into `rpc_table`, then drop the future. The slot
-        // must remain reserved until `sys-io` replies (preventing premature
-        // `1 -> 0` `begin_exit()`), after which `driver1` drains cleanly and
-        // `bound_addr` is free for rebinding on `client2`.
+        // Cancel the caller that started the close before the driver can run.
         let init_keep = client1.try_reserve().unwrap();
         let listener = bind_initial_rebind_target(&client1, 41300..41364).await;
         drop(init_keep);
         let bound_addr = *listener.socket_addr();
         assert_eq!(client1.reservations(), 1);
 
+        let cancelled = Arc::new(Notified::default());
         {
-            let mut close_fut = Box::pin(listener.close_async());
-            let mut polled_pending = false;
-            core::future::poll_fn(|cx| {
-                polled_pending = close_fut.as_mut().poll(cx).is_pending();
-                Poll::Ready(())
-            })
-            .await;
-            assert!(polled_pending);
+            let mut close = core::pin::pin!(listener.close_async());
+            let waker = Waker::from(cancelled.clone());
+            assert!(
+                close
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
         }
         assert!(listener.is_closed());
         assert_eq!(client1.reservations(), 1);
 
-        driver1_task.await;
+        // Rebind on another channel immediately after the second await, before
+        // joining the first driver or dropping the listener.
+        within_timeout(
+            Duration::from_secs(2),
+            listener.close_async(),
+            "second close",
+        )
+        .await;
+        assert!(!cancelled.0.load(Ordering::Acquire));
         assert_eq!(client1.reservations(), 0);
-        drop(listener);
-
-        // 2. Shared channel (`client2`): cancelling `close_async()` keeps the
-        // listener's slot reserved until `sys-io` replies, then frees it for
-        // reuse and immediate rebind on the same address.
         let rebound =
             TcpListener::bind_reserved(client2.try_reserve().unwrap(), &bound_addr, None, None)
                 .await
                 .unwrap();
+        drop(listener);
+        driver1_task.await;
         assert_eq!(client2.reservations(), 2);
 
+        // A nonblocking close can also be joined by two independent waiters.
+        rebound.close();
         {
-            let mut close_fut = Box::pin(rebound.close_async());
-            let mut polled_pending = false;
-            core::future::poll_fn(|cx| {
-                polled_pending = close_fut.as_mut().poll(cx).is_pending();
-                Poll::Ready(())
-            })
-            .await;
-            assert!(polled_pending);
-        }
-        assert_eq!(client2.reservations(), 2);
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while client2.reservations() > 1 {
+            let notified = Arc::new(Notified::default());
+            let waker = Waker::from(notified.clone());
+            let mut other = core::pin::pin!(rebound.close_async());
             assert!(
-                std::time::Instant::now() < deadline,
-                "cancelled close_async() never released its slot"
+                other
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
             );
-            sleep(Duration::from_millis(1)).await;
+            assert_eq!(client2.reservations(), 2);
+            within_timeout(
+                Duration::from_secs(2),
+                rebound.close_async(),
+                "concurrent close",
+            )
+            .await;
+            assert!(notified.0.load(Ordering::Acquire));
+            assert!(
+                other
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_ready()
+            );
         }
+        assert_eq!(client2.reservations(), 1);
         drop(rebound);
 
         let rebound2 =
             TcpListener::bind_reserved(client2.try_reserve().unwrap(), &bound_addr, None, None)
                 .await
                 .unwrap();
-        rebound2.close_async().await;
+        // Acknowledgement must work even after extracting the listener.
+        let rebound2 = Arc::try_unwrap(rebound2).ok().unwrap();
+        within_timeout(
+            Duration::from_secs(2),
+            rebound2.close_async(),
+            "unwrapped listener close",
+        )
+        .await;
+        assert_eq!(client2.reservations(), 1);
         drop(rebound2);
         drop(keep_c2);
         driver2_task.await;

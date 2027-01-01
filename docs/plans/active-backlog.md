@@ -1608,20 +1608,6 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   by `listen()` (e.g., `compare_exchange(0, DEFAULT_ACCEPT_BACKLOG)`), and pause/gate prefetching
   cleanly when nonblocking mode is cleared if desired.
 
-#### RT-49. [MEDIUM] Repeated `TcpListener::close_async` Returns Before Port Release
-- **Locations**: `src/sys/lib/moto-sdk/src/io/net/tcp.rs:246-281` (`:251`), `303-313` (`:304-310`).
-- **Mechanism**: `TcpListener::close_local_state` (`tcp.rs:246-281`) flips `self.closed` via
-  `swap(true)` (`:251`) and returns `Some(reservation)` only once (follow-up to **RT-12**). If a
-  first `close_async()` future starts `start_teardown_rpc(reservation, req)` (`:310`) and is
-  cancelled while `TcpListenerDrop` is still in flight — or if a second caller invokes
-  `close_async()` concurrently — the second `close_async()` sees `None` at `:304` and returns
-  immediately before `sys-io` acknowledges port release, allowing immediate re-bind to race with
-  `EADDRINUSE`.
-- **Fix**: Share the outstanding teardown completion across `close_async()` callers (e.g., record
-  a shared close-done signal/waiter list resolved when `TcpListenerDrop` finishes or the channel
-  fails) so repeated and concurrent `close_async()` calls wait for port release, and add a
-  regression test in `moto-sdk/tests/net_channel.rs` cancelling and re-awaiting `close_async()`.
-
 #### RT-50. [MEDIUM] Contended `StdioPipe` `peer_bytes_written` Can Report Zero Progress
 - **Locations**: `src/sys/lib/moto-sdk/src/ipc/stdio_pipe.rs:571-588`;
   `src/sys/lib/moto-sdk/tests/ipc_stdio_pipe_model.rs:305-328` (`:326`).

@@ -32,6 +32,7 @@ use super::channel::ChannelReservation;
 use super::channel::NetChannel;
 use super::channel::RpcWaiter;
 use super::stream::{InnerRxStream, StreamCore, StreamKind, claim_rx_page, clear_rx_queue};
+use super::wait::{WaitSet, WaiterId};
 use crate::io::net::readiness::NetEventListener;
 use crate::io::net::readiness::Readiness;
 
@@ -124,6 +125,25 @@ struct AcceptDispatch {
     ready: VecDeque<Result<PendingAccept, ErrorCode>>,
 }
 
+/// The teardown RPC shares only the completion state. It neither retains the
+/// listener nor depends on its original Arc surviving until the reply.
+pub(super) struct ListenerClose {
+    state: AtomicU8,
+    waiters: WaitSet,
+}
+
+impl ListenerClose {
+    const OPEN: u8 = 0;
+    const CLOSING: u8 = 1;
+    const CLOSED: u8 = 2;
+
+    pub(super) fn finish(&self, reservation: ChannelReservation) {
+        drop(reservation);
+        self.state.store(Self::CLOSED, Ordering::Release);
+        self.waiters.wake_all();
+    }
+}
+
 pub struct TcpListener {
     socket_addr: SocketAddr,
     channel: Arc<NetChannel>,
@@ -146,14 +166,15 @@ pub struct TcpListener {
     accept_dispatch: Mutex<AcceptDispatch>,
 
     error: AtomicU16,
-    closed: AtomicBool,
+    teardown: Arc<ListenerClose>,
 
     me: Weak<TcpListener>,
 }
 
 impl Drop for TcpListener {
     fn drop(&mut self) {
-        self.close();
+        // No caller can wait for acknowledgement after the final Arc drops.
+        self.start_close(false);
     }
 }
 
@@ -246,11 +267,14 @@ impl TcpListener {
     fn close_local_state(&self, remote_closed: bool) -> Option<ChannelReservation> {
         {
             // Serialize with `post_accept_reservation` so no accept RPC can be
-            // inserted or queued after `closed` becomes true.
+            // inserted or queued after closing starts.
             let _requests = self.accept_requests.lock();
-            if self.closed.swap(true, Ordering::AcqRel) {
+            if self.is_closed() {
                 return None;
             }
+            self.teardown
+                .state
+                .store(ListenerClose::CLOSING, Ordering::Release);
         }
         let (ready, waiters) = {
             let mut dispatch = self.accept_dispatch.lock();
@@ -280,44 +304,64 @@ impl TcpListener {
         Some(reservation)
     }
 
-    /// Close the listener immediately without waiting for `sys-io` to confirm
-    /// port release. Wakes parked `accept()` callers and drops unclaimed ready
-    /// connections. Idempotent so both callers and [`Drop`] can invoke it.
-    pub fn close(&self) {
+    fn start_close(&self, acknowledge: bool) {
         let Some(reservation) = self.close_local_state(false) else {
             return;
         };
-        if self.channel.is_failed() {
-            drop(reservation);
-            return;
-        }
         let mut msg = io_channel::Msg::new();
         msg.command = api_net::NetCmd::TcpListenerDrop as u16;
         msg.handle = self.handle;
-        self.channel.enqueue_teardown(reservation, msg);
-    }
-
-    /// Close the listener and wait for `sys-io` to release its bound port and
-    /// cancel pending accepts. Cancel-safe: once polled, the channel owns the
-    /// teardown RPC and keeps the slot reserved until `sys-io` replies.
-    pub async fn close_async(&self) {
-        let Some(reservation) = self.close_local_state(false) else {
-            return;
-        };
-        let mut req = io_channel::Msg::new();
-        req.command = api_net::NetCmd::TcpListenerDrop as u16;
-        req.handle = self.handle;
-        if let Some(rx) = self.channel.start_teardown_rpc(reservation, req) {
-            let _ = rx.await;
+        if acknowledge {
+            self.channel
+                .start_teardown_rpc(reservation, msg, self.teardown.clone());
+        } else {
+            self.channel.enqueue_teardown(reservation, msg);
         }
     }
 
+    /// Close immediately, waking parked accepts and dropping unclaimed connections.
+    /// A later [`Self::close_async`] can still wait for port release.
+    pub fn close(&self) {
+        self.start_close(true);
+    }
+
+    /// Close the listener and wait for `sys-io` to release its bound port and
+    /// cancel pending accepts. All callers wait for the same reply or channel
+    /// failure, even if the caller that started the close was cancelled.
+    pub async fn close_async(&self) {
+        use core::task::Poll;
+
+        struct Waiter<'a>(&'a WaitSet, Option<WaiterId>);
+        impl Drop for Waiter<'_> {
+            fn drop(&mut self) {
+                self.0.unregister(&mut self.1);
+            }
+        }
+
+        self.close();
+        if self.teardown.state.load(Ordering::Acquire) == ListenerClose::CLOSED {
+            return;
+        }
+        let mut waiter = Waiter(&self.teardown.waiters, None);
+        core::future::poll_fn(|cx| {
+            waiter.0.register(&mut waiter.1, cx.waker());
+            if self.teardown.state.load(Ordering::Acquire) == ListenerClose::CLOSED {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.teardown.state.load(Ordering::Acquire) != ListenerClose::OPEN
     }
 
     pub(super) fn on_channel_failed(&self) {
-        let _ = self.close_local_state(true);
+        if let Some(reservation) = self.close_local_state(true) {
+            self.teardown.finish(reservation);
+        }
     }
 
     fn raise_readiness(&self, edges: Readiness) {
@@ -413,7 +457,10 @@ impl TcpListener {
             accept_requests: Mutex::new(BTreeMap::new()),
             accept_dispatch: Mutex::new(AcceptDispatch::default()),
             error: AtomicU16::new(moto_rt::E_OK),
-            closed: AtomicBool::new(false),
+            teardown: Arc::new(ListenerClose {
+                state: AtomicU8::new(ListenerClose::OPEN),
+                waiters: WaitSet::new(),
+            }),
             me: me.clone(),
         });
         tcp_listener
