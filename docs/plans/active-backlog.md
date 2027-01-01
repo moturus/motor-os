@@ -1001,6 +1001,39 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   `sender.send(message).await` outcomes (before returning on `!sent`), and add a deterministic
   regression test covering failed final IPC delivery.
 
+#### IO-54. [MEDIUM] Page Rounding Can Keep Executables Smaller Than 1 MiB Locked
+- **Locations**: `src/sys/sys-io/src/runtime/fs/spawn.rs:540-542, 576-583, 649-669`;
+  `src/sys/sys-io/src/runtime/fs/spawn/elf.rs:63-75`;
+  `src/sys/sys-io/src/runtime/fs/spawn/pager.rs:102-105`; `docs/fs-permissions.md:484-486`.
+- **Mechanism**: The loader initially selects eager loading only when the file size and the sum
+  of page-rounded file-backed segment sizes are each below 1 MiB. A 1,046,056-byte executable with
+  256 file-backed pages used demand paging in a Motor OS VM and could not rename itself. The
+  pager held the executable lock despite the documented size guarantee.
+- **Fix**: Allow normal segment rounding within the existing per-image allocation budget. Test
+  renaming a near-threshold executable after spawning a stopped child, before the child exits.
+
+#### IO-55. [MEDIUM] TCP Socket Setup Extends the Caller's Connect Deadline
+- **Locations**: `src/sys/sys-io/src/runtime/net/socket/tcp.rs:1624-1665`;
+  `src/sys/sys-io/netstack/src/socket/tcp.rs:3793-3795, 3814-3824`.
+- **Mechanism**: `sys-io` converts the caller's deadline to a duration before port selection and
+  buffer allocation. The stack starts that duration on its first poll, adding setup time to the
+  requested timeout. This can happen before any peer response, independently of **IO-51**.
+- **Fix**: Keep the early expiry check and carry the absolute deadline through the first poll.
+  Advance a simulated clock during setup and check both expiry before dispatch and the remaining
+  time when setup finishes early.
+
+#### IO-56. [MEDIUM] Moving a Directory Leaves Nested Mounts With Stale Protection Rules
+- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:1840-1848`;
+  `src/sys/sys-io/src/runtime/fs/mounts.rs:94-106, 125, 279-285`;
+  `src/sys/lib/rt.vdso/src/rt_fs.rs:620-621, 648-655, 670`.
+- **Mechanism**: A nested mount follows its directory ID when an ancestor moves from `/user` to
+  `/none/dev`, but retains its original `protected_tree` flag. The copy operation uses the new
+  path. In a Motor OS VM a copy into the moved memfs replaced the destination bytes and then
+  failed to apply the source mode, leaving the old mode in place.
+- **Fix**: Reject moves of mount ancestors across the protection boundary in either direction
+  or update all affected mounts atomically. Test both directions with nested memfs and verify
+  the resulting path, contents and mode after a mode-preserving copy.
+
 ---
 
 ### 1.3 Userspace Runtime, SDK & Core Services (`rt.vdso`, `moto-sdk`, `moto-rt` & System Daemons)
