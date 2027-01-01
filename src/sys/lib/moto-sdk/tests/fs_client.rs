@@ -411,6 +411,63 @@ async fn saturate_and_cancel_locks<'a>(
 }
 
 #[test]
+fn direct_client_wakes_on_new_runtime_after_lock_cancellation() {
+    use moto_rt::fs::{LOCK_EXCLUSIVE, UNLOCK};
+    use moto_sdk::async_runtime::oneshot;
+
+    let (holder, client, file) = LocalRuntime::new().block_on(async {
+        let holder = FsClient::connect_with_backoff().await.unwrap();
+        let client = FsClient::connect_with_backoff().await.unwrap();
+        let (dir, _) = holder
+            .stat(std::env::temp_dir().to_str().unwrap())
+            .await
+            .unwrap();
+        let name = format!("fs_lock_reuse_{}", std::process::id());
+        let file = holder
+            .create_entry(dir, EntryKind::File, &name)
+            .await
+            .unwrap();
+        holder.file_lock(file, 1, LOCK_EXCLUSIVE).await.unwrap();
+
+        // Finish block_on in the same poll that queues cancellation, leaving
+        // the new task unpolled when this temporary runtime is dropped.
+        {
+            let mut lock = pin!(client.file_lock(file, 2, LOCK_EXCLUSIVE));
+            assert!(poll_once(&mut lock).await.is_pending());
+        }
+        (holder, client, file)
+    });
+
+    LocalRuntime::new().block_on(async move {
+        let (started, pending) = oneshot();
+        let mut waiter = pin!(LocalRuntime::spawn(async move {
+            let mut lock = pin!(client.file_lock(file, 3, LOCK_EXCLUSIVE));
+            assert!(poll_once(&mut lock).await.is_pending());
+            started.send(()).unwrap();
+            lock.await.unwrap();
+            client.file_lock(file, 3, UNLOCK).await.unwrap();
+        }));
+        pending.await.unwrap();
+        holder.file_lock(file, 1, UNLOCK).await.unwrap();
+
+        // Only the parent polls the timer. It cannot wake the lock task.
+        let mut timer = pin!(sleep(Duration::from_secs(5)));
+        core::future::poll_fn(|cx| {
+            if waiter.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+            assert!(
+                timer.as_mut().poll(cx).is_pending(),
+                "lock grant did not wake the reused client"
+            );
+            Poll::Pending
+        })
+        .await;
+        holder.delete_entry(file).await.unwrap();
+    });
+}
+
+#[test]
 fn cancelled_file_lock_unblocks_other_clients() {
     use moto_rt::fs::{LOCK_EXCLUSIVE, LOCK_SHARED, TRY_LOCK_EXCLUSIVE, UNLOCK};
 

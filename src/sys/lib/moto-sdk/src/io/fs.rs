@@ -421,12 +421,13 @@ impl FsClient {
             }
             flush.spawned = true;
         }
-        let weak = Rc::downgrade(self);
+        // A temporary runtime can drop the task before its first poll.
+        // Capture the guard so that dropping it always releases the receiver.
+        let mut guard = CancelFlushGuard {
+            weak: Rc::downgrade(self),
+            send_wait_registered: false,
+        };
         crate::async_runtime::LocalRuntime::spawn(async move {
-            let mut guard = CancelFlushGuard {
-                weak,
-                send_wait_registered: false,
-            };
             core::future::poll_fn(|cx| {
                 // Upgrade locally so the spawned task never pins Rc<FsClient> across Poll::Pending.
                 let Some(client) = guard.weak.upgrade() else {
