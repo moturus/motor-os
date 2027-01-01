@@ -1,6 +1,6 @@
 #![cfg(not(target_os = "motor"))]
 
-use qcow2::{CreateOptions, MAX_REFCOUNT_ORDER, MIN_CLUSTER_BITS, Qcow2File};
+use moto_qcow2::{CreateOptions, MAX_REFCOUNT_ORDER, MIN_CLUSTER_BITS, Qcow2File};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -30,6 +30,22 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// Returns whether to skip the calling test because a QEMU tool is not installed:
+/// running it fails with `NotFound`. Any other failure to run it fails the test.
+fn qemu_missing() -> bool {
+    for tool in ["qemu-img", "qemu-io"] {
+        if let Err(err) = Command::new(tool).arg("--version").output() {
+            assert_eq!(err.kind(), ErrorKind::NotFound, "cannot run {tool}: {err}");
+            // Unlike `eprintln!`, this is not captured when the test passes. A
+            // single write keeps the line whole among the other tests' output.
+            let notice = format!("skipping QEMU interop test: {tool} is not installed\n");
+            std::io::stderr().write_all(notice.as_bytes()).unwrap();
+            return true;
+        }
+    }
+    false
 }
 
 #[track_caller]
@@ -98,6 +114,9 @@ fn pattern(seed: u64, len: usize) -> Vec<u8> {
 
 #[test]
 fn created_written_zeroed_and_resized_images_pass_qemu_img_check() {
+    if qemu_missing() {
+        return;
+    }
     let dir = TempDir::new("lifecycle");
     let img_path = dir.path("disk.qcow2");
     let raw_path = dir.path("check.raw");
@@ -171,6 +190,9 @@ fn created_written_zeroed_and_resized_images_pass_qemu_img_check() {
 
 #[test]
 fn interop_across_v2_v3_cluster_sizes_and_refcount_bits() {
+    if qemu_missing() {
+        return;
+    }
     let dir = TempDir::new("matrix");
 
     // Test QCOW2 v2 (compat=0.10) + v3 across all valid refcount_bits and varied cluster sizes.
@@ -236,6 +258,9 @@ fn interop_across_v2_v3_cluster_sizes_and_refcount_bits() {
 
 #[test]
 fn tiny_cluster_refcount_table_and_l1_growth_passes_qemu_check() {
+    if qemu_missing() {
+        return;
+    }
     let dir = TempDir::new("tiny-check");
     let path = dir.path("tiny-rc64.qcow2");
     let opts = CreateOptions {
@@ -269,6 +294,9 @@ fn tiny_cluster_refcount_table_and_l1_growth_passes_qemu_check() {
 
 #[test]
 fn handles_qemu_zero_clusters_and_rejects_unsupported_qemu_features() {
+    if qemu_missing() {
+        return;
+    }
     let dir = TempDir::new("features");
     let path = dir.path("prealloc-zero.qcow2");
 
@@ -391,6 +419,9 @@ fn handles_qemu_zero_clusters_and_rejects_unsupported_qemu_features() {
 
 #[test]
 fn reads_and_modifies_copy_of_shipped_motor_os_image_if_present() {
+    if qemu_missing() {
+        return;
+    }
     let shipped =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vm_images/release/motor-os.qcow2");
     if !shipped.is_file() {
@@ -420,6 +451,9 @@ fn reads_and_modifies_copy_of_shipped_motor_os_image_if_present() {
 
 #[test]
 fn qemu_io_block_driver_mutations_round_trip_cleanly() {
+    if qemu_missing() {
+        return;
+    }
     let dir = TempDir::new("qemu-io");
     let path = dir.path("qemu-io.qcow2");
     let raw = dir.path("qemu-io.raw");
@@ -501,6 +535,9 @@ fn qemu_io_block_driver_mutations_round_trip_cleanly() {
 
 #[test]
 fn qemu_shrunk_overallocated_l1_passes_qemu_check() {
+    if qemu_missing() {
+        return;
+    }
     let dir = TempDir::new("overalloc-l1");
     let path = dir.path("shrink-by-qemu.qcow2");
 
@@ -520,6 +557,9 @@ fn qemu_shrunk_overallocated_l1_passes_qemu_check() {
 
 #[test]
 fn shrink_releases_refcount_blocks_around_table_holes_left_by_qemu() {
+    if qemu_missing() {
+        return;
+    }
     let dir = TempDir::new("rt-holes");
     let path = dir.path("holes.qcow2");
     let kib = 1024u64;
@@ -616,6 +656,9 @@ fn shrink_releases_refcount_blocks_around_table_holes_left_by_qemu() {
 
 #[test]
 fn failed_write_zeroes_on_mixed_compressed_and_bitmap_autoclear_preserve_qemu_integrity() {
+    if qemu_missing() {
+        return;
+    }
     let dir = TempDir::new("mixed-and-bitmaps");
 
     // 1. Mixed uncompressed + compressed image: failed write_zeroes_at must not

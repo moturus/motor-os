@@ -1,13 +1,12 @@
 //! `mkfs` creates a bare Motor FS image; `mkdir` and `put` add entries to an image.
-use crate::chmod::{self, TemporaryImage};
+use crate::chmod;
+use crate::disk::DiskBlockDevice;
+use crate::image::{staged_update, with_fs, Fs, TemporaryImage};
 use crate::permissions::{self, ImageEntryKind, PermissionPolicy};
-use crate::set::image::{staged_update, with_fs, Fs};
-use camino::Utf8Path;
-use moto_sdk::async_fs::file_block_device::AsyncFileBlockDevice;
 use moto_sdk::async_fs::{
     AccessPermissions, EntryId, EntryKind, FileSystem, Role, RolePermissions,
 };
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
@@ -136,33 +135,15 @@ pub(crate) fn mkfs(args: &[String]) -> io::Result<()> {
         ));
     }
 
-    let raw = if qcow2 {
-        TemporaryImage::create_in(&std::env::temp_dir(), output, "raw")?
-    } else {
-        TemporaryImage::create_next_to(output, "raw")?
-    };
-    OpenOptions::new()
-        .write(true)
-        .open(raw.path())?
-        .set_len(bytes)?;
-    let path = Utf8Path::from_path(raw.path()).ok_or_else(|| invalid("path must be UTF-8"))?;
+    let (result, disk) = TemporaryImage::create_next_to(output, bytes, qcow2)?;
     tokio::runtime::LocalRuntime::new()?.block_on(async {
-        let device = AsyncFileBlockDevice::open(path).await?;
+        let device = DiskBlockDevice::new(disk, 0, bytes)?;
         let mut fs = Fs::format(Box::new(device)).await?;
         fs.set_all_permissions_image_admin(Role::System, motor_fs::ROOT_DIR_ID, mode)
             .await?;
         fs.flush().await
     })?;
-    let result = if qcow2 {
-        let result = TemporaryImage::create_next_to(output, "qcow2")?;
-        crate::convert_raw_to_qcow2(raw.path(), result.path())?;
-        result
-    } else {
-        raw
-    };
-    File::open(result.path())?.sync_all()?;
-    // A hard link never replaces an output created in the meantime.
-    fs::hard_link(result.path(), output)
+    result.publish_new(output)
 }
 
 pub(crate) fn mkdir(args: &[String]) -> io::Result<()> {
@@ -176,8 +157,8 @@ pub(crate) fn mkdir(args: &[String]) -> io::Result<()> {
         None => policy()?.directory_permissions(Path::new(path)),
     };
     permissions::validate_path_mode(Path::new(path), mode).map_err(invalid)?;
-    staged_update(Path::new(image), |raw| {
-        with_fs(raw, async |fs| {
+    staged_update(Path::new(image), |_, disk| {
+        with_fs(disk, async |fs| {
             let parent = parent_dir(fs, parent).await?;
             if fs.stat(Role::System, parent, name).await?.is_some() {
                 return Err(io::Error::new(
@@ -208,8 +189,8 @@ pub(crate) fn put(args: &[String]) -> io::Result<()> {
         None => policy()?.file_permissions(Path::new(path), class),
     };
     permissions::validate_path_mode(Path::new(path), mode).map_err(invalid)?;
-    staged_update(Path::new(image), |raw| {
-        with_fs(raw, async |fs| {
+    staged_update(Path::new(image), |_, disk| {
+        with_fs(disk, async |fs| {
             parent_dir(fs, parent).await?;
             crate::publish_www::write_file(fs, Path::new(path), mode, &mut file).await?;
             fs.flush().await

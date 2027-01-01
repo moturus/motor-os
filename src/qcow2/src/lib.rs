@@ -1,6 +1,6 @@
 //! Minimal zero-dependency pure-Rust QCOW2 disk image library.
 //!
-//! Supports creating, reading, writing, zeroing, and resizing QCOW2 v2/v3 images
+//! Creates v3 images, and reads, writes, zeroes, and resizes v2 and v3 images,
 //! without external crates or platform-specific I/O APIs.
 //!
 //! Unsupported QCOW2 features (backing files, encryption, compressed clusters,

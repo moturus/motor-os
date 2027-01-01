@@ -557,7 +557,9 @@ dependencies = [
  "async-trait",
  "camino",
  "env_logger",
+ "libc",
  "mbrman",
+ "moto-qcow2",
  "moto-sdk",
  "motor-fs",
  "serde",
@@ -674,6 +676,10 @@ dependencies = [
  "wasi",
  "windows-sys 0.59.0",
 ]
+
+[[package]]
+name = "moto-qcow2"
+version = "0.1.0"
 
 [[package]]
 name = "moto-rt"

@@ -1,9 +1,9 @@
 //! Read-only image inspection: `ls` lists guest entries and `get` extracts a guest file.
 
-use crate::chmod::{self, TemporaryImage};
+use crate::disk::{DiskImage, OverlayDevice};
+use crate::image::parent_dir;
 use crate::permissions;
-use crate::resize::{self, OverlayDevice};
-use crate::set::image::mbr_region;
+use crate::resize;
 use moto_sdk::async_fs::{
     EntryId, EntryKind, FileSystem, Metadata, Role, RolePermissions, BLOCK_SIZE,
 };
@@ -69,21 +69,10 @@ fn with_readonly_fs<T>(
     image: &Path,
     operation: impl AsyncFnOnce(&mut MotorFs<OverlayDevice>) -> io::Result<T>,
 ) -> io::Result<T> {
-    let raw_temp = if chmod::is_qcow2(image)? {
-        let raw = TemporaryImage::create_in(&std::env::temp_dir(), image, "raw")?;
-        crate::convert_qcow2_to_raw(image, raw.path())?;
-        Some(raw)
-    } else {
-        None
-    };
-    let raw = raw_temp.as_ref().map_or(image, TemporaryImage::path);
-    let (offset, length) = if chmod::is_bare_motor_fs(raw)? {
-        (0, fs::metadata(raw)?.len())
-    } else {
-        mbr_region(raw)?
-    };
+    let mut disk = DiskImage::open_ro(image)?;
+    let (offset, length) = disk.fs_region()?;
     tokio::runtime::LocalRuntime::new()?.block_on(async {
-        let device = OverlayDevice::open(raw, offset, length)?;
+        let device = OverlayDevice::new(disk, offset, length)?;
         let mut fs = MotorFs::open(Box::new(device)).await?;
         operation(&mut fs).await
     })
@@ -254,12 +243,6 @@ pub(crate) fn ls(args: &[OsString]) -> io::Result<()> {
         )?;
     }
     out.flush()
-}
-
-fn parent_dir(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
 }
 
 fn resolve_host_destination(guest_path: &str, host_arg: Option<&Path>) -> io::Result<PathBuf> {

@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "qcow2"
+name = "moto-qcow2"
 version = "0.1.0"

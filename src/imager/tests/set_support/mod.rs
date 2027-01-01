@@ -308,17 +308,21 @@ impl Drop for Fixture {
 }
 
 fn convert(input: &Path, output: &Path, from: &str, to: &str) {
-    let result = Command::new("qemu-img")
-        .args(["convert", "-f", from, "-O", to])
-        .arg(input)
-        .arg(output)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    match (from, to) {
+        ("raw", "qcow2") => {
+            let mut src = File::open(input).unwrap();
+            let len = src.metadata().unwrap().len();
+            let mut dst = moto_qcow2::Qcow2File::create(output, len).unwrap();
+            io::copy(&mut src, &mut dst).unwrap();
+            dst.flush().unwrap();
+        }
+        ("qcow2", "raw") => {
+            let mut src = moto_qcow2::Qcow2File::open(input).unwrap();
+            let mut dst = File::create(output).unwrap();
+            io::copy(&mut src, &mut dst).unwrap();
+        }
+        _ => panic!("unsupported image conversion: {from} -> {to}"),
+    }
 }
 
 pub const LOGIN_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPqBJXmK6lCHMhdaldFapWRqrkugRx4pgTOtD2J4R6yB imager fixture";

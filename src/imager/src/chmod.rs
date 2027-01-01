@@ -1,11 +1,10 @@
-use camino::Utf8Path;
-use moto_sdk::async_fs::file_block_device::AsyncFileBlockDevice;
+use crate::disk::{self, DiskImage};
+use crate::image::{staged_update_locked, with_fs, Fs};
 use moto_sdk::async_fs::{AccessPermissions, EntryId, FileSystem, Role, RolePermissions};
-use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Read};
+use std::fs::OpenOptions;
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 pub fn parse_mode(value: &str) -> Option<RolePermissions> {
     fn triplet(value: &[u8]) -> Option<AccessPermissions> {
@@ -36,36 +35,7 @@ pub fn parse_mode(value: &str) -> Option<RolePermissions> {
     Some(permissions)
 }
 
-pub(crate) fn motor_fs_region(image: &Path) -> io::Result<(u64, u64)> {
-    let mut file = File::open(image)?;
-    let mbr = mbrman::MBR::read_from(&mut file, super::SECTOR_SIZE).map_err(|err| {
-        io::Error::new(ErrorKind::InvalidData, format!("failed to read MBR: {err}"))
-    })?;
-    let mut result = None;
-    for (_, partition) in mbr.iter() {
-        if !partition.is_unused() && partition.sys == motor_fs::PARTITION_ID {
-            if result.is_some() {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "image has multiple Motor FS partitions",
-                ));
-            }
-            let offset = u64::from(partition.starting_lba)
-                .checked_mul(u64::from(super::SECTOR_SIZE))
-                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "partition overflow"))?;
-            let length = u64::from(partition.sectors)
-                .checked_mul(u64::from(super::SECTOR_SIZE))
-                .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "partition overflow"))?;
-            result = Some((offset, length));
-        }
-    }
-    result.ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "image has no Motor FS partition"))
-}
-
-pub(crate) async fn resolve_path(
-    fs: &motor_fs::MotorFs<AsyncFileBlockDevice>,
-    path: &Path,
-) -> io::Result<EntryId> {
+pub(crate) async fn resolve_path(fs: &Fs, path: &Path) -> io::Result<EntryId> {
     let mut entry_id = motor_fs::ROOT_DIR_ID;
     for component in path.components() {
         let Component::Normal(name) = component else {
@@ -83,107 +53,35 @@ pub(crate) async fn resolve_path(
     Ok(entry_id)
 }
 
-/// Whether the image is one Motor FS without a partition table, as `mkfs` makes.
-pub(crate) fn is_bare_motor_fs(image: &Path) -> io::Result<bool> {
-    let mut header = [0_u8; 8];
-    File::open(image)?.read_exact(&mut header)?;
-    Ok(motor_fs::has_superblock_magic(&header))
-}
-
-fn chmod_raw(image: &Path, path: &Path, permissions: RolePermissions) -> io::Result<()> {
-    let (offset, length) = if is_bare_motor_fs(image)? {
-        (0, fs::metadata(image)?.len())
-    } else {
-        motor_fs_region(image)?
-    };
-    let image = Utf8Path::from_path(image)
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "image path is not UTF-8"))?;
-    let runtime = tokio::runtime::LocalRuntime::new()?;
-    runtime.block_on(async {
-        let device = AsyncFileBlockDevice::open_region(image, offset, length).await?;
-        let mut fs = motor_fs::MotorFs::open(Box::new(device)).await?;
-        let entry_id = resolve_path(&fs, path).await?;
+fn chmod_fs(disk: DiskImage, path: &Path, permissions: RolePermissions) -> io::Result<()> {
+    with_fs(disk, async |fs| {
+        let entry_id = resolve_path(fs, path).await?;
         fs.set_all_permissions_image_admin(Role::System, entry_id, permissions)
             .await?;
         fs.flush().await
     })
 }
 
-/// A reserved image path, private to the owner, that is removed on drop
-/// unless published.
-pub(crate) struct TemporaryImage(Option<PathBuf>);
-
-impl TemporaryImage {
-    pub(crate) fn create_next_to(image: &Path, extension: &str) -> io::Result<Self> {
-        let parent = image.parent().unwrap_or_else(|| Path::new("."));
-        Self::create_in(parent, image, extension)
-    }
-
-    /// Reserve a name derived from `image`'s file name in `directory`.
-    pub(crate) fn create_in(directory: &Path, image: &Path, extension: &str) -> io::Result<Self> {
-        let filename = image
-            .file_name()
-            .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
-        for counter in 0..1000_u32 {
-            let mut name = OsString::from(".");
-            name.push(filename);
-            name.push(format!(".tmp-{}-{counter}.{extension}", std::process::id()));
-            let path = directory.join(name);
-            // Image contents may be private, whatever the umask says.
-            let reserved = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path);
-            match reserved {
-                Ok(_) => return Ok(Self(Some(path))),
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(io::Error::new(
-            ErrorKind::AlreadyExists,
-            "unable to reserve a temporary image name",
-        ))
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        self.0.as_deref().unwrap()
-    }
-
-    pub(crate) fn publish(mut self, destination: &Path) -> io::Result<()> {
-        fs::rename(self.path(), destination)?;
-        self.0 = None;
-        Ok(())
-    }
-}
-
-impl Drop for TemporaryImage {
-    fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-pub(crate) fn is_qcow2(image: &Path) -> io::Result<bool> {
-    let mut magic = [0_u8; 4];
-    File::open(image)?.read_exact(&mut magic)?;
-    Ok(magic == *b"QFI\xfb")
-}
-
 pub fn chmod_image(image: &Path, path: &Path, permissions: RolePermissions) -> io::Result<()> {
     crate::permissions::validate_path_mode(path, permissions)
         .map_err(|reason| io::Error::new(ErrorKind::InvalidInput, reason))?;
-    if !is_qcow2(image)? {
-        return chmod_raw(image, path, permissions);
+    let (lock, metadata) = disk::lock_image(image, true)?;
+    if disk::is_qcow2_file(&lock)? {
+        staged_update_locked(image, metadata, lock, |_, disk| {
+            chmod_fs(disk, path, permissions)
+        })
+    } else {
+        let rw_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(image)?;
+        if !disk::same_inode(&metadata, &rw_file.metadata()?) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "image changed while opening for edit",
+            ));
+        }
+        chmod_fs(DiskImage::Raw(rw_file), path, permissions)
     }
-
-    let raw = TemporaryImage::create_next_to(image, "raw")?;
-    let qcow2 = TemporaryImage::create_next_to(image, "qcow2")?;
-    super::convert_qcow2_to_raw(image, raw.path())?;
-    chmod_raw(raw.path(), path, permissions)?;
-    super::convert_raw_to_qcow2(raw.path(), qcow2.path())?;
-    fs::set_permissions(qcow2.path(), fs::metadata(image)?.permissions())?;
-    qcow2.publish(image)
 }

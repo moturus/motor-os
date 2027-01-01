@@ -4,17 +4,14 @@ use super::credentials::{
     USERS_FILE,
 };
 use super::invalid;
-use crate::chmod::{self, TemporaryImage};
-use camino::Utf8Path;
-use moto_sdk::async_fs::file_block_device::AsyncFileBlockDevice;
+use crate::chmod;
+use crate::disk::DiskImage;
+use crate::image::{staged_update, with_fs, Fs};
 use moto_sdk::async_fs::{
     AccessPermissions, EntryId, EntryKind, FileSystem, Role, RolePermissions, BLOCK_SIZE,
 };
-use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
-
-pub(crate) type Fs = motor_fs::MotorFs<AsyncFileBlockDevice>;
 
 /// Where the path checks for a credential file stop, as in russhd.
 const TRUST_ROOT: &str = "/user";
@@ -39,8 +36,8 @@ pub(crate) fn update_with(
     write: impl AsyncFnOnce(&mut Fs) -> io::Result<()>,
     verify: impl AsyncFnOnce(&Fs) -> io::Result<()>,
 ) -> io::Result<()> {
-    staged_update(image, |raw| {
-        let replacements = with_fs(raw, async |fs| {
+    staged_update(image, |staged, disk| {
+        let replacements = with_fs(disk, async |fs| {
             let mut stage = Stage::default();
             for credential in credentials {
                 stage.add(fs, credential).await?;
@@ -52,7 +49,8 @@ pub(crate) fn update_with(
             fs.flush().await?;
             Ok(stage.replacements)
         })?;
-        with_fs(raw, async |fs| {
+        let disk = DiskImage::from_file(staged.try_clone()?, true)?;
+        with_fs(disk, async |fs| {
             for expected in replacements
                 .iter()
                 .filter(|replacement| replacement.changed)
@@ -71,110 +69,6 @@ pub(crate) fn update_with(
             verify(fs).await
         })
     })
-}
-/// Copies `source` into the empty `destination`, leaving zero chunks as holes.
-fn sparse_copy(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::io::Read;
-    use std::os::unix::fs::FileExt;
-    let mut input = File::open(source)?;
-    let output = OpenOptions::new().write(true).open(destination)?;
-    let mut buf = vec![0_u8; 1 << 16];
-    let mut offset = 0;
-    loop {
-        let len = match input.read(&mut buf) {
-            Ok(0) => break,
-            Ok(len) => len,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        if buf[..len].iter().any(|&byte| byte != 0) {
-            output.write_all_at(&buf[..len], offset)?;
-        }
-        offset += len as u64;
-    }
-    output.set_len(offset)
-}
-
-/// Only the final rename touches the original, including for raw images.
-pub(crate) fn staged_update(
-    image: &Path,
-    operation: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(image)?;
-    if !metadata.is_file() {
-        return Err(invalid("image must be a regular file, not a symlink"));
-    }
-    let qcow2 = chmod::is_qcow2(image)?;
-    let raw = TemporaryImage::create_next_to(image, "raw")?;
-    if qcow2 {
-        crate::convert_qcow2_to_raw(image, raw.path())?;
-    } else {
-        // fs::copy would copy the source's potentially public permissions too.
-        sparse_copy(image, raw.path())?;
-    }
-    operation(raw.path())?;
-    let result = if qcow2 {
-        let result = TemporaryImage::create_next_to(image, "qcow2")?;
-        crate::convert_raw_to_qcow2(raw.path(), result.path())?;
-        result
-    } else {
-        raw
-    };
-    fs::set_permissions(result.path(), metadata.permissions())?;
-    File::open(result.path())?.sync_all()?;
-    let parent = image
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let directory = File::open(parent)?;
-    result.publish(image)?;
-    directory.sync_all().map_err(|_| {
-        io::Error::other("image replaced, but directory sync failed; durability is unconfirmed")
-    })
-}
-
-/// Opens the image's Motor FS: a bare one, or the single MBR partition.
-pub(crate) fn with_fs<T>(
-    raw: &Path,
-    operation: impl AsyncFnOnce(&mut Fs) -> io::Result<T>,
-) -> io::Result<T> {
-    let (offset, length) = if chmod::is_bare_motor_fs(raw)? {
-        (0, fs::metadata(raw)?.len())
-    } else {
-        mbr_region(raw)?
-    };
-    let raw = Utf8Path::from_path(raw).ok_or_else(|| invalid("image path must be UTF-8"))?;
-    tokio::runtime::LocalRuntime::new()?.block_on(async {
-        let device = AsyncFileBlockDevice::open_region(raw, offset, length).await?;
-        let mut fs = Fs::open(Box::new(device)).await?;
-        operation(&mut fs).await
-    })
-}
-
-pub(crate) fn mbr_region(raw: &Path) -> io::Result<(u64, u64)> {
-    let (offset, length) = chmod::motor_fs_region(raw)?;
-    let file_len = fs::metadata(raw)?.len();
-    if offset < u64::from(crate::SECTOR_SIZE)
-        || length == 0
-        || length % BLOCK_SIZE as u64 != 0
-        || offset.checked_add(length).is_none_or(|end| end > file_len)
-    {
-        return Err(invalid("invalid Motor FS partition bounds or alignment"));
-    }
-    let mut disk = File::open(raw)?;
-    let mbr = mbrman::MBR::read_from(&mut disk, crate::SECTOR_SIZE)
-        .map_err(|_| invalid("invalid image partition table"))?;
-    for (_, partition) in mbr.iter() {
-        if partition.is_unused() || partition.sys == motor_fs::PARTITION_ID {
-            continue;
-        }
-        let start = u64::from(partition.starting_lba) * u64::from(crate::SECTOR_SIZE);
-        let end = start + u64::from(partition.sectors) * u64::from(crate::SECTOR_SIZE);
-        if start < offset + length && end > offset {
-            return Err(invalid("Motor FS partition overlaps another partition"));
-        }
-    }
-    Ok((offset, length))
 }
 
 fn utf8(bytes: &[u8]) -> io::Result<&str> {

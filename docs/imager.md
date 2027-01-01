@@ -43,10 +43,11 @@ Motor OS.
 
 Host paths are relative to the current working directory unless absolute; quote
 arguments containing spaces. Guest paths name entries inside the image. Editing
-commands detect raw versus qcow2 input by its contents, not its suffix. `qemu-img`
-must be on `PATH` for operations involving qcow2. No VM, mount, or guest service
-needs to run. Stop the VM and prevent concurrent image writers before using these
-commands.
+commands detect raw versus qcow2 input by its contents, not its suffix. No VM,
+mount, guest service, or external tool needs to run. Stop the VM and prevent
+concurrent image writers before using these commands. `mkdir`, `put`, `chmod`,
+`resize`, `set`, and `publish-www` refuse an image that another process has locked, as
+QEMU and Cloud Hypervisor do while a VM runs; Firecracker does not lock its disks.
 
 Image creation and the `mkdir`, `put`, and `chmod` commands reject modes that grant
 None write access under `/system` or `/user`. Use `/none/dev` for writable source
@@ -185,10 +186,11 @@ None no access. Octal modes and expressions such as `u+x` are not accepted. For
 directories, execute means traversal.
 
 This offline command can change sealed entries through the image administration API.
-Raw images are edited directly. Qcow2 images are converted to a temporary raw image,
-edited, converted back, and replaced at the original path. The qcow2 result retains
-the host file's permission mode. `IMAGE` holds an MBR with one Motor OS filesystem
-partition, or a bare filesystem made by `mkfs`. See
+Raw images are edited directly. Qcow2 images are copied to a temporary qcow2 image
+beside the original, edited, and replaced at the original path; container snapshots
+are not preserved. The qcow2 result retains the host file's permission mode. `IMAGE`
+must be a regular file, not a symlink, holding an MBR with one Motor OS filesystem
+partition or a bare filesystem made by `mkfs`. See
 [filesystem permissions](fs-permissions.md) for runtime permission rules.
 
 ## Add directories and files
@@ -213,8 +215,8 @@ only System may execute a regular file, scripts grant System execute, and an ELF
 grants System execute and denies write to every role.
 
 Both commands accept the images `chmod` accepts, raw or qcow2, and update them as
-`set` does: they edit a raw copy next to the image and rename the result over the
-original. Raw copies stay sparse.
+`set` does: they edit a staged copy in the same format next to the image and rename
+the result over the original. Both raw and qcow2 copies stay sparse.
 
 ## List directories and extract files
 
@@ -238,8 +240,8 @@ succeeds; overwriting the input image itself is refused.
 
 Both commands are read-only and never modify `IMAGE`, including when replaying an
 unapplied journal or reading sealed entries. They accept raw and qcow2 images,
-either MBR-partitioned or bare filesystems made by `mkfs`. Qcow2 inputs use a
-private raw scratch file in the host temporary directory.
+either MBR-partitioned or bare filesystems made by `mkfs`, reading qcow2 directly
+without temporary files.
 
 ## Create a data filesystem
 
@@ -253,9 +255,8 @@ imager mkfs --size 512M --mode rwxr-xr-x data.img
 `partition` ([fs-permissions.md](fs-permissions.md#mounts)). The output suffix
 chooses qcow2 or raw, as for `resize`, and an existing file is never replaced. The
 filesystem root gets `--mode`, or `rwxrwxr-x`, which lets Interactive users write; a
-mount keeps that mode. The image is sparse and readable only by its owner; a qcow2
-output's raw scratch uses the host temporary directory. `mkdir`, `put`, and `chmod`
-can populate it.
+mount keeps that mode. The image is built directly beside the output, is sparse, and
+is readable only by its owner. `mkdir`, `put`, and `chmod` can populate it.
 
 To mount a new 10 GiB disk at `/user/data` in a copy of the standard image
 (`tools/imager` in `vm_images/PROFILE/` is the installed copy):
@@ -300,18 +301,17 @@ copied to a newly formatted filesystem. Earlier boot contents are preserved, and
 MBR data-partition size is updated. The input is only read; the output inherits the
 input file's host permission mode.
 
-Raw intermediates use the host temporary directory; the final staged image is created
-beside the output. Allow space in both locations. Qcow2 conversion does not preserve
-container snapshots.
+The staged output image is created directly beside the output in its target format,
+without raw intermediates. Container snapshots in a qcow2 input are not preserved.
 
 ## Replace credentials
 
 All `set` commands replace the supplied image at the same path, preserving its
 raw/qcow2 format, virtual disk size, unrelated guest permissions, and host permission
-mode. They edit a private staged copy and publish it only after the update and
-content checks succeed. A failure before publication leaves the original image
-unchanged, including a failure during the second TLS file write. Allow space beside
-the image for a copy and, with qcow2, its raw intermediate.
+mode. They edit a private staged copy in the same format and publish it only after
+the update and content checks succeed. A failure before publication leaves the
+original image unchanged, including a failure during the second TLS file write.
+Allow space beside the image for the staged copy; qcow2 snapshots are not preserved.
 
 The image must be a regular file, not a symlink. Destination files other than a login
 name's key file must already exist, and their contents and each input artifact are

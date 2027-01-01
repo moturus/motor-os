@@ -1,9 +1,10 @@
 //! `imager publish-www`: one staged update that turns a stopped image into a web host.
 
 use crate::chmod;
+use crate::image::Fs;
 use crate::permissions::{FileClass, PermissionPolicy};
 use crate::set::credentials::{self, Credentials};
-use crate::set::image::{self, Fs};
+use crate::set::image;
 use crate::set::{invalid, Input, Selector};
 use moto_sdk::async_fs::{
     AccessPermissions, EntryId, EntryKind, FileSystem, Role, RolePermissions, BLOCK_SIZE,
