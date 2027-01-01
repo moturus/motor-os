@@ -1,5 +1,4 @@
-//! Motor SFTP mode requests before writes, including requests without OPEN attributes.
-//! Invoked by test-sftp.sh against its local test VM.
+//! SFTP directory creation and upload permissions on the local Motor OS test VM.
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
@@ -200,11 +199,30 @@ fn main() {
     let args: Vec<_> = std::env::args().collect();
     assert_eq!(
         args.len(),
-        6,
-        "usage: sftp-permissions KEY USER HOST PORT ROOT"
+        7,
+        "usage: sftp-permissions KEY USER HOST PORT ROOT PROTECTED_ROOT"
     );
     let mut session = Session::connect(&args[1], &args[2], &args[3], &args[4]);
     let root = &args[5];
+    let protected = &args[6];
+    // Each fresh parent has just one entry. OpenSSH's MKDIR asks for 0777,
+    // but only the directory outside the protected trees can grant None write.
+    for (parent, expected) in [(protected, "drwxrwxr-x"), (root, "drwxrwxrwx")] {
+        let dir = format!("{parent}/directory");
+        session.mode(14, dir.as_bytes(), 0o777, None, 0);
+        let listing = session.run(&format!("/user/bin/ls -l {}", quoted(parent)));
+        let listing = std::str::from_utf8(&listing).unwrap();
+        assert_eq!(
+            listing.split_whitespace().next(),
+            Some(expected),
+            "MKDIR {dir}"
+        );
+        if parent == protected {
+            // An explicit SETSTAT requesting the same write access must be refused.
+            session.mode(9, dir.as_bytes(), 0o777, None, 3);
+        }
+    }
+
     session.mode(9, format!("{root}/missing").as_bytes(), 0o600, None, 2);
     for kind in [9, 10] {
         // SETSTAT and FSETSTAT.

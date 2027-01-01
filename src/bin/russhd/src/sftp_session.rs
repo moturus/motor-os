@@ -387,12 +387,18 @@ async fn set_file_permissions(
 async fn create_motor_entry(
     path: &str,
     kind: moto_sdk::io::fs::EntryKind,
-    permissions: moto_sdk::io::fs::RolePermissions,
+    mut permissions: moto_sdk::io::fs::RolePermissions,
 ) -> std::io::Result<()> {
+    use moto_sdk::io::fs::{AccessPermissions, EntryKind};
     use std::path::Path;
 
     let absolute = canonicalize_lexical(path);
     let path = Path::new(&absolute);
+    // OpenSSH sends 0777 for mkdir. Mask None write on creation in protected
+    // trees, leaving explicit SETSTAT requests subject to sys-io's checks.
+    if kind == EntryKind::Directory && (path.starts_with("/user") || path.starts_with("/system")) {
+        permissions.none = permissions.none.meet(AccessPermissions::Rx);
+    }
     let parent = path.parent().and_then(Path::to_str).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid SFTP path")
     })?;
@@ -406,7 +412,7 @@ async fn create_motor_entry(
     let name = name.to_owned();
     with_client(async move |client| {
         let (parent_id, parent_kind) = client.stat(&parent).await?;
-        if parent_kind != moto_sdk::io::fs::EntryKind::Directory {
+        if parent_kind != EntryKind::Directory {
             return Err(moto_sdk::rt::Error::InvalidArgument);
         }
         client

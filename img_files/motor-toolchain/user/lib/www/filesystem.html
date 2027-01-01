@@ -616,6 +616,11 @@ not parse.</p>
   existing child. Tools whose target directory may be writable beneath a non-writable
   parent check whether the directory exists before calling
   <code>create_dir_all</code>.</li>
+  <li>When creating a directory over SFTP under <code>/user</code> or <code>/system</code>,
+  <code>russhd</code> removes write access for the None role from the requested mode.
+  For an Interactive session, OpenSSH's <code>mkdir</code> request for <code>0777</code>
+  creates a directory with mode <code>rwxrwxr-x</code>. An explicit <code>chmod 777</code>
+  there still fails with <code>PermissionDenied</code>.</li>
   <li>An SFTP upload onto an existing file replaces its contents in place and keeps
   its installed mode: OPEN's mode is a creation hint. An upload whose mode excludes
   a lower role that can currently read the file first takes that role's access

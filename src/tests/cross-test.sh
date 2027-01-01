@@ -1151,8 +1151,8 @@ echo "== russhd SFTP test against $USER@$HOST:$PORT =="
 # the usual OpenSSH creation hints exercised below. This uses only Rust std.
 cp "$ROOT_DIR/src/bin/russhd/target/$BUILD/sftp-permissions" "$WORK/sftp-permissions" ||
     fail "SFTP permission probe compilation failed"
-run_ssh /user/bin/mkdir "$MODE_ROOT" || fail "SFTP mode fixture creation failed"
-"$WORK/sftp-permissions" "$KEY" "$USER" "$HOST" "$PORT" "$MODE_ROOT" ||
+run_ssh /user/bin/mkdir "$MODE_ROOT" "$PROTECTED_PARENT" || fail "SFTP mode fixture creation failed"
+"$WORK/sftp-permissions" "$KEY" "$USER" "$HOST" "$PORT" "$MODE_ROOT" "$PROTECTED_PARENT" ||
     fail "SFTP permission requests failed"
 
 # ---------------------------------------------------------------------------
@@ -1342,7 +1342,6 @@ echo "  ok: upload truncated and replaced the existing remote file"
 protected_file="$PROTECTED_PARENT/existing"
 protected_roundtrip="$WORK/protected-roundtrip.bin"
 echo "-- overwriting an executable under a protected parent --"
-run_ssh /user/bin/mkdir "$PROTECTED_PARENT" || fail "protected SFTP directory creation failed"
 run_sftp <<EOF || { cat "$WORK/err" >&2; fail "protected SFTP fixture upload failed"; }
 put $upload_source $protected_file
 EOF

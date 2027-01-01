@@ -428,6 +428,10 @@ nor `/devtools`.
   directory may be writable beneath a non-writable parent (such as `rmux`, `lorry`,
   and `systest` with custom `$TMPDIR` or staging paths) check whether the directory
   exists before calling `create_dir_all`.
+- **SFTP directory creation.** Under `/user` and `/system`, `russhd` removes write
+  access for the None role from the requested directory mode. For an Interactive
+  session, OpenSSH's `mkdir` request for `0777` creates a directory with mode
+  `rwxrwxr-x`. An explicit `chmod 777` there still fails with `PermissionDenied`.
 - **SFTP uploads.** Uploading onto an existing file replaces its contents in place
   and keeps its installed mode: `OPEN`'s mode is a creation hint. The exception is an
   upload whose mode excludes a lower role that can currently read the file: those
