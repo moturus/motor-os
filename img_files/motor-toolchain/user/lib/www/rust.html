@@ -534,10 +534,12 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   separate direct dependencies (C/C++ programs use the separate <code>moto-rt-cabi</code>
   shim in the mlibc fork). See
   <a href="https://github.com/moturus/motor-os/blob/main/docs/crates.md"><code>docs/crates.md</code></a>
-  for module layout and dependency rules.</li>
+  for the list of consumers and dependency rules.</li>
   <li><strong>Migrating to <code>moto-sdk 0.4.0</code> (pending publication).</strong>
-  The SDK requires <code>moto-rt 0.17.11</code> and still supports <code>moto-sys 0.5.0</code>.
-  Maintainers must publish the runtime first. Once the SDK is on crates.io, change the
+  The SDK requires <code>moto-rt 0.17.11</code> and <code>moto-sys 0.5.1</code>.
+  The latter adds <code>moto_sys::caps::can_spawn</code>, the capability check shared by
+  the kernel and <code>sys-io</code>. Publish <code>moto-rt</code> first, then
+  <code>moto-sys</code>, then <code>moto-sdk</code>. Once the SDK is on crates.io, change the
   dependency from <code>moto-sdk = "0.3"</code> to <code>moto-sdk = "0.4"</code> and
   refresh the lockfile.
   <ul>

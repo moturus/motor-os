@@ -8,12 +8,10 @@ On Motor OS, the default `std` feature provides `moto_sdk::rt` and
 A subset of the filesystem and buffer APIs is also available on Unix for
 host tools and tests.
 
-## Migrating to 0.4.0 (pending publication)
+## Migrating to 0.4.0
 
-The SDK requires `moto-rt 0.17.11` and still supports `moto-sys 0.5.0`.
-Maintainers must publish the runtime first. Once the SDK is on crates.io,
-change the dependency from `moto-sdk = "0.3"` to `moto-sdk = "0.4"` and
-refresh the lockfile.
+Change `moto-sdk = "0.3"` to `moto-sdk = "0.4"` in `Cargo.toml` and refresh
+the lockfile. On Motor OS, the SDK requires `moto-rt 0.17.11` and `moto-sys 0.5.1`.
 
 - In `async_fs::block_cache`, replace `BlockHolder::new()` with
   `BlockHolder::try_new()?`. Handle the new `Result` from

@@ -1,172 +1,146 @@
 # Motor OS crates
 
-Motor OS publishes three Rust libraries on crates.io:
+Motor OS publishes three crates from [src/sys/lib](../src/sys/lib). The in-tree versions
+below are pending publication.
 
-- `moto-rt`: the runtime ABI. Rust's standard library for Motor OS depends on
-  it.
-- `moto-sys`: system calls and the shared kernel pages.
-- `moto-sdk`: userspace services: IPC, the async runtime, the sys-io clients
-  and wire formats, the filesystem traits, logging, and metrics.
+| Crate      | crates.io | In tree | Purpose                                            |
+| ---------- | --------- | ------- | -------------------------------------------------- |
+| `moto-rt`  | 0.17.10   | 0.17.11 | Runtime ABI used by Rust's standard library        |
+| `moto-sys` | 0.5.0     | 0.5.1   | System calls, capabilities and shared kernel pages |
+| `moto-sdk` | 0.3.0     | 0.4.0   | IPC, async runtime, I/O, logging and metrics       |
 
-`moto-rt-cabi`, the C ABI shim under the C library, lives in the mlibc fork at
-`sysdeps/motor/moto-rt-cabi`. The toolchain builds it from the pinned mlibc
-revision, using its lockfile and the published `moto-rt` and `moto-sys` crates.
-The shim itself is not published to crates.io.
+On Motor OS, programs that need SDK services can use `moto_sdk::rt` and `moto_sdk::sys`
+with the default `std` feature. Programs that only need the runtime or system calls can
+depend on those crates directly. Keep each crate on one source within a Cargo build.
+Cargo treats path and registry copies as distinct crates even at the same version.
 
-The other libraries in `src/sys/lib` are internal and not published:
-`motor-fs`, `memfs`, `virtio-async`, `timeq`, `frusa`, `moto-dns` and
-`rt.vdso`.
+The [SDK module list](../src/sys/lib/moto-sdk/src/lib.rs) shows which APIs are available
+on each target. `rt.vdso` and `moto-dns` disable the default features. On Unix the SDK
+provides `iobuf::IoBuf` and `tooling::mode2048`, plus `async_fs` with `std`.
 
-## Dependency rules
+## In-tree path dependencies
 
-- Crates in `src/sys` (including workspace test crates under `src/sys/tests/`:
-  `systest`, `mio-test`, `tokio-tests`, and `virtio-task-tests`) use each other
-  by path. When a published crate has a path dependency, it also names a
-  version, for example `moto-rt = { version = "0.17.11", path = "../moto-rt" }`.
-  The published package then takes that crate from crates.io.
-- Other crates take Motor OS crates from crates.io only. That covers `src/bin`,
-  standalone test crates under `src/sys/tests/` (`toolchain`, `wasmtime-smoke`,
-  `wasm-smoke-suite`), external forks, and the toolchain (`src/tests/` contains
-  only shell runners). They use no path, Git source, or `[patch]` for Motor OS
-  crates: a path copy next to a crates.io copy links `moto-rt` twice, and the
-  two copies' types do not match.
-- A program that needs SDK services depends on `moto-sdk` and uses its
-  `moto_sdk::rt` and `moto_sdk::sys` re-exports. A program that needs only
-  `moto-rt` or `moto-sys` depends on them directly, as `curl`, `httpd-axum`,
-  `gix`, and `rush` do. Keep the SDK out of the toolchain.
-- Two in-tree crates are exceptions that use path dependencies without mixing
-  crates.io copies:
-  - `src/imager` takes `moto-sdk` and `motor-fs` by path because it is in-tree
-    build tooling and `motor-fs` is not published.
-  - `src/bin/packager` takes `moto-sdk` by path and patches `moto-rt` and
-    `moto-sys` to `../../sys/lib/` in `[patch.crates-io]`, keeping its entire
-    Motor OS dependency graph on in-tree copies.
+Use paths within the `src/sys` workspace and for the imager and packager. The manifests
+for `moto-sys` and `moto-sdk` also specify versions for publication on crates.io.
 
-## SDK module map
+| Consumer directories under `src`                         | Direct path dependencies            |
+| -------------------------------------------------------- | ----------------------------------- |
+| `sys/lib/moto-sys`                                       | `moto-rt 0.17.11`                   |
+| `sys/lib/moto-sdk`                                       | `moto-rt 0.17.11`, `moto-sys 0.5.1` |
+| `sys/lib/rt.vdso`, `sys/lib/virtio-async`                | `moto-rt`, `moto-sys`, `moto-sdk`   |
+| `sys/dns-resolver`, `sys/strobe`, `sys/sys-io`           | `moto-rt`, `moto-sys`, `moto-sdk`   |
+| `sys/sys-tty`, `sys/tools/sysbox`, `sys/tests/systest`   | `moto-rt`, `moto-sys`, `moto-sdk`   |
+| `sys/kernel`, `sys/tools/mdbg`                           | `moto-rt`, `moto-sys`               |
+| `sys/lib/moto-dns`, `sys/lib/motor-fs`                   | `moto-rt`, `moto-sdk`               |
+| `sys/tests/virtio-task-tests`                            | `moto-rt`, `moto-sdk`               |
+| `sys/lib/memfs`, `sys/sys-init`, `sys/tests/tokio-tests` | `moto-sys`, `moto-sdk`              |
+| `sys/tests/mio-test`                                     | `moto-rt`                           |
+| `sys/tools/wg`, `imager`, `bin/packager`                 | `moto-sdk`                          |
 
-The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
+Three lockfiles cover these consumers.
 
-| Former crate       | SDK module or type                                                 |
-| ------------------ | ------------------------------------------------------------------ |
-| `fittings`         | `iobuf::IoBuf`                                                     |
-| `moto-mpmc`        | `mpmc`                                                             |
-| `moto-async`       | `async_runtime`                                                    |
-| `moto-ipc`         | `ipc::{io_channel, sync, stdio_pipe}`                              |
-| `moto-tooling`     | `tooling::mode2048`; DMA `IoBuf` becomes `iobuf::VirtioIoBuf`      |
-| `async-fs`         | `async_fs` (block device and filesystem traits, block cache)       |
-| `moto-sys-io`      | `sys_io::{api_fs, api_ip_device, api_net, api_vsock, icmp, stats}` |
-| `moto-io-internal` | `io_internal` (hidden from generated API documentation)            |
-| `moto-io`          | `io::{fs, ip_device, net, ConnectBackoff}`                         |
-| `moto-stats`       | `stats`                                                            |
-| `moto-log`         | `log`                                                              |
+- `src/sys/Cargo.lock` covers the workspace, including `virtio-task-tests` via `systest`.
+  The `[patch.crates-io]` section in `src/sys/Cargo.toml` redirects `moto-rt` and
+  `moto-sys` to local paths. This gives `crossterm`, `mio`, `parking_lot_core` and
+  `tokio` the local runtime.
+  `src/sys/tests/crossterm-smoke` uses it indirectly through `crossterm`.
+- `src/imager/Cargo.lock` covers the Linux imager and its local `motor-fs` dependency.
+  Both use the Unix subset of the SDK. The lockfile includes the Motor OS dependencies
+  even though the Linux build skips them.
+- `src/bin/packager/Cargo.lock` covers both `packager` and `installer`. The manifest
+  patches `moto-rt` and `moto-sys` to local paths, so `motor-os-tar` and `gix-fs` use
+  the same runtime as the SDK.
 
-## The SDK's features and targets
+## In-tree crates.io dependencies
 
-- `std`, on by default. On Motor OS it adds the `moto_sdk::rt` and
-  `moto_sdk::sys` re-exports, the `log` module and other std-only parts.
-  rt.vdso builds the SDK with `default-features = false`, on core and alloc.
-- On Unix, `iobuf::IoBuf` and `tooling::mode2048` are available with or without
-  `std`; `async_fs` additionally requires `std`. The imager, motor-fs, memfs
-  and russhd use these on the Linux host. Everything else is Motor OS-only.
+Use crates.io for other applications and standalone tests. Their lockfiles select the
+published versions above. On Motor OS, `moto-sdk` depends on both `moto-sys` and
+`moto-rt`, and `moto-sys` depends on `moto-rt` by default.
+
+| Consumer directories under `src`                       | Direct crates.io requirements    |
+| ------------------------------------------------------ | -------------------------------- |
+| `bin/curl`, `bin/httpd-axum`                           | `moto-rt 0.17.6`                 |
+| `bin/rush`                                             | `moto-rt 0.17.6`, `moto-sys 0.5` |
+| `bin/lorry`, `bin/rmux`, `bin/rnetbench`, `bin/russhd` | `moto-sdk 0.3`                   |
+| `sys/tests/toolchain`, `sys/tests/wasm-smoke-suite`    | `moto-sdk 0.3`                   |
+| `sys/tests/wasmtime-smoke`                             | `moto-sdk 0.3`                   |
+
+Two more consumers have only indirect dependencies. `src/bin/red` gets `moto-rt` through
+`crossterm`. `src/sys/tests/javy-smoke` gets `moto-sdk` through `wasm-smoke-suite`.
+`wasmtime-smoke` also uses that suite. Each standalone test has its own lockfile.
+
+Some direct consumers also get the runtime through other dependencies. These include
+`crossterm` in rmux and rush, `mio` and `tokio` in httpd-axum and russhd, and
+`gix-fs` and `gix-index` in Lorry.
+
+## Out-of-tree consumers
+
+### Linux and native toolchains
+
+Both [1.101.0 archives](toolchain.md) ship the Motor OS target's Rust standard library
+and mlibc's C ABI shim. Rust's `library/Cargo.lock` selects the runtime for `std`.
+Rust's root `Cargo.lock` selects it separately for `rustc_driver_impl` through `ctrlc`
+when building native compiler tools. The shim has its own `Cargo.lock` in mlibc.
+
+The table covers the `moturus` branches in the [toolchain recipe][recipe] and their
+dependencies as of 2027-01-01. The compiler, shim and native program lockfiles select
+`moto-rt 0.17.10` and, where needed, `moto-sys 0.5.0` from crates.io. The external
+toolchain projects have no SDK dependency. The native archive also includes Lorry,
+packager, mdbg and the Linux imager from this repository, which follow the in-tree
+rules above.
+
+| Repository     | Direct consumers                              | `moto-rt` | `moto-sys` |
+| -------------- | --------------------------------------------- | --------- | ---------- |
+| `rust`         | `std` (`rustc-dep-of-std` feature)            | 0.17      | -          |
+| `rust-ctrlc`   | `ctrlc`                                       | 0.17      | -          |
+| `mlibc`        | `sysdeps/motor/moto-rt-cabi` (`libc` feature) | 0.17.9    | 0.5        |
+| `ripgrep`      | `ignore`                                      | 0.17      | -          |
+| `motor-os-tar` | `motor-os-tar` (`tar` and `zstd`)             | 0.17.9    | -          |
+| `gix`          | `motor-gix`                                   | 0.17.6    | -          |
+| `gitoxide`     | `gix-fs`, `gix-index`, `gix-worktree-state`   | 0.17.6    | -          |
+| `jj`           | `jj-cli`                                      | -         | 0.5        |
+| `jj`           | `jj-local-util`, `is_executable`, `tempfile`  | 0.17.6    | -          |
+| `javy`         | `javy-motor-engine` (Javy and Wasmi)          | 0.17      | 0.5        |
+| `javy`         | `motor-javy-cxx-tls`                          | 0.17      | -          |
+| `wasmtime`     | `wasmtime-cli`                                | 0.17      | 0.5        |
+| `wasmtime`     | `wasmtime`, `motor-compiler-policy-tests`     | -         | 0.5        |
+| `wasmtime`     | `wasmtime-wasi`                               | 0.17      | -          |
+| `crossterm`    | `crossterm`                                   | 0.17      | -          |
+| `mio`          | `mio`                                         | 0.17      | -          |
+| `parking_lot`  | `parking_lot_core`                            | 0.17      | -          |
+| `tokio`        | `tokio`                                       | 0.17      | -          |
+
+- Helix (`hx`) gets the runtime through `crossterm`, `mio`, `parking_lot_core` and
+  `tokio`. The jj lockfile also includes these four, `ctrlc`, `motor-gix` and the
+  gitoxide crates. Its `is_executable` and `tempfile` are vendored in the jj fork.
+- Wasmtime uses forks of `mio` and `tokio` that patch `moto-rt` to a local path when
+  built standalone. Wasmtime's workspace resolves both to the registry runtime.
+  Its `motor-tests` workspace locks `motor-compiler-policy-tests` separately.
+- `rlc`, `sed` and the jobserver fork have no Cargo dependency on these crates.
+  The Linux build of `motor-zstd` skips the Motor OS dependency of `motor-os-tar`.
+
+### Gears
+
+[Gears at 7c56fd5][gears] is a standalone application. It requires `moto-rt 0.17.6`,
+`moto-sys 0.3.0` and `moto-sdk 0.2.0` from crates.io. Its lockfile selects
+`moto-rt 0.17.9` (also used by `ctrlc` and `crossterm`). It locks two versions of
+`moto-sys`, 0.3.0 directly and 0.4.0 through `moto-sdk 0.2.0`.
+
+[recipe]: https://github.com/moturus/motor-os-toolchain/blob/6f59a8f/versions.sh
+[gears]: https://github.com/moturus/gears/tree/7c56fd56379869e68c1c46083cbd7eac2bc10557
 
 ## Versions and publishing
 
-- Versions follow Cargo's semver rules. One version covers the whole SDK.
-- Registry consumers see an SDK change only after it is published.
-  Publish, then raise their requirement where needed and re-resolve their
-  lockfiles. That includes javy-smoke and wasmtime-smoke, which are built
-  with `--locked`.
-- Publish moto-rt or moto-sys first when the SDK needs a newer one, and raise
-  the SDK's floor for it.
-- The gates build the published SDK through the programs that use it: russhd
-  and Lorry take moto-sdk, and with it moto-sys and moto-rt, from crates.io.
-- Publish from `src/sys` after the gates pass, and from a pushed commit: the
-  package records its commit, and crates.io links to it. Use
-  `cargo publish --locked --target x86_64-unknown-motor -p <crate>`, so that
-  Cargo first builds the package for Motor OS against crates.io.
-- Crates the SDK replaced, such as moto-ipc 0.2.4, stay on crates.io. New code
-  does not use them.
+Publish in dependency order from a pushed commit. From `src/sys`, run
+`cargo publish --locked --target x86_64-unknown-motor -p <crate>` for each crate.
 
-### Migrating to moto-sdk 0.4.0 (pending publication)
+1. `moto-rt 0.17.11` rounds positive sub-millisecond socket linger times up to 1 ms.
+2. [`moto-sys 0.5.1`](../src/sys/lib/moto-sys/README.md) requires that runtime and adds
+   `caps::can_spawn`, the capability check shared by the kernel and `sys-io`.
+3. [`moto-sdk 0.4.0`](../src/sys/lib/moto-sdk/README.md) requires both new versions.
+   See the SDK migration notes for fallible block cache operations and the matching
+   `sys-io` protocols for networking and file locks.
 
-The SDK requires `moto-rt 0.17.11` and still supports `moto-sys 0.5.0`.
-Maintainers must publish the runtime first. Once the SDK is on crates.io,
-change the dependency from `moto-sdk = "0.3"` to `moto-sdk = "0.4"` and
-refresh the lockfile.
-
-- In `async_fs::block_cache`, replace `BlockHolder::new()` with
-  `BlockHolder::try_new()?`. Handle the new `Result` from
-  `CheckpointedBlock::block_mut`, `CachedBlock::block_mut`, `CachedBlock::clear`
-  and `BlockCache::get_empty_block`. Use `CheckpointedBlock::try_new_unshared`
-  to allocate a private snapshot before modifying a clean or dirty block.
-- Upgrade direct SDK networking and file-lock clients together with the matching
-  `sys-io` service. Programs using `std::net` get the matching `rt.vdso` in the
-  image. The protocol adds `FILE_LOCK_CANCEL` by request ID, consumed RX bytes on
-  `TcpStreamClose` for unread-close `RST` handling, full 64-bit monotonic deadlines
-  on `TcpStreamConnect`, millisecond `TCP_OPTION_LINGER` precision with `0` reserved
-  for abortive close, concrete local endpoints on `TcpListenerAccept`, optional
-  acknowledgement on `TcpListenerDrop` when `msg.id != 0`, and
-  `UDP_OPTION_LOCAL_ADDR` wildcard/connected endpoint resolution.
-- The SDK adds `TcpListener::{close, close_async, is_closed}`,
-  `TcpStream::{close, pending_error}`, `UdpSocket::is_wildcard_bind` and
-  `UdpSocket::resolve_local_addr_async`. It handles cancelled `FsClient` requests,
-  returns immediately on zero-length TCP reads and removes the internal
-  `test-support` feature.
-
-### Other crate changes
-
-- `moto-rt 0.17.11` rounds positive sub-millisecond `Duration` values in
-  `moto_rt::net::set_linger` up to `1 ms` instead of truncating them to
-  abortive `0`.
-- `moto-rt 0.17.10` keeps its documented Motor OS runtime API unchanged, marks
-  the hidden VDSO hooks (`RtVdsoVtable::get`, `init`, and `internal_helper`)
-  `unsafe`, removes `unsafe` from `to_result!`, and rejects non-Motor targets
-  at compile time (`compile_error!`).
-- `moto-sys 0.5.0` requires `moto-rt 0.17.10`, rejects non-Motor targets at
-  compile time (`compile_error!`), adds `SysRay::query_cmdline()`,
-  and adds `stats::ProcessInfoV2` (`ProcessInfoV1` plus the capability mask)
-  with `SysRay::list_processes_v2()`, which calls version 2 of the process list
-  query. `ProcessInfoV1` keeps its 56-byte layout and version 1 of the query
-  still returns it, so programs built against 0.3.2 and 0.4.0 run unchanged.
-  It removes `UserThreadControlBlock::get`, `get_mut`, and `get_thread_name`;
-  use `this_thread_handle`, `this_thread_tid`, and `current_cpu` for individual
-  values, or `thread_name()` on a `SysRay::dbg_get_thread_data_v1` snapshot.
-- `moto-sdk 0.3.0` requires `moto-sys 0.5.0`, removes `get_page` from channel
-  endpoints, and removes `StdioPipe::read_timeout`, `StdioPipe::write_timeout`,
-  and `IoStatsService::run_self_tests`. Use `get_remote_page` once per page
-  received from the peer. For one unpublished local page, use
-  `send_with_owned_page` on `Sender`, `ClientConnection`, or `ServerConnection`.
-  Failure or cancellation before publication releases the page, including a
-  synchronous `NotReady`. Once published, the peer owns the page even if its
-  wake fails. Allocate a fresh page before trying again. For messages without
-  an owned local page, `Sender::try_send` attempts non-blocking publication and
-  returns `NotReady` when the ring is full without registering a waiter; async
-  `Sender::send` ring-space waits are reference-counted across concurrent tasks
-  and cancellations. The wire format is
-  unchanged. In `async_fs::block_cache`, `BlockCache::discard_dirty` replaces
-  `CachedBlock::discard_dirty` so aborted cold overwrites are evicted from
-  cache. `CachedBlock::clear` zeros a block without first copying its old
-  contents. `BlockCache::check_write_error` reports the first checkpoint,
-  write or flush failure even if the caller cancelled the flush. Devices
-  without flush support still wait for write completions.
-
-### moto-sys 0.4.0 and moto-sdk 0.2.0
-
-Both versions follow
-[Cargo's semver rules](https://doc.rust-lang.org/cargo/reference/semver.html)
-(removing public APIs requires a new compatibility range, including through the
-SDK's `sys` re-export):
-
-- `moto-sys 0.4.0` (published from commit `70da7181`) exposes `free_pages()`
-  and `low_memory()` for the current kernel shared-page layout, and removes
-  `memory_pressure()`, the old admission reservation fields,
-  `stats::AdmissionStats`, and `SysMem::query_admission_stats()` with its query
-  flag.
-- `moto-sdk 0.2.0` (published from commit `f8f22e77`) requires `moto-sys 0.4.0`,
-  re-exports those APIs on Motor OS with `std`, and includes IP-device support
-  and TCP protocol-state stats for `sys-io`. The runtime remains
-  `moto-rt 0.17.9`.
-
-Existing `0.1` and `0.2` consumers keep their requirement until they migrate.
-(The validation record for the forwarding work that accompanied 0.2.0 lives in
-git history before `c020a16a`, which removed `docs/plans/russhd-forwarding.md`.)
+Once published, change SDK consumers from `"0.3"` to `"0.4"` and refresh each affected
+lockfile, including the smoke tests. Toolchain and application lockfiles in other
+repositories need separate updates.

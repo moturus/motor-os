@@ -3,8 +3,11 @@
 System calls, capabilities, statistics and shared kernel pages for
 [Motor OS](https://github.com/moturus/motor-os). This crate supports `no_std`.
 
-Version 0.5 requires `moto-rt 0.17.10` and rejects non-Motor targets at compile
-time (`compile_error!`). It adds `stats::ProcessInfoV2`,
+Version 0.5.1 requires `moto-rt 0.17.11` and adds `caps::can_spawn`, the
+capability check shared by the kernel and `sys-io` when spawning a child.
+
+Version 0.5.0 requires `moto-rt 0.17.10` and builds only for Motor OS.
+It adds `stats::ProcessInfoV2`,
 `SysRay::list_processes_v2()`, and `SysRay::query_cmdline()`, and removes
 `UserThreadControlBlock::get`, `get_mut`, and `get_thread_name`.
 
