@@ -953,6 +953,54 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   `matches!(socket_ref.base.ip_backend().publication, IpSocketPublication::Published)` across all
   UDP socket handlers.
 
+#### IO-51. [MEDIUM] Simultaneous-Open `SYN` Shifts TCP Connect Deadline
+- **Locations**: `src/sys/sys-io/netstack/src/socket/tcp.rs:3269-3299, 3354, 3793-3795,
+  3814-3841`; `src/sys/sys-io/netstack/tests/tcp.rs:1173-1216` (`:1207`).
+- **Mechanism**: When an active open in `State::SynSent` receives a peer `SYN` (simultaneous open,
+  transitioning `SynSent -> SynReceived` at `tcp.rs:3269-3299`), `Socket::process` unconditionally
+  updates `self.remote_last_ts = Some(cx.now())` (`:3354`). Because `anchored_timeout_at()`
+  (`:3793-3795`) computes `self.remote_last_ts + self.timeout`, the connect deadline drifts forward
+  by the arrival delay (e.g., from `500 ms` to `510 ms` on a `SYN` at `10 ms`, follow-up to
+  **IO-37**). The simultaneous-open test in `netstack/tests/tcp.rs:1173-1216` passes `poll_at()`
+  (`:1207`) straight into `poll()` without asserting the exact original deadline.
+- **Fix**: Preserve the original connect deadline anchor across `SynSent -> SynReceived` (do not
+  refresh `remote_last_ts` on simultaneous-open `SYN` before `Established`, or track the connect
+  deadline separately), and assert `syn_rcvd_timeout_at == millis(120_500)` directly in
+  `netstack/tests/tcp.rs:1207`.
+
+#### IO-52. [MEDIUM] Cross-Tree Rename Into `/system` or `/user` Requires Directory Traversal
+- **Locations**: `src/sys/sys-io/src/runtime/fs.rs:472-525` (`:489, 510`), `1840-1848`;
+  `src/sys/lib/motor-fs/src/fs.rs:718-745, 749-761`; `src/sys/lib/memfs/src/lib.rs:277-296`;
+  `docs/fs-permissions.md:98-101`.
+- **Mechanism**: When `move_entry` (`fs.rs:1840-1848`) moves a directory from outside `/system` or
+  `/user` into a protected tree (follow-up to **IO-30**), `deny_protected_tree_import` (`:472-525`)
+  walks the moved subtree via `fs.get_first_entry(Role::System, local)` (`:510`) and
+  `fs.get_next_entry(Role::System, local)` (`:489`). Both `MotorFs` and `MemFs` enforce
+  `Need::Execute` on directory listing even for `Role::System`, whereas backend `move_entry`
+  requires only `Need::Write` on the old and new parent directories per
+  `docs/fs-permissions.md:98-101`. Cross-tree moves of non-executable directories (e.g., an empty
+  `r--r--r--` directory) into `/system` or `/user` are therefore wrongly denied with
+  `PermissionDenied`.
+- **Fix**: Walk moved subtrees in `deny_protected_tree_import` through unchecked internal
+  child-enumeration helpers on `FS` (analogous to `lookup_unchecked` at `fs.rs:1778`) so the
+  protected-tree scan imposes no traversal (`Need::Execute`) requirement, and add a regression test
+  moving an empty `r--r--r--` directory into `/user` against `docs/fs-permissions.md`.
+
+#### IO-53. [MEDIUM] Vsock Final-Read IPC Delivery Failure Drops Orderly `RST`
+- **Locations**: `src/sys/sys-io/src/runtime/net/vsock.rs:2051-2085` (`:2065-2081`), `2141-2166`;
+  `src/sys/sys-io/src/runtime/vsock/connection.rs:192-210`.
+- **Mechanism**: In `vsock_client_rx_task` (`vsock.rs:2051-2085`), draining the final buffered RX
+  bytes calls one-shot `take_orderly_reset_if_ready()` (`:2065`, transitioning `self.phase` to
+  `ConnectionPhase::Terminal(OrderlyClosed)` in `connection.rs:199`) *before*
+  `sender.send(message).await` (`:2073`). If final IPC delivery fails, `:2075-2078` calls
+  `disconnect_vsock_client(&socket)` and returns before reaching `queue_vsock_reset(socket_id)`
+  (`:2080`). Inside `start_vsock_cleanup` (`:2149-2156`), both `take_orderly_reset_if_ready()` and
+  `begin_cleanup()` return `false` because the connection is already `Terminal`, silently dropping
+  the orderly `RST` (pre-existing gap adjacent to **IO-19**).
+- **Fix**: Queue `self.queue_vsock_reset(socket_id)` whenever `orderly_reset` is `true` on both
+  `sender.send(message).await` outcomes (before returning on `!sent`), and add a deterministic
+  regression test covering failed final IPC delivery.
+
 ---
 
 ### 1.3 Userspace Runtime, SDK & Core Services (`rt.vdso`, `moto-sdk`, `moto-rt` & System Daemons)
@@ -1526,6 +1574,32 @@ This review covers Motor OS's core subsystems under `src/sys/`:
 - **Fix**: Only initialize `DEFAULT_ACCEPT_BACKLOG` when `AcceptPump::backlog` has not yet been set
   by `listen()` (e.g., `compare_exchange(0, DEFAULT_ACCEPT_BACKLOG)`), and pause/gate prefetching
   cleanly when nonblocking mode is cleared if desired.
+
+#### RT-49. [MEDIUM] Repeated `TcpListener::close_async` Returns Before Port Release
+- **Locations**: `src/sys/lib/moto-sdk/src/io/net/tcp.rs:246-281` (`:251`), `303-313` (`:304-310`).
+- **Mechanism**: `TcpListener::close_local_state` (`tcp.rs:246-281`) flips `self.closed` via
+  `swap(true)` (`:251`) and returns `Some(reservation)` only once (follow-up to **RT-12**). If a
+  first `close_async()` future starts `start_teardown_rpc(reservation, req)` (`:310`) and is
+  cancelled while `TcpListenerDrop` is still in flight — or if a second caller invokes
+  `close_async()` concurrently — the second `close_async()` sees `None` at `:304` and returns
+  immediately before `sys-io` acknowledges port release, allowing immediate re-bind to race with
+  `EADDRINUSE`.
+- **Fix**: Share the outstanding teardown completion across `close_async()` callers (e.g., record
+  a shared close-done signal/waiter list resolved when `TcpListenerDrop` finishes or the channel
+  fails) so repeated and concurrent `close_async()` calls wait for port release, and add a
+  regression test in `moto-sdk/tests/net_channel.rs` cancelling and re-awaiting `close_async()`.
+
+#### RT-50. [MEDIUM] Contended `StdioPipe` `peer_bytes_written` Can Report Zero Progress
+- **Locations**: `src/sys/lib/moto-sdk/src/ipc/stdio_pipe.rs:571-588`;
+  `src/sys/lib/moto-sdk/tests/ipc_stdio_pipe_model.rs:305-328` (`:326`).
+- **Mechanism**: `Counters::peer_bytes_written` (`stdio_pipe.rs:571-588`, added in **RT-5**)
+  returns `0` after 5 consecutive drain/refill races (`attempt == 4` at `:578-580`), conflating
+  transient contention on a healthy active pipe with zero progress or corrupt counters (`:582-584`)
+  and contradicting the monotonic progress invariant asserted in
+  `moto-sdk/tests/ipc_stdio_pipe_model.rs:326`.
+- **Fix**: Distinguish live advancing contention from corrupt counters in
+  `Counters::peer_bytes_written` (rather than returning `0` after 5 torn samples on an active pipe)
+  and add deterministic contention coverage.
 
 ---
 
@@ -2157,6 +2231,15 @@ This review covers Motor OS's core subsystems under `src/sys/`:
   wakes, `HandlePermit`/`Retry::check_kheap` bounds, and zero regression to the inline `OP_WAIT`
   RPC fast path. Gate with kernel self-tests and `systest` concurrency tests.
 
+#### P-54. [LOW] Skip Atomic `load_prev` Load and Store on Intra-Period Scheduler Updates
+- **Locations**: `src/sys/kernel/src/sched/scheduler.rs:647-699` (`:661, 673-678, 697`).
+- **Bottleneck**: `LoadTracker::update` (`scheduler.rs:647-699`, introduced in **S-11**) loads
+  `load_prev_out` (`:661`) and executes an atomic `Release` store back to `load_prev_out` (`:697`)
+  unconditionally on every idle/running transition, even on the common intra-period path where
+  `period_end > now.as_u64()` (`:673-678`) leaves `load_prev` unchanged within one `LOAD_PERIOD`.
+- **Fix**: Fast-path `period_end > now.as_u64()` before loading `load_prev_out`, updating only
+  local `self.curr` and `self.tick` and skipping both atomic operations on intra-period updates.
+
 ### 2.4 `sys-io` Demand Pager, Storage & Networking Hot Paths
 
 #### P-24. [MEDIUM-HIGH] Per-Fault `SysMem::map`/`unmap` TLB Shootdowns in Demand Pager
@@ -2640,6 +2723,45 @@ Each item below is a single cohesive simplification scoped for an incremental 10
 - **Simplification**: Update `on_channel_error`'s doc comment to match its kill-peer behavior and
   point stale plan comments to `docs/plans/active-backlog.md` (or make the comments self-contained).
 
+#### S-36. [LOW] Restore Private `handles` and `utcb` Module Visibility in `uspace::process`
+- **Locations**: `src/sys/kernel/src/uspace/process.rs:3-4`;
+  `src/sys/kernel/src/self_tests/process.rs:17-18, 37-244`.
+- **Current complexity**: `uspace/process.rs:3-4` exposes `pub(crate) mod handles;` and
+  `pub(crate) mod utcb;` crate-wide solely for moved tests in `src/self_tests/process.rs`
+  (follow-up to **S-12**), widening production visibility for tests contrary to `AGENTS.md`.
+- **Simplification**: Restore private `mod handles;` and `mod utcb;` visibility in
+  `uspace/process.rs` and exercise handle-table and UTCB invariants through existing `Process` /
+  `Thread` / `sys_obj` interfaces (pruning tests coupled solely to private internals).
+
+#### S-37. [LOW] Remove Unused `StaticPerCpu` `GDT` Table in `arch::x64::gdt`
+- **Locations**: `src/sys/kernel/src/arch/x64/gdt.rs:11, 49-50, 77-96` (`:82-90`).
+- **Current complexity**: `gdt_init()` allocates and populates
+  `static GDT: StaticRef<StaticPerCpu<GlobalDescriptorTable>>` (`gdt.rs:49-50, 82-90`, retained
+  across **S-11**), but `GDT` is never read anywhere after `gdt.load()`.
+- **Simplification**: Delete `static GDT` and its `StaticPerCpu` allocation in `arch/x64/gdt.rs`,
+  and load the leaked `GlobalDescriptorTable` directly in `gdt_init()`.
+
+#### S-38. [LOW] Deduplicate Process Kill Transition via `Process::die`
+- **Locations**: `src/sys/kernel/src/uspace/process.rs:753-775`.
+- **Current complexity**: `Process::kill` (`process.rs:753-761`) locks `target.inner`, transitions
+  alive status to `ProcessStatus::Exiting(u64::MAX)`, and posts
+  `ThreadKilledReason::ProcessKilled` inline, duplicating `Process::die()` right below it
+  (`:766-775`).
+- **Simplification**: Replace the inline kill block in `Process::kill` with `target.die()`.
+
+#### S-39. [LOW] Document `moto-sdk 0.3.1` Fallible `BlockCache` API Changes
+- **Locations**: `src/sys/lib/moto-sdk/README.md:11-24`; `docs/crates.md:109-123`;
+  `img_files/motor-toolchain/user/lib/www/rust.html:538-558`;
+  `src/sys/lib/moto-sdk/src/async_fs/block_cache.rs:88, 204, 220, 300, 306, 1084`.
+- **Current complexity**: The `moto-sdk 0.3.1` release notes omit the fallible
+  `async_fs::block_cache` API changes landed in **IO-17**: replacing `BlockHolder::new` with
+  `BlockHolder::try_new` (plus `CheckpointedBlock::try_new_unshared`) and returning `Result` from
+  `CheckpointedBlock::block_mut`, `CachedBlock::block_mut`, `CachedBlock::clear`, and
+  `BlockCache::get_empty_block`.
+- **Simplification**: Add migration notes for the fallible `BlockCache` / `BlockHolder` API changes
+  to `src/sys/lib/moto-sdk/README.md` and keep `docs/crates.md` and
+  `img_files/motor-toolchain/user/lib/www/rust.html` in sync per `AGENTS.md` Note 6.
+
 ---
 
 ## 4. GitHub Issue 52
@@ -2917,6 +3039,46 @@ These items stem from https://github.com/moturus/motor-os/issues/52.
 - **Fix**: Replace the live `.invalid` lookup with a deterministic local loopback mock-DNS fixture
   covering name-wide `NXDOMAIN`/`NODATA` and single-family `SERVFAIL`/timeout combinations without
   external network access.
+
+#### T-14. [MEDIUM] Confirm Worker Park Before Closing & Rebinding in `systest::tcp`
+- **Locations**: `src/sys/tests/systest/src/tcp.rs:3733-3820` (`:3744-3779`), `3822-3964`
+  (`:3832-3887, 3889-3946`); `src/sys/tests/systest/src/lib.rs:173-181` (`parked_in_wait`).
+- **Mechanism**: Both `test_tcp_listener_close_wakes_accept_and_rebinds` (`tcp.rs:3744-3779`) and
+  `test_tcp_stream_close_wakes_blocked_io` (`:3832-3887` for `read()`, `:3889-3946` for `write()`,
+  added in **RT-12**) use sleep-based polling/retry loops (`5 * (attempt + 1) ms` / `5 ms`) instead
+  of confirming the worker is parked. In `test_tcp_listener_close_wakes_accept_and_rebinds`, a late
+  `acceptor` worker can enter `moto_rt::net::accept(fd)` after `drop(listener)` and
+  `TcpListener::bind(addr)` (`:3757-3761`) reuses the closed numeric `fd`, hanging forever in
+  `accept` on `rebound`.
+- **Fix**: Confirm worker parking via `systest`'s existing `crate::parked_in_wait`
+  (`SysRay::dbg_get_thread_data_v1`, adding zero production test hooks per `AGENTS.md`) before
+  closing the descriptor across `accept()`, `read()`, and `write()`, and avoid reusing the closed
+  numeric `fd` while an unconfirmed worker could still enter `accept()`, removing the sleep/retry
+  loops.
+
+#### T-15. [MEDIUM] Isolate `active_threads` Baseline From Prior Joined Worker in `systest::threads`
+- **Locations**: `src/sys/tests/systest/src/threads.rs:20-51` (`:22`), `416-428` (`:417-418`);
+  `src/sys/kernel/src/uspace/process.rs:843, 2411, 2425`.
+- **Mechanism**: `run_all_tests` (`threads.rs:417-418`) runs `test_active_threads_counter()`
+  immediately after `test_thread()` joins its worker. Because kernel `Thread::on_thread_exited`
+  wakes `join_object` (`process.rs:2411`) before calling `owner.on_thread_exited` (`:2425`, which
+  decrements `active_threads` at `:843`), `baseline` at `threads.rs:22` can include the
+  still-exiting worker from `test_thread()`, causing the `+ 1` or return-to-`baseline` assertions
+  to fail once that worker finishes exiting.
+- **Fix**: Run `test_active_threads_counter` in an isolated child process with no prior threads so
+  the baseline is deterministically `1`.
+
+#### T-16. [LOW] Move `tcp_connect_deadline_precision` Timing Check to Simulated Clock
+- **Locations**: `src/sys/sys-io/src/self_tests/net/mod.rs:4435-4562` (`:4499-4547`);
+  `src/sys/sys-io/netstack/tests/tcp.rs`.
+- **Mechanism**: `tcp_connect_deadline_precision` (`self_tests/net/mod.rs:4499-4547`, added in
+  **IO-37**) spends up to `20 ms` sleeping on a real wall clock during every debug VM boot
+  (`:4545-4547`) and asserts `short_timeout >= 5 ms` (`:4517-4519`), assuming `< 15 ms` of
+  scheduling jitter between computing `deadline` and inspecting the socket.
+- **Fix**: Move the simulated-clock deadline-window and post-deadline `RST` timing assertions into
+  `moto-netstack` (`src/sys/sys-io/netstack/tests/tcp.rs`) without adding clock-injection hooks to
+  `sys-io` production code per `AGENTS.md`, keeping `sys-io` boot self-tests free of wall-clock
+  sleeps and scheduling-jitter flakiness (pairing with **S-33**).
 
 ### 5.3 Open Failure Investigations (Unconfirmed Root Cause)
 
