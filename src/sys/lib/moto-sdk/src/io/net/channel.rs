@@ -151,6 +151,9 @@ impl NetDriver {
         };
         rx.await;
         tx.await;
+        // Forced shutdown can abandon a connect reply. Let sys-io reclaim
+        // the socket even when a closed stream still owns the channel.
+        self.channel.conn.disconnect();
         self.channel.fail();
     }
 }
@@ -1933,7 +1936,7 @@ impl NetChannel {
 
     #[inline]
     fn wake_driver(&self) {
-        let _ = moto_sys::SysCpu::wake(self.conn.server_handle());
+        let _ = self.conn.wake_server();
     }
 
     pub fn alloc_page(&self, subchannel_mask: u64) -> Result<io_channel::IoPage, ErrorCode> {

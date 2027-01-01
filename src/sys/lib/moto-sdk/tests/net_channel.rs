@@ -757,13 +757,11 @@ fn closing_during_connect_on_last_slot_closes_late_connection() {
                 .unwrap();
         let peer_addr = *peer_listener.socket_addr();
 
-        // 1. Nonblocking connect closed on the sole slot while `Arc<TcpStream>`
-        // keeps `NetChannel` alive: the driver must keep receiving until the
-        // connect reply arrives, send `OrphanClose`, and exit cleanly.
-        {
+        // 1. A nonblocking connect closed on the sole slot. Normal exit sends
+        // an orphan close. Explicit shutdown can exit RX before TX runs.
+        for forced in [false, true] {
             peer_listener.post_accept(peer_client.try_reserve().unwrap());
             let (client, driver) = connect().await.unwrap();
-            let driver_task = LocalRuntime::spawn(driver.run());
 
             let stream = TcpStream::connect_nonblocking_reserved(
                 client.try_reserve().unwrap(),
@@ -775,22 +773,32 @@ fn closing_during_connect_on_last_slot_closes_late_connection() {
             stream.close();
             assert_eq!(client.reservations(), 0);
             assert_eq!(client.try_reserve().err(), Some(ReserveError::ShuttingDown));
+            if forced {
+                client.request_shutdown();
+            }
 
-            let ((), peer_stream) = within_timeout(
+            within_timeout(
                 Duration::from_secs(5),
-                futures_join(driver_task, async {
+                async {
+                    // Start RX and TX, then let the peer accept before the
+                    // driver can finish and disconnect the channel.
+                    let mut run = core::pin::pin!(driver.run());
+                    core::future::poll_fn(|cx| {
+                        assert!(run.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
                     let (peer_stream, _) = peer_listener.accept().await.unwrap();
+                    run.await;
                     assert_peer_eof_or_reset(&peer_stream).await;
-                    peer_stream
-                }),
+                },
                 "nonblocking connect close on sole slot",
             )
             .await;
 
-            // Keep `stream` alive across both `driver_task` and peer EOF so
+            // Keep `stream` alive across both driver exit and peer EOF so
             // closing cannot rely on `Arc<NetChannel>` drop.
             drop(stream);
-            drop(peer_stream);
         }
 
         // 2. Cancelled async `connect_reserved` on the sole remaining slot

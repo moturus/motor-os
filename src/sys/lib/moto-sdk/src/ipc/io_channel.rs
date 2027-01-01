@@ -913,14 +913,23 @@ impl IoPage {
     }
 }
 
+fn disconnect_peer(remote_handle: &AtomicU64) {
+    let handle =
+        SysHandle::from_u64(remote_handle.swap(SysHandle::NONE.as_u64(), Ordering::AcqRel));
+    if handle != SysHandle::NONE {
+        SysObj::put(handle).unwrap();
+    }
+}
+
 pub struct ClientConnection {
     raw_channel: AtomicPtr<RawChannel>,
-    server_handle: SysHandle,
+    server_handle: AtomicU64,
 }
 
 impl Drop for ClientConnection {
     fn drop(&mut self) {
-        self.clear();
+        SysMem::free(*self.raw_channel.get_mut() as u64).unwrap();
+        self.disconnect();
     }
 }
 
@@ -960,27 +969,28 @@ impl ClientConnection {
 
         let self_ = Self {
             raw_channel: AtomicPtr::new(addr as usize as *mut RawChannel),
-            server_handle,
+            server_handle: AtomicU64::new(server_handle.as_u64()),
         };
 
         Ok(self_)
     }
 
     pub fn server_handle(&self) -> SysHandle {
-        self.server_handle
+        SysHandle::from_u64(self.server_handle.load(Ordering::Acquire))
     }
 
     pub fn wake_server(&self) -> Result<()> {
-        moto_sys::SysCpu::wake(self.server_handle).map_err(|err| err.into())
+        let handle = self.server_handle();
+        if handle == SysHandle::NONE {
+            return Err(moto_rt::Error::NotConnected);
+        }
+        moto_sys::SysCpu::wake(handle).map_err(|err| err.into())
     }
 
-    fn clear(&mut self) {
-        let addr = self.raw_channel.load(Ordering::Acquire) as usize;
-        SysMem::free(addr as u64).unwrap();
-        self.raw_channel
-            .store(core::ptr::null_mut(), Ordering::Release);
-        SysObj::put(self.server_handle).unwrap();
-        self.server_handle = SysHandle::NONE;
+    /// Retire the peer after both I/O tasks stop. Outstanding pages still
+    /// need the shared mapping until the connection itself is dropped.
+    pub(crate) fn disconnect(&self) {
+        disconnect_peer(&self.server_handle);
     }
 
     // See enqueue() in mpmc.cc.
@@ -1035,7 +1045,7 @@ impl ClientConnection {
         unsafe { *slot.msg.get() = msg };
         slot.stamp.store(pos + 1, Ordering::Release);
         if raw_channel.is_server_waiting(WaitType::WaitingToRecv) {
-            let _ = moto_sys::SysCpu::wake(self.server_handle);
+            let _ = self.wake_server();
         }
         Ok(())
     }
@@ -1097,7 +1107,7 @@ impl ClientConnection {
         let msg = unsafe { *slot.msg.get() };
         slot.stamp.store(pos + QUEUE_SIZE, Ordering::Release);
         if raw_channel.is_server_waiting(WaitType::WaitingToSend) {
-            let _ = moto_sys::SysCpu::wake(self.server_handle);
+            let _ = self.wake_server();
         }
         Ok(msg)
     }
@@ -1441,13 +1451,7 @@ impl IoChannelImpl {
     }
 
     fn disconnect(&self) {
-        let handle = SysHandle::from_u64(
-            self.remote_handle
-                .swap(SysHandle::NONE.as_u64(), Ordering::AcqRel),
-        );
-        if handle != SysHandle::NONE {
-            SysObj::put(handle).unwrap();
-        }
+        disconnect_peer(&self.remote_handle);
     }
 
     fn get_remote_page(&self, index: u16) -> Result<IoPage> {
