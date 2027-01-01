@@ -103,8 +103,8 @@ impl VsockListener {
     /// Accept through a slot reserved on any channel owned by this process.
     ///
     /// The future borrows this listener. Canceling a sent accept releases the
-    /// reservation, but may occupy one bounded server waiter until a peer
-    /// arrives or the listener is removed; a successful late reply is closed.
+    /// reservation. The server waiter lasts until a peer arrives, the listener
+    /// closes, or the accept channel disconnects. A successful late reply is closed.
     pub async fn accept_reserved(
         &self,
         reservation: Reservation,

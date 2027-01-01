@@ -596,7 +596,9 @@ rather than libc, <code>std::net</code>, mio, or Tokio. A process needs both
 virtio-vsock device talking to host CID 2, with fixed global bounds of 64 streams, 32
 listeners, 8 unaccepted children and 8 pending accepts per listener, and 128 KiB of
 buffered receive data per stream. The device activates lazily on first use and works even
-when IP networking is disabled. See the repository's
+when IP networking is disabled. Canceling a pending accept releases its client slot.
+An otherwise idle driver disconnects without waiting for a peer, allowing
+<code>sys-io</code> to remove the pending accept. See the repository's
 <a href="https://github.com/moturus/motor-os/blob/main/docs/vsock.md">native virtio-vsock API guide</a>
 for examples, error semantics, transport details, and tested VMM launch configurations.</p>
 

@@ -927,6 +927,24 @@ async fn test_native_listener_bind_drop(client: &moto_sdk::io::net::NetClient) {
             port: BIND_PORT,
         })
     );
+
+    // A later reply on the accept channel proves the request reached sys-io.
+    // Keep the listener open on its own channel, with no peer to unblock it.
+    let (accept_client, driver) = host_channel().await;
+    let mut accept = Box::pin(listener.accept_reserved(accept_client.try_reserve().unwrap()));
+    let counter = poll_pending(accept.as_mut());
+    moto_sdk::io::net::vsock::availability(&accept_client)
+        .await
+        .unwrap();
+    assert_eq!(accept_client.reservations(), 1);
+    drop(accept);
+    assert_eq!(accept_client.reservations(), 0);
+    assert!(
+        bounded(driver, 2).await,
+        "canceled accept kept driver alive"
+    );
+    assert_not_woken(&[counter]);
+
     drop(listener);
     crate::net_harness::wait_until("native vsock listener reservation release", || {
         client.reservations() == baseline

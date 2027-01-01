@@ -40,12 +40,11 @@ const CONTROL_TX_CAP: usize = ORDINARY_TX_CAP + MAX_OPEN_RPCS + NUM_SLOTS;
 /// - bit 16:      `CLIENT_EVER` (set on first reserve)
 /// - bit 17:      `CLIENT_CLOSED` (set when last slot releases or on shutdown/failure)
 ///
-/// Driver tasks exit once `CLIENT_CLOSED` is set and `ACTIVE_MASK == 0`, or
-/// immediately on forced shutdown/failure.
+/// Normal exit drains open claims after the last slot, except for canceled
+/// vsock accepts that can wait indefinitely on another channel's listener.
 const SLOT_MASK: u32 = (1 << NUM_SLOTS) - 1;
 const OPEN_CLAIMS_SHIFT: u32 = 8;
 const OPEN_CLAIMS_MASK: u32 = 0xFF;
-const ACTIVE_MASK: u32 = SLOT_MASK | (OPEN_CLAIMS_MASK << OPEN_CLAIMS_SHIFT);
 const CLIENT_EVER: u32 = 1 << 16;
 const CLIENT_CLOSED: u32 = 1 << 17;
 
@@ -539,6 +538,20 @@ impl RpcTable {
         self.entries
             .iter()
             .any(|slot| slot.as_ref().is_some_and(|e| e.id == id))
+    }
+
+    fn pending_vsock_accepts(&self) -> usize {
+        self.entries
+            .iter()
+            .flatten()
+            .filter(|entry| {
+                matches!(
+                    entry.waiter,
+                    RpcWaiter::VsockOpen { expected_command, .. }
+                        if expected_command == api_net::NetCmd::VsockListenerAccept as u16
+                )
+            })
+            .count()
     }
 }
 
@@ -1195,10 +1208,7 @@ impl NetChannel {
         let step = 1 << OPEN_CLAIMS_SHIFT;
         let prev = self.client_state.fetch_sub(step, Ordering::AcqRel);
         debug_assert!(((prev >> OPEN_CLAIMS_SHIFT) & OPEN_CLAIMS_MASK) > 0);
-        let next = prev - step;
-        if (next & CLIENT_CLOSED != 0) && (next & ACTIVE_MASK == 0) {
-            self.begin_exit();
-        }
+        self.maybe_exit(prev - step);
     }
 
     /// Reserve one of the 4 `SubchannelSlot`s atomically alongside the open
@@ -1238,7 +1248,7 @@ impl NetChannel {
     fn client_release_reservation(&self, slot_idx: u8) {
         let bit = 1_u32 << slot_idx;
         let mut state = self.client_state.load(Ordering::Acquire);
-        let should_exit = loop {
+        let next = loop {
             debug_assert_ne!(state & bit, 0, "released an unreserved slot");
             let next_mask = (state & SLOT_MASK) & !bit;
             let next = (state & !bit) | if next_mask == 0 { CLIENT_CLOSED } else { 0 };
@@ -1248,11 +1258,22 @@ impl NetChannel {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break (next & CLIENT_CLOSED != 0) && (next & ACTIVE_MASK == 0),
+                Ok(_) => break next,
                 Err(current) => state = current,
             }
         };
-        if should_exit {
+        self.maybe_exit(next);
+    }
+
+    fn maybe_exit(&self, state: u32) {
+        if state & CLIENT_CLOSED == 0 || state & SLOT_MASK != 0 {
+            return;
+        }
+        // With no slots left, all pending accepts are canceled. Disconnect
+        // removes their server waiters. Claims can only decrease now, and
+        // each release rechecks, including after a queued orphan close.
+        let claims = ((state >> OPEN_CLAIMS_SHIFT) & OPEN_CLAIMS_MASK) as usize;
+        if claims == 0 || self.rpc_table.lock().pending_vsock_accepts() == claims {
             self.begin_exit();
         }
     }

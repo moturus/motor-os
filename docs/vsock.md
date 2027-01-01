@@ -121,9 +121,10 @@ translation layer.
   vsock. Existing streams, listeners, and pending operations fail, buffered RX
   and queued TX are discarded, and later vsock operations return the cached
   error. There is no reset recovery or listener rebinding.
-- Canceling an accept releases its client reservation. A sent cancellation can
-  still occupy one bounded server accept slot until a peer arrives or the
-  listener is removed; a late successful child is closed rather than exposed.
+- Canceling an accept releases its client reservation. A sent request can still
+  occupy one server accept slot until a peer arrives, the listener closes, or
+  the accept channel disconnects. An otherwise idle driver exits without waiting
+  for a peer. The driver closes any late successful child.
 - Dropping a stream or listener is nonblocking. Continue driving its channel
   until `NetDriver::run()` returns so accepted TX and queued teardown drain.
   Stream Drop/client exit starts one eight-second cleanup budget in `sys-io`,
