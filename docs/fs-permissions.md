@@ -428,22 +428,24 @@ nor `/devtools`.
   directory may be writable beneath a non-writable parent (such as `rmux`, `lorry`,
   and `systest` with custom `$TMPDIR` or staging paths) check whether the directory
   exists before calling `create_dir_all`.
-- **SFTP directory creation.** Under `/user` and `/system`, `russhd` removes write
-  access for the None role from the requested directory mode. For an Interactive
-  session, OpenSSH's `mkdir` request for `0777` creates a directory with mode
-  `rwxrwxr-x`. An explicit `chmod 777` there still fails with `PermissionDenied`.
+- **SFTP creation.** Under `/user` and `/system`, `russhd` masks None write access
+  from file and directory creation hints. In an Interactive session, `mkdir` with
+  `0777` creates a `rwxrwxr-x` directory and a new upload with `0666` closes with
+  mode `rwxrw-r--`. Explicit requests for None write fail with `PermissionDenied`.
 - **SFTP uploads.** Uploading onto an existing file replaces its contents in place
   and keeps its installed mode: `OPEN`'s mode is a creation hint. The exception is an
   upload whose mode excludes a lower role that can currently read the file: those
   roles lose access before the contents change, and under a protected parent such an
   upload is refused.
-- **SFTP mode finalization.** `put -p` and `scp -p` install their mode at close and
-  are refused before writing when the parent denies it. A mode request on an open
-  upload (`SETSTAT` or `FSETSTAT`) is authorized immediately and removes lower-role
-  access before further writes; finalization at close may remove the uploader's write
-  access or grant access to lower roles. New uploads start private until close; if
-  another process seals the parent before close, the final chmod fails and the file
-  stays private until an authorized role restores the parent's write access.
+- **SFTP mode finalization.** `put -p` and `scp -p` install their mode at close.
+  A mode forbidden by the parent or the protected tree fails before creation or
+  truncation. `SETSTAT` and `FSETSTAT` check the mode immediately and remove lower-role
+  access before further writes. To grant None write on a moved upload, use `SETSTAT`
+  at its current path. `FSETSTAT` can defer a new grant only while the original path
+  still names the open file. Close may remove the uploader's write access or grant
+  lower roles access. New uploads start private. If another process seals the parent
+  before close, the final chmod fails and the file stays private until an authorized
+  role restores the parent's write access.
 - **`std::fs::copy` and `cp`.** Copying transfers contents plus mode: the destination
   takes the source's permissions (stripping `Role::None` write when copying into
   `/system` or `/user`), so copying needs the caller's `w` on the

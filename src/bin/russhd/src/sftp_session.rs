@@ -288,12 +288,31 @@ fn translated_permissions(
 }
 
 #[cfg(target_os = "motor")]
-fn new_permissions(mode: u32, directory: bool) -> moto_sdk::io::fs::RolePermissions {
-    translated_permissions(
-        moto_sdk::io::fs::RolePermissions::all(moto_sdk::io::fs::AccessPermissions::Rwx),
+fn protected_tree(absolute: &str) -> bool {
+    let path = std::path::Path::new(absolute);
+    path.starts_with("/user") || path.starts_with("/system")
+}
+
+#[cfg(target_os = "motor")]
+fn new_permissions(
+    path: &str,
+    mode: u32,
+    kind: moto_sdk::io::fs::EntryKind,
+    preserve: bool,
+) -> std::io::Result<SavedPermissions> {
+    use moto_sdk::io::fs::{AccessPermissions, EntryKind};
+    let mut permissions = translated_permissions(
+        SavedPermissions::all(AccessPermissions::Rwx),
         mode,
-        directory,
-    )
+        kind == EntryKind::Directory,
+    );
+    if permissions.none.can_write() && protected_tree(&canonicalize_lexical(path)) {
+        if preserve {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        permissions.none = permissions.none.meet(AccessPermissions::Rx);
+    }
+    Ok(permissions)
 }
 
 #[cfg(target_os = "motor")]
@@ -387,18 +406,13 @@ async fn set_file_permissions(
 async fn create_motor_entry(
     path: &str,
     kind: moto_sdk::io::fs::EntryKind,
-    mut permissions: moto_sdk::io::fs::RolePermissions,
+    permissions: SavedPermissions,
 ) -> std::io::Result<()> {
-    use moto_sdk::io::fs::{AccessPermissions, EntryKind};
+    use moto_sdk::io::fs::EntryKind;
     use std::path::Path;
 
     let absolute = canonicalize_lexical(path);
     let path = Path::new(&absolute);
-    // OpenSSH sends 0777 for mkdir. Mask None write on creation in protected
-    // trees, leaving explicit SETSTAT requests subject to sys-io's checks.
-    if kind == EntryKind::Directory && (path.starts_with("/user") || path.starts_with("/system")) {
-        permissions.none = permissions.none.meet(AccessPermissions::Rx);
-    }
     let parent = path.parent().and_then(Path::to_str).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid SFTP path")
     })?;
@@ -442,16 +456,16 @@ async fn open_file(
     }
 
     let mut actual_flags = pflags;
+    let mut pending_permissions = None;
     if writable && original.is_none() && pflags.contains(OpenFlags::CREATE) {
-        // A new upload is created private; close installs OPEN's mode.
-        match create_motor_entry(
-            path,
-            moto_sdk::io::fs::EntryKind::File,
-            staging_permissions(),
-        )
-        .await
-        {
-            Ok(()) => {}
+        use moto_sdk::io::fs::EntryKind;
+        // Check the final mode before creating even the private staging file.
+        let final_mode = match requested_mode {
+            Some(mode) => new_permissions(path, mode, EntryKind::File, preserve_attributes)?,
+            None => staging_permissions(),
+        };
+        match create_motor_entry(path, EntryKind::File, staging_permissions()).await {
+            Ok(()) => pending_permissions = Some(final_mode),
             Err(_error)
                 if !pflags.contains(OpenFlags::EXCLUDE)
                     && tokio::fs::try_exists(path).await.unwrap_or(false) =>
@@ -485,7 +499,7 @@ async fn open_file(
         entry_id,
         path: path.to_owned(),
         writable,
-        pending_permissions: None,
+        pending_permissions,
     };
     // OPEN's mode is a creation hint. An existing file keeps its installed
     // mode unless an explicit SETSTAT/FSETSTAT follows, and a read-only open
@@ -501,7 +515,7 @@ async fn open_file(
                 // OpenSSH's put -p/scp -p install the mode after the contents.
                 // A mode change the filesystem would refuse fails the open
                 // instead, before the upload truncates the file.
-                stage_file_mode(&mut open_file, permissions, mode).await?;
+                stage_file_mode(&mut open_file, permissions, mode, Some(path)).await?;
                 narrowed = Some(permissions);
             } else if would_expose_private_data(permissions, mode) {
                 // Hide the file from the lower roles before any contents move.
@@ -512,10 +526,6 @@ async fn open_file(
                 narrowed = Some(permissions);
             }
         }
-    } else if writable {
-        open_file.pending_permissions = Some(
-            requested_mode.map_or_else(staging_permissions, |mode| new_permissions(mode, false)),
-        );
     }
     if pflags.contains(OpenFlags::TRUNCATE)
         && let Err(error) = open_file.file.set_len(0).await
@@ -531,12 +541,9 @@ async fn open_file(
 
 #[cfg(target_os = "motor")]
 async fn create_directory(path: &str, mode: Option<u32>) -> std::io::Result<()> {
-    create_motor_entry(
-        path,
-        moto_sdk::io::fs::EntryKind::Directory,
-        new_permissions(mode.unwrap_or(0o700), true),
-    )
-    .await
+    use moto_sdk::io::fs::EntryKind;
+    let permissions = new_permissions(path, mode.unwrap_or(0o700), EntryKind::Directory, false)?;
+    create_motor_entry(path, EntryKind::Directory, permissions).await
 }
 
 #[cfg(target_os = "motor")]
@@ -655,19 +662,39 @@ fn upload_permissions(
 
 /// Authorize now and narrow lower roles before acknowledging the request.
 /// Finalization may remove the writer's access, so it waits until close.
-async fn apply_file_mode(file: &mut OpenFile, mode: u32) -> std::io::Result<()> {
+async fn apply_file_mode(
+    file: &mut OpenFile,
+    mode: u32,
+    known_path: Option<&str>,
+) -> std::io::Result<()> {
     let current = installed_permissions(file).await?;
-    stage_file_mode(file, current, mode).await
+    stage_file_mode(file, current, mode, known_path).await
 }
 
 async fn stage_file_mode(
     file: &mut OpenFile,
     current: SavedPermissions,
     mode: u32,
+    _known_path: Option<&str>,
 ) -> std::io::Result<()> {
     let requested = updated_permissions(current, mode, false);
     if file.writable {
         let staging = upload_permissions(current, requested)?;
+        // The staging mode omits new grants, so sys-io cannot reject a forbidden
+        // final mode yet. FSETSTAT has only a handle and its path may be stale.
+        #[cfg(target_os = "motor")]
+        if requested.none.can_write() && !current.none.can_write() {
+            let path = canonicalize_lexical(_known_path.unwrap_or(&file.path));
+            if protected_tree(&path) {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            if _known_path.is_none() {
+                let (id, _) = with_client(async move |client| client.stat(&path).await).await?;
+                if id != file.entry_id {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+            }
+        }
         set_file_permissions(file, staging).await?;
         file.pending_permissions = Some(requested);
         Ok(())
@@ -963,7 +990,7 @@ impl russh_sftp::server::Handler for SftpSession {
             file.writable && matches
         });
         if let Some(first) = uploads.next() {
-            apply_file_mode(first, mode)
+            apply_file_mode(first, mode, Some(&path))
                 .await
                 .map_err(|error| io_status(&error))?;
             let pending = first.pending_permissions;
@@ -998,7 +1025,7 @@ impl russh_sftp::server::Handler for SftpSession {
         let size = attrs.size.take();
         let mode = permission_mode(&attrs)?;
         if let Some(mode) = mode {
-            apply_file_mode(file, mode).await.map_err(|error| {
+            apply_file_mode(file, mode, None).await.map_err(|error| {
                 log::warn!("fsetstat permissions {handle}: {error}");
                 io_status(&error)
             })?;

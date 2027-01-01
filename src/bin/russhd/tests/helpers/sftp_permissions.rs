@@ -106,7 +106,7 @@ impl Session {
 
     /// OPEN with `pflags`, a permissions attribute and, with `times`, the
     /// access and modification times OpenSSH's `put -p` sends.
-    fn open_with(&mut self, path: &str, pflags: u32, mode: Option<u32>, times: bool) -> Vec<u8> {
+    fn open_args(path: &str, pflags: u32, mode: Option<u32>, times: bool) -> Vec<u8> {
         let mut args = Vec::new();
         string(&mut args, path.as_bytes());
         number(&mut args, pflags);
@@ -121,7 +121,11 @@ impl Session {
             number(&mut args, 1_700_000_000);
             number(&mut args, 1_700_000_001);
         }
-        let reply = self.request(3, &args);
+        args
+    }
+
+    fn open_with(&mut self, path: &str, pflags: u32, mode: Option<u32>, times: bool) -> Vec<u8> {
+        let reply = self.request(3, &Self::open_args(path, pflags, mode, times));
         assert_eq!(reply[0], 102, "open {path}: {reply:?}");
         let len = u32::from_be_bytes(reply[5..9].try_into().unwrap()) as usize;
         reply[9..9 + len].to_vec()
@@ -221,6 +225,44 @@ fn main() {
             // An explicit SETSTAT requesting the same write access must be refused.
             session.mode(9, dir.as_bytes(), 0o777, None, 3);
         }
+
+        let path = format!("{dir}/upload");
+        let upload = 2 | 8 | 16; // WRITE | CREATE | TRUNCATE
+        let preserve = Session::open_args(&path, upload, Some(0o666), true);
+        if parent == protected {
+            // Refuse an explicit mode before creating even a private file.
+            session.status(3, &preserve, 3);
+            session.mode(9, path.as_bytes(), 0o600, None, 2);
+        }
+        let handle = session.open_with(&path, upload, Some(0o666), false);
+        session.write(&handle, b"original");
+        session.close(&handle);
+        let listing = session.run(&format!("/user/bin/ls -l {}", quoted(&dir)));
+        let expected = if parent == protected {
+            "-rwxrw-r--"
+        } else {
+            "-rwxrw-rw-"
+        };
+        assert_eq!(
+            std::str::from_utf8(&listing)
+                .unwrap()
+                .split_whitespace()
+                .next(),
+            Some(expected)
+        );
+        if parent == protected {
+            // Neither the preserve-mode OPEN nor a combined mode and size
+            // change may truncate the existing file before refusing the mode.
+            session.status(3, &preserve, 3);
+            let handle = session.open(&path);
+            session.mode(9, path.as_bytes(), 0o666, None, 3);
+            session.mode(10, &handle, 0o666, Some(0), 3);
+            session.close(&handle);
+            assert_eq!(
+                session.run(&format!("/user/bin/cat {}", quoted(&path))),
+                b"original"
+            );
+        }
     }
 
     session.mode(9, format!("{root}/missing").as_bytes(), 0o600, None, 2);
@@ -252,6 +294,11 @@ fn main() {
         session.write(&handle, b"private contents\n");
         session.assert_private(&path);
         // Making the completed upload public must wait for close.
+        if kind == 10 {
+            // The path still identifies this handle in the unrestricted tree.
+            session.mode(kind, target, 0o666, None, 0);
+            session.assert_private(&path);
+        }
         session.mode(kind, target, 0o644, None, 0);
         session.assert_private(&path);
         session.close(&handle);
@@ -302,6 +349,10 @@ fn main() {
         b"private contents\n"
     );
     session.run(&format!("/user/bin/chmod rwxrwxr-x {}", quoted(&parent)));
+    // A new None-write grant needs a verified location. The old path now
+    // names a replacement, but SETSTAT can still use the entry's new path.
+    session.mode(10, &handle, 0o666, Some(0), 3);
+    session.mode(9, moved.as_bytes(), 0o666, None, 0);
     session.mode(10, &handle, 0o600, None, 0);
     session.assert_private(&moved);
     assert_eq!(

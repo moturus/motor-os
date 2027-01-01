@@ -616,20 +616,22 @@ not parse.</p>
   existing child. Tools whose target directory may be writable beneath a non-writable
   parent check whether the directory exists before calling
   <code>create_dir_all</code>.</li>
-  <li>When creating a directory over SFTP under <code>/user</code> or <code>/system</code>,
-  <code>russhd</code> removes write access for the None role from the requested mode.
-  For an Interactive session, OpenSSH's <code>mkdir</code> request for <code>0777</code>
-  creates a directory with mode <code>rwxrwxr-x</code>. An explicit <code>chmod 777</code>
-  there still fails with <code>PermissionDenied</code>.</li>
+  <li>Under <code>/user</code> and <code>/system</code>, <code>russhd</code> masks None
+  write access from SFTP file and directory creation hints. In an Interactive session,
+  <code>mkdir</code> with <code>0777</code> creates a <code>rwxrwxr-x</code> directory
+  and a new upload with <code>0666</code> closes with mode <code>rwxrw-r--</code>.
+  Explicit requests for None write fail with <code>PermissionDenied</code>.</li>
   <li>An SFTP upload onto an existing file replaces its contents in place and keeps
   its installed mode: OPEN's mode is a creation hint. An upload whose mode excludes
   a lower role that can currently read the file first takes that role's access
   away, and is refused under a protected parent. <code>put -p</code> and
-  <code>scp -p</code> install their mode at close and are refused before writing
-  when the parent denies it. A mode request on an open upload is authorized
-  immediately and removes lower-role access before further writes; finalization
-  at close may remove the uploader's write access or grant lower roles access.
-  New uploads start private until close; if another process seals the parent
+  <code>scp -p</code> install their mode at close. A mode forbidden by the parent
+  or protected tree fails before creation or truncation. <code>SETSTAT</code> and
+  <code>FSETSTAT</code> check the mode immediately and remove lower-role access before
+  further writes. To grant None write on a moved upload, use <code>SETSTAT</code> at
+  its current path. <code>FSETSTAT</code> can defer a new grant only while the original
+  path still names the open file. Close may remove the uploader's write access or grant
+  lower roles access. New uploads start private. If another process seals the parent
   first, the final chmod fails and the file stays private until an authorized role
   restores parent write access.</li>
   <li>Every change must fit within the immediately higher role's permissions; System
