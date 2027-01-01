@@ -77,9 +77,9 @@ pub enum ReserveError {
 
 /// One reserved socket slot on a host-owned channel.
 ///
-/// Dropping it releases the slot; releasing the last one closes the channel
-/// to new reservations and asks its driver to drain and exit once any
-/// in-flight open claims resolve.
+/// Dropping the last reservation closes the channel to new reservations.
+/// The driver drains outstanding opens before exiting, except for cancelled
+/// vsock accepts, which are cleared when the channel disconnects.
 pub struct Reservation(ChannelReservation);
 
 impl Reservation {

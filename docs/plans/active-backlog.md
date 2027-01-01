@@ -2756,19 +2756,6 @@ Each item below is a single cohesive simplification scoped for an incremental 10
   (`:766-775`).
 - **Simplification**: Replace the inline kill block in `Process::kill` with `target.die()`.
 
-#### S-39. [LOW] Document `moto-sdk 0.3.1` Fallible `BlockCache` API Changes
-- **Locations**: `src/sys/lib/moto-sdk/README.md:11-24`; `docs/crates.md:109-123`;
-  `img_files/motor-toolchain/user/lib/www/rust.html:538-558`;
-  `src/sys/lib/moto-sdk/src/async_fs/block_cache.rs:88, 204, 220, 300, 306, 1084`.
-- **Current complexity**: The `moto-sdk 0.3.1` release notes omit the fallible
-  `async_fs::block_cache` API changes landed in **IO-17**: replacing `BlockHolder::new` with
-  `BlockHolder::try_new` (plus `CheckpointedBlock::try_new_unshared`) and returning `Result` from
-  `CheckpointedBlock::block_mut`, `CachedBlock::block_mut`, `CachedBlock::clear`, and
-  `BlockCache::get_empty_block`.
-- **Simplification**: Add migration notes for the fallible `BlockCache` / `BlockHolder` API changes
-  to `src/sys/lib/moto-sdk/README.md` and keep `docs/crates.md` and
-  `img_files/motor-toolchain/user/lib/www/rust.html` in sync per `AGENTS.md` Note 6.
-
 ---
 
 ## 4. GitHub Issue 52

@@ -30,11 +30,10 @@ The other libraries in `src/sys/lib` are internal and not published:
   only shell runners). They use no path, Git source, or `[patch]` for Motor OS
   crates: a path copy next to a crates.io copy links `moto-rt` twice, and the
   two copies' types do not match.
-- A program that needs SDK services depends on `moto-sdk = "0.3"` and uses
-  `moto_sdk::rt` and `moto_sdk::sys` rather than adding separate `moto-rt` and
-  `moto-sys` dependencies. A program that needs only `moto-rt` or `moto-sys`
-  depends on them directly, as `curl`, `httpd-axum`, `gix`, and `rush` do. Do
-  not add the SDK where it is not needed, and never to the toolchain.
+- A program that needs SDK services depends on `moto-sdk` and uses its
+  `moto_sdk::rt` and `moto_sdk::sys` re-exports. A program that needs only
+  `moto-rt` or `moto-sys` depends on them directly, as `curl`, `httpd-axum`,
+  `gix`, and `rush` do. Keep the SDK out of the toolchain.
 - Two in-tree crates are exceptions that use path dependencies without mixing
   crates.io copies:
   - `src/imager` takes `moto-sdk` and `motor-fs` by path because it is in-tree
@@ -73,7 +72,7 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
 ## Versions and publishing
 
 - Versions follow Cargo's semver rules. One version covers the whole SDK.
-- Crates outside `src/sys` see an SDK change only after it is published.
+- Registry consumers see an SDK change only after it is published.
   Publish, then raise their requirement where needed and re-resolve their
   lockfiles. That includes javy-smoke and wasmtime-smoke, which are built
   with `--locked`.
@@ -88,7 +87,33 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
 - Crates the SDK replaced, such as moto-ipc 0.2.4, stay on crates.io. New code
   does not use them.
 
-### moto-rt 0.17.11, moto-sys 0.5.0 and moto-sdk 0.3.1
+### Migrating to moto-sdk 0.4.0 (pending publication)
+
+The SDK requires `moto-rt 0.17.11` and still supports `moto-sys 0.5.0`.
+Maintainers must publish the runtime first. Once the SDK is on crates.io,
+change the dependency from `moto-sdk = "0.3"` to `moto-sdk = "0.4"` and
+refresh the lockfile.
+
+- In `async_fs::block_cache`, replace `BlockHolder::new()` with
+  `BlockHolder::try_new()?`. Handle the new `Result` from
+  `CheckpointedBlock::block_mut`, `CachedBlock::block_mut`, `CachedBlock::clear`
+  and `BlockCache::get_empty_block`. Use `CheckpointedBlock::try_new_unshared`
+  to allocate a private snapshot before modifying a clean or dirty block.
+- Upgrade direct SDK networking and file-lock clients together with the matching
+  `sys-io` service. Programs using `std::net` get the matching `rt.vdso` in the
+  image. The protocol adds `FILE_LOCK_CANCEL` by request ID, consumed RX bytes on
+  `TcpStreamClose` for unread-close `RST` handling, full 64-bit monotonic deadlines
+  on `TcpStreamConnect`, millisecond `TCP_OPTION_LINGER` precision with `0` reserved
+  for abortive close, concrete local endpoints on `TcpListenerAccept`, optional
+  acknowledgement on `TcpListenerDrop` when `msg.id != 0`, and
+  `UDP_OPTION_LOCAL_ADDR` wildcard/connected endpoint resolution.
+- The SDK adds `TcpListener::{close, close_async, is_closed}`,
+  `TcpStream::{close, pending_error}`, `UdpSocket::is_wildcard_bind` and
+  `UdpSocket::resolve_local_addr_async`. It handles cancelled `FsClient` requests,
+  returns immediately on zero-length TCP reads and removes the internal
+  `test-support` feature.
+
+### Other crate changes
 
 - `moto-rt 0.17.11` rounds positive sub-millisecond `Duration` values in
   `moto_rt::net::set_linger` up to `1 ms` instead of truncating them to
@@ -106,21 +131,6 @@ The SDK combines eleven former crates. Paths below are relative to `moto_sdk`.
   It removes `UserThreadControlBlock::get`, `get_mut`, and `get_thread_name`;
   use `this_thread_handle`, `this_thread_tid`, and `current_cpu` for individual
   values, or `thread_name()` on a `SysRay::dbg_get_thread_data_v1` snapshot.
-- `moto-sdk 0.3.1` requires `moto-rt 0.17.11` and `moto-sys 0.5.0`. It updates
-  the `sys-io` TCP/UDP IPC wire protocol (consumed RX byte count on
-  `TcpStreamClose` for unread-close `RST` handling, full 64-bit monotonic
-  connect deadlines on `TcpStreamConnect`, millisecond `TCP_OPTION_LINGER`
-  precision with `0` reserved for abortive close, concrete accepted local
-  endpoints on `TcpListenerAccept`, optional RPC acknowledgement on
-  `TcpListenerDrop` when `msg.id != 0`, and `UDP_OPTION_LOCAL_ADDR`
-  wildcard/connected endpoint resolution), so direct `moto-sdk` networking
-  clients must upgrade to `0.3.1` with the matching `sys-io` service
-  (image-matched `std::net` and `rt.vdso` programs use it automatically). It
-  adds `TcpListener::{close, close_async, is_closed}`, `TcpStream::{close,
-  pending_error}`, `UdpSocket::is_wildcard_bind`, and
-  `UdpSocket::resolve_local_addr_async`, makes `FsClient` futures
-  cancellation-safe, returns immediately on zero-length TCP reads, and removes
-  the internal `test-support` feature.
 - `moto-sdk 0.3.0` requires `moto-sys 0.5.0`, removes `get_page` from channel
   endpoints, and removes `StdioPipe::read_timeout`, `StdioPipe::write_timeout`,
   and `IoStatsService::run_self_tests`. Use `get_remote_page` once per page

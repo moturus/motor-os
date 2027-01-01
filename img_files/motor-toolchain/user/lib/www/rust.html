@@ -527,7 +527,7 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   (process capabilities and roles, the Ctrl+C handler, the terminal descriptor, file
   permission updates); <code>moto-sys</code> (<code>0.5</code>) exposes the syscalls and
   shared pages (free physical memory, per-process statistics, peer capabilities on a
-  connection); <code>moto-sdk</code> (<code>0.3</code>) holds the IPC, native I/O, logging,
+  connection). <code>moto-sdk</code> holds the IPC, native I/O, logging,
   and metrics libraries, and re-exports the other two as <code>moto_sdk::rt</code> and
   <code>moto_sdk::sys</code>. All three are on crates.io; SDK consumers should use the
   <code>moto_sdk::rt</code> and <code>moto_sdk::sys</code> re-exports rather than mixing
@@ -535,27 +535,34 @@ refactoring; and crates that wrap native Linux or Windows APIs will not work.</p
   shim in the mlibc fork). See
   <a href="https://github.com/moturus/motor-os/blob/main/docs/crates.md"><code>docs/crates.md</code></a>
   for module layout and dependency rules.</li>
-  <li><strong><code>moto-sdk 0.3.1</code> changes.</strong>
-  <code>moto-sdk 0.3.1</code> requires <code>moto-rt 0.17.11</code> and
-  <code>moto-sys 0.5.0</code>. It updates the <code>sys-io</code> TCP/UDP IPC
-  wire protocol (consumed RX byte count on <code>TcpStreamClose</code> for
-  unread-close <code>RST</code> handling, full 64-bit monotonic connect
-  deadlines on <code>TcpStreamConnect</code>, millisecond
-  <code>TCP_OPTION_LINGER</code> precision with <code>0</code> reserved for
-  abortive close, concrete accepted local endpoints on
-  <code>TcpListenerAccept</code>, optional RPC acknowledgement on
-  <code>TcpListenerDrop</code> when <code>msg.id != 0</code>, and
-  <code>UDP_OPTION_LOCAL_ADDR</code> wildcard/connected endpoint resolution),
-  so direct <code>moto-sdk</code> networking clients must upgrade to
-  <code>0.3.1</code> with the matching <code>sys-io</code> service
-  (image-matched <code>std::net</code> and <code>rt.vdso</code> programs use
-  it automatically). It adds
-  <code>TcpListener::{close, close_async, is_closed}</code>,
-  <code>TcpStream::{close, pending_error}</code>,
-  <code>UdpSocket::is_wildcard_bind</code>, and
-  <code>UdpSocket::resolve_local_addr_async</code>, makes <code>FsClient</code>
-  futures cancellation-safe, returns immediately on zero-length TCP reads, and
-  removes the internal <code>test-support</code> feature.</li>
+  <li><strong>Migrating to <code>moto-sdk 0.4.0</code> (pending publication).</strong>
+  The SDK requires <code>moto-rt 0.17.11</code> and still supports <code>moto-sys 0.5.0</code>.
+  Maintainers must publish the runtime first. Once the SDK is on crates.io, change the
+  dependency from <code>moto-sdk = "0.3"</code> to <code>moto-sdk = "0.4"</code> and
+  refresh the lockfile.
+  <ul>
+    <li>In <code>async_fs::block_cache</code>, replace <code>BlockHolder::new()</code>
+    with <code>BlockHolder::try_new()?</code>. Handle the new <code>Result</code> from
+    <code>CheckpointedBlock::block_mut</code>, <code>CachedBlock::block_mut</code>,
+    <code>CachedBlock::clear</code> and <code>BlockCache::get_empty_block</code>.
+    Use <code>CheckpointedBlock::try_new_unshared</code> to allocate a private
+    snapshot before modifying a clean or dirty block.</li>
+    <li>Upgrade direct SDK networking and file-lock clients together with the matching
+    <code>sys-io</code> service. Programs using <code>std::net</code> get the matching
+    <code>rt.vdso</code> in the image. The protocol adds <code>FILE_LOCK_CANCEL</code>
+    by request ID, consumed RX bytes on <code>TcpStreamClose</code> for unread-close
+    <code>RST</code> handling, full 64-bit monotonic deadlines on
+    <code>TcpStreamConnect</code>, millisecond <code>TCP_OPTION_LINGER</code> precision
+    with <code>0</code> reserved for abortive close, concrete local endpoints on
+    <code>TcpListenerAccept</code>, optional acknowledgement on
+    <code>TcpListenerDrop</code> when <code>msg.id != 0</code>, and
+    <code>UDP_OPTION_LOCAL_ADDR</code> wildcard/connected endpoint resolution.</li>
+    <li>The SDK adds <code>TcpListener::{close, close_async, is_closed}</code>,
+    <code>TcpStream::{close, pending_error}</code>, <code>UdpSocket::is_wildcard_bind</code>
+    and <code>UdpSocket::resolve_local_addr_async</code>. It handles cancelled
+    <code>FsClient</code> requests, returns immediately on zero-length TCP reads and
+    removes the internal <code>test-support</code> feature.</li>
+  </ul></li>
   <li><strong><code>moto-sdk 0.3.0</code> changes.</strong>
   <code>moto-sdk 0.3.0</code> requires <code>moto-sys 0.5.0</code>, removes
   <code>get_page</code> from channel endpoints, and removes
