@@ -36,6 +36,8 @@ mod remote_policy;
 mod remote_relay;
 #[path = "client_protocol/remote_routes.rs"]
 mod remote_routes;
+#[path = "client_protocol/sftp.rs"]
+mod sftp;
 #[path = "client_protocol/tunnel_lifetime.rs"]
 mod tunnel_lifetime;
 
