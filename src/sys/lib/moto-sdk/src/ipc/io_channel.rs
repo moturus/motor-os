@@ -1411,7 +1411,7 @@ impl ServerConnection {
 
 struct IoChannelImpl {
     raw_channel: AtomicPtr<RawChannel>,
-    remote_handle: SysHandle,
+    remote_handle: AtomicU64,
     endpoint_type: EndpointType,
     page_waiters: Arc<PageWaiters>,
     remote_page_waiters: Mutex<[u32; CHANNEL_PAGE_COUNT]>,
@@ -1422,11 +1422,34 @@ impl Drop for IoChannelImpl {
     fn drop(&mut self) {
         let addr = self.raw_channel.load(Ordering::Acquire) as usize;
         SysMem::free(addr as u64).unwrap();
-        SysObj::put(self.remote_handle).unwrap();
+        self.disconnect();
     }
 }
 
 impl IoChannelImpl {
+    fn remote_handle(&self) -> SysHandle {
+        SysHandle::from_u64(self.remote_handle.load(Ordering::Acquire))
+    }
+
+    fn connected_handle(&self) -> Result<SysHandle> {
+        let handle = self.remote_handle();
+        if handle == SysHandle::NONE {
+            Err(moto_rt::Error::NotConnected)
+        } else {
+            Ok(handle)
+        }
+    }
+
+    fn disconnect(&self) {
+        let handle = SysHandle::from_u64(
+            self.remote_handle
+                .swap(SysHandle::NONE.as_u64(), Ordering::AcqRel),
+        );
+        if handle != SysHandle::NONE {
+            SysObj::put(handle).unwrap();
+        }
+    }
+
     fn get_remote_page(&self, index: u16) -> Result<IoPage> {
         let page = self.endpoint_type.peer().decode_page(index)?;
         Ok(self.remote_page(page))
@@ -1444,7 +1467,7 @@ impl IoChannelImpl {
         IoPage::new(
             page,
             self.raw_channel(),
-            PageWake::Remote(self.remote_handle),
+            PageWake::Remote(self.remote_handle()),
         )
     }
 
@@ -1605,7 +1628,11 @@ impl Sender {
     }
 
     pub fn remote_handle(&self) -> SysHandle {
-        self.inner.remote_handle
+        self.inner.remote_handle()
+    }
+
+    pub(crate) fn connected_handle(&self) -> Result<SysHandle> {
+        self.inner.connected_handle()
     }
 
     /// Recover only a page supplied by the peer, never one from our own pool.
@@ -1656,6 +1683,7 @@ impl Sender {
 
     // See enqueue() in mpmc.cc.
     fn try_enqueue(&self, msg: Msg) -> Result<()> {
+        let _ = self.inner.connected_handle()?;
         let raw_channel = self.raw_channel();
 
         let (queue_head, queue) = match self.inner.endpoint_type {
@@ -1739,11 +1767,12 @@ impl Sender {
     }
 
     pub(crate) fn wake_receiver(&self) -> Result<()> {
+        let handle = self.inner.connected_handle()?;
         if self
             .raw_channel()
             .should_wake_receiver(self.inner.endpoint_type)
         {
-            moto_sys::SysCpu::wake(self.inner.remote_handle)?;
+            moto_sys::SysCpu::wake(handle)?;
         }
         Ok(())
     }
@@ -1762,7 +1791,8 @@ impl Sender {
         loop {
             match try_send(self) {
                 Err(moto_rt::Error::NotReady) => {
-                    SysHandleFuture::for_wait(&mut wait, self.inner.remote_handle).await?;
+                    let handle = self.inner.connected_handle()?;
+                    SysHandleFuture::for_wait(&mut wait, handle).await?;
                 }
                 result => return result,
             }
@@ -1798,10 +1828,8 @@ impl Sender {
             let generation = self.inner.page_waiters.generation();
             match self.try_alloc_page(subchannel_mask) {
                 Err(moto_rt::Error::NotReady) => {
-                    self.inner
-                        .page_waiters
-                        .wait(generation, self.inner.remote_handle)
-                        .await?
+                    let handle = self.inner.connected_handle()?;
+                    self.inner.page_waiters.wait(generation, handle).await?
                 }
                 Err(err) => return Err(err),
                 Ok(page) => return Ok(page),
@@ -1823,10 +1851,8 @@ impl Sender {
             let generation = self.inner.page_waiters.generation();
             match self.raw_channel().alloc_pages(subchannel, count) {
                 Err(moto_rt::Error::NotReady) => {
-                    self.inner
-                        .page_waiters
-                        .wait(generation, self.inner.remote_handle)
-                        .await?
+                    let handle = self.inner.connected_handle()?;
+                    self.inner.page_waiters.wait(generation, handle).await?
                 }
                 Err(err) => return Err(err),
                 Ok(raw_pages) => return Ok(self.wrap_pages(raw_pages)),
@@ -1961,7 +1987,18 @@ impl Receiver {
         Ok(msg)
     }
 
+    /// Unregister any handle wait and close the peer handle while keeping the
+    /// shared ring mapped for a final local drain.
+    pub(crate) fn disconnect(&mut self) {
+        self.recv_future = None;
+        self.inner.disconnect();
+    }
+
     fn wake_sender_if_waiting(&self) {
+        let handle = self.inner.remote_handle();
+        if handle == SysHandle::NONE {
+            return;
+        }
         if match self.inner.endpoint_type {
             EndpointType::Client => self
                 .raw_channel()
@@ -1972,7 +2009,7 @@ impl Receiver {
                 .is_client_waiting(WaitType::WaitingToSend),
         } {
             // Ignore errors on recv.
-            let _ = moto_sys::SysCpu::wake(self.inner.remote_handle);
+            let _ = moto_sys::SysCpu::wake(handle);
         }
     }
 
@@ -2013,10 +2050,11 @@ impl Receiver {
                         wait_flag_set = true;
                         continue; // Do one more recv() before waiting.
                     } else {
-                        let wait = SysHandleFuture::for_wait(
-                            &mut self.recv_future,
-                            self.inner.remote_handle,
-                        );
+                        let Ok(handle) = self.inner.connected_handle() else {
+                            self.recv_future = None;
+                            return core::task::Poll::Ready(Err(moto_rt::Error::NotConnected));
+                        };
+                        let wait = SysHandleFuture::for_wait(&mut self.recv_future, handle);
                         match wait.do_poll(cx) {
                             core::task::Poll::Ready(Err(err)) => {
                                 wait_error = err;
@@ -2105,7 +2143,7 @@ pub fn connect(url: &str) -> Result<(Sender, Receiver)> {
     let sender = Sender {
         inner: Arc::new(IoChannelImpl {
             raw_channel,
-            remote_handle,
+            remote_handle: AtomicU64::new(remote_handle.as_u64()),
             endpoint_type: EndpointType::Client,
             page_waiters: Arc::new(PageWaiters::new()),
             remote_page_waiters: Mutex::new([0; CHANNEL_PAGE_COUNT]),
@@ -2142,7 +2180,7 @@ pub fn listen_with_ready(
         let sender = Sender {
             inner: Arc::new(IoChannelImpl {
                 raw_channel: AtomicPtr::new(connection.raw_channel),
-                remote_handle: connection.wait_handle(),
+                remote_handle: AtomicU64::new(connection.wait_handle().as_u64()),
                 endpoint_type: EndpointType::Server,
                 page_waiters: Arc::new(PageWaiters::new()),
                 remote_page_waiters: Mutex::new([0; CHANNEL_PAGE_COUNT]),

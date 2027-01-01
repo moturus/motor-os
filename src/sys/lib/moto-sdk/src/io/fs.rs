@@ -49,19 +49,24 @@ pub struct FsClient {
 
 impl Drop for FsClient {
     fn drop(&mut self) {
-        // Drop the flush task's SysHandleFuture before io_sender/io_receiver
-        // close remote_handle, so LocalRuntime never waits on a closed handle.
+        // Drop the flush task's SysHandleFuture before closing remote_handle,
+        // so LocalRuntime never waits on a closed handle.
         let flush = self.cancel_flush.get_mut();
         flush.wait = None;
         if let Some(waker) = flush.waker.take() {
             waker.wake();
         }
+        // Close remote_handle before draining server_queue: on_cmd_spawn
+        // enqueues the reply then checks SysObj::is_connected, so Dekker
+        // ordering guarantees at least one side cleans up any stopped child
+        // even if a transient RecvSpin still holds Arc<IoChannelImpl>.
+        let receiver = self.io_receiver.get_mut();
+        receiver.disconnect();
         let responses = self.responses.get_mut();
         if responses.is_empty() {
             return;
         }
         if self.response_error.get().is_none() {
-            let receiver = self.io_receiver.get_mut();
             while let Ok(msg) = receiver.try_recv_and_wake() {
                 match responses.remove(&msg.id) {
                     Some(ResponseSlot::Cancelled(kind))
@@ -462,13 +467,16 @@ impl FsClient {
                         }
                     }
                     if need_send {
-                        let wait_poll = {
-                            let mut flush = client.cancel_flush.borrow_mut();
-                            crate::async_runtime::SysHandleFuture::for_wait(
-                                &mut flush.wait,
-                                client.io_sender.remote_handle(),
-                            )
-                            .do_poll(cx)
+                        let wait_poll = match client.io_sender.connected_handle() {
+                            Ok(handle) => {
+                                let mut flush = client.cancel_flush.borrow_mut();
+                                crate::async_runtime::SysHandleFuture::for_wait(
+                                    &mut flush.wait,
+                                    handle,
+                                )
+                                .do_poll(cx)
+                            }
+                            Err(err) => Poll::Ready(Err(err)),
                         };
                         match wait_poll {
                             Poll::Ready(Ok(())) => continue,

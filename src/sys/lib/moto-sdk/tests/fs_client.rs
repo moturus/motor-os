@@ -7,13 +7,13 @@ use core::time::Duration;
 use std::rc::Rc;
 use std::time::Instant;
 
-use moto_sdk::async_fs::{EntryId, EntryKind, ROOT_ID};
+use moto_sdk::async_fs::{AccessPermissions, EntryId, EntryKind, ROOT_ID};
 use moto_sdk::async_runtime::{LocalRuntime, sleep, yield_now};
 use moto_sdk::io::fs::FsClient;
 use moto_sdk::ipc::io_channel::{self, PAGE_SIZE, QUEUE_SIZE};
 use moto_sdk::sys_io::api_fs::{self, SpawnRequest};
-use moto_sys::SysRay;
 use moto_sys::stats::ProcessInfoV1;
+use moto_sys::{SysCpu, SysHandle, SysObj, SysRay};
 
 async fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
     core::future::poll_fn(|cx| Poll::Ready(core::pin::Pin::new(&mut *fut).poll(cx))).await
@@ -36,11 +36,42 @@ fn with_client<F: Future<Output = ()>>(pumped: bool, body: impl FnOnce(Rc<FsClie
 }
 
 fn has_child_named(parent_pid: u64, debug_name: &str) -> bool {
-    let mut children = [ProcessInfoV1::default(); 16];
+    let mut children = [ProcessInfoV1::default(); 64];
     let count = SysRay::list_processes_v1(parent_pid, false, &mut children).unwrap();
     children[..count]
         .iter()
         .any(|info| info.debug_name() == debug_name)
+}
+
+fn close_child(raw: u64) {
+    let handle = SysHandle::from_u64(raw);
+    SysCpu::kill(handle).unwrap();
+    SysObj::put(handle).unwrap();
+}
+
+fn spin_for(dur: Duration) {
+    let until = Instant::now() + dur;
+    while Instant::now() < until {
+        core::hint::spin_loop();
+    }
+}
+
+fn alloc_handle_watermark() -> u64 {
+    let (a, b) = SysObj::create_ipc_pair(SysHandle::SELF, SysHandle::SELF, 0).unwrap();
+    let id = a.as_u64();
+    SysObj::put(a).unwrap();
+    SysObj::put(b).unwrap();
+    id
+}
+
+fn leaked_process_handles(start: u64, end: u64) -> Vec<(u64, u64)> {
+    (start + 1..end)
+        .filter_map(|raw| {
+            SysRay::process_pid(SysHandle::from_u64(raw))
+                .ok()
+                .map(|pid| (raw, pid))
+        })
+        .collect()
 }
 
 #[test]
@@ -201,6 +232,112 @@ fn cancelled_spawn_kills_and_closes_stopped_child() {
             assert!(
                 Instant::now() < exit,
                 "FsClient::drop leaked child {debug_name}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    // 3. Drop FsClient while CMD_SPAWN is still in flight (without waiting for
+    // the child or reply before dropping), racing FsClient::drop against
+    // on_cmd_spawn across CPUs in both direct (RecvSpin-active) and pump modes.
+    LocalRuntime::new().block_on(async {
+        let tmp_exe_path = std::env::temp_dir().join(format!("fs_cancel_race_{my_pid}"));
+        let tmp_exe_str = tmp_exe_path.to_str().unwrap().to_owned();
+        std::fs::copy(&exe_path, &tmp_exe_path).unwrap();
+
+        let observer = FsClient::connect_with_backoff().await.unwrap();
+        let (tmp_exe_id, kind) = observer.stat(&tmp_exe_str).await.unwrap();
+        assert_eq!(kind, EntryKind::File);
+        observer
+            .set_permissions(tmp_exe_id, AccessPermissions::Rx)
+            .await
+            .unwrap();
+        let debug_name = "fs-cancel-race";
+
+        // Warm the executable copy in sys-io's cache and measure one spawn's
+        // build time so the delay sweep straddles on_cmd_spawn's reply window.
+        let probe_req = SpawnRequest {
+            entry_id: tmp_exe_id,
+            capabilities: 0,
+            detached: false,
+            debug_name: String::from("fs-cancel-probe"),
+        };
+        let started = Instant::now();
+        let probe = observer.spawn(&probe_req).await.unwrap();
+        let build_time = started.elapsed().min(Duration::from_millis(20));
+        close_child(probe);
+        drop(observer);
+
+        let handle_start = alloc_handle_watermark();
+        const STEPS: usize = 12;
+        for step in 0..STEPS {
+            for pumped in [false, true] {
+                let client = FsClient::connect_with_backoff().await.unwrap();
+                // Fresh reply keeps direct-mode spawn within RecvSpin's window.
+                let (exe_id, _) = client.stat(&tmp_exe_str).await.unwrap();
+                assert_eq!(exe_id, tmp_exe_id);
+                if pumped {
+                    client.enable_response_pump();
+                }
+                let req = SpawnRequest {
+                    entry_id: exe_id,
+                    capabilities: 0,
+                    detached: false,
+                    debug_name: String::from(debug_name),
+                };
+                {
+                    let mut fut = pin!(client.spawn(&req));
+                    match poll_once(&mut fut).await {
+                        Poll::Pending => {}
+                        Poll::Ready(Ok(raw)) => close_child(raw),
+                        Poll::Ready(Err(err)) => panic!("spawn failed: {err:?}"),
+                    }
+                }
+                if step == 1 {
+                    yield_now().await;
+                } else if step >= 2 {
+                    spin_for(build_time * (step - 1) as u32 / 8);
+                }
+                drop(client);
+                if !pumped {
+                    spin_for((build_time / 4).min(Duration::from_micros(150)));
+                }
+            }
+        }
+
+        // True completion barrier via sys-io's ExecLocks: a fresh connection
+        // plus stat harvests all dropped clients' queued CMD_SPAWN messages,
+        // and delete_entry succeeds only once every ConstructionLock and Pager
+        // mapping on tmp_exe_id has retired (any later unstarted build fails
+        // NotFound before creating a child).
+        let barrier = FsClient::connect_with_backoff().await.unwrap();
+        barrier.stat(&tmp_exe_str).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match barrier.delete_entry(tmp_exe_id).await {
+                Ok(()) => break,
+                Err(moto_rt::Error::NotAllowed) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "ExecLocks on {tmp_exe_str} stayed held past deadline"
+                    );
+                    sleep(Duration::from_millis(1)).await;
+                }
+                Err(err) => panic!("delete_entry({tmp_exe_str}) failed: {err:?}"),
+            }
+        }
+        let handle_end = alloc_handle_watermark();
+
+        let leaked = leaked_process_handles(handle_start, handle_end);
+        assert!(
+            leaked.is_empty(),
+            "in-flight FsClient::drop leaked process handles {leaked:?}"
+        );
+        let exit = Instant::now() + Duration::from_secs(5);
+        while has_child_named(my_pid, debug_name) {
+            assert!(
+                Instant::now() < exit,
+                "in-flight FsClient::drop leaked child {debug_name}"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
